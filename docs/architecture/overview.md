@@ -250,3 +250,13 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **沒有消除的**：`_local_ahead` 回答到寫索引之間沒有鎖；上傳確認之後才開始的同步若拿到舊列表，不在保護內；被保護而 mirror 不同版時刪檔，留下「有列無檔」到下一次完整同步（設計 R-1、R-2、R-5）；changed 迴圈裡下載成功但解析失敗的分支不經過詢問點（設計第 12 節）。
 - **`search` 的訊息**：`store.pending_index_count(paths)` 大於 0 時 stderr 一行 `[agora] 索引未齊：…`；stdout、`--json` 與結束碼（0）不變。
 - **範圍外**：「某個 id 剛關閉」的判斷與等待（sidecar；請求經 PMO 轉 MyLinuxPool）；`pull` 的 `.done-` 窄窗（設計 R-3，#613）；召回查找的耗時（#611）。
+
+## agora continue 開啟路徑的補存範圍（#608；設計已核准，待實作）
+
+決定見 decisions D-44；設計 `docs/design-notes/608-recover-pending-open-path.md`（v2，第 9 節為準）。只動 `cli.py`（`main`、`recover_pending`、`_lost_in_cloud`、`cmd_continue`、`_write_pending`），`store.py` 不動，沒有新的模組邊、狀態檔或設定。
+
+- **呼叫鏈（`continue`）**：`main` → `recover_pending(only=<目標>)` →（只有目標自己的記錄）`_final_write` → `_write_target` → `_lost_in_cloud` → `store._really_gone`（單查）→ 說不在才 `Drive.list_sessions`（確認）→ 仍不在才 `store.sync` 找 rescue；之後 `cmd_continue` → `store.seen_current`（#602）。其他指令：`recover_pending(only=None)`，補全部。
+- **`_lost_in_cloud` 的呼叫端**：`_write_target`（補存、最後一次寫回）與 `_refuse_if_gone`（`continue` 沒命中、`edit`）。答案不變，目標還在時不做完整列表。
+- **界線**：被略過的記錄不讀內容、不改名、不寫；`recover_pending` 不回傳值，提示由它自己印。來源自己的記錄還在（沒人持鎖）時 `cmd_continue` 不開 agent；`_write_pending` 不覆寫既有記錄。
+- **沒有消除的**：補存寫回了新內容的那一次開啟，目標在 outbox 裡，`seen_current` 不會命中（走節流同步）；只跑 `continue` 的使用者，別的 session 的記錄會留到下一個其他指令。
+- **範圍外**：`search` 的節流同步與耗時（#611）；補存搬到背景行程。
