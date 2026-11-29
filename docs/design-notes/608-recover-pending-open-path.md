@@ -15,6 +15,7 @@
 | v2.2 | 照非作者審查（1 中 4 低）與 PM 第三輪裁定 J-12、J-13：C-8b／C-8c 的文字改老實（不含前綴、記錄位置、不要刪、不說會再試）、列出 C-5 的文字；第 3、4 節與 7.2 的 T-6／T-9 就地改成第 9 節的版本；C-3 把「回應讀不懂」與「設定錯」分開並補 T-6 兩格、寫明 `edit` 的行為變動（C-17）；補 T-11、T-8 的 `--no-sync`；互動模式的結論 |
 | v2.3 | PM／PMO 的 J-14：C-8b／C-8c 一行就看得懂（原因、哪個 session、記錄在哪、出口是開新對話），因此 `recover_pending` 改成交出原因（回傳 `str | None`）；新增 9.12「對呼叫端的影響」；被擋時記錄不動的契約 C-18 與測試 T-12 |
 | v2.4 | 確認輪的 1 中 1 低：回報原因用獨立的參數 `report`（PR-1 加），`only` 只管「略過別人」（PR-3 加），兩者互不依賴，PR-3 不改 PR-1 的介面；契約 C-19、測試 T-13；`pending_kept` 的成因由實作核對 |
+| v2.5 | PM 的 J-15（PR-1 實作者發現）：`_move_pending` 不覆蓋既有記錄、補存（沒有持鎖）不改記錄的檔名；契約 C-20、C-21，測試 T-14、T-15、T-16；放 PR-1；新增 9.13 |
 | v2.1 | PM 第二輪裁定 J-7…J-11：C-4 對 fork 也擋（只擋鎖是空的記錄）；`--no-sync` 的文字 C-8c；C-15、C-16；主 spec 跟著 PR-1／PR-3；設計先單獨合（9.4、9.8、9.9、9.11） |
 
 ## 1. 現況
@@ -211,6 +212,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 - **T-9 N-5 前景與背景分開數**：`AGORA_UPLOAD` 不設（非 inline），開啟 c5 之後，由測試行程（開啟者）發出的完整列表 = 0；上傳行程的另計。計數的做法照 9.6（不改 `calls.log` 的行格式）；要等上傳行程結束時用既有的 `_wait_for`（`test_cli_sync.py`）。
 - **T-11 C-13**：`continue` 不帶 id、帶兩個 id、不帶 `--agent` 三種，stderr 與結束碼和基底相同，而且別的 session 的記錄照現況被補存（`only=None`）。
 - **T-3f、T-3n**：見 9.9 的 C-15、C-16。
+- **T-14、T-15、T-16**：見 9.13。
 - **T-13 C-19**：直接呼叫 `recover_pending`，兩筆記錄 T、U：`report=T` 而 T 的補存失敗 → 回傳原因字串、U 照樣被補存；T 補成 → `None`；不帶 `report` 的同一情境 stderr 與留下的檔相同。
 - **T-12 C-18**：一般、`--fork`、`--no-sync` 三種被擋的情況，指令前後記錄檔仍在、bytes 相同；stderr 的最後一行是 C-8b（或 C-8c）的整行，含原因、`agora:<ULID>`、記錄檔路徑與「開新對話」。補存失敗的替身要在碰記錄之前就失敗（例如 `_collect_new` 丟例外），見 9.12 的「沒驗到」。
 - **T-10 search 的成本（S1）**：c5 下 `search` 的完整列表 = 節流同步（0 或 1）+ 5 × 上傳的 3 次；單查 = 5（inline）。（推論，實作後驗。）
@@ -370,7 +372,7 @@ C-1（9.3 修）、C-2、C-3（9.1 改寫）、C-4（9.4 修）、C-5（9.4 修�
 
 | PR | 內容 | 契約 | 測試 | 依賴 |
 |---|---|---|---|---|
-| PR-1 | `recover_pending` 加 `report` 與回傳原因（9.3；仍補全部），`main` 在 `continue` 恰好一個 id 時傳 `report` 並把回傳放進 `args.unsaved_reason`、`cmd_continue` 的拒絕（含 fork、`--no-sync`）、`_write_pending` 不覆寫、C-8b／C-8c；主 spec 的這一部分（J-10） | C-4、C-5、C-8b、C-8c、C-9、C-10、C-15、C-16、C-18、C-19 | T-3（先紅後綠，留在 repo）、T-3f、T-3n、T-4、T-5、T-12、T-13 | 無 |
+| PR-1 | `_move_pending` 不覆蓋、補存不改檔名（9.13；約十幾行，同一個 PR）、`recover_pending` 加 `report` 與回傳原因（9.3；仍補全部），`main` 在 `continue` 恰好一個 id 時傳 `report` 並把回傳放進 `args.unsaved_reason`、`cmd_continue` 的拒絕（含 fork、`--no-sync`）、`_write_pending` 不覆寫、C-8b／C-8c；主 spec 的這一部分（J-10） | C-4、C-5、C-8b、C-8c、C-9、C-10、C-15、C-16、C-18、C-19、C-20、C-21 | T-3（先紅後綠，留在 repo）、T-3f、T-3n、T-4、T-5、T-12、T-13、T-14（先紅後綠，留在 repo）、T-15、T-16 | 無 |
 | PR-2 | `_lost_in_cloud` 先單查 | C-3、C-6、C-11、C-14、C-17 | T-6、T-7；`test_recover_pending_608.py` 的 (b) 改數字 | 無 |
 | PR-3 | `recover_pending` 加 `only`（`report`、回傳值與 `args.unsaved_reason` 不動）、`main` 多傳 `only`（同一個 ulid）、C-8a；主 spec 的這一部分（J-10） | C-1、C-2、C-7、C-8a、C-12、C-13 | T-1、T-2、T-8、T-9、T-10、T-11；(c1)(c5) 改數字 | 建議在 PR-1 之後（C-1 讓「只補自己的」成為開啟前唯一的補存，C-4 先在比較單純） |
 
@@ -387,4 +389,41 @@ PR-2 行為不變，不動主 spec（J-10）。設計文件、D-44 與總圖先�
 - **出口**：開新對話（不接續這個 session），由操作的人用交接檔接手；那筆記錄留在原地等人處理，不要刪。#608 不提供「放棄那一段」的參數（J-12；後續另開單）。
 - **那筆記錄不會被動到**（C-18）：被擋前後檔案還在、內容相同。
 - **不受影響的**：session 正被另一個接續持鎖時仍是 `EXIT_LOCKED`（4）與 `agora-locked <id>` 那一行；`--fork` 在來源被持鎖時照舊放行。
-- **沒驗到**：補存在失敗之前會不會已經改寫過那筆記錄（例如先存了一部分再失敗），我沒有逐條讀 `_write_one` 之後的路徑；C-18 保證的是 `cmd_continue` 的拒絕本身不動記錄，T-12 用「碰記錄之前就失敗」的替身。實作時若發現補存失敗的路上本來就會改寫記錄，在實作報告列出，不在這張單改它。
+- **沒驗到（v2.5 已有答案，見 9.13）**：補存在失敗之前會不會已經改寫過那筆記錄（例如先存了一部分再失敗），我沒有逐條讀 `_write_one` 之後的路徑；C-18 保證的是 `cmd_continue` 的拒絕本身不動記錄，T-12 用「碰記錄之前就失敗」的替身。實作時若發現補存失敗的路上本來就會改寫記錄，在實作報告列出，不在這張單改它。
+
+### 9.13 記錄的檔名：不覆蓋、補存不改名（J-15；v2.5）
+
+PR-1 實作者發現的既有問題，在 C-4 依賴的路上，所以併入 PR-1。以下的碼我自己讀過（`src/agora/cli.py`，main `12dd27e`）：
+
+- **事實 1**：`_write_one`（`cli.py:1418`）一開始就 `_follow(run, target_id)`（1431；撞到競爭時 1465 再一次），`_follow`（1297）在目標改變時呼叫 `_move_pending`（1043），後者 `os.rename(path, <目標>.json)`（1056）。這發生在 `_save_continue`（1455）**之前**；存檔成功之後的 `_follow(run, saved[0], note=False)`（1481）是第三個呼叫點。`_follow` 只有 `_write_one` 在用，而 `_write_one` 被週期寫（`check_drive=False`，持鎖）、最後一次寫回（持鎖）、補存（`recover_pending`，`_Run(..., lock=None)`，`cli.py:2048`）三處共用。
+- **事實 2（覆蓋）**：`os.rename` 遇到已存在的目的檔會無聲取代。補存 A 的記錄時，若 A 要救援到 B，而 `pending/B.json` 是 B 自己未補存的記錄，B 的記錄被 A 的取代；補存成功後 `run.pending.unlink` 又把它刪掉，B 自己的那一段不在任何地方。實作者用暫存測試重現（impl 報告 2(3)）；我從碼確認路徑，沒有另外重跑。
+- **事實 3（C-4 漏看）**：改名之後存檔若失敗，A 的記錄跑到 `pending/B.json`，C-4 看 `pending/<來源 ULID>.json` 看不到，會照常開 agent。（讀碼推得，沒有重現。）
+- **這個改名原本買的東西**（`_move_pending` 的 docstring、`pending` 設計 P4）：讓 `store.continuing()` 跟著「真正在寫的那個 session」，所以刪除、`pull --not-exist-delete`、sync 的「接續中不刪」看對的 session。這靠的是**鎖**（鎖在 inode 上，改名不換 inode）。補存沒有持鎖，改名對它什麼也買不到；週期寫與最後一次寫回持鎖，改名有用。
+
+**決定**（採實作者建議的第一條，第二條改成更小的版本）：
+
+1. **`_move_pending` 不取代既有檔（C-20）**。用 `os.link(舊, 新)` 再 `os.unlink(舊)`；`os.link` 在目的檔存在時失敗（`FileExistsError`），這是原子的不覆蓋。目的檔已存在、或 `link` 因任何 `OSError` 失敗 → **不改名、不丟例外**，回傳舊路徑，記錄留在原名；這一輪的寫回照常往目標走（目標已解析、標頭在索引裡，存檔本身沒有問題）。不採實作者的「當成 `pending_kept`」：那會讓 A 的內容卡在補存、C-4 再擋下 `continue A`，卻沒有任何東西真的不確定。`link` 與 `unlink` 之間行程死掉會留下同一個 inode 的兩個名字；補存下一輪會各處理一次，第二次只是重寫同樣的內容（`saved_md5` 相同，不會多出東西）。代價：不丟資料，最壞是重做一次。
+2. **補存（沒有持鎖）不改記錄的檔名（C-21）**：`_follow` 只在 `run.lock is not None` 時才移動檔案；`run.target`、記錄器的標籤、說明文字照舊更新。補存成功就刪它現在的名字（原名）；失敗就留在原名，C-4 看得到。不採「把改名整個移到存檔成功之後」：那會讓持鎖的週期寫在第一次成功前，`continuing()` 指向舊的、沒有的 session，改了 P4 的行為；而補存沒有鎖，不需要它。
+3. **週期寫與最後一次寫回（持鎖）**：行為與現況相同，只差「目的檔已存在時不改名、留在原名」。`_follow` 被共用，影響只有這一點；之後 `run.pending` 仍是那個還在的路徑，`_repair_pending`（靠 inode 找回）與結尾的 `unlink` 不受影響。
+4. **不改**：`_write_pending`（C-5 已管建立時不覆寫）、`_save_continue`、`_write_target`。
+
+**介面**：`_move_pending(path, lock, record, new_id) -> Path` 簽名不變，回傳「記錄現在的路徑」（沒移動時就是原路徑）；`_follow` 簽名不變。沒有新參數、沒有新模組。
+
+**契約**（可驗收）：
+- **C-20** `_move_pending` 目的檔 `<目標>.json` 已存在 → 回傳原路徑；兩個檔的 bytes 都與呼叫前相同；沒有丟例外。目的檔不存在 → 改名成功，回傳新路徑，內容與 inode 不變（現況）。
+- **C-21** `recover_pending` 補存 A 的記錄、目標解析成 B（救援或 `saved_as`）而 B 自己的記錄 `pending/B.json` 在：補存成功後 `pending/B.json` 仍在、bytes 不變、`pending/A.json` 已刪；補存失敗後 `pending/A.json` 仍在、bytes 不變、`pending/B.json`（若原本有）不變、（原本沒有的話）不出現。
+- 與 C-4 的關係：補存失敗後 `pending/<來源>.json` 在原名，C-4 照 9.4 擋下，不受「改名到目標名下」影響。
+
+**測試**：
+- **T-14（C-20＋C-21 成功支，先紅後綠，留在 repo）**：實作者的覆寫情境：A 的記錄要救援到只在 outbox 的 B（`_stage_rescue`），`pending/B.json` 是 B 自己的未補存記錄（內容有可辨認的標題）。跑 `cli.recover_pending`：補存成功、`pending/B.json` 的 bytes 與前相同、`pending/A.json` 不在。現況下 B 的記錄被取代，所以紅。
+- **T-15（C-21 失敗支）**：同一情境讓存檔失敗（替身在目標解析之後、`_save_continue` 之前丟例外）：`pending/A.json` 在且 bytes 不變、`pending/B.json` 不變；接著 `continue A` 被 C-4 擋下（EXIT_ERROR、沒有開 agent）。現況下 A 的記錄跑到 `B.json`，所以紅。
+- **T-16（C-20 單元；持鎖路徑）**：直接呼叫 `_move_pending`：目的檔存在 → 回原路徑、兩檔不動；不存在 → 改名、inode 相同（守護測試，現況綠）。另一個用持鎖的 `_Run` 呼叫 `_follow`：目的檔存在時 `run.pending` 仍是原路徑、`run.target` 已更新。
+
+**PR 切分**：併入 PR-1（程式約十幾行：`_move_pending` 一個 `link`／`unlink`、`_follow` 一個條件；測試三個）。不需要 PR-1a／1b：兩處改動都小、互不依賴 PR-2／PR-3，而且 C-4 的第一個紅測試（T-3）在補存失敗的情境下本來就要這個不改名才成立。PR-3 不需重做任何 PR-1 的介面。
+
+**SOLID**：改名的政策仍只在 `_move_pending`（單一職責）；`_follow` 只多一個「有鎖才動檔案」的判斷。沒有新的依賴方向。
+
+**風險與沒驗到**：
+- 持鎖的週期寫若在改名之後、存檔之前行程被殺，記錄會留在目標名下（內容還是 A 的）；之後 `continue A` 的 C-4 看不到它。這是既有行為，且那時 A 通常已是「被刪掉、已另存」，會被 `_refuse_if_gone` 擋；我沒有重現，不在這張單修，實作報告若發現不成立就回報。
+- `link` 在不支援硬連結的檔案系統上會失敗，這時照 C-20 留在原名（不改名，不丟資料）；`continuing()` 的跟隨在那種環境上就退化成現況之前的樣子。沒有驗過這種檔案系統。
+- 重現（事實 2）是實作者的暫存測試，我沒有重跑；事實 3 沒有重現。
