@@ -3,7 +3,7 @@
 - 單：#602（d，必經架構師）。範圍依 PMO 11-29 裁定：只做 (a2)；(a1) 增量列表、(a3) 不做；(b) 屬別的專案。
 - 模式：作者模式（架構師親寫；由非作者審查者照文末的架構清單審）。
 - 依據的程式現況：main `5786048`。引用寫符號名，不寫行號。
-- 版本：**v6**（2026-11-29）。狀態：v1…v4 各被非作者審查退回一次（v3、v4 那兩次都沒有高，PM 判斷不改範圍，v4、v5 只改敘述）；實作者照 v5 實作時回報一處設計矛盾（Drive 根目錄 ID），v6 是對它的裁定，**新增一個唯讀介面 `Drive.known_root`、一個命中條件、契約 C-15**，待非作者確認。實作有草稿、未 commit、未 merge。
+- 版本：**v7**（2026-11-29）。狀態：v1…v4 各被非作者審查退回一次；v6 是實作回報矛盾（Drive 根目錄 ID）後的裁定；v7 是實作結構審查時的兩項裁定（例外的種類、單查回應讀不懂），**不改介面簽名，補兩條行為與契約案例**，待非作者確認。實作已 commit 在同一個 branch（`c0dc806`），未 merge，要照 v7 修。
 - 寫法：本文只寫讀碼能支持的敘述；是推論的標「推論」，沒驗的標「沒驗到」。
 
 ## 修訂紀錄
@@ -16,6 +16,14 @@
 | v4 | 第三次審查（無高／中 1／低 2）後，只改文字與契約、不動介面：(1) raw 的取得照實寫成「完全沿用既有 `fetch_raw`」，含它在段消失時跟隨新版 manifest 的既有行為；刪掉「照 header 下載並驗證」「以 header 的 md5 驗 raw」；C-12 的前置加「單查之後 Drive 不變」；(2) 下面 v1 處置表裡已被取代的句子逐條標明；(3) C-3 拆成允許與拒絕兩個案例，C-4 補新版資料完整的前置 |
 | v5 | v4 確認（中 1／低 1）後只改文字，介面與契約結構不動：(1) 2.5 裡 v4 新增的「今天的路徑會收下新版」「下一次由完整同步收齊」改成有條件的敘述（節流、列表失敗、下載失敗、raw 不完整時都不成立）；混版例外的「觸發條件」改成程式實際檢查的條件，別台寫新版只是例子；(2) 全文再清一次讀碼證明不了的全稱句（2.1、2.5、R-3）；(3) D-42 的出處版本與總圖同步 |
 | v6 | 實作者回報的矛盾（下表）後：`Drive` 加唯讀的 `known_root()`；`seen_current` 在單查之前先看「設定裡已記著根目錄 ID」，沒有就不下結論；`Drive` 的建構納入「本機讀取失敗」；基本前置、C-6、C-8、C-10 補案例，新增 C-15；2.2、2.3、2.4、R-10、D-42、總圖同步 |
+| v7 | 實作結構審查的兩項裁定（下表）：本機讀取失敗接的例外種類定為 `OSError`、`sqlite3.Error`、`ValueError` 三種，header 解不開由 `Index.row` 一律轉成 `ValueError`；單查的回應讀不懂算「沒有定論」，在 `seen_current` 呼叫 `_directed_look` 的那一處接；C-7、C-8 補案例；R-11 |
+
+### 實作結構審查（`c0dc806`）→ 裁定
+
+| 問題 | 裁定 |
+|---|---|
+| A　`seen_current` 的本機讀取 except 比 2.3 多接了 `TypeError`、`KeyError`、`AttributeError` | **收窄**。兩處 except 只接 `OSError`、`sqlite3.Error`、`ValueError`。理由：那個 try 包的是整組本機檢查，多接的三種也會把程式錯誤（改名、傳錯型別）變成「本機狀態讀不到」而每次都走完整同步，等於這張單要解的逾時悄悄回來。多接它們想擋的情況只有一種是讀碼找得到的：`sessions.header` 欄可以是 NULL（欄位沒有 NOT NULL），`json.loads(None)` 丟 `TypeError`。這屬於「header 解不開」，由解的那一處負責：`Index.row` 把「欄位不是字串、JSON 壞、解出來不是物件」都轉成 `ValueError`（2.3） |
+| B　單查時 rclone 回 0 但輸出不是合法 JSON（或形狀不對），`list_one` 的 `json.loads` 等丟 `ValueError`／`TypeError`／`KeyError`／`AttributeError`，`_directed_look` 只接 `StoreError`，會往上拋 | **算「單查沒有定論」，要退回**（2.3 寫的「唯一往上拋的是 timeout 設定錯誤」本來就包含它；實作漏了）。改在 `seen_current`：只包 `_directed_look(drive, ulid)` 這一個呼叫，接這四種，回 `None`、說一行，原因是新的固定字串「回應讀不懂」。這裡接得寬是因為 try 只包一個呼叫，而它處理的是外部行程的輸出。`look_timeout()` 的 `StoreError` 是 `RuntimeError`，不在這四種裡，照舊往上拋。`_directed_look`、`list_one` 不改：它們的其他呼叫端（`_really_gone` 等）今天遇到同樣的輸出也是往上拋，那是既有行為，改它會動到刪除判定的路徑，不在這張單（R-11） |
 
 ### 實作回報的矛盾（v5 之後）→ 裁定
 
@@ -112,7 +120,8 @@
 # agora/store.py
 class Index:
     def row(self, ulid: str) -> tuple[str, dict] | None:
-        """(md5, header)，同一個 SELECT 取出；沒有這一列是 None。唯讀。"""
+        """(md5, header)，同一個 SELECT 取出；沒有這一列是 None。唯讀。
+        header 解不開（欄位不是字串、JSON 壞、解出來不是物件）一律是 ValueError。"""
 
 class Drive:
     def known_root(self) -> str | None:
@@ -142,8 +151,8 @@ def seen_current(paths: Paths, index: Index, ulid: str, drive: Drive | None = No
 回傳的是第 3 步讀到（第 6 步確認沒變）的那一份 header。
 
 - **第 4a 步為什麼足夠**（讀碼）：第 5 步用的是同一個 `Drive` 物件；`known_root()` 回非空字串時，`folder_id` 的第一個判斷 `folders.get(name)` 為真，直接回傳，不會走到設定鎖之後的那一段。`known_root()` 與 `folder_id` 取資料夾名的方式要相同（`os.environ.get("AGORA_FOLDER_NAME", "agora")`）。`known_root()` 是 `None`（設定檔不存在、沒有這個名字、舊的單一 `folder_id` 格式、形狀不對）→ 回 `None`、不說話、不問 Drive；根目錄的建立留給今天的路徑。傳入的 `drive`（測試替身）也要有 `known_root`。
-- **本機讀取失敗**：第 4a 步建 `Drive` 時的 `OSError`、`ValueError`（設定檔讀不到、JSON 或編碼壞了），以及第 1–4、6 步裡任何 `OSError`（含讀檔途中檔案被刪）、`sqlite3.Error`（鎖逾時、損壞）、header 解不開（JSON／`h.upgrade` 的錯）→ 回 `None`，經 `warn` 說一行 `本機狀態讀不到（<錯誤>），改走完整同步`。不往上拋。
-- **單查沒有定論**（第 5 步）：回 `None`，說一行 `直接查 <ulid> 沒有定論（<原因>），改走完整同步`；原因是固定字串：查詢失敗或逾時／不存在／空資料夾／只剩孤兒檔／內容與本機不同／raw 與 header 不符／raw 是這個版本不讀的格式。
+- **本機讀取失敗**：第 4a 步建 `Drive` 時的 `OSError`、`ValueError`（設定檔讀不到、JSON 或編碼壞了），以及第 1–4、6 步裡的 `OSError`（含讀檔途中檔案被刪）、`sqlite3.Error`（鎖逾時、損壞）、`ValueError`（header 解不開，`Index.row` 統一轉成這一種）→ 回 `None`，經 `warn` 說一行 `本機狀態讀不到（<錯誤>），改走完整同步`。不往上拋。接的就是這三種（v7）；其他種類的例外（`TypeError`、`KeyError`、`AttributeError` 等）不接，照常往上拋。
+- **單查沒有定論**（第 5 步）：回 `None`，說一行 `直接查 <ulid> 沒有定論（<原因>），改走完整同步`；原因是固定字串：查詢失敗或逾時／不存在／空資料夾／只剩孤兒檔／內容與本機不同／raw 與 header 不符／raw 是這個版本不讀的格式／回應讀不懂。「回應讀不懂」（v7）＝`_directed_look(drive, ulid)` 這一個呼叫丟出 `ValueError`、`TypeError`、`KeyError` 或 `AttributeError`（rclone 回 0 但輸出不是預期的 JSON）；`seen_current` 只在這一個呼叫外面接這四種。
 - **第 1–4 步條件不成立**（不是讀取失敗）與**第 6 步發現變了**：回 `None`，不說話（接下來的路徑自己會說）。
 - **唯一往上拋的**：`AGORA_LOOK_TIMEOUT_SECONDS` 不合法時 `look_timeout()` 的 `StoreError`（D-41：設定錯不當成查不到）。它在 `_directed_look` 的 try 之外發生；`seen_current` 不得把它接成 `None`。第 1–4a 步就回 `None` 時不會走到。
 - 回傳 header 時不印任何字。
@@ -258,8 +267,9 @@ else:                                                       # 沒有定論：今
 | C-4 | cli | 基本前置，但 fake Drive 上的 `session.md` 已是另一版；新版所記的每一段 raw 都在 fake Drive 上、md5 相符、是這個版本讀得懂的格式（`sync` 才會收，不當成未完成的 session）；完整列表成功 | stderr 有「直接查 … 沒有定論（內容與本機不同）…」；邊界 P 之前完整列表 ≥1；`state["parent"]` 是 Drive 的那一版 |
 | C-5 | store | 基本前置 | 回傳的 header 等於 `index.row(ulid)` 的 header；對 Drive 的呼叫只有一次目標單查；`list_one` 收到的 `timeout` 等於 `look_timeout()`；沒有說話 |
 | C-6 | store | 下列各一：在 outbox；只有 `.old-`；只有 `.done-`；在刪除佇列；有待補索引標記；索引沒有這一列；索引的 md5 是空的；已標「雲端沒有」；鏡像沒有 `session.md`；鏡像的 `session.md` 與索引 md5 不符；（v6，用真的 `Drive`＋fake rclone，不傳 `drive`）設定檔不存在；設定檔有 `folders` 但沒有目前資料夾名；`AGORA_FOLDER_NAME` 設成沒記過的名字；設定檔只有舊格式的 `folder_id`；設定檔是合法 JSON 但不是物件 | 每一種都回 `None`、對 Drive 的呼叫 0（`calls.log` 沒有新的列，含 `mkdir` 與 `lsjson gdrive:`）、不說話；outbox 裡的 `.old-` 沒有被改名；設定的五種另驗：設定檔內容（或不存在）前後相同、`_config_lock` 沒被進入 |
-| C-7 | store | 單查的結果（可控的 `list_one` 替身）各一：一般 `StoreError`；逾時的 `StoreError`；`returncode=3`；「directory not found」；空資料夾；有檔但沒有 `session.md`；`session.md` md5 不同；`session.md` md5 是空的；少一段 raw；某一段 raw 的 md5 不同；header 的 raw 是這個版本不讀的格式 | 每一種都回 `None`、說一行對應原因、沒有第二次對 Drive 的呼叫 |
-| C-8 | store | 本機讀取失敗各一（替身注入）：`index.row` 丟 `sqlite3.OperationalError`；`md5_file` 丟 `OSError`；`queued_for_trash`／`outbox_folders` 丟 `OSError`；索引那一列的 header 解不開；（v6，不傳 `drive`，其餘基本前置）設定檔不是合法 JSON；設定檔讀取丟 `OSError` | 每一種都回 `None`、說一行「本機狀態讀不到…」、不往上拋；發生在單查之前的，對 Drive 的呼叫 0 |
+| C-7 | store | 單查的結果（可控的 `list_one` 替身）各一：一般 `StoreError`；逾時的 `StoreError`；`returncode=3`；「directory not found」；空資料夾；有檔但沒有 `session.md`；`session.md` md5 不同；`session.md` md5 是空的；少一段 raw；某一段 raw 的 md5 不同；header 的 raw 是這個版本不讀的格式；（v7）`list_one` 分別丟 `ValueError`、`TypeError`、`KeyError`、`AttributeError`；（v7，真的 `Drive`）rclone 回 0 而輸出不是 JSON | 每一種都回 `None`、說一行對應原因（v7 的五種是「回應讀不懂」）、沒有第二次對 Drive 的呼叫 |
+| C-8 | store | 本機讀取失敗各一（替身注入）：`index.row` 丟 `sqlite3.OperationalError`；`md5_file` 丟 `OSError`；`queued_for_trash`／`outbox_folders` 丟 `OSError`；索引那一列的 header 解不開（v7：壞 JSON、NULL、合法 JSON 但不是物件各一）；（v6，不傳 `drive`，其餘基本前置）設定檔不是合法 JSON；設定檔讀取丟 `OSError` | 每一種都回 `None`、說一行「本機狀態讀不到…」、不往上拋；發生在單查之前的，對 Drive 的呼叫 0 |
+| C-8b | store | （v7）基本前置；`md5_file`（第 4 步）丟 `TypeError`；另一次在第 6 步丟（單查替身裡換掉） | `TypeError` 往上拋，不是 `None`、沒有說「本機狀態讀不到」 |
 | C-9 | store＋cli | 基本前置（保證走到第 5 步；測試先確認同前置下 C-5 成立），`AGORA_LOOK_TIMEOUT_SECONDS=abc` | store：`StoreError` 往上拋，不是 `None`。cli：非 0 結束、`_start_child` 沒被呼叫、完整列表 0 |
 | C-10 | store | C-5～C-8 的每一種，傳入已 ready 的 `Index` | (a) 呼叫期間 `Index._tx` 沒被進入、傳入連線的 `total_changes` 不變、沒有建立新的 `Index`；(b) `write_atomic`、`copy_atomic`、`_config_lock` 都沒被進入；`Drive` 的公開方法只有 `known_root` 與 `list_one` 被呼叫（`list_one` 內部經 `_run`、`folder_id` 的直接回傳分支不算）；用真的 `Drive` 的案例另驗 rclone 的 argv 只有那一次目標單查；設定檔與 `config.json.lock` 前後相同（不存在的仍不存在）；(c) `<state>`、鏡像、outbox、刪除佇列、`<cache>/pending-index` 的「相對路徑→(內容雜湊, mtime_ns)」前後相同；(d) `sessions`、`cloud_missing` 兩張表的列前後相同 |
 | C-11 | store | 單查回來之後、第 6 步之前（在 `list_one` 替身裡做）各一：另一個連線對目標 `add_missing`；另一個連線把這一列換成另一份 header（md5 同或不同各一）；把目標放進 outbox；放進刪除佇列；建待補索引標記；改掉鏡像的 `session.md` | 每一種都回 `None`；替身做的改動原樣留著（標記還在） |
@@ -294,6 +304,7 @@ else:                                                       # 沒有定論：今
 | R-6 | 真機上單查一個資料夾的耗時沒有量 | 本人授權才量 |
 | R-7 | 單查若回過期結果（最終一致性），快路徑會以本機版開啟；見 2.5「少做的事」2。沒驗到 | 記錄；主 spec 條文要寫到 |
 | R-8 | 索引未 ready 或版本不符時，`cmd_continue` 既有的那一次 `Index` 建構會建表或重建（清標記）。這是今天就有的行為、兩條路徑相同；重建後標記不見，快路徑靠單查，今天的路徑靠列表＋單查 | 記錄 |
+| R-11 | （v7）`_directed_look` 的其他呼叫端遇到 rclone 回 0 但輸出讀不懂時仍往上拋（既有行為，這張單不改）。是否統一當成「查詢失敗」要看刪除判定各路徑，沒逐一讀 | 架構師提議另開單，PM 定 |
 | R-10 | （v6）設定裡沒有根目錄 ID（第一次使用、換了 `AGORA_FOLDER_NAME`、設定檔被移除）時快路徑不命中，走今天的路徑。這台同步過目標 session 而設定卻沒有 ID 的情況多常見，沒驗到。`migrate` 裡有一處同樣的查法（直接讀 `drive.settings`），這張單不改它 | 記錄 |
 | R-9 | SQLite 讀取在 WAL 模式下可能更新 `-shm`；不視為快路徑的寫入（C-10 排除） | 記錄 |
 
