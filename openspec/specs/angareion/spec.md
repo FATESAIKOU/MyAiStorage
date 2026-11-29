@@ -564,3 +564,18 @@ Angareion 對外 MUST 只有七個介面家族：建 channel、刪 channel、送
 #### Scenario: 快取與游標各行其是
 - **WHEN** B 刪掉 `log-<身分>/` 後執行 `log`；或 B 執行 `log` 跟 `read` 交替
 - **THEN** `log` 全量重建後照常回答；`read` 的游標與已讀狀態不受 `log`／快取影響，`log` 也不受游標影響
+
+### Requirement: 本機 REST 使用量記帳（#598）
+Angareion CLI MUST 預設 best-effort 記錄經包裝的每次 REST transport 嘗試；`ANGAREION_USAGE` 未設、空字串、`on` 或 `1` MUST 啟用；`off`、`0` 或其他值 MUST 停用，值的大小寫不敏感。函式庫未包裝的呼叫不自動記帳。
+
+記錄 MUST 寫到 state 目錄 `usage/requests.jsonl`，上一代為 `requests.jsonl.1`，鎖為 `requests.lock`；目錄權限 0700、檔案 0600，每代最多 4 MiB，兩代最多 8 MiB。`usage/` 目錄本身是 symlink 或非本人擁有時 MUST NOT 記帳；MUST 拒絕 symlink、非 regular file 或非本人擁有的檔；`.1` 不安全時即使不需輪替也不記帳。鎖忙 MUST 丟棄該筆，記帳錯誤 MUST NOT 影響原請求結果。
+
+單行超過 1024 B MUST 丟棄。JSONL 欄位 MUST 限於 `version`、`at`、`identity`、`command`、`method`、`path_class`、`status`、`conditional` 與可選 `ratelimit_used`；`command` 限 `read`、`wait`、`send`、`log`、`decision`、`channel`，其餘為 `unknown`；`method` 非標準值為 `OTHER`；`ratelimit_used` 範圍為 0…2^63−1，非法則省略。MUST NOT 記 token、URL 或請求／回應內文。`scripts/angareion_usage.py` MUST 能離線彙整記錄。
+
+#### Scenario: 鎖忙或上一代不安全
+- **WHEN** 記帳鎖被其他行程持有，或上一代是 symlink／非 regular file
+- **THEN** 這筆不記錄，REST 請求照常完成
+
+#### Scenario: 停用與離線彙整
+- **WHEN** 設定 `ANGAREION_USAGE=off`，或對既有兩代檔執行離線彙整工具
+- **THEN** 前者不建立記帳檔；後者輸出各類觀測次數，不須連線

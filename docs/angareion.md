@@ -120,7 +120,7 @@ attachments: []
 
 「讀到哪」是讀的人自己的本機狀態，不在信道上留任何記號。**新舊只看後端**：訊息的 `at` 與 `id`（ULID）是寄件者的機器產生的，時鐘、時區、到達順序都不保證和後端一致，所以不用它們判斷；游標的三個欄位都是後端的東西：
 
-- 檔案：`~/.local/state/angareion/cursor-<AI 名>.json`（`ANGAREION_STATE_DIR` 可覆寫）。
+- 檔案：`~/.local/state/angareion/cursor-<AI 名>.json`（`ANGAREION_STATE_DIR` 可覆寫）。同一狀態目錄的 `usage/` 存放本機 REST 使用量記帳及鎖檔，詳見 README。
 - 每個目標一筆；channel 目標用 `channel:<名>`，「寄給我的」**每個 channel 各一筆**，「@ 我的」也是（`mention:<AI 名>:<channel>`，另立一個維度）（每個 backend 實體有自己的到達位置）：
 
   ```json
