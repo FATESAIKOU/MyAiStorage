@@ -257,6 +257,6 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 - **呼叫鏈（`continue`）**：`main` → `recover_pending(only=<目標>)` →（只有目標自己的記錄）`_final_write` → `_write_target` → `_lost_in_cloud` → `store._really_gone`（單查）→ 說不在才 `Drive.list_sessions`（確認）→ 仍不在才 `store.sync` 找 rescue；之後 `cmd_continue` → `store.seen_current`（#602）。其他指令：`recover_pending(only=None)`，補全部。
 - **`_lost_in_cloud` 的呼叫端**：`_write_target`（補存、最後一次寫回）與 `_refuse_if_gone`（`continue` 沒命中、`edit`）。答案不變，目標還在時不做完整列表。
-- **界線**：被略過的記錄不讀內容、不改名、不寫；`recover_pending` 不回傳值，提示由它自己印。來源自己的記錄還在（沒人持鎖）時 `cmd_continue` 不開 agent；`_write_pending` 不覆寫既有記錄。
+- **界線**：被略過的記錄不讀內容、不改名、不寫；`recover_pending` 不回傳值，提示由它自己印。來源自己的記錄還在（沒人持鎖）時 `cmd_continue` 不開 agent（含 `--fork`、`--no-sync`）；`_write_pending` 不覆寫既有記錄。
 - **沒有消除的**：補存寫回了新內容的那一次開啟，目標在 outbox 裡，`seen_current` 不會命中（走節流同步）；只跑 `continue` 的使用者，別的 session 的記錄會留到下一個其他指令。
 - **範圍外**：`search` 的節流同步與耗時（#611）；補存搬到背景行程。

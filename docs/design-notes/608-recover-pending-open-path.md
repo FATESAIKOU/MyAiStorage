@@ -12,6 +12,7 @@
 |---|---|
 | v1 | 初版（作者）。 |
 | v2 | 架構師核准時的修改：C-3 改成「先單查、說不在才用完整列表確認」（保住 `sessions/` 不存在時的答案）；C-1／C-8a 的筆數只數鎖是空的記錄；C-4 的位置、fork 與 `--no-sync`；`main` 取 `only` 不得丟例外；`recover_pending` 維持回傳 `None`；T-9 不改 `calls.log` 的行格式；(b) 補存後這一次開啟不會命中快路徑；PR 切分；J-6 的前後次數。見第 9 節 |
+| v2.1 | PM 第二輪裁定 J-7…J-11：C-4 對 fork 也擋（只擋鎖是空的記錄）；`--no-sync` 的文字 C-8c；C-15、C-16；主 spec 跟著 PR-1／PR-3；設計先單獨合（9.4、9.8、9.9、9.11） |
 
 ## 1. 現況
 
@@ -273,8 +274,12 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 - **位置**：C-4 的檢查放在 `cmd_continue` 既有的 `store.continuing` 檢查之後、緊接著（同一段）。原文寫「之後、`seen_current` 之前」，但 `seen_current` 在那個檢查之前，兩者不能同時成立；以「緊接在 `store.continuing` 檢查之後」為準。先後：有人持鎖 → `EXIT_LOCKED`；沒人持鎖而記錄還在 → C-4。
 - **丟什麼**：`store.StoreError`（`main` 既有的對應是 `EXIT_ERROR`），文字是 C-8b。此時還沒有 `_start_child`，沒有要收的東西。
 - **C-5**：`_write_pending` 在持有 `.json.tmp` 的鎖、`store.continuing` 檢查之後，若 `path` 存在 → 關鎖、刪掉自己的 tmp（與旁邊 `_locked` 那一支相同的收拾），丟 `store.StoreError`。只有 `_write_pending` 會建立這個檔名，而它全程持有 tmp 的鎖，所以「看存在再改名」之間不會被另一個 `_write_pending` 插入；補存刪檔只會讓它從有變無，不會造成覆寫。
-- **fork**（要 PM 定，見 9.8）：預設照鎖檢查的條件，只擋非 fork。fork 的記錄寫在新的 id 底下，不會蓋掉來源的記錄。
-- **`--no-sync`**（要 PM 定，見 9.8）：`continue --no-sync` 時 `recover_pending` 不補，來源自己的記錄一定還在，C-4 會拒絕；C-8b 的「重跑 continue 會再試」對帶著 `--no-sync` 重跑不成立。
+- **fork（PM 裁定 J-7）**：擋，條件與非 fork 相同——來源的記錄還在、而且鎖是空的（中斷的）。來源的記錄被持鎖（正在跑的接續）時 fork 照現況放行，不因 C-4 改變。所以檢查的形狀是：先問一次 `store.continuing`；非 fork 而且為真 → `EXIT_LOCKED`（現況）；為假而且 `pending/<來源 ulid>.json` 存在 → C-4（fork 與非 fork 都一樣）。fork 的 `recover_pending(only=)` 帶的是來源的 ulid（9.3），所以拒絕之前已經試過補存。
+- **`--no-sync`（PM 裁定 J-8）**：`continue --no-sync` 時 `recover_pending` 不補，來源自己的中斷記錄一定還在，C-4 照樣拒絕（`EXIT_ERROR`），但文字改用 C-8c，不說「重跑會再試」。`cmd_continue` 用 `args.no_sync` 選文字。
+- **C-8 的文字（定案）**：
+  - C-8a（不變）：`[agora] 有 <N> 筆中斷的接續待補存（不是這個 session 的；下一個不開啟 session 的指令會補存）`；N 只數鎖是空的記錄（J-9 確認）。
+  - C-8b（不帶 `--no-sync`，不變）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟；重跑 continue 會再試`
+  - C-8c（帶 `--no-sync`，新增）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟；請不帶 --no-sync 重跑 continue`
 - 互動模式（不帶參數的 `agora`）怎麼走到 `cmd_continue`、會不會先經過 `recover_pending`，我**沒有讀**；實作時確認，C-4 在那條路上至少不能比現況差（現況是覆寫）。
 
 ### 9.5 (b)：目標自己有待補存的內容時，這一次開啟不會命中快路徑
@@ -301,17 +306,23 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 
 補存後的上傳列表在非 inline 時不在前景（1.5，推論，T-9 驗）。`search` 自己的節流同步不動。所以 `search` 那一步的完整列表不增加、目標還在時每筆少 1；#611 不因這張單變糟。每筆補存另有 `_collect_new`（問 agent）與 `_wait_target_settled`（目標在 outbox 時最多等 15 秒），這兩項本來就在、這張單不動，是 `search` 在有很多待補存時仍然慢的來源之一（記給 #611）。
 
-### 9.8 要 PM 定的（行為）
+### 9.8 PM 的裁定（第二輪，J-7…J-11；已寫進上面各節）
 
-1. C-4 對 `--fork` 擋不擋。預設（文件現在寫的）：不擋。擋的理由是 N-2（fork 出來的會少那一段）；不擋的理由是「來源正被別的接續持鎖時 fork 本來就放行」，而且補存之後內容會進來源。
-2. `continue --no-sync` 遇到來源自己的未補存記錄：照 C-4 拒絕（預設），C-8b 的文字要不要寫成「不帶 --no-sync 重跑」。
-3. C-8a 的筆數只數鎖是空的（9.3）——這改了「N」的意思，文字不變；請確認。
+| 裁定 | 內容 | 寫在哪 |
+|---|---|---|
+| J-7 | C-4 對 `--fork` 也擋，但只擋「來源有未補存、鎖是空的記錄」；來源正在跑時 fork 照現況放行 | 9.4 |
+| J-8 | `continue --no-sync` 遇到來源自己的中斷記錄：拒絕，文字請使用者不帶 `--no-sync` 重跑 | 9.4（C-8c） |
+| J-9 | C-8a 的 N 只數鎖是空的記錄 | 9.3 |
+| J-10 | 主 spec 跟著行為所在的 PR：PR-1（C-4／C-5／C-8b／C-8c）、PR-3（C-1／C-8a）；PR-2 行為不變，不動 spec | 9.11 |
+| J-11 | 設計文件、D-44、總圖先以單獨的設計 PR 合（非作者審查後），再派 PR-1 | 9.11 |
 
 ### 9.9 契約編號對照（實作報告照這張對到測試名稱）
 
 C-1（9.3 修）、C-2、C-3（9.1 改寫）、C-4（9.4 修）、C-5（9.4 修）、C-6、C-7、C-8（a 的筆數依 9.3）、C-9、C-10、C-11、C-12 不變。新增：
 
 - **C-13** `main` 取 `only` 不丟例外：`continue` 沒給 id 或給了兩個以上時，`recover_pending` 照 `only=None` 跑，之後的拒絕訊息與結束碼和現況相同。（測試：`continue` 不帶 id、不帶 `--agent` 兩種，stderr 與結束碼與基底相同。）
+- **C-15** `continue --fork`：來源的記錄還在而且鎖是空的 → 不開 agent、不建 fork、`EXIT_ERROR`、C-8b（或 C-8c）；來源的記錄被持鎖 → 照現況放行。（測試 T-3f：兩種各一。）
+- **C-16** `continue --no-sync`（含 `--fork`）遇到來源自己的中斷記錄 → 不開 agent、記錄原樣、`EXIT_ERROR`、stderr 是 C-8c 而不是 C-8b。（測試 T-3n。）
 - **C-14** `_lost_in_cloud` 在 `sessions/` 不存在時回 `False`（T-6 的那一格）；`edit` 與 `continue` 沒命中在這個狀態下不說「雲端沒有」。
 
 ### 9.10 SOLID 與該層級的檢查
@@ -328,8 +339,8 @@ C-1（9.3 修）、C-2、C-3（9.1 改寫）、C-4（9.4 修）、C-5（9.4 修�
 
 | PR | 內容 | 契約 | 測試 | 依賴 |
 |---|---|---|---|---|
-| PR-1 | `cmd_continue` 的拒絕、`_write_pending` 不覆寫、C-8b | C-4、C-5、C-8b、C-9、C-10 | T-3（先紅後綠，留在 repo）、T-4、T-5 | 無 |
+| PR-1 | `cmd_continue` 的拒絕（含 fork、`--no-sync`）、`_write_pending` 不覆寫、C-8b／C-8c；主 spec 的這一部分（J-10） | C-4、C-5、C-8b、C-8c、C-9、C-10、C-15、C-16 | T-3（先紅後綠，留在 repo）、T-3f、T-3n、T-4、T-5 | 無 |
 | PR-2 | `_lost_in_cloud` 先單查 | C-3、C-6、C-11、C-14 | T-6、T-7；`test_recover_pending_608.py` 的 (b) 改數字 | 無 |
-| PR-3 | `recover_pending(only=)`、`main` 傳 `only`、C-8a | C-1、C-2、C-7、C-8a、C-12、C-13 | T-1、T-2、T-8、T-9、T-10；(c1)(c5) 改數字 | 建議在 PR-1 之後（C-1 讓「只補自己的」成為開啟前唯一的補存，C-4 先在比較單純） |
+| PR-3 | `recover_pending(only=)`、`main` 傳 `only`、C-8a；主 spec 的這一部分（J-10） | C-1、C-2、C-7、C-8a、C-12、C-13 | T-1、T-2、T-8、T-9、T-10；(c1)(c5) 改數字 | 建議在 PR-1 之後（C-1 讓「只補自己的」成為開啟前唯一的補存，C-4 先在比較單純） |
 
-主 spec 的文字由 PM 決定放在哪一個 PR（架構師不寫 `openspec/`）。
+PR-2 行為不變，不動主 spec（J-10）。設計文件、D-44 與總圖先以單獨的設計 PR 合，再派 PR-1（J-11）。架構師不寫 `openspec/`。
