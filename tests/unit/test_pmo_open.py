@@ -917,9 +917,9 @@ def test_a_post_without_agent_is_400_invalid_request(monkeypatch):
     """負向對照：假 sidecar 真的會擋「沒有 agent」，所以上面的形狀測試不是空的。"""
     monkeypatch.setattr("pmo.adapters._OPENER", _StrictAgentsSidecar((201, b"{}")))
     with pytest.raises(SidecarError) as caught:
-        Sidecar(TEAM_SIDECAR).open_agent(
-            agent_id=TEAM_PM, agent="", workdir=WORKDIR, input="i"
-        )
+        Sidecar(TEAM_SIDECAR)._call("POST", "/agents", {
+            "id": TEAM_PM, "agent": "", "workdir": WORKDIR, "input": "i"
+        })
     assert (caught.value.status, caught.value.code) == (400, "invalid_request")
 
 
@@ -987,3 +987,86 @@ def test_sidecar_open_error_keeps_only_the_known_code(opener):
         )
     assert (caught.value.status, caught.value.code) == (400, "workdir_not_found")
     assert "secret-looking detail" not in str(caught.value)
+
+
+def test_open_issue_flag_reaches_sidecar(pmo_env):
+    sidecar = ready_env(pmo_env)
+    deps, _ = deps_with(sidecar)
+    rc, _, _ = run_open(pmo_env, deps, "--issue", "demo/repo#7")
+    assert rc == 0
+    assert sidecar.payloads[0]["issue"] == "demo/repo#7"
+
+
+def test_open_rejects_invalid_issue(pmo_env):
+    sidecar = ready_env(pmo_env)
+    deps, _ = deps_with(sidecar)
+    rc, _, err = run_open(pmo_env, deps, "--issue", "bad")
+    assert rc == 1
+    assert "owner/repo#N" in err
+    assert not sidecar.payloads
+
+
+def test_sidecar_open_includes_issue(opener):
+    opener.answer = (201, json.dumps(agent_object()).encode())
+    Sidecar(TEAM_SIDECAR).open_agent(agent_id=TEAM_PM, agent="claude-code", workdir=WORKDIR,
+                                    input="i", issue="demo/repo#7")
+    assert json.loads(opener.requests[0]["data"])["issue"] == "demo/repo#7"
+
+
+@pytest.mark.parametrize("case", ["minimal", "provider", "session", "tui", "args_issue"])
+def test_open_legacy_post_json_unchanged(pmo_env, opener, case):
+    overrides = {"workdir": WORKDIR}
+    flags = []
+    if case == "provider":
+        overrides.update(provider=PROVIDER, model=MODEL)
+    elif case == "session":
+        flags = ["--session", SESSION]
+    elif case == "tui":
+        overrides.update(tui=True, provider=PROVIDER)
+        flags = ["--fresh"]
+    elif case == "args_issue":
+        overrides["agent_args"] = ["--effort", "high"]
+        flags = ["--issue", TICKET]
+    write_team_config(pmo_env, overrides=overrides)
+    seed_team_state(pmo_env, ticket=TICKET, dispatched_at=DISPATCHED_AT)
+    opener.answer = (201, json.dumps(agent_object()).encode())
+    deps, _ = deps_with(Sidecar(TEAM_SIDECAR))
+    rc, _, err = run_open(pmo_env, deps, *flags)
+    assert (rc, err) == (0, "")
+    first_input = (ARCH_FIRST_INPUT_TUI if case == "tui" else ARCH_FIRST_INPUT).format(**ARCH_FIELDS)
+    expected = {"id": TEAM_PM, "agent": "claude-code", "workdir": WORKDIR, "input": first_input}
+    if case == "tui":
+        expected.update(tui=True, fresh=True)
+    if case == "session":
+        expected["session"] = SESSION
+    if case in ("provider", "tui"):
+        expected["provider"] = PROVIDER
+    if case == "provider":
+        expected["model"] = MODEL
+    if case == "args_issue":
+        expected.update(agent_args=["--effort", "high"], agent_args_mode="append", issue=TICKET)
+    assert opener.requests[0]["data"].decode() == json.dumps(expected)
+
+
+def test_open_n13a_passes_mode_to_builder_and_remains_manual(pmo_env, opener, monkeypatch):
+    import pmo.adapters as adapters
+    ready_env(pmo_env)
+    config = json.loads(pmo_env.config_path.read_text())
+    config["role_resolve_mode"] = "n13a"
+    pmo_env.config_path.write_text(json.dumps(config))
+    opener.answer = (201, json.dumps(agent_object()).encode())
+    seen = []
+    original = adapters.build_open_body
+    def capture(mode, **fields):
+        seen.append((mode, fields.copy()))
+        return original(mode, **fields)
+    monkeypatch.setattr(adapters, "build_open_body", capture)
+    deps, _ = deps_with(Sidecar(TEAM_SIDECAR))
+    rc, _, err = run_open(pmo_env, deps, "--issue", TICKET)
+    assert (rc, err) == (0, "")
+    expected = {"id": TEAM_PM, "agent": "claude-code", "workdir": WORKDIR,
+                "input": ARCH_FIRST_INPUT.format(**ARCH_FIELDS), "provider": PROVIDER,
+                "model": MODEL, "issue": TICKET}
+    assert seen == [("n13a", expected)]
+    assert "role" not in seen[0][1]
+    assert opener.requests[0]["data"].decode() == json.dumps(expected)

@@ -75,7 +75,7 @@ AGENT_KINDS = ("claude-code", "opencode")
 # letters, digits and '-', not empty, no '-' at either end, no '--'.
 _SLUG_RE = re.compile(r"[a-z0-9-]+")
 
-_KNOWN = ("version", "pmo_identity", "secretary_identity", "dispatch_channel", "pmo_sidecar", "wake_text", "teams")
+_KNOWN = ("version", "pmo_identity", "secretary_identity", "dispatch_channel", "pmo_sidecar", "wake_text", "teams", "role_resolve_mode")
 _KNOWN_TEAM = (
     "key",
     "pm",
@@ -174,6 +174,7 @@ class TeamsConfig:
     pmo_sidecar: str | None = None
     wake_text: str = DEFAULT_WAKE_TEXT
     teams: tuple[Team, ...] = ()
+    role_resolve_mode: str = "legacy"
     extra: dict[str, object] = field(default_factory=dict, repr=False, compare=False)
 
     def team(self, key: str) -> Team | None:
@@ -194,6 +195,8 @@ class TeamsConfig:
         if self.pmo_sidecar is not None:
             known["pmo_sidecar"] = self.pmo_sidecar
         known["wake_text"] = self.wake_text
+        if self.role_resolve_mode != "legacy":
+            known["role_resolve_mode"] = self.role_resolve_mode
         known.update(self.extra)
         return known
 
@@ -298,6 +301,10 @@ def parse(data: object) -> TeamsConfig:
     if not wake_text.strip():
         fail(WHERE, "the field 'wake_text' is empty")
 
+    role_resolve_mode = _jsonutil.optional_str(data, "role_resolve_mode", WHERE, default="legacy")
+    if role_resolve_mode not in ("legacy", "n13a"):
+        fail(WHERE, "the field 'role_resolve_mode' must be legacy or n13a")
+
     teams = _jsonutil.need(data, "teams", WHERE)
     if not isinstance(teams, list):
         fail(WHERE, f"the field 'teams' must be a list, got {describe(teams)}")
@@ -325,6 +332,7 @@ def parse(data: object) -> TeamsConfig:
         pmo_sidecar=pmo_sidecar,
         wake_text=wake_text,
         teams=team_records,
+        role_resolve_mode=role_resolve_mode,
         extra=pick_extra(data, _KNOWN),
     )
 

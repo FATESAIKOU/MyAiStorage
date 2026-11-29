@@ -264,6 +264,8 @@ class FakeSidecar:
         session: str | None = None,
         fresh: bool = False,
         agent_args: tuple[str, ...] | None = None,
+        issue: str | None = None,
+        role_resolve_mode: str = "legacy",
     ) -> AgentRecord:
         self._call("open_agent")
         self._maybe_fail("open_agent")
@@ -283,6 +285,8 @@ class FakeSidecar:
                 "agent_args": agent_args,
             }
         )
+        if issue is not None:
+            self.opened_payloads[-1]["issue"] = issue
         record = AgentRecord(
             agent_id=agent_id,
             state="starting",

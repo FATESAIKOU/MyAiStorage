@@ -30,7 +30,7 @@ pmo inbox rebuild [--since <後端時刻>] [--dry-run]              # 由 angare
 pmo inbox handoff-close <id>                                    # 結案一筆交接出去的群請求
 pmo check <team>                                                # 派工前預檢（逐項 OK／FAIL）
 pmo send <team> <owner/repo#n> --body -|'<文字>'                # 送指示信，寫 team 狀態
-pmo open <team> [--session agora:…] [--fresh] [--provider P [--model M]]
+pmo open <team> [--session agora:…] [--fresh] [--provider P [--model M]] [--issue owner/repo#N]
 pmo reply <team> [--urgency 0-9] --body -                       # 經 aicomm：寫入＋叫醒
 pmo poke <team> [--interrupt] --body -                          # sidecar 的 poke
 pmo status [<team>] [--json]

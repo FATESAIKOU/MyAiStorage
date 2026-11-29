@@ -122,6 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_open.add_argument("--fresh", action="store_true", help="開一個新的 session")
     sp_open.add_argument("--provider", default=None, help="provider（旗標優先；可以單獨給）")
     sp_open.add_argument("--model", default=None, help="model（要與 --provider 一起給）")
+    sp_open.add_argument("--issue", default=None, help="工單 owner/repo#N")
 
     sp_reply = sub.add_parser("reply", help="回話給 team PM（經 aicomm：寫入＋叫醒）")
     sp_reply.add_argument("team", help="team 的 key（<專案>-<team 代號>）")
@@ -545,6 +546,7 @@ def cmd_open(ctx: Ctx, args: argparse.Namespace) -> int:
             fresh=args.fresh,
             provider=args.provider,
             model=args.model,
+            issue=args.issue,
         )
     except SidecarShapeError as error:
         # `POST /agents` answered 2xx but in a shape this port cannot read: the

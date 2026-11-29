@@ -53,6 +53,7 @@ from dataclasses import dataclass
 from . import teamstate
 from .config import Team
 from .errors import SchemaError, UsageError
+from .openbody import is_valid_issue
 from .ports import AgentRecord, SidecarError
 from .runtime import Ctx, one_line, sidecar_port
 
@@ -233,6 +234,7 @@ def open_agent(
     fresh: bool,
     provider: str | None,
     model: str | None,
+    issue: str | None = None,
 ) -> OpenResult:
     """One `pmo open` (design §3.2): the sidecar call and its result.
 
@@ -267,6 +269,9 @@ def open_agent(
             f"team {team.key} 不是互動版（tui: false），--fresh 只配互動版"
         )
 
+    if issue is not None and not is_valid_issue(issue):
+        raise UsageError("--issue 格式須為 owner/repo#N")
+
     workdir = _workdir_of(team)
     chosen_provider, chosen_model = _provider_and_model(team, provider, model)
     since, ticket = _dispatch_of(ctx, team)
@@ -286,6 +291,8 @@ def open_agent(
         session=session,
         fresh=fresh,
         agent_args=team.agent_args,
+        role_resolve_mode=ctx.config.role_resolve_mode,
+        **({"issue": issue} if issue is not None else {}),
     )
 
     state_error: str | None = None

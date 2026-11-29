@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .openbody import build_open_body
 from .ports import (
     AgentRecord,
     AicommTimeout,
@@ -388,6 +389,8 @@ class Sidecar:
         session: str | None = None,
         fresh: bool = False,
         agent_args: tuple[str, ...] | None = None,
+        issue: str | None = None,
+        role_resolve_mode: str = "legacy",
     ) -> AgentRecord:
         """`POST /agents` with the ruling's request shape (#356 裁定 §2).
 
@@ -420,6 +423,9 @@ class Sidecar:
         if agent_args:
             payload["agent_args"] = list(agent_args)
             payload["agent_args_mode"] = "append"
+        if issue is not None:
+            payload["issue"] = issue
+        payload = build_open_body(role_resolve_mode, **payload)
         _status, body = self._call("POST", "/agents", payload)
         return _agent_of(_json_object(body, "POST /agents"), agent_id)
 
