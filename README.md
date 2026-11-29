@@ -214,6 +214,8 @@ agora show session agora:01K6… --raw
 | 4 | 被鎖：同機另一個 `continue` 正在寫回它 | 回 4 | 不變（絕不被 agent 原碼污染） | `agora-locked <agora id>` 在說明之前 |
 | 5 | agent 死掉：`returncode != 0`（排除 130／143、-2／-15、轉送過 SIGTERM／SIGHUP 之後的結束；-9／-11 算） | 回 0（失敗被吞掉） | 新增：寫回照做，寫回成功回 5，寫回失敗回 3（都印行） | `agora-agent-failed rc=<原碼>`（如 `rc=3`、`rc=-9`） |
 
+接續開啟時，若設定已有根目錄 ID，且一次目標單查與本機索引、鏡像和 raw 清單均相符且沒有待處理變更，就使用驗過的本機版本；無法確認時沿用既有同步與刪除判定。
+
 **先存本機，Drive 的部分交給背景。** import、continue、merge、edit 寫完本機（鏡像裡有完整的一份，含原始檔）就回 exit 0，背景上傳器慢慢送；`delete` 也是本機先不見，Drive 那份排進 `<state>/trash-queue/`，背景逐一 purge。所以指令的離開時間不再由 Drive 決定。
 
 - 背景輸出寫在 `~/.local/state/agora/upload.log`（超過 1 MB 時，下一次背景啟動會把它清空重寫），鎖是同目錄的 `upload.lock`；它的 stdout 不接到你的終端機，所以管線還是讀得到 EOF。

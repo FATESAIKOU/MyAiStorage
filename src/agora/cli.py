@@ -427,14 +427,17 @@ def _refuse_cross_agent_source(index: store.Index, ids: list[str],
     `_refuse_if_gone`'s to report.
     """
     for agora_id in ids:
-        header = index.header(_ulid_of(agora_id))
-        if header is None:
-            continue
-        agora = h.agora_of(header)
-        from_agy = (agora.get("source") or {}).get("agent") == "agy"
-        if from_agy != (target_agent == "agy") or (
-                target_agent == "agy" and agora.get("relation") == "merge"):
-            raise InputError(AGY_CROSS_AGENT)
+        _refuse_cross_agent_header(index.header(_ulid_of(agora_id)), target_agent)
+
+
+def _refuse_cross_agent_header(header: dict | None, target_agent: str) -> None:
+    if header is None:
+        return
+    agora = h.agora_of(header)
+    from_agy = (agora.get("source") or {}).get("agent") == "agy"
+    if from_agy != (target_agent == "agy") or (
+            target_agent == "agy" and agora.get("relation") == "merge"):
+        raise InputError(AGY_CROSS_AGENT)
 
 
 # ---------------------------------------------------------------------------
@@ -2280,11 +2283,16 @@ def cmd_continue(args, paths: store.Paths) -> int:
         # The server mode needs the caller's port (design D6): sidecar allocates it.
         raise InputError("--headless 的 opencode 要給 --headless-port")
     source_id = _the_id(args)
-    _refuse_cross_agent_source(store.Index(paths), [source_id], agent.name)  # local: no sync
-    index = _sync_for(paths, [source_id])
-    _refuse_cross_agent_source(index, [source_id], agent.name)               # only on Drive
-    _refuse_if_gone(paths, index, source_id)  # T1 3.3: no agent is opened for it
-    parent = _header_for(index, source_id)
+    index = store.Index(paths)
+    _refuse_cross_agent_source(index, [source_id], agent.name)
+    parent = store.seen_current(paths, index, _ulid_of(source_id))
+    if parent is None:
+        index = _sync_for(paths, [source_id])
+        _refuse_cross_agent_source(index, [source_id], agent.name)
+        _refuse_if_gone(paths, index, source_id)
+        parent = _header_for(index, source_id)
+    else:
+        _refuse_cross_agent_header(parent, agent.name)
     agora = h.agora_of(parent)
     _refuse_unreadable_raw(parent)    # 3.15: before any agent half starts
     fork = bool(getattr(args, "fork", False))

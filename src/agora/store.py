@@ -562,6 +562,16 @@ class Drive:
         self.fetched = 0                  # downloads so far: pull tells a skip from a pull (P3)
         self.settings = json.loads(self.settings_file.read_text()) if self.settings_file.exists() else {}
 
+    def known_root(self) -> str | None:
+        """Return the configured root ID without changing settings or contacting Drive."""
+        if not isinstance(self.settings, dict):
+            return None
+        folders = self.settings.get("folders")
+        if not isinstance(folders, dict):
+            return None
+        root = folders.get(os.environ.get("AGORA_FOLDER_NAME", "agora"))
+        return root if isinstance(root, str) and root else None
+
     def _run(self, *args: str, root: bool = True, timeout: float | None = None) -> str:
         cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false"]
         if root:
@@ -1642,6 +1652,56 @@ def _folder_state(look: _Look) -> str:
     if not look.files:
         return "empty"
     return "alive" if "session.md" in look.files else "orphans"
+
+
+def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = None, *, warn=warn) -> dict | None:
+    """Return the verified local header when one directed look confirms it."""
+    def local():
+        if (ulid in queued_for_trash(paths) or ulid in outbox_folders(paths)
+                or (paths.cache / PENDING_INDEX / ulid).exists()):
+            return None
+        row = index.row(ulid)
+        if not row or not row[0] or not index.cloud_has(ulid):
+            return None
+        mirror = paths.mirror / ulid / "session.md"
+        if not mirror.exists() or md5_file(mirror) != row[0]:
+            return None
+        return row
+
+    try:
+        before = local()
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as e:
+        warn(f"本機狀態讀不到（{e}），改走完整同步")
+        return None
+    if before is None:
+        return None
+    if drive is None:
+        try:
+            drive = Drive(paths)
+        except (OSError, ValueError) as e:
+            warn(f"本機狀態讀不到（{e}），改走完整同步")
+            return None
+    if drive.known_root() is None:
+        return None
+    look = _directed_look(drive, ulid)
+    reason = {"failed": "查詢失敗或逾時", "gone": "不存在", "empty": "空資料夾", "orphans": "只剩孤兒檔"}.get(_folder_state(look))
+    if reason is None and look.files.get("session.md") != before[0]:
+        reason = "內容與本機不同"
+    if reason is None:
+        complete = raw_complete(h.agora_of(before[1]).get("raw"), look.files)
+        if complete is None:
+            reason = "raw 是這個版本不讀的格式"
+        elif not complete:
+            reason = "raw 與 header 不符"
+    if reason is not None:
+        warn(f"直接查 {ulid} 沒有定論（{reason}），改走完整同步")
+        return None
+    try:
+        after = local()
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as e:
+        warn(f"本機狀態讀不到（{e}），改走完整同步")
+        return None
+    return before[1] if after == before else None
 
 
 def _really_gone(drive: Drive, ulid: str, say) -> bool:
@@ -2859,6 +2919,15 @@ class Index:
     def missing_in_cloud(self) -> list[str]:
         """The sessions another machine deleted: kept here, searchable, marked."""
         return [r[0] for r in self.db.execute("SELECT ulid FROM cloud_missing ORDER BY ulid")]
+
+    def row(self, ulid: str) -> tuple[str, dict] | None:
+        row = self.db.execute("SELECT md5, header FROM sessions WHERE ulid=?", (ulid,)).fetchone()
+        if not row:
+            return None
+        header = json.loads(row[1])
+        if not isinstance(header, dict):
+            raise ValueError("index header is not a mapping")
+        return row[0], h.upgrade(header)
 
     def header(self, ulid: str) -> dict | None:
         row = self.db.execute("SELECT header FROM sessions WHERE ulid=?", (ulid,)).fetchone()
