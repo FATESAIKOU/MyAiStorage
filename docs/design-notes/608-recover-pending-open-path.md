@@ -20,6 +20,7 @@
 | v2.7 | 照 J-15 確認審查（J-18）：PR-1 切成 1a（9.13）→1b；N1：持鎖的最後寫回也改回原名（`_restore_pending_name`），被殺與並行當殘留風險並寫明理由；N2：存檔成功之後的 `_follow` 不再丟（C-24）；N3：碰撞的原因文字說清楚誰要先補；N4：`link` 不支援或 `unlink` 失敗改成留在原名、印原因、不丟（C-20 改寫）；C-24、T-19、T-20 |
 | v2.8 | J-19（確認三的 H-A）：撤回 v2.7 的 1a／1b，改回單一 PR-1（改回原名與 C-4、C-5 必須同一個 PR 合，理由寫在 9.13 的「PR 切分」）；C-21 的呼叫點改成「兩個函式三個分支」；C-24 的 `run.target` 在呼叫點另設；N3 的殘留只在 PR-3 之後成立；`_refuse_if_gone` 拿不到列表時放行也列為殘留 |
 | v2.9 | J-20（確認四，只改文字）：N1(c) 的窗口改寫成「第一次改名到 run 結束」並明列為殘留；C-21 的保證改成「改回成功時」；9.9 加一行指向 9.13；7.2 補 T-19、T-20；總圖版本字樣 |
+| v2.10 | J-21：C-21 條文與 T-15 第二格改成有條件（改回成功時保證 `pending/<來源>.json` 在；改回失敗時原名底下是別人的記錄，我們的記錄留在目標名下） |
 | v2.1 | PM 第二輪裁定 J-7…J-11：C-4 對 fork 也擋（只擋鎖是空的記錄）；`--no-sync` 的文字 C-8c；C-15、C-16；主 spec 跟著 PR-1／PR-3；設計先單獨合（9.4、9.8、9.9、9.11） |
 
 ## 1. 現況
@@ -451,14 +452,14 @@ PR-1 實作者發現的既有問題，在 C-4 依賴的路上；與 C-4、C-5 �
 
 **契約**（每條可驗收）
 - **C-20** `_move_pending(path, lock, record, new_id)`：目的檔 `<new_id>.json` 不存在 → 回傳新路徑，內容與 inode 同前，原名不在。目的檔存在 → 丟 `PendingNameTaken`，兩個檔的 bytes 都同前。`link` 因別的 `OSError` 失敗、或 `unlink` 失敗 → **不丟**，回傳舊路徑，新名字不在（`unlink` 失敗時已還原）、原名在、bytes 同前，stderr 有 `記錄無法改名`。
-- **C-21** `_restore_pending_name(run)`：記錄在這一輪被改過名之後，`recover_pending` 補存丟例外或 `pending_kept`、或 `cmd_continue` 的最後寫回丟例外或 `pending_kept` → 結束時 `pending/<來源 ULID>.json` 在、bytes 同前、`pending/<目標>.json`（若原本沒有）不在；補存存檔當下 `store.continuing(<目標>)` 為真。改回失敗 → 不丟例外、印 `[agora] 記錄留在 <路徑>，不要刪`。成功 → 原名與目標名都沒有這筆記錄；目標名原本有別的記錄時它仍在、bytes 同前。持鎖的週期寫不改回。
+- **C-21** `_restore_pending_name(run)`：記錄在這一輪被改過名之後，`recover_pending` 補存丟例外或 `pending_kept`、或 `cmd_continue` 的最後寫回丟例外或 `pending_kept` → 補存存檔當下 `store.continuing(<目標>)` 為真；結束時依改回的結果分兩支：**改回成功**：`pending/<來源 ULID>.json` 是我們的記錄、bytes 同前，`pending/<目標>.json`（若原本沒有）不在。**改回失敗**（原名已被別的記錄佔用，或 `OSError`）：不丟例外、印 `[agora] 記錄留在 <路徑>，不要刪`；我們的記錄留在目標名下、bytes 同前，原名底下若有檔，那是別人的記錄、bytes 同前（C-4 以它擋住 `continue <來源>`；決定 5）。補存成功 → 原名與目標名都沒有這筆記錄；目標名原本有別的記錄時它仍在、bytes 同前。持鎖的週期寫不改回。
 - **C-22** `_follow(run, target_id)`：`_move_pending` 丟 `PendingNameTaken` 時 `run.target`、`run.pending`、`first_note`、記錄器標籤都同前；例外往上丟。
 - **C-23** `_write_one` 在存檔前的 `_follow` 遇到 `PendingNameTaken` → 回「沒寫」，`run.pending_kept` 為真、`run.kept_reason` 是 N3 那一句（含目標 id）、沒有暫存也沒有存檔；兩個記錄檔 bytes 同前；`run.pending` 仍是原名。`recover_pending(report=A)` 因此回傳那一句（接 C-19）。
 - **C-24** 存檔成功之後的 `_follow`（`saved[0]`）遇到 `PendingNameTaken` 或 `OSError` → 不丟、不印；`run.last_md5`、`run.wrote` 已設，`run.target` 是 `saved[0]`，`run.pending` 是現在的名字；`_write_one` 回傳已存的結果。
 
 **測試**
 - **T-14（C-20、C-23；先紅後綠，留在 repo）**：實作者的覆寫情境：A 的記錄要救援到只在 outbox 的 B（`_stage_rescue`），`pending/B.json` 是 B 自己的未補存記錄（可辨認的標題）。跑 `cli.recover_pending()`：`pending/B.json` bytes 同前、`pending/A.json` 在且 bytes 同前、沒有存檔、stderr 有碰撞那一行。現況 B 的記錄被取代，所以紅。再讓 `B.json` 先補存完（刪掉）後第二次 `recover_pending`：A 補成、`pending/` 空。（M1）
-- **T-15（C-21；H1）**：同一情境但 B 沒有自己的記錄；替身在 `_save_continue` 內記錄 `store.continuing(B)` 並丟例外。斷言：存檔當下 `continuing(B)` 為真（P4 沒被拿掉）；結束後 `pending/A.json` 在且 bytes 同前、`pending/B.json` 不在。再加一格改回也失敗（原名先被另一個檔佔走）：不丟例外、stderr 有 `記錄留在`。接著 `continue A` 被 C-4 擋下（`EXIT_ERROR`、沒有開 agent）。
+- **T-15（C-21；H1）**：同一情境但 B 沒有自己的記錄；替身在 `_save_continue` 內記錄 `store.continuing(B)` 並丟例外。斷言：存檔當下 `continuing(B)` 為真（P4 沒被拿掉）；結束後（改回成功）`pending/A.json` 在且 bytes 同前、`pending/B.json` 不在。再加一格改回失敗（原名先被另一個檔佔走）：不丟例外、stderr 有 `記錄留在`；原名底下的檔（別人的記錄）bytes 同前，我們的記錄在 `pending/B.json` 且 bytes 同前。兩格都接著 `continue A` 被 C-4 擋下（`EXIT_ERROR`、沒有開 agent）。
 - **T-16（C-20 單元）**：`_move_pending` 四種：目的檔不存在（改名、inode 同；守護，現況綠）、存在（丟 `PendingNameTaken`、兩檔不動）、`os.unlink` 被替身弄失敗（回舊路徑、新名字不在、原名在、有訊息；M2）、`os.link` 被替身弄成 `OSError`（回舊路徑、有訊息；N4）。
 - **T-17（C-22、C-23；持鎖路徑；M3）**：持鎖的 `_Run`，`pending/B.json` 在：`_write_one`（週期，`check_drive=False`）與最後一次（`check_drive=True`）各一：`pending_kept` 為真、`run.target` 與 `run.pending` 同前、`continuing(A)` 仍為真、`continuing(B)` 的值與呼叫前相同、兩檔 bytes 同前、沒有存檔。另一格 `B.json` 不在：改名成功、`continuing(B)` 為真（守護）。
 - **T-18（M1；順序）**：`pending/` 有 `A.json`（要寫到 B）與 `B.json`（B 自己的）。`recover_pending()`（`only=None`）一輪：不論 A、B 的檔名順序，過程中沒有任何一筆記錄被取代；結束時 B 自己的已補存、`A.json` 還在；第二輪：A 補成、`pending/` 空。（用 ULID 的字母順序造兩種。）
