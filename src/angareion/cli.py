@@ -59,6 +59,8 @@ from angareion.log_cache import LogCache
 from angareion.rollover import PageWriter
 from angareion.log_query import AnchorNotFoundError, select as select_log
 from angareion.state import CursorStore, FileETagCache, PendingPageStore
+from angareion.transport import DefaultHttpTransport
+from angareion.usage import FileUsageLog, UsageTransport
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -747,6 +749,10 @@ def main(
     except ConfigError as e:
         sys.stderr.write(f"Error: {e}\n")
         return EXIT_BACKEND
+
+    if os.environ.get("ANGAREION_USAGE", "").lower() in ("", "on", "1"):
+        transport = UsageTransport(transport or DefaultHttpTransport(), log=FileUsageLog(config.state_dir),
+                                   identity=config.identity, command=args.command)
 
     # Load the token where possible (also to mask it out of later messages).
     token = ""
