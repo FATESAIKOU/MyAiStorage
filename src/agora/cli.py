@@ -456,6 +456,9 @@ def cmd_search(args, paths: store.Paths) -> int:
         index = store.sync(paths, throttle=False, strict=True, strict_missing=True)
     else:
         index = store.Index(paths) if args.no_sync else store.sync(paths, throttle=True)
+    pending = store.pending_index_count(paths)
+    if pending:     # #610: a write-back the index has not taken: these results may miss it (exit 0, J-1)
+        print(f"[agora] 索引未齊：{pending} 筆寫回還沒進索引，這次的結果可能缺列", file=sys.stderr)
     seen: dict[tuple, str] = {}
     said: set[tuple] = set()      # T7 F2: the same source gets at most one line
     outbox = store.waiting_ulids(paths)

@@ -456,3 +456,18 @@ Drive 上不再有新的整份 `raw-*`；新寫入 MUST NOT 產生它。**舊 Se
 - **WHEN** 一個 Session 已經是 `chunks/1`
 - **THEN** 它被標成 `new-format`、`droppable: false`（`not_droppable_reason: class-not-local-present`），不會出現在 `drop_list` 裡
 
+
+### Requirement: 同步不得丟掉或覆蓋本機尚未確認上傳的版本
+`agora sync`（含各指令先跑的同步）MUST NOT 丟掉、覆蓋或刪除本機還沒確認上傳到 Drive 的版本的索引列與 mirror 的 `session.md`。「還沒確認上傳」指：這一輪同步開始時該 Session 還在 outbox（或被暫存為 `.old-`／`.done-`），或這一輪中途它的索引列已因寫回而改變。這樣的 Session 這一輪 MUST 不以列表上的舊版取代本機版本、MUST 不下載它、MUST 不說「還沒寫完」，也 MUST 不被當成「雲端沒有」去查存在。上傳確認之後的下一次完整同步 MUST 照 Drive 的版本比對。
+
+#### Scenario: 寫回還在上傳，同步的列表是舊版
+- **WHEN** 一個 Session 的 v1 已在 Drive，v2 剛寫回、還在 outbox，這時同步開始
+- **THEN** 這一輪同步不下載這個 Session；索引列與 mirror 仍是 v2；`search --filter tags~=…` 用 v2 的 tag 找得到它
+
+#### Scenario: 上傳在同步的列表與下載之間完成
+- **WHEN** 同步開始時 v2 還在 outbox，列表是 v1 的（或不完整的），v2 的上傳在列表之後、下載之前完成
+- **THEN** 索引列仍是 v2 的 header 與 md5，不會被列表上的舊版蓋掉；不說「還沒寫完」；上傳確認後的下一次同步照 Drive 的版本比對
+
+#### Scenario: 索引還沒收下的寫回
+- **WHEN** `search` 執行時還有寫回沒進索引的標記（`pending-index` 裡有 ULID 檔名）
+- **THEN** 結果照常印在 stdout，stderr 多一行 `[agora] 索引未齊：<N> 筆寫回還沒進索引，這次的結果可能缺列`，結束碼仍是 0；沒有標記時沒有這一行
