@@ -1,0 +1,173 @@
+import _guard  # noqa: F401  (T8: these helpers need isolation)
+
+"""#608 investigation: what opening a session costs on Drive, per situation (record only).
+
+Every number here is the CURRENT behaviour. Where a case says "#608 wants 0", the assert
+pins today's count so a later change shows up as a diff, and the comment says what the
+design should bring it down to. Nothing under src/ is changed by this file.
+
+Counting is done on the fake rclone's calls.log (one JSON argv list per call):
+  full          `lsjson gdrive:sessions -R …`   the whole recursive listing
+  directed      `lsjson gdrive:sessions/<ulid>` one folder look
+  lsjson_other  any other lsjson
+  other         copy/copyto/… (uploads, downloads, mkdir)
+
+Setup order matters: every `agora …` command runs `recover_pending` first (cli.main), so
+all other sessions are imported BEFORE any pending record is left behind - otherwise the
+next import would finish the record during setup and the measured open would see none.
+"""
+
+import json
+from collections import Counter
+
+import pytest
+
+from agora import cli
+from test_cli_sync import env, run, paths, _import, _record, _stage_rescue  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def inline_upload(monkeypatch):
+    # Uploads finish in the foreground, so a call count is not split between this process and
+    # a background uploader that may or may not have run yet.
+    monkeypatch.setenv("AGORA_UPLOAD", "inline")
+
+
+@pytest.fixture
+def calls_log(tmp_path):
+    return tmp_path / "calls.log"       # fake_rclone writes $FAKE_REMOTE/../calls.log; FAKE_REMOTE = tmp_path/remote
+
+
+def _kind(argv: list) -> str:
+    if "lsjson" not in argv:
+        return "other"
+    i = argv.index("lsjson")
+    target = argv[i + 1] if i + 1 < len(argv) else ""
+    if target == "gdrive:sessions":
+        return "full" if "-R" in argv else "flat"
+    if target.startswith("gdrive:sessions/"):
+        return "directed"
+    return "lsjson_other"
+
+
+def _measure(calls_log, action) -> Counter:
+    calls_log.write_text("")
+    action()
+    lines = [json.loads(x) for x in calls_log.read_text().splitlines() if x.strip()]
+    return Counter(_kind(argv) if "lsjson" in argv else "other" for argv in lines)
+
+
+def _open_target(capsys, monkeypatch, sid):
+    """Open the session the way a user would, and stop where the agent would start.
+
+    Everything `agora continue` does before the launch boundary is measured: the
+    recover_pending call in `main`, the seen_current fast path, and any sync that follows.
+    """
+    def stop_at_launch(paths_, state):
+        raise KeyboardInterrupt("launch boundary")
+    monkeypatch.setattr(cli, "_start_child", stop_at_launch)
+    code, _, err = run(capsys, "continue", "session", sid, "--agent", "opencode", "--dir", "/tmp",
+                       "--sync-period", "0.005")
+    assert code == 130, err
+
+
+def _other_session(env, capsys, i: int) -> str:
+    ext = f"ses_o{i}"
+    env.sessions[ext] = [f"其他問題 {i}", f"其他回答 {i}"]
+    code, sid, err = run(capsys, "import", "session", "--external-session-id", ext, "--agent", "opencode")
+    assert code == 0, err
+    return sid
+
+
+def _leave_pending(sid: str, source_id: str = "ses_a") -> None:
+    paths().pending.mkdir(parents=True, exist_ok=True)
+    (paths().pending / f"{sid.split(':')[1]}.json").write_text(
+        json.dumps(_record(sid, source_id), ensure_ascii=False), encoding="utf-8")
+
+
+# ---- (a)–(e): the situations, each measured on the FIRST open after the setup -----------
+
+def test_a_no_pending_first_open(env, capsys, monkeypatch, calls_log):
+    """(a) nothing pending anywhere; first open of the target."""
+    _, target, _ = _import(capsys)
+    counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
+    print("\n(a)", dict(counts))
+    # Import already leaves the target verified locally, so the first open takes the fast path:
+    # one directed look, no whole listing. #608 wants full == 0 here too.
+    assert counts == Counter({"directed": 1}), counts
+
+
+def test_b_target_has_its_own_pending_first_open(env, capsys, monkeypatch, calls_log):
+    """(b) the target itself has a leftover pending record (its own interrupted continue)."""
+    _, target, _ = _import(capsys)
+    _leave_pending(target)
+    counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
+    print("\n(b)", dict(counts))
+    # #608 wants full == 0 here. recover_pending finishes the target's own record; that finish
+    # asks Drive for the whole listing (_write_target → _lost_in_cloud), and saving it does more.
+    assert counts["full"] == 4, counts
+    assert counts["directed"] == 1, counts
+
+
+@pytest.mark.parametrize("n_other", [1, 5])
+def test_c_other_sessions_pending_first_open(env, capsys, monkeypatch, calls_log, n_other):
+    """(c) other sessions each have a leftover pending record: 1 or 5 of them."""
+    _, target, _ = _import(capsys)
+    others = [_other_session(env, capsys, i) for i in range(n_other)]
+    for i, sid in enumerate(others):
+        _leave_pending(sid, f"ses_o{i}")
+    counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
+    print(f"\n(c{n_other})", dict(counts))
+    # #608 wants full == 0 here. Each pending record is finished by recover_pending, and each
+    # finish asks Drive for the whole listing (see _write_one / _lost_in_cloud).
+    assert counts["full"] == 4 * n_other, counts
+    assert counts["directed"] == 1, counts
+
+
+def test_d_other_session_in_outbox_first_open(env, capsys, monkeypatch, calls_log):
+    """(d) another session has a staged rescue still in the outbox (not yet uploaded)."""
+    _, target, _ = _import(capsys)
+    other = _other_session(env, capsys, 0)
+    _stage_rescue(other)
+    counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
+    print("\n(d)", dict(counts))
+    # #608 wants full == 0 here. Nothing pending, so recover_pending should not list; the outbox
+    # entry belongs to another session and the target's fast path does not look at it.
+    assert counts["full"] == 0, counts
+
+
+def test_e_trash_queue_other_session_first_open(env, capsys, monkeypatch, calls_log):
+    """(e) another session is queued for the Drive trash (deleted here, not moved yet)."""
+    _, target, _ = _import(capsys)
+    other = _other_session(env, capsys, 0)
+    paths().trash_queue.mkdir(parents=True, exist_ok=True)
+    (paths().trash_queue / other.split(":")[1]).write_text("", encoding="utf-8")
+    counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
+    print("\n(e)", dict(counts))
+    # #608 wants full == 0 here. The trash queue is read locally; nothing in recover_pending
+    # reads it, so this should match (a).
+    assert counts["full"] == 0, counts
+
+
+# ---- (f): the fast path (#602 seen_current) hit and miss, each once ---------------------
+
+def test_f_fast_path_hit(env, capsys, monkeypatch, calls_log):
+    """(f) hit: the target was already verified by an earlier open; nothing else is pending."""
+    _, target, _ = _import(capsys)
+    _open_target(capsys, monkeypatch, target)       # warm, not measured
+    counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
+    print("\n(f-hit)", dict(counts))
+    # #608 wants full == 0 here. The directed look is the only Drive read the fast path should need.
+    assert counts["full"] == 0, counts
+    assert counts["directed"] == 1, counts
+
+
+def test_f_fast_path_miss(env, capsys, monkeypatch, calls_log):
+    """(f) miss: the local mirror of the target is gone, so seen_current gives up at once."""
+    _, target, _ = _import(capsys)
+    _open_target(capsys, monkeypatch, target)       # warm, not measured
+    (paths().mirror / target.split(":")[1] / "session.md").unlink()
+    counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
+    print("\n(f-miss)", dict(counts))
+    # Miss goes to the full sync (_sync_for). #608 is about the hit path; this is the reference.
+    assert counts == Counter({"full": 1}), counts

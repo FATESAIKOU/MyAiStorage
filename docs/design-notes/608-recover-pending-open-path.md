@@ -1,0 +1,390 @@
+# #608：`agora continue` 的開啟路徑不做完整列表（recover_pending）
+
+- 單：#608（「agora continue：recover_pending 在開啟路徑上仍會做完整列表（#602 J-2）」）。
+- 設計由 Haiku 5.5 寫（核准者模式：架構師核准；本文件不自我核准）。**v2：架構師核准，附修改**（第 9 節逐條列出改了什麼與理由；第 2～7 節與第 9 節不一致的地方以第 9 節為準）。PM 裁定 J-1…J-6 已納入。
+- 依據的程式現況：`pm/608-recover-pending` 分支、基底 `614f92e`。引用寫符號名與行號（行號以該基底為準）。
+- 輸入：調查報告 `REPORT-608-investigate.md`（PM 已重跑 `tests/unit/test_recover_pending_608.py`，8 passed）；設計需求 N-1…N-6（PM 定）；一次範圍外的小驗證（見 1.4）。
+- 寫法：讀碼能支持的寫成敘述；推論標「推論」；沒驗的標「沒驗到」。本文件沒改 `src/`、沒改測試。
+
+## 修訂紀錄
+
+| 版本 | 內容 |
+|---|---|
+| v1 | 初版（作者）。 |
+| v2 | 架構師核准時的修改：C-3 改成「先單查、說不在才用完整列表確認」（保住 `sessions/` 不存在時的答案）；C-1／C-8a 的筆數只數鎖是空的記錄；C-4 的位置、fork 與 `--no-sync`；`main` 取 `only` 不得丟例外；`recover_pending` 維持回傳 `None`；T-9 不改 `calls.log` 的行格式；(b) 補存後這一次開啟不會命中快路徑；PR 切分；J-6 的前後次數。見第 9 節 |
+| v2.2 | 照非作者審查（1 中 4 低）與 PM 第三輪裁定 J-12、J-13：C-8b／C-8c 的文字改老實（不含前綴、記錄位置、不要刪、不說會再試）、列出 C-5 的文字；第 3、4 節與 7.2 的 T-6／T-9 就地改成第 9 節的版本；C-3 把「回應讀不懂」與「設定錯」分開並補 T-6 兩格、寫明 `edit` 的行為變動（C-17）；補 T-11、T-8 的 `--no-sync`；互動模式的結論 |
+| v2.3 | PM／PMO 的 J-14：C-8b／C-8c 一行就看得懂（原因、哪個 session、記錄在哪、出口是開新對話），因此 `recover_pending` 改成交出原因（回傳 `str | None`）；新增 9.12「對呼叫端的影響」；被擋時記錄不動的契約 C-18 與測試 T-12 |
+| v2.4 | 確認輪的 1 中 1 低：回報原因用獨立的參數 `report`（PR-1 加），`only` 只管「略過別人」（PR-3 加），兩者互不依賴，PR-3 不改 PR-1 的介面；契約 C-19、測試 T-13；`pending_kept` 的成因由實作核對 |
+| v2.1 | PM 第二輪裁定 J-7…J-11：C-4 對 fork 也擋（只擋鎖是空的記錄）；`--no-sync` 的文字 C-8c；C-15、C-16；主 spec 跟著 PR-1／PR-3；設計先單獨合（9.4、9.8、9.9、9.11） |
+
+## 1. 現況
+
+### 1.1 呼叫點與順序
+
+`recover_pending` 只有一個呼叫點，在 `main()` 裡，早於 `ACTIONS` 分派，對每個動作都跑：
+
+```
+src/agora/cli.py:3146
+        recover_pending(paths, notice_only=args.no_sync)
+```
+
+`cmd_continue` 本身不呼叫它（`cli.py:2242` 起）。快路徑是 `cli.py:2291` 的 `store.seen_current(...)`：命中就不做 `_sync_for`、不做 `_refuse_if_gone`；沒命中走 `_sync_for`（`cli.py:302–310`）與 `_refuse_if_gone`（`cli.py:361–370`，含 `_lost_in_cloud`）。所以 **`recover_pending` 在命中與沒命中時都會先跑**，與快路徑無關。
+
+### 1.2 `recover_pending` 的 Drive 成本（`cli.py:2014–2052`）
+
+- 沒有 pending 目錄、拿不到 flock（`BlockingIOError`）、`--no-sync`（`notice_only`）、壞記錄隔離：不碰 Drive。
+- 每個能拿到鎖的 pending 記錄：`_final_write`（`cli.py:2002`）→ `_collect_new`（agent 端）→ `_write_one(..., check_drive=True)`（`cli.py:2011`）。`_write_one` 第一件事是 `_write_target`（`cli.py:1429`），即使沒有新內容也一樣。
+- `_write_target`（`cli.py:1320`）在目標已索引、`cloud_has` 為真時呼叫 `_lost_in_cloud`（`cli.py:1355`）。`_lost_in_cloud`（`cli.py:328–352`）在 `cli.py:344` 呼叫 `drive.list_sessions()`，即**一次完整遞迴列表**（`store.py:634–647`）。只有列表漏掉目標時才做單一查詢（`store._really_gone`，`store.py:1722`，內部是 `_directed_look`，`store.py:1631`）。
+- 目標被判為不在了（`gone`）時，`cli.py:1362–1373` 呼叫 `store.sync(paths, kick=False, strict=True)`（`store.py:3217`），其列表在 `store.py:3257`。
+
+### 1.3 量到的現況（調查報告，inline 上傳）
+
+| 情境 | 完整列表 | 單一查詢 | 其他 Drive |
+|---|---|---|---|
+| (a) 沒有 pending | 0 | 1 | 0 |
+| (b) 目標自己有 pending（1 筆） | 4 | 1 | 2 |
+| (c1) 別的 session 有 pending（1 筆） | 4 | 1 | 2 |
+| (c5) 別的 session 有 pending（5 筆） | 20 | 1 | 10 |
+| (d)(e) 別的 session 在 outbox／trash | 0 | 1 | 0 |
+| (f) 快路徑命中 ／ 沒命中 | 0 ／ 1 | 1 ／ 0 | 0 |
+
+（c1 與 a 的差 = 補存 1 筆的成本：4 完整 + 2 其他。c5 = 5 × 那個成本，線性。）
+
+其中每筆的 4 次完整列表，依堆疊追蹤，是：1 次來自 `_lost_in_cloud`（recover 自己的存在檢查）；3 次來自補存後的上傳（`background.start` → `run` → `push_outbox`（`store.py:2738`）→ `upload_batch`（`store.py:2218`）→ `_listing_with_md5`（`store.py:1576`）→ `list_sessions_with_ids`）；另有 2 次 `copy`。上傳那 3 次只在 inline 模式下會落在前景（見 1.5）。
+
+### 1.4 一個現況的正確性問題（N-2 相關，已用暫存測試驗證，測完已刪）
+
+目標自己的 pending 補存**失敗**時，`continue` 仍會開 agent，而且會覆寫那筆舊記錄：
+
+- `recover_pending` 的 `except`（`cli.py:2051–2053`）把例外印成「補存 … 失敗，下次再試」，然後照常往下；`_final_write` 回 `pending_kept`（`cli.py:2054`）時也一樣不刪、不擋。
+- 之後 `cmd_continue` 只檢查 `store.continuing(...)`（`cli.py:2302–2308`，看的是 flock）。未上鎖的舊記錄不算「正在續」，所以不擋。
+- `_write_pending`（`cli.py:1004` 起）以 `os.rename(tmp, path)`（`cli.py:1038`）直接蓋過同名的舊記錄，不檢查它是否存在。
+
+實測（暫存測試，`_final_write` 只第一次失敗）：`code 0`、`env.launched` 為 1（agent 已啟動）、結束後 pending 檔不存在，舊記錄指向的 `ses_OLD_UNSAVED` 沒有被補存也沒有任何提示。這違反 N-2（agent 不能接在缺一段的對話上），也讓舊記錄的「還沒存進 agora 的工作」失去指標。
+
+### 1.5 `background.start` 與上傳是不是在開啟路徑上（N-5）
+
+- `background.start`（`background.py:112`）在 `AGORA_UPLOAD=inline` 時才在前景跑 `run`（`background.py:122`）；否則 `subprocess.Popen` 起分離的上傳行程（`background.py:135`）並回 `STARTED`，前景不等。
+- 補存與續寫的收尾都經 `background.start`（`cli.py:283`、`cli.py:1719`、`cli.py:1984`、`cli.py:2746`；`store.py:3136` 的 `kick_uploader`）。
+- `_wait_target_settled`（`cli.py:1971`）只等**目標自己**在 outbox 裡的那一筆，最多 15 秒。
+- 所以在正式環境（非 inline），上傳的列表不在前景；**推論**：開啟路徑上不會因上傳而有完整列表。**沒驗到**：分離行程與前景的 Drive 呼叫是否在時間上競爭（只驗了前景呼叫的來源），也沒有以 pid 分開計數（見第 7 節 T-9）。
+
+## 2. 設計
+
+### 2.1 需求對應與模組切割
+
+只動 `cli.py`：`recover_pending`（加參數）、`main`（傳參數）、`_lost_in_cloud`（改成單一查詢）、`cmd_continue`（拒絕條件）、`_write_pending`（防禦式檢查）。`store.py` 不動（`_really_gone`、`_directed_look` 直接沿用）。`tests/fakes/fake_rclone.py` 只在實作時加一欄 pid（只為 T-9，不影響既有斷言）。
+
+### 2.2 怎麼讓開啟路徑不列表（N-1）：三個選項
+
+- **O1（建議）：開啟路徑只補自己的 pending；別人的 pending 留到下一個不開啟 session 的指令補（C-1、C-2、C-3）。**
+  - 優點：開啟路徑對別人的 pending 完全不碰（不列表、不鎖、不改名，也不等 `_wait_target_settled`）；成本與 pending 筆數無關，N-1 直接成立。
+  - 缺點：別人的 pending 會留到下一個非開啟指令（`search`、`import`、`pull`、`push`、`edit`、`delete`、`merge`…）才補；只用 `continue` 的人會累積，靠 C-8 的提示數字看得見。
+- **O2：開啟路徑照舊補所有 pending，但存在判斷改單一查詢（只做 C-3）。**
+  - 優點：不必談「誰補」。
+  - 缺點：N-1 只在「沒有別人 pending 進入 gone 分支」時成立；別人的 session 被刪、pending 還在時，`_write_target` 會走 `store.sync` 完整列表（`cli.py:1368`）。補存的上傳在 inline 時還是列表。N-1 的「不論幾筆」不成立。
+- **O3：把補存整個搬到分離的背景行程（像上傳者）。**
+  - 優點：開啟路徑最乾淨，pickup 自動。
+  - 缺點：要新的行程型態與鎖協定，也要處理「agent 還沒結束」的情況；範圍超過 d。建議留到以後，不在這張單做。
+
+**建議 O1 + C-3**（O1 管誰補，C-3 管每次補的成本）。O2 是 O1 的退路；若 PM 不接受「留到下一個指令」，就選 O2 並接受 N-1 的例外（別人的 session 已被刪、又有 pending）。
+
+### 2.3 目標自己的 pending（N-2）
+
+- 補存目標自己的記錄，在 agent 啟動前完成（現況已是；C-4 補上失敗的情況）。
+- 「雲端還在不在」改單一查詢（C-3），不列表。
+- 目標被判為不在了（gone）時，要找 rescue 的結果（`_resolve(synced=True)` 需要同步後的索引），所以仍用 `store.sync`（`cli.py:1368`）。**做不到單一查詢的理由**：rescue 是在別台或上傳者那裡產生的新 id，只有同步後的索引看得到它。這個分支只在目標確實不在時發生，不在快路徑命中時發生（命中要求目標在 Drive 上，見 `store.py:1698`–`1716` 的 `seen_current`）。
+
+### 2.4 別人的 pending 怎麼補、使用者看得到什麼（N-3）
+
+- **誰補**：任何不是 `continue` 的指令（它們仍照 `main` 的規則補全部 pending，C-7），以及 `continue` 那個 session 本身。
+- **什麼時候**：下一次非開啟指令執行時，在它自己的動作之前。
+- **使用者看得到**：開啟路徑略過別人的 pending 時，stderr 印一行數字（C-8a）。非開啟指令補了什麼，照現行的「補存了中斷的接續：…」。
+- **不得丟資料**：略過的記錄不被讀寫、不被改名（C-10）。
+- **風險**：只用 `continue` 而且從不跑其他指令的使用者，別人的 pending 會一直留著。這是 O1 的代價，由 C-8a 的提示與 PM 接受。
+
+### 2.5 `search` 與其他指令（N-4）
+
+選項：
+
+- **S1（建議）**：`search` 照常補全部 pending（C-7），但存在判斷已是單一查詢，所以每筆的完整列表從 1 降到 0。`search` 自己的節流同步（`cli.py:458`，`store.py:3217`）不動，屬 #611。結果：`search` 不會比現在慢，對「有很多別人 pending」的情況會變快（上傳那幾次列表仍在）。
+- **S2**：`search` 也略過別人的 pending。不建議：這會讓 `search` 成為補存的另一個被遺忘的地方，而且沒有實際的效益（它本來就不在開啟路徑上）。
+- **S3**：`search` 不補 pending。違反 N-3 的 pickup，不建議。
+
+共用的是 `recover_pending` 的整段（`cli.py:2014`）、`_write_one`、`_write_target`、`_lost_in_cloud`。C-3 同時改善 `search` 與 `continue` 的成本，是 S1 的理由。
+
+### 2.6 N-5：上傳列表
+
+- 正式環境（非 inline）：上傳在分離行程，前景不等（1.5）→ 開啟路徑上沒有上傳列表。**推論**，待 T-9 驗證。
+- 測試環境（inline）：上傳列表在前景，會被計進開啟路徑。所以測試的「完整列表 0」要分前景與背景，用 pid 區分（T-9）；在那之前，測試只能斷言「存在判斷的完整列表為 0」，由 C-3 的單一查詢計數來證明（例如 (b) 的存在判斷只剩 directed 1 次）。
+
+## 3. 動到的函式與簽名（提案）
+
+```python
+def recover_pending(paths: store.Paths, *, notice_only: bool = False,
+                    only: str | None = None,
+                    report: str | None = None) -> str | None:
+    """…既有說明…。only：只補這個 ulid 的記錄（開啟路徑用）；其他記錄不讀內容、不改名、不寫、
+    不補存，只探測鎖來數筆數並印 C-8a。only 為 None 時補全部（現況）。
+    report：要回報原因的 ulid；不影響補哪些記錄。
+    回傳：report 那一筆這次沒補成而留著時的原因（一行字）；其餘情況 None（9.3）。"""
+```
+
+（v2.2：本節已就地改成第 9 節的定案；細節與理由在 9.1、9.3、9.4。）
+
+- `main`（`cli.py:3146`）：`args.action == "continue"` 而且 `args.ids` 恰好一個時 `only` 與 `report` 都是 `_ulid_of(args.ids[0].rstrip(","))`，否則都是 `None`；不呼叫 `_the_id`（9.3）。`notice_only` 時不補，只印現有的提示（`cli.py:2037–2040`），不印 C-8a。
+- `_lost_in_cloud(paths, agora_id)`（`cli.py:328`）：保留 `waiting_ulids` 與 `never_confirmed` 的前段；之後先單查（`store._really_gone`），說不在才用 `drive.list_sessions()` 確認（9.1）。
+- `cmd_continue`（`cli.py:2242`）：緊接在 `store.continuing` 檢查（`cli.py:2302–2308`）之後，若沒人持鎖而 `paths.pending / f"{ulid}.json"` 存在 → 拒絕（C-4；fork 也一樣，9.4）。
+- `_write_pending`（`cli.py:1004`）：`os.rename` 之前，若 `path` 已存在 → 收拾後丟 `store.StoreError`，不覆寫（C-5，9.4）。
+
+## 4. 契約（每條可測）
+
+- **C-1** `continue` 開啟 T（命中或沒命中）：`recover_pending(only=T)`；其他 ulid 的 pending 檔不讀內容、不改名、不寫、不補存；只做與 `store.continuing` 相同的鎖探測來數筆數（9.3）。
+- **C-2** `continue` 開啟 T、快路徑命中：完整列表次數 = 0，不論 pending 幾筆、outbox、trash。Drive 允許的呼叫：T 的單一查詢 1 次（`seen_current`）。
+- **C-3** `_lost_in_cloud` 先做單一 session 查詢；目標還在時 0 次完整列表，單查說不在時才多做 1 次完整列表確認。對不變的 Drive 狀態答案與現況相同；例外處理與唯一的行為變動見 9.1 與 C-17。
+- **C-4** T 自己的 pending：補存在 agent 啟動前完成。若補存拋例外或 `pending_kept`，`cmd_continue` 不開 agent、不覆寫該記錄、回 `EXIT_ERROR`（2），stderr 見 C-8b。`store.continuing`（鎖）為真時仍回 `EXIT_LOCKED`（4），現況不變。
+- **C-5** `_write_pending` 不覆寫既有記錄：path 存在 → `StoreError`（防禦；C-4 之後正常流程不應遇到）。
+- **C-6** T 被判為不在了（gone）時，仍用 `store.sync`（完整列表）找 rescue；只發生在目標不在的情況，不在命中路徑。
+- **C-7** 非 `continue` 指令：補全部 pending（`only=None`），行為同現況，存在判斷照 C-3。
+- **C-8** stderr 新增的文字（N-6）：C-8a、C-8b、C-8c 與 C-5 的一行，確切文字見 9.4。其餘文字不變（既有的「補存了中斷的接續：…」「補存 … 失敗，下次再試：…」）。
+- **C-9** 對外 CLI 參數與結束碼不變（N-6）：沒有新參數、沒有新結束碼；C-4 用既有的 `EXIT_ERROR`。
+- **C-10** 不丟資料：pending 檔只在補存成功時刪除（現況）；略過的不碰；C-4 拒絕時原記錄原樣。
+- **C-11** `search` 的 `sync`、節流、`--strict` 不動（#611 另單）；`search` 的補存行為只因 C-3 變便宜。
+- **C-12** 開啟路徑的 `_wait_target_settled` 只針對目標（現況）；別人在 outbox 時不等。
+
+## 5. 被捨棄的方案
+
+- **只改 `_lost_in_cloud`（O2 的一半）**：每筆的存在判斷變便宜，但別人的 session 被刪時仍走完整 `store.sync`，N-1 不成立。留作 O2 的退路。
+- **把別人的補存放到上傳者行程（O3）**：範圍與鎖協定超過 d；留給以後。
+- **開啟路徑完全不補（連自己的也不補）**：違反 N-2。
+- **用「在 outbox 或 pending 存在就跳過」代替單查**：會把 pending 裡真的遺失的情況也跳過。
+
+## 6. 風險、未決與不做的
+
+**未決（需 PM 或架構師定）：**
+
+1. **O1 的 pickup 是否接受？** 別人的 pending 留到下一個非開啟指令。若不接受，選 O2（接受 N-1 的例外）或排 O3。建議 O1。
+2. **C-8a 的提示是否每次都印？** 建議每次開啟、筆數 > 0 就印一行；代價是 stderr 多一行。
+3. **C-4 拒絕的文字與結束碼**：建議 `EXIT_ERROR`（不新增碼）。
+
+**風險：**
+
+- O1 的「只用 continue 的人會累積」（見 2.4）。
+- C-3 的語意變動：列表與單查不一致（race）時答案可能不同，只在 race 時發生；寫入 C-3。
+- C-4 讓一個原本會（錯誤地）成功的 `continue` 變成失敗。這是預期的，但要在測試裡固定（T-3）。
+
+**不做的：**
+
+- 不改 `remember`、`stage`、`upload_batch`、`_index_outbox`（上傳與寫回路徑）。
+- 不改 `search` 的節流與 `--strict`（#611）。
+- 不做背景補存（O3）。
+- 不改 `_sync_for`（miss 路徑的完整同步，N-1 不要求）。
+
+## 7. 測試計畫
+
+### 7.1 把 `tests/unit/test_recover_pending_608.py` 的現況斷言改成新數字
+
+實作後跑，預期（**推論**，實作後以實測為準）：
+
+| 測試 | 現況（斷言） | 新（預期） | 理由 |
+|---|---|---|---|
+| (a) | full 0 / directed 1 / other 0 | 不變 | — |
+| (b) 目標自己 pending | full 4 / directed 1 / other 2 | full 3 / directed 2 / other 2 | 存在判斷改單查（+1 directed）；3 次完整列表與 2 次 copy 是 inline 上傳，T-9 會改由 pid 區分 |
+| (c1) 別人 pending 1 筆 | full 4 / directed 1 / other 2 | full 0 / directed 1 / other 0 | C-1 略過別人的 |
+| (c5) 別人 pending 5 筆 | full 20 / directed 1 / other 10 | full 0 / directed 1 / other 0 | C-1 |
+| (d)(e) | full 0 / directed 1 | 不變 | — |
+| (f) 命中 | full 0 / directed 1 | 不變 | C-2 |
+| (f) 沒命中 | full 1 | 不變 | C-6／非本單 |
+
+每個 (c) 的斷言改成 `full == 0`，註解改為「#608 已達成（C-1）」。
+
+### 7.2 新增測試
+
+- **T-1 C-1 略過別人的**：c5 的 stderr 含 `有 5 筆中斷的接續待補存`；5 筆記錄的 bytes 與 mtime 不變；`os.stat` 一致。
+- **T-2 C-7 非開啟指令補全部**：`search --filter …` 或 `import` 跑一次後，5 筆記錄都被補存（pending 目錄清空）。
+- **T-3 C-4 目標補存失敗不開 agent**：重現 1.4 的暫存測試，預期：`env.launched == []`、`code == EXIT_ERROR`、舊記錄原樣、stderr 含 C-8b 的文字。（這條現在是紅的，對應 1.4 的現況。）
+- **T-4 C-4 `pending_kept` 也拒絕**：目標未索引且 sync 失敗（沿用 `test_recover_pending_keeps_pending_when_sync_fails_and_target_is_unindexed` 的設定）→ 不開 agent。
+- **T-5 C-5 `_write_pending` 不覆寫**：既有未上鎖記錄 → `StoreError`，檔案 bytes 不變。
+- **T-6 C-3 `_lost_in_cloud` 等價表**：照 9.1 的表，每格斷言答案與單查／完整列表各幾次。
+- **T-7 C-6 gone 目標仍完整同步**：目標在 Drive 上被刪、有 rescue → 仍找到 rescue（`store.sync` 的呼叫數 ≥ 1），與現況相同。
+- **T-8 C-8a 的字**：N=0 不印；N>0 印；N 不含被持鎖的記錄；`continue --no-sync` 時不印 C-8a（印的是既有的 `--no-sync` 提示）；字與 9.4 一致。
+- **T-9 N-5 前景與背景分開數**：`AGORA_UPLOAD` 不設（非 inline），開啟 c5 之後，由測試行程（開啟者）發出的完整列表 = 0；上傳行程的另計。計數的做法照 9.6（不改 `calls.log` 的行格式）；要等上傳行程結束時用既有的 `_wait_for`（`test_cli_sync.py`）。
+- **T-11 C-13**：`continue` 不帶 id、帶兩個 id、不帶 `--agent` 三種，stderr 與結束碼和基底相同，而且別的 session 的記錄照現況被補存（`only=None`）。
+- **T-3f、T-3n**：見 9.9 的 C-15、C-16。
+- **T-13 C-19**：直接呼叫 `recover_pending`，兩筆記錄 T、U：`report=T` 而 T 的補存失敗 → 回傳原因字串、U 照樣被補存；T 補成 → `None`；不帶 `report` 的同一情境 stderr 與留下的檔相同。
+- **T-12 C-18**：一般、`--fork`、`--no-sync` 三種被擋的情況，指令前後記錄檔仍在、bytes 相同；stderr 的最後一行是 C-8b（或 C-8c）的整行，含原因、`agora:<ULID>`、記錄檔路徑與「開新對話」。補存失敗的替身要在碰記錄之前就失敗（例如 `_collect_new` 丟例外），見 9.12 的「沒驗到」。
+- **T-10 search 的成本（S1）**：c5 下 `search` 的完整列表 = 節流同步（0 或 1）+ 5 × 上傳的 3 次；單查 = 5（inline）。（推論，實作後驗。）
+
+### 7.3 不改的既有測試
+
+`test_recover_pending_keeps_pending_when_sync_fails_and_target_is_unindexed`（`test_cli_sync.py:2523`）仍應綠：它直接呼叫 `cli.recover_pending(paths())`（`only=None`），行為不變。
+
+## 8. 沒驗到
+
+- 正式環境（分離上傳行程）的計數與競爭：沒驗（T-9 才驗）。
+- 真實 Drive 的單查與列表不一致（race）的頻率：沒驗；C-3 的例外只寫明語意。
+- `claude`、`agy` 的 `_collect_new` 行為：沒量（只有 `SyncAgent`）。
+- O1 的累積（只用 continue 的人）實際多快：沒量，只有推論。
+- 第 7.1 的「新數字」全部是推論，實作後以實測替換。
+- 1.4 的覆寫結果只在暫存測試（`SyncAgent`）量過，沒有在真實 agent session 上驗。
+
+## 9. 架構師核准時的修改（v2；與前文不一致時以本節為準）
+
+我讀了基底 `614f92e` 的 `cli.py`、`store.py`、`cache.py`、`background.py` 與 `tests/fakes/fake_rclone.py`；作者引用的行號我抽查的都相符。沒有跑測試。下面每條寫「改什麼」與「為什麼」。
+
+### 9.1 C-3 改寫：先單查，說「不在」才用完整列表確認
+
+**原提案**（第 3 節）把 `_lost_in_cloud` 的列表整段刪掉、直接回 `store._really_gone(...)`。**不採用**，理由是它會改掉一個既有的答案：
+
+- 現況 `_lost_in_cloud` 在 `drive.list_sessions()` 回 `None`（Drive 上沒有 `sessions/`）時回 `False`——docstring 寫的「having no sessions/ to list (N12)」，`cache.py` 的 `pull --not-exist-delete` 也把它讀成「不知道」。
+- `_directed_look` 把「directory not found」當成「不在」；`list_sessions` 把同一句當成「`sessions/` 不存在」。所以 `sessions/` 整個不在時，只做單查會答「不在了」（推論：真的 rclone 對 `sessions/<ulid>` 在這種情況回什麼**沒驗到**；假 rclone 的行為由 T-6 固定）。
+- `_really_gone` 現有的呼叫端（`_confirm_missing`、`upload_batch`、`cache.py` 的刪除）都是在「手上有一份不是 `None` 的列表」之後才問它；`_lost_in_cloud` 若單獨問，就少了這個前提。
+- `_lost_in_cloud` 的呼叫端不只補存：`_write_target`（補存、最後一次寫回）與 `_refuse_if_gone`（`continue` 沒命中時、`edit` 開編輯器前後各一次）。答錯的後果是把還在的 session 拒絕掉，或把補存存成新的 session。
+
+**定案的形狀**（簽名不變：`_lost_in_cloud(paths, agora_id) -> bool`）：
+
+1. 前段不變：在 `waiting_ulids` 而且 `never_confirmed` → `False`，不碰 Drive。
+2. 問 `store._really_gone(drive, ulid, …)`（一次單查）。回 `False`（在、空、查詢失敗）→ `False`，不列表。這一步的兩種例外分開處理：
+   - **回應讀不懂**（rclone 回 0 但輸出不是 `list_one` 讀得懂的形狀：`ValueError`、`TypeError`、`KeyError`、`AttributeError`，與 `seen_current` 接的同一組）→ 當成 `False`，不列表。不知道不是刪除。（其他呼叫端怎麼處理是 #607。）
+   - **設定錯**（`AGORA_LOOK_TIMEOUT_SECONDS` 是壞值，`look_timeout()` 丟 `StoreError`）→ **往上拋**，與 `seen_current`、`_really_gone` 的其他呼叫端相同；不吞成 `False`。
+3. 回 `True`（不在，或只剩孤兒）時，才做現況那一次 `drive.list_sessions()` 當確認：失敗 → `False`；`None` → `False`；列表裡有這個 ulid → `False`；列表裡沒有 → `True`。
+
+**C-3（改寫）**：`_lost_in_cloud` 在目標還在時只做 1 次單查、0 次完整列表；只有單查說不在時才多做 1 次完整列表。對一份不變的 Drive 狀態，答案與現況相同（現況是「列表沒有，而且單查說不在」，新的是「單查說不在，而且列表沒有」，同一個「而且」，只是先後對調）。所有呼叫端的語意不變，變的只有成本：`edit` 與 `continue` 沒命中的 `_refuse_if_gone` 各少一次完整列表。
+
+作者列的「race 時以單查為準」這個例外因此不存在，從 C-3 拿掉。
+
+**唯一的行為變動（C-17）**：現況在「列表裡有它」時根本不做單查，所以壞的 `AGORA_LOOK_TIMEOUT_SECONDS` 不會被碰到；改成先單查之後，`_lost_in_cloud` 每次都會讀這個設定。後果：設定是壞值時，`edit`（開編輯器前後的 `_refuse_if_gone`）會從「成功」變成報設定錯（`EXIT_ERROR`）；補存會印「補存 … 失敗」而把記錄留著。`continue` 不受影響（它的 `seen_current` 本來就先讀這個設定而報錯）。這是設定錯誤被更早說出來，不是答案變了；C-3 的「語意不變」不含這一項。
+
+**T-6（改寫）**，每格斷言答案與兩種呼叫各幾次：
+
+| 單查 | 列表 | 答案 | 單查／完整列表 |
+|---|---|---|---|
+| 在 | （不問） | False | 1／0 |
+| 空資料夾 | （不問） | False | 1／0 |
+| 失敗 | （不問） | False | 1／0 |
+| 不在 | 沒有它 | True | 1／1 |
+| 不在 | 有它 | False | 1／1 |
+| 不在 | `None`（沒有 `sessions/`） | False | 1／1 |
+| 不在 | 失敗 | False | 1／1 |
+| 只剩孤兒 | 有它（孤兒檔會出現在列表） | False | 1／1 |
+| （在 outbox 且從沒確認過） | （不問） | False | 0／0 |
+| 回應讀不懂 | （不問） | False | 1／0 |
+| （`AGORA_LOOK_TIMEOUT_SECONDS` 是壞值） | （不問） | 丟 `StoreError` | 0／0 |
+
+### 9.2 C-6：「不在了」保留 `store.sync` 的理由成立
+
+`_write_target._resolve(synced=True)` 靠 `_saved_as`（`index.children` 裡找這一次接續的 rescue）與 `_staged_as`；別台或上傳者做的 rescue 要同步後索引才有。成立，不改。這個分支現在是「單查 1＋確認列表 1＋`store.sync` 的列表」，與現況的次數相同（現況是列表 1＋單查 1＋sync）；它不在快路徑命中的情況裡。`store.sync` 裡 #610（D-43）的保護對這一次同步照常生效，沒有新的互動。
+
+### 9.3 `recover_pending` 與 `main`
+
+- 簽名：`recover_pending(paths, *, notice_only=False, only: str | None = None, report: str | None = None) -> str | None`。C-8a 那一行由 `recover_pending` 自己印，不回傳筆數。
+- **兩個參數各管一件事，互不依賴**（v2.4）：`only` 決定**補哪些**（有值就略過別人的記錄）；`report` 決定**回報誰的原因**，不改變補哪些、不改變任何輸出。四種組合都合法：`report=T, only=None`（PR-1 合進去時的樣子：照現況補全部，回 T 的原因）、`report=T, only=T`（PR-3 之後 `continue` 的樣子）、兩者都 `None`（其他指令與既有測試的直接呼叫）、`only=T, report=None`（只補 T、不要原因）。`report` 指到被 `only` 略過的記錄時回 `None`。PR-1 加 `report` 與回傳值，PR-3 只加 `only`，不改 `report` 與回傳的語意。
+- **回傳值是「`report` 那一筆這次試了補存、沒補成、記錄留著」的原因**（J-14 要 C-8b 一行就帶原因，而原因只有這裡知道）：
+  - 補存丟例外 → 例外的字串（與既有「補存 … 失敗，下次再試：…」那一行的原因同一個字串；那一行照舊印）；
+  - 沒有例外但記錄被留著（`pending_kept`）→ 固定字串 `目標的狀態這次確認不了`。這個字串假設 `pending_kept` 只有「確認不了目標狀態」一種成因；我與審查者都只看過設定點、沒追完所有成因。**實作時核對 `pending_kept` 的所有成因，寫進實作報告**；有別的成因就回報，由架構師改字串（字串要對每一種成因都不說錯）。
+  - 其餘（`report=None`、沒有那一筆、補成了、`notice_only`、取不到鎖、被 `only` 略過）→ `None`。
+  - 原因裡的換行換成空白，保持一行。
+- `main` 把回傳值放在 `args.unsaved_reason`（`main` 已經這樣在 `args` 上放 `agent_arg_dash`）；`cmd_continue` 用 `getattr(args, "unsaved_reason", None)` 讀，讀不到或是 `None` 時原因寫 `這次沒有試補存`。拒不拒絕**不看這個值**，只看「記錄還在、沒人持鎖」（9.4）；這個值只決定訊息裡的原因。
+- `only` 有值時：只處理 `pending/<only>.json`；`*.json.tmp` 的清理照舊。其他記錄**不讀內容、不改名、不寫、不補存**。
+- **C-1／C-8a 的筆數只數「鎖是空的」的記錄**（用與 `store.continuing` 相同的探測：開檔、非阻塞取鎖、立刻放掉）。原提案寫「不開、不鎖」，但那樣只能數檔名，會把別的終端機正在跑的接續也說成「中斷的接續」。探測不讀內容；它與另一個行程的 `recover_pending` 同時發生時，對方那一輪可能跳過那一筆、下一個指令再補（既有的行為：取不到鎖就 `continue`）。
+- `notice_only`（`--no-sync`）時 `only` 不改變行為：照現況對每一筆鎖是空的記錄印既有的那一行，不印 C-8a。
+- `main` 取目標 ulid（給 `report`，PR-3 之後也給 `only`）**不得丟例外、不得改變既有拒絕的先後**：`args.action == "continue"` 而且 `args.ids` 恰好一個時，取 `_ulid_of(args.ids[0].rstrip(","))`；否則兩者都是 `None`（照現況補全部，之後由 `cmd_continue` 自己拒絕）。不要在這裡呼叫 `_the_id`（它會丟 `InputError`，搶在 `--agent` 等檢查之前）。
+- `continue --fork` 也帶 `report` 與 `only`（來源的 ulid）。
+
+### 9.4 C-4、C-5
+
+- **位置**：C-4 的檢查放在 `cmd_continue` 既有的 `store.continuing` 檢查之後、緊接著（同一段）。原文寫「之後、`seen_current` 之前」，但 `seen_current` 在那個檢查之前，兩者不能同時成立；以「緊接在 `store.continuing` 檢查之後」為準。先後：有人持鎖 → `EXIT_LOCKED`；沒人持鎖而記錄還在 → C-4。
+- **丟什麼**：`store.StoreError`（`main` 既有的對應是 `EXIT_ERROR`）。**例外的文字不含 `[agora] ` 前綴**——前綴由 `main` 的處理加上；下面 C-8b、C-8c 與 C-5 列的是使用者在 stderr 看到的整行，測試比整行。此時還沒有 `_start_child`，沒有要收的東西。
+- **C-5**：`_write_pending` 在持有 `.json.tmp` 的鎖、`store.continuing` 檢查之後，若 `path` 存在 → 關鎖、刪掉自己的 tmp（與旁邊 `_locked` 那一支相同的收拾），丟 `store.StoreError`。只有 `_write_pending` 會建立這個檔名，而它全程持有 tmp 的鎖，所以「看存在再改名」之間不會被另一個 `_write_pending` 插入；補存刪檔只會讓它從有變無，不會造成覆寫。
+- **fork（PM 裁定 J-7）**：擋，條件與非 fork 相同——來源的記錄還在、而且鎖是空的（中斷的）。來源的記錄被持鎖（正在跑的接續）時 fork 照現況放行，不因 C-4 改變。所以檢查的形狀是：先問一次 `store.continuing`；非 fork 而且為真 → `EXIT_LOCKED`（現況）；為假而且 `pending/<來源 ulid>.json` 存在 → C-4（fork 與非 fork 都一樣）。fork 的 `recover_pending(only=)` 帶的是來源的 ulid（9.3），所以拒絕之前已經試過補存。
+- **`--no-sync`（PM 裁定 J-8）**：`continue --no-sync` 時 `recover_pending` 不補，來源自己的中斷記錄一定還在，C-4 照樣拒絕（`EXIT_ERROR`），但文字改用 C-8c，不說「重跑會再試」。`cmd_continue` 用 `args.no_sync` 選文字。
+- **C-8 的文字（定案；J-12、J-13）**。`<路徑>` 是 `paths.pending / "<ULID>.json"` 的完整路徑：
+  - C-8a（`recover_pending` 自己印）：`[agora] 有 <N> 筆中斷的接續待補存（不是這個 session 的；下一個不開啟 session 的指令會補存）`；N 只數鎖是空的記錄（J-9）。
+  - C-8b（不帶 `--no-sync`）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟（原因：<原因>）。排除原因後重跑 continue，或開新對話（不接續這個 session）。記錄在 <路徑>，不要刪`
+  - C-8c（帶 `--no-sync`）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟（原因：帶了 --no-sync，這次沒有補存）。請不帶 --no-sync 重跑 continue，或開新對話（不接續這個 session）。記錄在 <路徑>，不要刪`
+  - 兩行都是單獨一行就完整（J-14）：哪個 session（`<id>` 是 `agora:<ULID>`）、原因、記錄檔的位置、出口。只用 agora 自己的說法，不寫任何呼叫端的參數名。
+  - C-5（防禦，正常流程不應出現）：`[agora] session <id> 已有一筆還沒補存的接續記錄，不覆寫：<路徑>`
+- **失敗原因怎麼帶（J-12、J-14）**：原因字串直接寫在 C-8b 那一行，來源是 `recover_pending` 的回傳值（9.3）。既有的 `[agora] 補存 <ULID> 失敗，下次再試：<原因>` 那一行照舊在前面印（文字不改，它對其他指令仍然成立），所以原因會出現兩次；呼叫端只帶回最後一行也看得懂。離線與壞掉不分兩句，原因字串帶出來即可。
+- **沒有出口的情況（J-12）**：補存一直失敗時，這個 session 的 `continue`（與 `--fork`）會持續被擋；這是接受的（不丟資料優先）。#608 不加新參數、不加丟棄的路；出口是開新對話，或由人處理那筆記錄。「明確放棄那一段」另開後續的 d。
+- **互動模式**（審查者讀到的，我沒有另外驗）：不帶參數的 `agora` 走 `tui.main`，不經過 `main` 的 `recover_pending`；TUI 的接續是再呼叫 `cli.main`／子行程帶 `continue session …`，所以仍然經過 `main` → `recover_pending(only=…)` → `cmd_continue`，C-4 與命令列相同。依據只有 `tui.py` 的兩個呼叫行，沒有追完整的畫面流程。
+
+### 9.5 (b)：目標自己有待補存的內容時，這一次開啟不會命中快路徑
+
+`seen_current` 的本機檢查在目標位於 `outbox_folders` 時回 `None`。補存若寫回了新內容，目標就在 outbox 裡，直到背景上傳確認；所以正式環境（非 inline）下，這一次開啟會走 `_sync_for`（節流同步，可能是一次完整列表）。這不違反 N-1（N-1 說的是命中時），N-2 要求的「存在判斷不用完整列表」由 C-3 達成。7.1 表裡 (b) 的 3 次完整列表全算在 inline 上傳上；非 inline 時的數字**沒驗到**，T-9 要一併量並寫進測試註解。（推論，依 `seen_current` 的 `local()`。）
+
+### 9.6 T-9（J-5）：不改 `calls.log` 的行格式
+
+`calls.log` 一行是一個 JSON 的參數陣列，很多既有測試照這個形狀讀；加欄會改掉行的形狀。另外假 rclone 每次呼叫都是新的行程，它自己的 pid 分不出是誰叫的。定案：
+
+- 首選：測試在行程內包住 `store.Drive._run` 計數（`run()` 是在測試行程裡直接呼叫 `cli.main`），分離的上傳行程不在這個計數裡。不改 `tests/fakes/fake_rclone.py`。
+- 行程內計數做不到時的退路：假 rclone 在環境變數開啟時**另寫一個檔**（仿 `FAKE_RCLONE_RECORD_STDIN` 的 `stdin.log`），記父行程 pid 與參數；`calls.log` 不動。包裝腳本是 `exec`，父行程就是呼叫的 agora 行程（讀 `test_cli_sync.py` 的包裝腳本所見）。
+
+### 9.7 J-6：先 `search` 再 `continue` 的前後次數
+
+前景（發指令的行程）裡、每一筆別的 session 的待補存記錄：
+
+| | 現況 | 之後 |
+|---|---|---|
+| `search` 補存一筆（目標還在） | 完整列表 1、單查 0 | 完整列表 0、單查 1 |
+| `search` 補存一筆（目標不在了） | 完整列表 1＋sync 的 1、單查 1 | 相同（先後對調） |
+| 接著的 `continue`（別人的記錄已被 `search` 補完） | 0 筆要補 | 0 筆要補 |
+| 只跑 `continue`（別人有 N 筆） | 完整列表 N 起 | 0（C-1），印 C-8a |
+
+補存後的上傳列表在非 inline 時不在前景（1.5，推論，T-9 驗）。`search` 自己的節流同步不動。所以 `search` 那一步的完整列表不增加、目標還在時每筆少 1；#611 不因這張單變糟。每筆補存另有 `_collect_new`（問 agent）與 `_wait_target_settled`（目標在 outbox 時最多等 15 秒），這兩項本來就在、這張單不動，是 `search` 在有很多待補存時仍然慢的來源之一（記給 #611）。
+
+### 9.8 PM 的裁定（第二輪，J-7…J-11；已寫進上面各節）
+
+| 裁定 | 內容 | 寫在哪 |
+|---|---|---|
+| J-7 | C-4 對 `--fork` 也擋，但只擋「來源有未補存、鎖是空的記錄」；來源正在跑時 fork 照現況放行 | 9.4 |
+| J-8 | `continue --no-sync` 遇到來源自己的中斷記錄：拒絕，文字請使用者不帶 `--no-sync` 重跑 | 9.4（C-8c） |
+| J-9 | C-8a 的 N 只數鎖是空的記錄 | 9.3 |
+| J-10 | 主 spec 跟著行為所在的 PR：PR-1（C-4／C-5／C-8b／C-8c）、PR-3（C-1／C-8a）；PR-2 行為不變，不動 spec | 9.11 |
+| J-11 | 設計文件、D-44、總圖先以單獨的設計 PR 合（非作者審查後），再派 PR-1 | 9.11 |
+
+### 9.9 契約編號對照（實作報告照這張對到測試名稱）
+
+C-1（9.3 修）、C-2、C-3（9.1 改寫）、C-4（9.4 修）、C-5（9.4 修）、C-6、C-7、C-8（a 的筆數依 9.3）、C-9、C-10、C-11、C-12 不變。新增：
+
+- **C-19** `recover_pending(report=T)`：T 的補存丟例外 → 回傳那個例外的字串（一行）、記錄仍在；T 補成了、沒有 T 的記錄、`report=None`、`notice_only` → 回傳 `None`；帶不帶 `report`，補了哪些記錄與 stderr 都相同。（測試 T-13。）
+- **C-13** `main` 取目標 ulid 不丟例外：`continue` 沒給 id 或給了兩個以上時，`recover_pending` 照 `only=None`、`report=None` 跑，之後的拒絕訊息與結束碼和現況相同。（測試 T-11。）
+- **C-15** `continue --fork`：來源的記錄還在而且鎖是空的 → 不開 agent、不建 fork、`EXIT_ERROR`、C-8b（或 C-8c）；來源的記錄被持鎖 → 照現況放行。（測試 T-3f：兩種各一。）
+- **C-16** `continue --no-sync`（含 `--fork`）遇到來源自己的中斷記錄 → 不開 agent、記錄原樣、`EXIT_ERROR`、stderr 是 C-8c 而不是 C-8b。（測試 T-3n。）
+- **C-17** `AGORA_LOOK_TIMEOUT_SECONDS` 是壞值時 `_lost_in_cloud` 丟 `StoreError`（不回 `False`、不列表）；回應讀不懂時回 `False`、不列表（9.1；T-6 的最後兩格）。
+- **C-18** 被擋時那筆記錄不被動到：C-4 拒絕（一般、`--fork`、`--no-sync` 三種）前後，`pending/<來源 ULID>.json` 仍在、bytes 相同；`cmd_continue` 從檢查到丟例外之間不寫、不改名、不刪任何 pending 檔，也不建 `.json.tmp`。（測試 T-12：三種各一，比指令前後的 bytes。）
+- **C-14** `_lost_in_cloud` 在 `sessions/` 不存在時回 `False`（T-6 的那一格）；`edit` 與 `continue` 沒命中在這個狀態下不說「雲端沒有」。
+
+無專屬測試的：**C-9**（沒有新參數與結束碼；由 T-3、T-3f、T-3n 的結束碼斷言間接涵蓋）、**C-11**（`search` 的同步與節流不動；既有測試原樣通過即是）、**C-10**（由 T-1、T-3 的「記錄原樣」斷言涵蓋）、**C-12**（現況，不動）。
+
+### 9.10 SOLID 與該層級的檢查
+
+- 單一職責：`_lost_in_cloud` 仍只回答「Drive 上是不是沒有了」；`recover_pending` 多一個範圍參數，不多一個職責；「補誰」由 `main` 依動作決定。符合。
+- 開放封閉：沒有新的模組或擴充點；`only` 是既有函式的可選參數，預設值保留現況。符合。
+- 介面隔離／依賴反轉：`cli` → `store` 的方向不變；`cli` 用 `store._really_gone` 是既有的用法（現況的 `_lost_in_cloud` 與 `cache.py` 都這樣用），這張單不擴大也不整理它。不新增依賴邊。
+- 里氏替換：不適用（沒有繼承）。
+- 不符合而接受的：`cli.py` 直接用 `store` 的底線開頭函式（既有）。
+
+### 9.11 PR 切分
+
+每一個單獨合進 main 都不會比現在差；順序由 PM 定，下面是依賴。
+
+| PR | 內容 | 契約 | 測試 | 依賴 |
+|---|---|---|---|---|
+| PR-1 | `recover_pending` 加 `report` 與回傳原因（9.3；仍補全部），`main` 在 `continue` 恰好一個 id 時傳 `report` 並把回傳放進 `args.unsaved_reason`、`cmd_continue` 的拒絕（含 fork、`--no-sync`）、`_write_pending` 不覆寫、C-8b／C-8c；主 spec 的這一部分（J-10） | C-4、C-5、C-8b、C-8c、C-9、C-10、C-15、C-16、C-18、C-19 | T-3（先紅後綠，留在 repo）、T-3f、T-3n、T-4、T-5、T-12、T-13 | 無 |
+| PR-2 | `_lost_in_cloud` 先單查 | C-3、C-6、C-11、C-14、C-17 | T-6、T-7；`test_recover_pending_608.py` 的 (b) 改數字 | 無 |
+| PR-3 | `recover_pending` 加 `only`（`report`、回傳值與 `args.unsaved_reason` 不動）、`main` 多傳 `only`（同一個 ulid）、C-8a；主 spec 的這一部分（J-10） | C-1、C-2、C-7、C-8a、C-12、C-13 | T-1、T-2、T-8、T-9、T-10、T-11；(c1)(c5) 改數字 | 建議在 PR-1 之後（C-1 讓「只補自己的」成為開啟前唯一的補存，C-4 先在比較單純） |
+
+PR-2 行為不變，不動主 spec（J-10）。設計文件、D-44 與總圖先以單獨的設計 PR 合，再派 PR-1（J-11）。架構師不寫 `openspec/`。
+
+### 9.12 對呼叫端的影響（J-14）
+
+呼叫端指的是替使用者或別的程式執行 `agora continue session <id> …` 的東西（例如開隊員的服務）。agora 不知道呼叫端是誰，下面只用 agora 的說法。
+
+- **什麼情況會被擋**：要接續（或 `--fork`）的 session 在這台機器上有一筆中斷的接續還沒補存（`pending/<ULID>.json` 在、沒人持鎖），而這一次補存沒有成功（離線、agent 端那一段對話的檔不在了、目標狀態確認不了…），或帶了 `--no-sync` 所以沒有補。
+- **看到什麼**：結束碼 `EXIT_ERROR`（2），沒有開 agent；stderr 最後一行是 C-8b 或 C-8c，一行裡有 session id、原因、記錄檔的位置與出口。呼叫端把這一行原樣帶回給操作的人就夠。
+- **和以前的差別**：以前這種情況會照樣開 agent，而且把那筆記錄蓋掉——接上的是少一段的對話，而且沒有任何提示。現在是被擋，不是悄悄少一段。
+- **「帶著原 session 重開」的路都會遇到**：凡是最後落到 `continue` 原 session 的做法（包括切換失敗後退回去接原 session 的回退路徑），在上面的情況下都會被擋。重試只有在原因排除之後才會過；原因排除不了時，不要一直重試。
+- **出口**：開新對話（不接續這個 session），由操作的人用交接檔接手；那筆記錄留在原地等人處理，不要刪。#608 不提供「放棄那一段」的參數（J-12；後續另開單）。
+- **那筆記錄不會被動到**（C-18）：被擋前後檔案還在、內容相同。
+- **不受影響的**：session 正被另一個接續持鎖時仍是 `EXIT_LOCKED`（4）與 `agora-locked <id>` 那一行；`--fork` 在來源被持鎖時照舊放行。
+- **沒驗到**：補存在失敗之前會不會已經改寫過那筆記錄（例如先存了一部分再失敗），我沒有逐條讀 `_write_one` 之後的路徑；C-18 保證的是 `cmd_continue` 的拒絕本身不動記錄，T-12 用「碰記錄之前就失敗」的替身。實作時若發現補存失敗的路上本來就會改寫記錄，在實作報告列出，不在這張單改它。
