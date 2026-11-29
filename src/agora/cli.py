@@ -193,6 +193,9 @@ def _source(agent: Agent, exported: Exported) -> dict:
     }
 
 
+_ROLE_TAG_PREFIX = "role:"
+
+
 def _with_user(hdr: dict, updates: dict, *, add_tags: "list[str] | tuple[str, ...]" = ()) -> dict:
     """The user's overlay wins over the automatic fields; system fields stay ours.
 
@@ -203,7 +206,16 @@ def _with_user(hdr: dict, updates: dict, *, add_tags: "list[str] | tuple[str, ..
     system = {k: hdr[k] for k in h.SYSTEM_KEYS if k in hdr}
     merged = h.overlay(hdr, updates)
     merged.update(system)
+    current = merged.get("tags") or []
+    if isinstance(current, str):
+        current = [current]
+    existing = {tag for tag in current if isinstance(tag, str) and tag.startswith(_ROLE_TAG_PREFIX)}
     _add_tags(merged, add_tags)
+    if "title" not in updates:
+        for tag in merged.get("tags") or []:
+            if (isinstance(tag, str) and tag.startswith(_ROLE_TAG_PREFIX)
+                    and tag not in existing and tag[len(_ROLE_TAG_PREFIX):].strip()):
+                merged["title"] = tag[len(_ROLE_TAG_PREFIX):]
     h.validate(merged)
     return merged
 

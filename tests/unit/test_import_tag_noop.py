@@ -17,6 +17,7 @@ def test_reimport_tag_effects(rollout, lab, capsys, monkeypatch, tmp_path, chang
     path = store.Paths.from_env().mirror / aid.split(':')[1] / 'session.md'
     before = path.read_bytes()
     old = document(aid)[0]
+    assert old['title'] == 'R'
     calls = []
     save = cli._save
 
@@ -54,6 +55,7 @@ def test_reimport_tag_effects(rollout, lab, capsys, monkeypatch, tmp_path, chang
         assert hdr['tags'].count('role:R') == 1
         if change == 'new_tag':
             assert hdr['tags'] == old['tags'] + ['role:S']
+            assert hdr['title'] == 'S'
         elif change == 'raw':
             assert hdr['agora']['raw']['md5'] != old['agora']['raw']['md5']
         else:
