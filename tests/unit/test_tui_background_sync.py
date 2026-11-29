@@ -546,7 +546,7 @@ def test_c16_only_the_cloud_column_changed_does_not_read_the_preview_again(monke
         puts: list = []
         real_put = app.put_preview
         monkeypatch.setattr(app, "put_preview", lambda p: (puts.append(p), real_put(p)))
-        store.Index(app.paths).mark_missing([ulid])   # Drive no longer has it: the row's cloud cell changes
+        store.Index(app.paths).add_missing([ulid])   # Drive no longer has it: the row's cloud cell changes
         app.proc.release(DONE_LINES)
         await settled(app, pilot)
         await asyncio.sleep(tui.PREVIEW_IDLE * 4)      # negative check: give a read the time it would take

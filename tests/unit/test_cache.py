@@ -565,7 +565,7 @@ def test_push_checks_the_md5_drive_reports(drive, monkeypatch):   # S2-7
     ulid = _on_drive(paths)
     cache.pull(paths, [ulid], {})
     drive = store.Drive(paths)
-    monkeypatch.setattr(store.Drive, "list_one", lambda self, one: {"session.md": "0" * 32})
+    monkeypatch.setattr(store.Drive, "list_one", lambda self, one, **kw: {"session.md": "0" * 32})
     with pytest.raises(store.StoreError, match="md5 不符"):
         store.push_mirror(drive, paths, ulid, store.h.split_document(
             (paths.mirror / ulid / "session.md").read_text())[0])
@@ -758,7 +758,7 @@ def test_not_exist_upload_refuses_when_the_folder_is_there_but_empty(
     ulid = _on_drive(paths)
     _lost_on_drive(paths, drive, ulid)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)
-    monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid: {})
+    monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid, **kw: {})
 
     assert cache.push(paths, [ulid], {}, not_exist_upload=True) == (0, 1)
 
@@ -937,9 +937,9 @@ def test_not_exist_upload_refuses_when_only_the_directed_look_finds_sessions(dri
     _emptied_drive(drive, paths, ulid)
     real = store.Drive.list_one
 
-    def look(self, u):
+    def look(self, u, **kw):
         if u != "":
-            return real(self, u)
+            return real(self, u, **kw)
         if how == "look-fails":
             raise store.StoreError("rclone lsjson 失敗（rc=1）：500 backend error")
         return {} if how == "sessions-answers-empty" else {"stray.txt": "m"}

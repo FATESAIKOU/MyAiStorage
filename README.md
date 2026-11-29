@@ -34,6 +34,8 @@ uv tool install --editable .     # 之後就有 agora 指令
 
 - **agy 的目錄**（#26）：`AGORA_AGY_HOME` 換 agy 的資料目錄，預設 `~/.gemini/antigravity-cli`；測試與隔離用。agora 的 agy 轉接器在 agy 的目錄裡只讀寫 `conversations/` 與 `conversation_summaries.db`（覆蓋對話前會另備份到 agora 自己的 `~/.local/state/agora/agy-backups/`），**不讀 agy 的憑證檔**。同 agent 的接續可用，會寫入你真的 `~/.gemini/antigravity-cli`；**建議使用前先備份**。範圍見下面「agy 的範圍與限制」。
 
+- **同步時的「存在檢查」有上限**（#600）：列表裡沒有、但本機有的 session（可能是別台刪的），每一筆都要單獨問 Drive 一次才標成「雲端沒有」。每輪 `sync` 最多問 `AGORA_MISSING_LOOKS` 筆（預設 30），或用滿 `AGORA_MISSING_LOOK_SECONDS` 秒（預設 20）就停；每問完一筆就存起來，被中斷也不會白做；沒問到的下一輪接著問（游標在 state 目錄的 `missing-look`），在那之前它們不算被刪。單筆查詢超過 10 秒（`AGORA_LOOK_TIMEOUT_SECONDS` 可調，慢網路可調大）算「查不到」，留到下一輪，不算被刪。同時只有一個 agora 在問，其他的這一輪略過。有留到下一輪時，stderr 會多一行 `存在檢查：這次問了 N 筆，確認不在 M 筆，還有 K 筆留到下一輪`（不進 stdout，`--json` 不受影響）；有留到下一輪的才會印。第一次遇到上千筆、想一次排空時：`AGORA_MISSING_LOOKS=100000 AGORA_MISSING_LOOK_SECONDS=36000 agora search session --strict --limit 1`（`--strict` 不受 5 分鐘節流；中斷了下次接著問）。這三個變數要給大於 0 的整數，不然出錯。
+
 第一次執行時，agora 會在 Drive 建一個 `agora/` 資料夾，並把它的 folder ID 記到 `~/.config/agora/config.json`。
 
 ## 指令

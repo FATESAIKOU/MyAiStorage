@@ -336,9 +336,9 @@ def test_push_checks_session_md_and_every_segment_after_sending(env, monkeypatch
     (_drive_folder(env, ulid) / raw["segments"][1]["file"]).unlink()
     real, calls_to = store.Drive.list_one, {"n": 0}
 
-    def lies_the_second_time(self, u):
+    def lies_the_second_time(self, u, **kw):
         calls_to["n"] += 1
-        got = real(self, u)
+        got = real(self, u, **kw)
         if calls_to["n"] >= 2:
             got = {k: v for k, v in got.items() if k != raw["segments"][1]["file"]}
         return got
@@ -800,13 +800,13 @@ def test_push_publishes_the_session_md_it_read_not_a_newer_one(env, monkeypatch)
     mirror_md.write_text(h.dump_document(hdr, body + "\n本機改的\n"), encoding="utf-8")
     real_list, hit = store.Drive.list_one, {"n": 0}
 
-    def stage_during(self, u):
+    def stage_during(self, u, **kw):
         hit["n"] += 1
         if hit["n"] == 1:
             folder = store.stage(paths, _header("第二版", ulid=ulid), "## user\n第二版\n",
                                  data_of(3, tag=9), update=True, kind="continue")
             store.remember(paths, folder)
-        return real_list(self, u)
+        return real_list(self, u, **kw)
 
     monkeypatch.setattr(store.Drive, "list_one", stage_during)
 

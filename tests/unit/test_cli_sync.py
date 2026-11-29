@@ -2324,7 +2324,7 @@ def test_sync_fails_when_hdr_present_and_cloud_has_false_rescues_under_f4(env, c
         raise store.StoreError("Drive network error")
 
     # 1. Unit level check
-    store.Index(paths()).mark_missing([ulid])
+    store.Index(paths()).add_missing([ulid])
     assert store.Index(paths()).header(ulid) is not None
     assert store.Index(paths()).cloud_has(ulid) is False
 
@@ -2347,7 +2347,7 @@ def test_sync_fails_when_hdr_present_and_cloud_has_false_rescues_under_f4(env, c
     # 2. Continue e2e level check: simulate deletion / cloud_has False arriving mid-run before final write
     monkeypatch.setattr(store, "sync", real_sync)
     # Clear cloud_missing so continue can start normally before the deletion is discovered mid-run
-    store.Index(paths()).mark_missing([])
+    store.Index(paths()).unmark_missing([ulid])
     assert store.Index(paths()).cloud_has(ulid) is True, "A must start alive before mid-run deletion"
     env.sleep = 0.01
     env.speak_rounds = 1
@@ -2356,7 +2356,7 @@ def test_sync_fails_when_hdr_present_and_cloud_has_false_rescues_under_f4(env, c
     real_final_write = cli._final_write
 
     def fake_final_write(run, ag):
-        store.Index(paths()).mark_missing([ulid])
+        store.Index(paths()).add_missing([ulid])
         monkeypatch.setattr(store, "sync", broken_sync)
         return real_final_write(run, ag)
 
@@ -2446,7 +2446,7 @@ def test_write_target_reads_marked_gone_before_sync(env, capsys, monkeypatch):
 
     def buggy_sync(*args, **kwargs):
         # Suppose a sync marks A as missing, but fails with StoreError
-        store.Index(paths()).mark_missing([ulid])
+        store.Index(paths()).add_missing([ulid])
         raise store.StoreError("Drive network error mid-sync")
 
     monkeypatch.setattr(store, "sync", buggy_sync)
@@ -2650,7 +2650,7 @@ def test_a_periodic_round_still_rescues_a_marked_deletion(env, capsys):
     _, a, _ = _import(capsys)
     ulid = a.split(":")[1]
     assert store.Index(paths()).header(ulid) is not None
-    store.Index(paths()).mark_missing([ulid])
+    store.Index(paths()).add_missing([ulid])
     assert store.Index(paths()).cloud_has(ulid) is False
     run_obj = cli._Run(paths(), _record(a))
 
