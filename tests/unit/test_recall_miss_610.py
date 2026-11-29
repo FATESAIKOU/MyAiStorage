@@ -208,13 +208,12 @@ def test_e4_listing_has_session_md_but_raw_incomplete_drops_row(env, capsys, mon
 
     v1 is on Drive. v2 (tagged) is staged in the outbox. The sync's listing shows S with a
     session.md whose md5 is not the one we hold and no raw segments: "still being written".
-    `False`: the upload of v2 finishes after the sync (outbox still holds it at the end, so
-    `_index_outbox` should put v2 back). `True`: the upload finishes during the download,
-    before `_index_outbox` runs, so nothing puts v2 back.
 
-    Since the fix (#610 C-9) a session that is in the outbox when the sync starts is not
-    downloaded at all, so the drop branch is not reached any more: the precondition is now
-    that v2 is in the outbox, and the check is that nothing is dropped.
+    Since the fix (#610 C-9) the two parameters take the same path: v2 is in the outbox when
+    the sync starts, so the sync does not download S at all and the drop branch is not
+    reached. The download hook below therefore never fires; `True` only moves the upload of
+    v2 from after the sync to during it, after the download step. The check is the same in
+    both: nothing is dropped, and S is found by id and by tag.
     """
     _, sid, _ = _import(capsys)
     code, out, err = _continue(capsys, sid)                       # v1 uploaded inline
@@ -568,6 +567,81 @@ def test_c4_index_write_fails_during_the_write_back(env, capsys, monkeypatch):
     restore()
     said = capsys.readouterr().err
     assert "還沒寫完" not in said, said
+    rows = _search(capsys, "--no-sync", "--filter", "tags~=role:R")
+    assert [r["id"] for r in rows] == [sid], said
+    _mirror_matches_row(ulid)
+
+
+def test_unfinished_record_that_matches_the_listing_survives_a_write_back_in_the_listing(env, capsys, monkeypatch):
+    """#610 review 中 1: the unfinished shortcut's own `_local_ahead` check.
+
+    The session is not in the outbox when the sync starts (so it is not guarded), and its
+    unfinished record matches the listing: the shortcut's condition. A write-back lands in the
+    listing and is uploaded there, so nothing is left in the outbox to put it back. Only the
+    row's md5 says the local version is newer; without the check the shortcut drops the row
+    and unlinks the mirror. The record is written after the write-back: `continue` runs its
+    own sync, which would otherwise rewrite the unfinished file before this one reads it.
+    """
+    _, sid, _ = _import(capsys)
+    ulid = sid.split(":", 1)[1]
+    code, out, err = _continue(capsys, sid)               # v1 uploaded inline
+    assert code == 0, err
+    assert ulid not in store.waiting_ulids(paths()), "precondition: not in the outbox at the start"
+    cut = {ulid: {"session.md": "0" * 32}}                # the listing the hook will produce
+    record = {"session_md5": "0" * 32, "raw_manifest": [], "legacy": False,
+              "raw_fingerprint": store.raw_fingerprint([], store._folder_files(cut, ulid))}
+    wrote = []
+
+    def write_back_then_record():
+        code, _out, err2 = _continue(capsys, sid, "--add-tag", "role:R")   # v2, uploaded inline
+        assert code == 0, err2
+        store._write_unfinished(paths(), {ulid: record})
+        wrote.append(True)
+    restore = _wrap_drive(monkeypatch, ulid=ulid, partial=ulid, list_hook=write_back_then_record)
+    store.sync(paths())
+    restore()
+    assert wrote == [True], "precondition: the write-back landed inside the listing"
+    assert ulid in store._unfinished(paths()), "precondition: the record is on file"
+    said = capsys.readouterr().err
+    assert "還沒寫完" not in said, said
+    rows = _search(capsys, "--no-sync", "--filter", "tags~=role:R")
+    assert [r["id"] for r in rows] == [sid], said
+    _mirror_matches_row(ulid)
+
+
+def test_changed_session_under_a_write_back_keeps_its_unfinished_record(env, capsys, monkeypatch):
+    """#610 review 低 2: the changed loop's `_local_ahead` branch keeps the unfinished record.
+
+    The record does not match the listing, so the session is downloaded in the changed loop.
+    It was not in the outbox at the start; a write-back lands in the listing and stays in the
+    outbox, so `_local_ahead` is true there. The record is still on file afterwards.
+    """
+    _, sid, _ = _import(capsys)
+    ulid = sid.split(":", 1)[1]
+    code, out, err = _continue(capsys, sid)               # v1 uploaded inline
+    assert code == 0, err
+    _background(monkeypatch)
+    assert ulid not in store.waiting_ulids(paths()), "precondition: not in the outbox at the start"
+    record = {"session_md5": "1" * 32, "raw_manifest": [], "legacy": False,
+              "raw_fingerprint": store.raw_fingerprint([], {})}
+    assert record["session_md5"] != "0" * 32, "precondition: the record does not match the listing"
+    wrote = []
+    expected = []
+
+    def write_back_then_record():
+        code, _out, err2 = _continue(capsys, sid, "--add-tag", "role:R")   # v2, stays in the outbox
+        assert code == 0, err2
+        assert ulid in store.waiting_ulids(paths()), "precondition: v2 is in the outbox"
+        store._write_unfinished(paths(), {ulid: record})
+        expected.append(store._unfinished(paths())[ulid])
+        wrote.append(True)
+    restore = _wrap_drive(monkeypatch, ulid=ulid, partial=ulid, list_hook=write_back_then_record)
+    store.sync(paths())
+    restore()
+    assert wrote == [True], "precondition: the write-back landed inside the listing"
+    said = capsys.readouterr().err
+    assert "還沒寫完" not in said, said
+    assert store._unfinished(paths()).get(ulid) == expected[0], "the record is kept as it was"
     rows = _search(capsys, "--no-sync", "--filter", "tags~=role:R")
     assert [r["id"] for r in rows] == [sid], said
     _mirror_matches_row(ulid)
