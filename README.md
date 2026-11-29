@@ -135,6 +135,8 @@ agora continue session agora:01K8… --agent claude -- --permission-mode bypassP
 
 # 改標頭：給 --header／--header-file／--add-tag 就直接疊加；都不給就用 $EDITOR 打開
 # --add-tag 附加 tag（不覆蓋原有的、不重複，可重複給）；和 --header 併用時先套 --header 再附加
+# 新附加有效 role:（後綴非空白）時 title 取最後一個去重後新增 role 的完整後綴；同次明給 title 優先
+# 只改 header tags、用 editor 或重加既有 role 不推導 title；不回填歷史 Session
 # --add-tag 只有 import、continue、edit 吃，其他指令收到會報錯（exit 1）
 # --add-tag 的值不能是空字串或只有空白，否則 exit 1，什麼都不做（不會開 $EDITOR）
 agora edit session agora:01K6… --header 'tags=[csv, 表格]' --header 'status=stable'
