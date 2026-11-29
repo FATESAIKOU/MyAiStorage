@@ -2,7 +2,7 @@
 
 維護者：專案架構師。每一次改到模組切割、依賴方向或公開介面，都和引起它的設計文件放在同一個 PR 更新（AGENTS.md「專案架構師可以 commit 的路徑」）。
 
-- **範圍**：目前收錄 `src/agora` 與 `src/pmo`（PMO skill 見下面「PMO skill」一節）。同一個 repo 裡的 `aicomm`、`ainame`、`atelier`（`pyproject.toml` 的 `[project.scripts]`）還沒收錄，之後再補；`angareion` 只收錄待決（#468）與頻道換頁（#542）兩節，見下面「angareion」。
+- **範圍**：目前收錄 `src/agora` 與 `src/pmo`（PMO skill 見下面「PMO skill」一節）。同一個 repo 裡的 `aicomm`、`ainame`、`atelier`（`pyproject.toml` 的 `[project.scripts]`）還沒收錄，之後再補；`angareion` 只收錄待決（#468）、頻道換頁（#542）與額度記帳（#598）三節，見下面「angareion」。
 - **基準**：#342 的 branch fe89ab6（#342 實作，加上 main f194fd7，含 #340、#341、#343）。行數都是實數。`src/pmo` 的基準是 main 495cec0（見該節）。
 
 ## 模組地圖
@@ -85,7 +85,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 
 - **指令**：`agora = "agora.cli:main"`；`pmo = "pmo.cli:main"`（PMO skill，見下節）。
 - **agent 介面**：`agents/base.py` 的 `Agent`（Protocol）：`export`、`turns`、`native`、`append_native`、`list_sessions`、`last_message`、`search_text`、`summarize`、`start_native`、`collect`；`Exported`（raw 的載體：`raw_file`／`raw_md5`／`raw_size`／`raw`，以及 `turns`；`raw_digest()`、`raw_source()` 統一「有檔用檔、否則 bytes」，#340）；模組函式 `turns_of`、`reading_of`、`reading`。
-- **store**：`Paths`、`StoreError`、`Drive`（`folder_id`、`list_sessions` …）、`Index`、`stage`、`remember`、`index_pending`、`upload_batch`、`push_outbox`、`kick_uploader`、`hold_upload_lock`、`sync`。不變式見 decisions D-1～D-7。
+- **store**：`Paths`、`StoreError`、`Drive`（`folder_id`、`list_sessions` …）、`Index`、`stage`、`remember`、`index_pending`、`upload_batch`、`push_outbox`、`kick_uploader`、`hold_upload_lock`、`sync`。不變式見 decisions D-1～D-7。`Index` 的「雲端沒有」標記只有增量的 `add_missing(ulids)`／`unmark_missing(ulids)`（#600 起沒有 `mark_missing`，沒有清空整張 `cloud_missing` 的入口）；讀仍是 `cloud_has`、`missing_in_cloud`。`Drive.list_one(ulid, *, timeout=None)`。見下面「agora sync 的缺失確認」。
 - **continue 的子行程協議**（在 continue_shell）：stdin 送一份 JSON 狀態，stdout 回一份 JSON payload；round 的 payload 必含 `ROUND_DIFF_KEYS`；load 的錯誤用 `{"err": {"kind", "text"}}` 回報。
 
 ## PMO skill（#110；`docs/design-notes/110-pmo-skill.md`）— 定案（本人 2026-11-02～03）；T-1～T-5 已 merge，T-6 是 `skills/pmo/SKILL.md`、環境說明範本與本節
@@ -201,6 +201,16 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
   - `cli → {backend, channel_cli, channel_config, client, config, decision_cli, github, log_cache, log_query, messages, registry, state}`。
   - 沒有環；`registry_rules` 不 import `backend`、`channel_config`、`registry_rebuild`；`channel_cli`、`decision_cli` 不 import `cli`。PR-3 要加的邊（`fake_backend → {backend, messages}`（3-0）、`rollover → {backend, messages, registry, registry_rules}`（3b）、`client → rollover`、`channel_cli → rollover`（3c））見設計 §8.2 與 §6.4，各子 PR 合上時再搬進本節。
 
+### angareion 額度記帳（#598；已 merge，PR #599）
+
+決定見 decisions D-40。設計與兩輪結構審查在團隊目錄（不在 repo）；使用者說明在 README。
+
+- **`usage.py`**（182 行）：每次經共用 transport 送出的 GitHub REST 請求記一筆到本機檔。`UsageRecord`（v1；只有白名單欄位：時刻、身分、指令、方法、路徑類別、狀態、額度標頭的數字）、`UsageLog`（Protocol）、`NullUsageLog`、`FileUsageLog(state_dir, *, max_bytes, max_line)`、`UsageTransport(inner, *, log, identity, command, clock)`（包一個 `HttpTransport`，自己也是 `HttpTransport` 的形狀）、`path_class(url)`、列舉值 `COMMANDS`／`METHODS`／`CLASSES`、`MAX_LINE`。不記 URL、query、token、body、例外文字；記帳失敗不改變原請求的結果。
+- **注入點**：只有一處，`cli.main` 在 `resolve_identity` 之後把 `transport` 包成 `UsageTransport`（`ANGAREION_USAGE` 未設／空／`on`／`1` 才包），GitHub backend 與 registry client 共用同一個。不經 `cli.main` 直接建 client 的函式庫用法不記。
+- **依賴方向**（接在上面 #542 的清單之後新增的邊）：`usage → transport`，另外只依賴 `ainame`（`is_valid`）與標準庫；`cli → {usage, transport}`。`usage` 不 import `cli`、`config`、`state`、`backend`、`github`、`registry`；`github`、`registry`、`transport` 不 import `usage`。沒有環。
+- **本機檔案**：`<state_dir>/usage/requests.jsonl`、`requests.jsonl.1`（上一代）、`requests.lock`。與 cursor／wait 檔分開，不分身分（一個狀態目錄一份）。關閉時不建立任何檔。
+- **`scripts/angareion_usage.py`**（82 行）：離線彙總腳本，repo 第一個 `scripts/` 下的檔；只用標準庫、不 import `angareion`／`ainame`、不進套件、沒有 entrypoint。它自己留一份列舉值與身分樣式，由 `tests/unit/test_angareion_usage.py` 鎖住與寫端（`usage` 的列舉值、`ainame.is_valid`／`ROLES`／`MAX_LEN`／`TEAM_MAX_LEN`）一致。
+
 ## agora TUI 背景同步（#491；設計中，PR-1～PR-3）
 
 設計：`docs/design-notes/491-tui-background-sync.md`；決策 D-38。
@@ -210,3 +220,12 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - `store` 新增的公開介面：`sync_due(paths)`（節流的唯一判斷，`sync` 也用它）、`OFFLINE_NOTE`。
 - 執行緒規則：UI 只在主執行緒更新；執行緒只經 `call_from_thread`，主執行緒上不呼叫它（同執行緒會丟 RuntimeError）；執行緒裡算列（`tui.build_rows`）用自己的 `Index`，不碰 `self.index` 與 widget。
 
+## agora sync 的缺失確認（#600；已 merge，PR #601）
+
+決定見 decisions D-41。只動 `store.py`，沒有新的模組邊。
+
+- **呼叫鏈**：`sync`（完整列表的分支）→ `Index.unmark_missing(已標記但不再是候選的)` → `_confirm_missing(paths, drive, index, pending, say)` → `{_really_gone → _directed_look → Drive.list_one → Drive._run, Index.add_missing}`；之後 `_index_outbox` → `_write_unfinished` → 寫 `last-sync` 的順序不變。`sync` 自己不再跑 look 迴圈；「這一輪問誰、問到哪、落盤、游標、診斷行」在 `_confirm_missing`，判斷仍只在 `_really_gone`。
+- **狀態檔**（`<state>/`，與 `last-sync`、`unfinished.json` 同層）：`missing-look`（游標：最後問過的 ULID；丟了或壞了只是從頭輪，沒有正確性後果）、`missing-look.lock`（非阻塞 `flock`；同時只有一個行程在問，其他的這一輪略過）。`cloud_missing` 表的 schema 與 `_INDEX_TABLES` 沒變。
+- **設定**（都走 `_env_positive_int`，壞值是 `StoreError`）：`missing_looks_max()`（`AGORA_MISSING_LOOKS`，預設 `MISSING_LOOKS_MAX`＝30）、`missing_look_budget()`（`AGORA_MISSING_LOOK_SECONDS`，預設 20）、`look_timeout()`（`AGORA_LOOK_TIMEOUT_SECONDS`，預設 `LOOK_TIMEOUT_S`＝10）。前兩個只在有待確認的候選時讀；`look_timeout()` 在 `_directed_look` 的 `try` 之外讀，壞值不會被歸成「查不到」。時鐘是可替換的 `_tick()`。
+- **timeout 的範圍**：`Drive._run(..., timeout=None)`、`Drive.list_one(ulid, *, timeout=None)` 預設不限時；只有 `_directed_look` 帶 `look_timeout()`，所以所有經 `_directed_look`／`_really_gone` 的「還在不在」判斷都有（`store` 的 upload 存在檢查、`_recreated_by_us`、purge 失敗後的確認；`cache` 的 `--not-exist-delete`／`--not-exist-upload` 與對 `sessions/` 本身的那一筆；`cli` 的一處）。逾時是 `StoreError`（`returncode=None`）→ `_folder_state` 的 `failed`，不是 gone。其餘直接呼叫 `list_one` 的地方不帶 timeout。
+- **診斷**：只經 `say`（預設到 stderr），只在有候選留到下一輪、或別的行程拿著鎖時各一行；不進 stdout。
