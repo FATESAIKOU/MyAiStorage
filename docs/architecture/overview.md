@@ -240,3 +240,13 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **設定**：沒有新的；單查的 timeout 是既有的 `look_timeout()`，值不合法照 D-41 往上拋。
 - **診斷**：問過 Drive 而沒有定論（含回應讀不懂）、或本機狀態讀不到（`OSError`／`sqlite3.Error`／`ValueError`；其他例外不接）時，經 `warn` 各說一行（stderr）。
 - **範圍外**：`show`／`edit`／`merge`／`search` 仍走 `_sync_for`／`sync`；`recover_pending` 的完整列表不變（另開 #608）；`_directed_look` 其他呼叫端遇到讀不懂的回應仍往上拋（另開 #607）。
+
+## agora sync 對本機未確認上傳版本的保護（#610；設計中）
+
+決定見 decisions D-43；設計 `docs/design-notes/610-recall-miss-after-writeback.md`（v2，待非作者確認）。只動 `store.py`（`sync`、`_local_ahead`、`Index.md5`、`pending_index_count`）與 `cli.py` 的 `cmd_search`，沒有新的模組邊、狀態檔或設定。
+
+- **呼叫鏈**：`sync` → `index_pending` →（節流判斷）→ `kick_uploader` → `Index.known`（before）→ `waiting_ulids`（guard；一定在 before 之後）→ `Drive.list_sessions` → 分類（guard 跳過；用 before 比 md5）→ 下載 → changed 迴圈（每次 `index.drop`／`index.put`／刪 mirror 檔之前 → `_local_ahead → {waiting_ulids, Index.md5}`）→ 缺失確認（候選排除 guard）→ `_index_outbox` → `_write_unfinished` → `last-sync`。
+- **`_local_ahead` 的界線**：不下載、不寫索引、不寫 mirror；帶著 `waiting_ulids` 既有的 `.old-` 修復；不解析索引裡的 header。`True` 的意思是「這一輪不動這個 ulid」，保護不延續到下一輪。
+- **沒有消除的**：`_local_ahead` 回答到寫索引之間沒有鎖；上傳確認之後才開始的同步若拿到舊列表，不在保護內；被保護而 mirror 不同版時刪檔，留下「有列無檔」到下一次完整同步（設計 R-1、R-2、R-5）。
+- **`search` 的訊息**：`store.pending_index_count(paths)` 大於 0 時 stderr 一行 `[agora] 索引未齊：…`；stdout、`--json` 與結束碼（0）不變。
+- **範圍外**：「某個 id 剛關閉」的判斷與等待（sidecar；請求經 PMO 轉 MyLinuxPool）；`pull` 的 `.done-` 窄窗（設計 R-3，PM 另開單）；召回查找的耗時（#611）。
