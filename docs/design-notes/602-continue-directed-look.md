@@ -106,7 +106,7 @@ parent = _header_for(index, source_id)
 
 1. **哪些入口算開啟路徑**：`agora continue session <id>`（含 `--fork`、`--headless`）從進 `cmd_continue` 到開 agent 之前。`continue` 只收 id；用搜尋挑 session 是呼叫端的 `agora search`，那一段**不改**：search 維持節流的完整同步，索引最多舊 300 秒，與今天相同；要確定看得到別台剛寫回的就用既有的 `search --strict`。理由：(a2) 的裁定是開啟路徑，搜尋要「看得到新 session」本質上需要列表，那是 (a1) 的題目。挑出 id 之後，內容的新舊由 `refresh_one` 保證（第 6、7 步），不受搜尋索引過期影響。`--no-sync` 的語意不變。
 2. **四種結果**：在 → 更新這一個、開 agent；不在／查不到／逾時（以及空的、孤兒）→ 快路徑不下結論，走今天的完整路徑，刪除判定與標記規則完全沿用（Q4、#152／#159、V6、D-41 的 timeout）。「本機比雲端舊」今天靠 `store.sync` 的逐 session 更新那一段；之後由 `refresh_one` 的第 7 步對這一個 session 做同一件事，raw 仍由 `_load_for_launch` → `fetch_raw` 依新 header 抓。
-3. **存回是否依賴先前的完整同步**：不依賴。定期寫回的 `_write_target(check_drive=False)` 本來就不問 Drive；最後一次寫回與補存自己叫 `_lost_in_cloud`，必要時自己 `store.sync(strict=True)`。快路徑不寫 `last-sync`，下一個節流同步照自己的時鐘判斷；不動標記、`unfinished.json`、`missing-look` 游標，刪除偵測的輸入不變。快路徑 `index.put` 進去的 md5 就是 Drive 的 md5，下一次完整同步看到相同就跳過，不會重抓。（`_save_continue` 這個名字在現況的程式裡沒找到；以上依 `_write_target`、`_final_write`、`recover_pending` 的現況。）
+3. **存回是否依賴先前的完整同步**：不依賴。定期寫回的 `_write_target(check_drive=False)` 本來就不問 Drive；最後一次寫回與補存自己叫 `_lost_in_cloud`，必要時自己 `store.sync(strict=True)`。快路徑不寫 `last-sync`，下一個節流同步照自己的時鐘判斷；不動標記、`unfinished.json`、`missing-look` 游標，刪除偵測的輸入不變。快路徑 `index.put` 進去的 md5 就是 Drive 的 md5，下一次完整同步看到相同就跳過，不會重抓。（`_save_continue` 的前段——到它呼叫 `_save` 為止——沒有呼叫 `store.sync`、`_lost_in_cloud` 或列表；它呼叫的 `_save` 與其後的部分沒有逐行讀，標為沒驗到。）
 4. **介面**：見 2.3。
 5. **契約與測試**：見第 5、6 節。
 6. **PR 切分**：一個 PR（第 7 節）。
