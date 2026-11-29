@@ -175,6 +175,7 @@ Mac:
 ### 4.3 sync（S5、L2）
 
 - 列檔一律 `rclone lsjson -R --fast-list --hash`，一次拿到所有檔案的 md5；用 md5 判斷要不要下載（不用時間）。
+- `continue` 開啟前，設定已有根目錄 ID、目標單查與本機索引、鏡像、raw 清單相符且本機沒有待處理變更時使用驗過的 header；否則沿用既有同步與刪除判定。
 - 鏡像只抓 `session.md`；raw 在 continue 或 `show --raw` 用到時才抓：只抓缺的段、逐段驗 md5、接成整份（`ensure_raw_file`），已驗過的段下次不重抓。
 - **不是 `chunks/1` 的 Session**（沒有 `layout` 的舊格式、不認得的 layout、壞掉的清單）：建索引、閱讀版可讀，但 raw 不可用（`show --raw`／`continue` 給明確錯誤），**不下載、不刪**；`state/unfinished.json`（v2，每筆有 `legacy` 旗標）記住它，下一次 sync 不再重新下載。要變成新格式只能 `agora import … --as-new` 重匯（沒有原地轉存），見 docs/migration.md。
 - Drive 上已經不存在的 Session，從鏡像和索引刪掉（outbox、pending 不動）。但 Drive 上**找不到 `sessions/`**（folder ID 或 token 出問題）時不刪，只警告（N12）。

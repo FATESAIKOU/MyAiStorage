@@ -3,6 +3,19 @@
 ## Purpose
 接續一個 Session：`--fork` 先複製成新的 Session 再接續、不動原本那個；agent 還在跑時每隔 `--sync-period` 分鐘把對話安靜地寫回，途中被別台刪掉就另存成一個新的，之後都寫到它。
 ## Requirements
+### Requirement: 開啟時確認本機版本
+`continue`（含 `--fork` 與 `--headless`）MAY 在開啟前以一次目標資料夾單查確認本機版本：目標不在 outbox（包含暫存的 old／done 形式）或刪除佇列，沒有待補索引標記，索引有非空 md5 與 header 且未標記雲端沒有，鏡像 session.md 的 md5 與索引相同；設定已記有目前資料夾名的非空根目錄 ID；單查顯示 session.md 的 md5 相同且 header 所記的每一段 raw 均存在且 md5 相同；單查後 MUST 再確認本機這些條件與索引的 md5、header 均未改變。全部成立時 MUST 使用驗過的 header，並對它執行既有跨 agent 檢查；此路徑不做完整列表、不下載、不更新索引或標記。
+
+任一條件不成立、讀不到本機狀態或單查沒有定論時 MUST 退回既有同步與開啟流程；單查逾時設定不合法仍照既有規則報錯。這不改變刪除判定或標記規則。快路徑不更新 last-sync、不執行同步的其他維護，也不喚起其他待上傳項目的 uploader；`recover_pending` 在此之前的處理不受此規則限制。單查可能看到過期的雲端狀態；單查之後、本機重驗之後到啟動之前，雲端或本機仍可能變動。raw 取得仍沿用既有流程，包含下載期間段消失時跟隨新版 manifest 的行為。
+
+#### Scenario: 本機與單查相符
+- **WHEN** 一個已同步 session 符合上述所有條件
+- **THEN** 開啟使用驗過的 header，不做完整列表
+
+#### Scenario: 無法確認
+- **WHEN** 本機有待上傳變更、已標記雲端沒有、raw 不符或單查沒有定論
+- **THEN** 沿用既有同步與刪除判定，不因單查直接標記或拒絕
+
 ### Requirement: continue --fork
 `agora continue session <id> --agent opencode|claude --fork` MUST 先建立一個新 Session，再用它啟動 code agent；原本那個 Session MUST NOT 被改動（內容、header、`updated_at` 都不變）。原本那個在雲端沒有時 MUST 拒絕。
 
