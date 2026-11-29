@@ -18,7 +18,7 @@
 | v6 | 實作者回報的矛盾（下表）後：`Drive` 加唯讀的 `known_root()`；`seen_current` 在單查之前先看「設定裡已記著根目錄 ID」，沒有就不下結論；`Drive` 的建構納入「本機讀取失敗」；基本前置、C-6、C-8、C-10 補案例，新增 C-15；2.2、2.3、2.4、R-10、D-42、總圖同步 |
 | v7 | 實作結構審查的兩項裁定（下表）：本機讀取失敗接的例外種類定為 `OSError`、`sqlite3.Error`、`ValueError` 三種，header 解不開由 `Index.row` 一律轉成 `ValueError`；單查的回應讀不懂算「沒有定論」，在 `seen_current` 呼叫 `_directed_look` 的那一處接；C-7、C-8 補案例；R-11 |
 
-### 實作結構審查（`c0dc806`）→ 裁定
+### 實作結構審查（`c0dc806`，合併前分支上的 commit；squash 合併後不在 main 的歷史裡）→ 裁定
 
 | 問題 | 裁定 |
 |---|---|
