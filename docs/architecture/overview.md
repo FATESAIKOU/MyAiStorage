@@ -85,7 +85,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 
 - **指令**：`agora = "agora.cli:main"`；`pmo = "pmo.cli:main"`（PMO skill，見下節）。
 - **agent 介面**：`agents/base.py` 的 `Agent`（Protocol）：`export`、`turns`、`native`、`append_native`、`list_sessions`、`last_message`、`search_text`、`summarize`、`start_native`、`collect`；`Exported`（raw 的載體：`raw_file`／`raw_md5`／`raw_size`／`raw`，以及 `turns`；`raw_digest()`、`raw_source()` 統一「有檔用檔、否則 bytes」，#340）；模組函式 `turns_of`、`reading_of`、`reading`。
-- **store**：`Paths`、`StoreError`、`Drive`（`folder_id`、`list_sessions` …）、`Index`、`stage`、`remember`、`index_pending`、`upload_batch`、`push_outbox`、`kick_uploader`、`hold_upload_lock`、`sync`。不變式見 decisions D-1～D-7。`Index` 的「雲端沒有」標記只有增量的 `add_missing(ulids)`／`unmark_missing(ulids)`（#600 起沒有 `mark_missing`，沒有清空整張 `cloud_missing` 的入口）；讀仍是 `cloud_has`、`missing_in_cloud`。`Drive.list_one(ulid, *, timeout=None)`。見下面「agora sync 的缺失確認」。`seen_current(paths, ulid, drive=None, *, warn=warn) -> bool`（#602，唯讀）見「agora continue 的開啟單查」。
+- **store**：`Paths`、`StoreError`、`Drive`（`folder_id`、`list_sessions` …）、`Index`、`stage`、`remember`、`index_pending`、`upload_batch`、`push_outbox`、`kick_uploader`、`hold_upload_lock`、`sync`。不變式見 decisions D-1～D-7。`Index` 的「雲端沒有」標記只有增量的 `add_missing(ulids)`／`unmark_missing(ulids)`（#600 起沒有 `mark_missing`，沒有清空整張 `cloud_missing` 的入口）；讀仍是 `cloud_has`、`missing_in_cloud`。`Drive.list_one(ulid, *, timeout=None)`。見下面「agora sync 的缺失確認」。（#602，設計審查中、待實作）`seen_current(paths, index, ulid, drive=None, *, warn=warn) -> dict | None` 與 `Index.row(ulid)`，見「agora continue 的開啟單查」。
 - **continue 的子行程協議**（在 continue_shell）：stdin 送一份 JSON 狀態，stdout 回一份 JSON payload；round 的 payload 必含 `ROUND_DIFF_KEYS`；load 的錯誤用 `{"err": {"kind", "text"}}` 回報。
 
 ## PMO skill（#110；`docs/design-notes/110-pmo-skill.md`）— 定案（本人 2026-11-02～03）；T-1～T-5 已 merge，T-6 是 `skills/pmo/SKILL.md`、環境說明範本與本節
@@ -230,12 +230,13 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **timeout 的範圍**：`Drive._run(..., timeout=None)`、`Drive.list_one(ulid, *, timeout=None)` 預設不限時；只有 `_directed_look` 帶 `look_timeout()`，所以所有經 `_directed_look`／`_really_gone` 的「還在不在」判斷都有（`store` 的 upload 存在檢查、`_recreated_by_us`、purge 失敗後的確認；`cache` 的 `--not-exist-delete`／`--not-exist-upload` 與對 `sessions/` 本身的那一筆；`cli` 的一處）。逾時是 `StoreError`（`returncode=None`）→ `_folder_state` 的 `failed`，不是 gone。其餘直接呼叫 `list_one` 的地方不帶 timeout。
 - **診斷**：只經 `say`（預設到 stderr），只在有候選留到下一輪、或別的行程拿著鎖時各一行；不進 stdout。
 
-## agora continue 的開啟單查（#602 (a2)；設計已定，實作未 merge）
+## agora continue 的開啟單查（#602 (a2)；設計審查中、待實作）
 
-決定見 decisions D-42；設計 `docs/design-notes/602-continue-directed-look.md`。沒有新的模組邊（`cli → store`）。
+決定見 decisions D-42；設計 `docs/design-notes/602-continue-directed-look.md`（v3；v1、v2 被非作者審查退回，v3 待複審）。以下是設計，程式還沒有。沒有新的模組邊（`cli → store`）。
 
-- **呼叫鏈**：`cmd_continue` → `store.seen_current(paths, ulid)` → `{queued_for_trash, waiting_ulids, Index（唯讀）, md5_file, _directed_look → Drive.list_one, _folder_state}`。True → 用本機的 `Index` 直接往下（`_header_for` → … → `_start_child`）；False → 原本的 `_sync_for` → `_refuse_cross_agent_source` → `_refuse_if_gone`。
-- **不變式**：`seen_current` 沒有任何寫入（索引、鏡像、`cloud_missing`、`last-sync`、`unfinished.json`、`missing-look` 都不碰），不呼叫 `index_pending`、`kick_uploader`、`Drive.list_sessions`；False 的意思是「這裡不下結論」，不是「不在」。刪除判定仍只在 `_lost_in_cloud` 與 `sync`。
+- **呼叫鏈**：`cmd_continue` → `store.Index(paths)`（原本就有的那一次）→ `_refuse_cross_agent_source` → `store.seen_current(paths, index, ulid)` → `{queued_for_trash, outbox_folders, Index.row／cloud_has（SELECT）, md5_file, _directed_look → Drive.list_one, _folder_state, raw_complete}`。回 header → 對這一份 header 做 cross-agent 檢查，之後 `_refuse_unreadable_raw` → … → `_start_child` 都用這一份；回 `None` → 原本的 `_sync_for` → `_refuse_cross_agent_source` → `_refuse_if_gone` → `_header_for`。
+- **`seen_current` 的界線**：不建構 `Index`、不呼叫索引的寫入方法、不下載、不寫檔、不呼叫 `Drive.list_sessions`／`index_pending`／`kick_uploader`／`outbox_ulids`；`None` 的意思是「這裡不下結論」，不是「不在」。刪除判定仍只在 `_lost_in_cloud` 與 `sync`。`Index` 的建構本身可能有寫入（未 ready 時建表、版本不符時重建），那發生在 `seen_current` 之外、原本就有的位置。
+- **沒有消除的**：觀察之後到 agent 啟動之間，Drive 或本機被別的行程改動的時間窗，與原本的路徑同等；「還在」只靠一次單查；這次開啟不做完整列表順帶的維護。細節見設計 2.5。
 - **設定**：沒有新的；單查的 timeout 是既有的 `look_timeout()`，值不合法照 D-41 往上拋。
-- **診斷**：只有問過 Drive 而沒有定論時經 `warn` 說一行（stderr）。
+- **診斷**：問過 Drive 而沒有定論、或本機狀態讀不到時，經 `warn` 各說一行（stderr）。
 - **範圍外**：`show`／`edit`／`merge`／`search` 仍走 `_sync_for`／`sync`；`recover_pending` 的完整列表不變。
