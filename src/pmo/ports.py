@@ -367,6 +367,8 @@ class SidecarPort(Protocol):
         session: str | None = None,
         fresh: bool = False,
         agent_args: tuple[str, ...] | None = None,
+        issue: str | None = None,
+        role_resolve_mode: str = "legacy",
     ) -> AgentRecord:
         """`POST /agents`; refusal or an unreachable sidecar raises `SidecarError`.
 

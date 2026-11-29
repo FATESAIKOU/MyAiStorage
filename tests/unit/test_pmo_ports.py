@@ -370,3 +370,9 @@ def test_a_job_record_writes_only_its_known_fields():
         "last_error": None,
     }
     assert job.extra == {"owner": "?"}
+
+
+def test_sidecar_fake_records_issue():
+    fake = FakeSidecar()
+    fake.open_agent(agent_id="a1", agent="codex", workdir="/tmp/w", input="i", issue="demo/repo#7")
+    assert fake.opened_payloads[0]["issue"] == "demo/repo#7"
