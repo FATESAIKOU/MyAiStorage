@@ -3,7 +3,7 @@
 - 單：#602（d，必經架構師）。範圍依 PMO 11-29 裁定：只做 (a2)；(a1) 增量列表、(a3) 不做；(b) 屬別的專案。
 - 模式：作者模式（架構師親寫；由非作者審查者照文末的架構清單審）。
 - 依據的程式現況：main `5786048`。引用寫符號名，不寫行號。
-- 版本：**v5**（2026-11-29）。狀態：設計審查中（v1…v4 各被非作者審查退回一次；v3、v4 那兩次都沒有高，PM 判斷不改範圍，v4、v5 只改敘述，介面不動），尚未實作。
+- 版本：**v6**（2026-11-29）。狀態：v1…v4 各被非作者審查退回一次（v3、v4 那兩次都沒有高，PM 判斷不改範圍，v4、v5 只改敘述）；實作者照 v5 實作時回報一處設計矛盾（Drive 根目錄 ID），v6 是對它的裁定，**新增一個唯讀介面 `Drive.known_root`、一個命中條件、契約 C-15**，待非作者確認。實作有草稿、未 commit、未 merge。
 - 寫法：本文只寫讀碼能支持的敘述；是推論的標「推論」，沒驗的標「沒驗到」。
 
 ## 修訂紀錄
@@ -15,6 +15,14 @@
 | v3 | 第二次審查（高 3／中 3／低 1）後：(1) `seen_current` 不自己建 `Index`，用呼叫端今天本來就建的那一個，不再宣稱「零寫入」；(2) 單查結果也要與 header 記的每一段 raw 相符；(3) 回傳驗過的那一份 header，`cmd_continue` 之後只用這一份；(4) 單查之後整組本機條件重驗；(5) 本機讀取失敗一律不下結論；(6) 刪掉絕對句，改成條件與差異的列舉；(7) 契約改成兩個邊界（進子行程之前、agent 實際被執行之前）；(8) 文件狀態字樣改成屬實 |
 | v4 | 第三次審查（無高／中 1／低 2）後，只改文字與契約、不動介面：(1) raw 的取得照實寫成「完全沿用既有 `fetch_raw`」，含它在段消失時跟隨新版 manifest 的既有行為；刪掉「照 header 下載並驗證」「以 header 的 md5 驗 raw」；C-12 的前置加「單查之後 Drive 不變」；(2) 下面 v1 處置表裡已被取代的句子逐條標明；(3) C-3 拆成允許與拒絕兩個案例，C-4 補新版資料完整的前置 |
 | v5 | v4 確認（中 1／低 1）後只改文字，介面與契約結構不動：(1) 2.5 裡 v4 新增的「今天的路徑會收下新版」「下一次由完整同步收齊」改成有條件的敘述（節流、列表失敗、下載失敗、raw 不完整時都不成立）；混版例外的「觸發條件」改成程式實際檢查的條件，別台寫新版只是例子；(2) 全文再清一次讀碼證明不了的全稱句（2.1、2.5、R-3）；(3) D-42 的出處版本與總圖同步 |
+| v6 | 實作者回報的矛盾（下表）後：`Drive` 加唯讀的 `known_root()`；`seen_current` 在單查之前先看「設定裡已記著根目錄 ID」，沒有就不下結論；`Drive` 的建構納入「本機讀取失敗」；基本前置、C-6、C-8、C-10 補案例，新增 C-15；2.2、2.3、2.4、R-10、D-42、總圖同步 |
+
+### 實作回報的矛盾（v5 之後）→ 裁定
+
+| 回報 | 裁定 |
+|---|---|
+| `Drive.list_one` → `_run` → `folder_id`；設定裡沒有根目錄 ID 時會拿設定鎖、`mkdir`、列根目錄並寫設定，與「不多寫、對 Drive 只有一次目標單查」及 C-10 衝突 | **屬實**（讀碼）。`Drive._run` 在 `root=True`（預設）時先叫 `self.folder_id()`；`folder_id` 在 `self.settings["folders"]` 有目前資料夾名（`AGORA_FOLDER_NAME`，預設 `agora`）的真值時直接回它——這個分支不拿鎖、不叫 rclone、不寫檔（只在記憶體裡 `pop` 舊格式的兩個鍵與 `setdefault("folders")`）；沒有時進 `_config_lock`，重讀磁碟上的設定，磁碟上也沒有才 `_run("mkdir", …, root=False)`、`_run("lsjson", "gdrive:", "--dirs-only", root=False)`、`write_atomic(設定檔)`。**裁定**：根目錄 ID 已在設定裡才單查；沒有就回 `None`、不說話，走今天的路徑（由它照原樣建立）。判斷用新的唯讀查詢 `Drive.known_root()`（2.3），放在 `Drive`（設定的格式是它的事），`seen_current` 在第 4 步之後、單查之前問它 |
+| `Drive` 建構在設定檔讀不到或壞掉時會在單查前拋例外，C-8 沒涵蓋 | **屬實**（`Drive.__init__`：設定檔存在時 `json.loads(self.settings_file.read_text())`，沒有 try）。**裁定**：`seen_current` 自己建 `Drive` 時（沒有傳入 `drive`），建構放在與本機讀取同一類的處理裡：`OSError`、`ValueError`（含 JSON 與編碼的錯）→ 回 `None`、說一行「本機狀態讀不到…」，不往上拋（C-8 補案例）。今天的路徑接下來自己建 `Drive` 時怎麼報，不改 |
 
 ### v3 複審（第三次）的發現 → 處置
 
@@ -93,7 +101,7 @@
 
 | 模組 | 改動 | 不做什麼 |
 |---|---|---|
-| `agora.store` | 新增 `seen_current`；`Index` 加一個唯讀的 `row(ulid)`（同一次查詢取 md5 與 header） | 不建構 `Index`、不呼叫 `Index._tx` 或任何寫入方法、不下載、不呼叫 `Drive.list_sessions`／`index_pending`／`kick_uploader`／`outbox_ulids`（會改名）、不寫檔、不判定刪除 |
+| `agora.store` | 新增 `seen_current`；`Index` 加一個唯讀的 `row(ulid)`（同一次查詢取 md5 與 header）；`Drive` 加一個唯讀的 `known_root()`（v6） | 不建構 `Index`、不走到 `Drive.folder_id` 的建立分支（設定鎖、`mkdir`、列根目錄、寫設定）、不呼叫 `Index._tx` 或任何寫入方法、不下載、不呼叫 `Drive.list_sessions`／`index_pending`／`kick_uploader`／`outbox_ulids`（會改名）、不寫檔、不判定刪除 |
 | `agora.cli` | `cmd_continue` 在既有的第一次 cross-agent 檢查之後問 `store.seen_current`；有 header 就用它，`None` 才走原本的 `_sync_for`＋`_refuse_if_gone`。`_refuse_cross_agent_source` 裡「看一份 header 該不該拒絕」抽成對 header 的小函式，兩處共用，行為不變 | 不改 `_sync_for`、`_lost_in_cloud`、`_refuse_if_gone`、`_write_target`、`recover_pending`、`_load_for_launch`；`show`／`edit`／`merge`／`search` 不變 |
 
 `store.sync` 本體不動。不新增模組、環境變數、旗標。
@@ -105,6 +113,12 @@
 class Index:
     def row(self, ulid: str) -> tuple[str, dict] | None:
         """(md5, header)，同一個 SELECT 取出；沒有這一列是 None。唯讀。"""
+
+class Drive:
+    def known_root(self) -> str | None:
+        """設定裡已記著目前資料夾名（AGORA_FOLDER_NAME，預設 agora）的根目錄 ID：回它；
+        否則 None。只看建構時讀進來的 self.settings；不拿鎖、不叫 rclone、不寫檔、
+        不改 self.settings。形狀不對（settings 或 folders 不是 dict、值不是非空字串）也是 None。"""
 
 def seen_current(paths: Paths, index: Index, ulid: str, drive: Drive | None = None, *,
                  warn=warn) -> dict | None:
@@ -121,15 +135,17 @@ def seen_current(paths: Paths, index: Index, ulid: str, drive: Drive | None = No
 | 2 | 沒有 `<cache>/pending-index/<ulid>` | 目錄 |
 | 3 | `index.row(ulid)` 有值，md5 不是空的；`index.cloud_has(ulid)` | 索引（SELECT） |
 | 4 | 鏡像有 `session.md`，`md5_file` 等於第 3 步的 md5 | 鏡像 |
+| 4a | （v6）`drive`（沒傳入就在這裡建 `Drive(paths)`）的 `known_root()` 不是 `None` | 設定檔（建構時讀一次） |
 | 5 | `_folder_state(_directed_look(drive, ulid))` 是 `alive`；列到的 `session.md` md5 等於第 3 步的 md5；`raw_complete(h.agora_of(header).get("raw"), 列到的檔)` 是 `True` | Drive：一次 `lsjson gdrive:sessions/<ulid>` |
 | 6 | 第 1–4 步整組重做一次，結果與單查前相同：兩個佇列仍沒有它、沒有待補索引標記、`index.row` 的 md5 與 header 與第 3 步讀到的相等、仍未標記、鏡像 md5 仍相等 | 同 1–4 |
 
 回傳的是第 3 步讀到（第 6 步確認沒變）的那一份 header。
 
-- **本機讀取失敗**：第 1–4、6 步裡任何 `OSError`（含讀檔途中檔案被刪）、`sqlite3.Error`（鎖逾時、損壞）、header 解不開（JSON／`h.upgrade` 的錯）→ 回 `None`，經 `warn` 說一行 `本機狀態讀不到（<錯誤>），改走完整同步`。不往上拋。
+- **第 4a 步為什麼足夠**（讀碼）：第 5 步用的是同一個 `Drive` 物件；`known_root()` 回非空字串時，`folder_id` 的第一個判斷 `folders.get(name)` 為真，直接回傳，不會走到設定鎖之後的那一段。`known_root()` 與 `folder_id` 取資料夾名的方式要相同（`os.environ.get("AGORA_FOLDER_NAME", "agora")`）。`known_root()` 是 `None`（設定檔不存在、沒有這個名字、舊的單一 `folder_id` 格式、形狀不對）→ 回 `None`、不說話、不問 Drive；根目錄的建立留給今天的路徑。傳入的 `drive`（測試替身）也要有 `known_root`。
+- **本機讀取失敗**：第 4a 步建 `Drive` 時的 `OSError`、`ValueError`（設定檔讀不到、JSON 或編碼壞了），以及第 1–4、6 步裡任何 `OSError`（含讀檔途中檔案被刪）、`sqlite3.Error`（鎖逾時、損壞）、header 解不開（JSON／`h.upgrade` 的錯）→ 回 `None`，經 `warn` 說一行 `本機狀態讀不到（<錯誤>），改走完整同步`。不往上拋。
 - **單查沒有定論**（第 5 步）：回 `None`，說一行 `直接查 <ulid> 沒有定論（<原因>），改走完整同步`；原因是固定字串：查詢失敗或逾時／不存在／空資料夾／只剩孤兒檔／內容與本機不同／raw 與 header 不符／raw 是這個版本不讀的格式。
 - **第 1–4 步條件不成立**（不是讀取失敗）與**第 6 步發現變了**：回 `None`，不說話（接下來的路徑自己會說）。
-- **唯一往上拋的**：`AGORA_LOOK_TIMEOUT_SECONDS` 不合法時 `look_timeout()` 的 `StoreError`（D-41：設定錯不當成查不到）。它在 `_directed_look` 的 try 之外發生；`seen_current` 不得把它接成 `None`。前四步就回 `None` 時不會走到。
+- **唯一往上拋的**：`AGORA_LOOK_TIMEOUT_SECONDS` 不合法時 `look_timeout()` 的 `StoreError`（D-41：設定錯不當成查不到）。它在 `_directed_look` 的 try 之外發生；`seen_current` 不得把它接成 `None`。第 1–4a 步就回 `None` 時不會走到。
 - 回傳 header 時不印任何字。
 
 ```python
@@ -154,13 +170,14 @@ else:                                                       # 沒有定論：今
 
 ### 2.4 依賴方向
 
-`cli → store`；`store` 內 `seen_current` 用既有的 `_directed_look`（→ `Drive.list_one`）、`_folder_state`、`raw_complete`、`Index`（唯讀查詢）、`md5_file`、`outbox_folders`、`queued_for_trash`、`h.agora_of`。`Drive` 是 `store` 裡的類別，由它叫 rclone 行程。沒有新的邊，沒有環。
+`cli → store`；`store` 內 `seen_current` 用既有的 `_directed_look`（→ `Drive.list_one`）、`_folder_state`、`raw_complete`、`Index`（唯讀查詢）、`md5_file`、`outbox_folders`、`queued_for_trash`、`h.agora_of`，以及新的 `Drive.known_root`（`Drive` 內部，只讀自己的 `settings`）。`Drive` 是 `store` 裡的類別，由它叫 rclone 行程。沒有新的邊，沒有環。
 
 ### 2.5 快路徑與今天的路徑：條件、行為、差異
 
 **快路徑命中時，已觀察到的事**（都是「讀的那一刻」，彼此不是同一瞬間）：
 
 - 本機：不在刪除佇列與 outbox、沒有待補索引標記、索引有這一列且未標「雲端沒有」、鏡像的 `session.md` 與索引 md5 相同——單查前後各讀一次，兩次相同。
+- 設定：建 `Drive` 時讀到的設定裡有目前資料夾名的根目錄 ID（v6）。
 - Drive（一次單查）：資料夾在；`session.md` 的 md5 等於本機索引的；header 記的每一段 raw 都列得到且 md5 相符。
 
 **同樣條件下，今天的路徑做什麼**：
@@ -231,7 +248,7 @@ else:                                                       # 沒有定論：今
 
 - 「完整列表」＝ fake rclone `calls.log` 裡 argv 含 `lsjson` 與 `-R` 的列；「目標單查」＝ argv 含 `lsjson` 與 `gdrive:sessions/<目標 ULID>`、不含 `-R` 的列；「下載」＝ `copyto`／`copy` 且來源在 `gdrive:` 的列。
 - 邊界 P「父行程進入子行程之前」＝進 `cmd_continue` 到 `_start_child` 被呼叫為止。邊界 A「agent 實際被執行之前」＝到假 agent 行程被執行的第一刻為止。命令在邊界之前就結束的，數到命令結束。
-- 「基本前置」＝目標是這台已同步過的 chunks 型 session：索引與鏡像都有、`session.md` 與每一段 raw 的 md5 與 fake Drive 相同、整份 raw 已在鏡像；未標記；不在 outbox（三種形狀）與刪除佇列；沒有待補索引標記；沒有 pending 記錄；索引已 ready；`last-sync` 過期；沒有背景 uploader 在跑。
+- 「基本前置」＝目標是這台已同步過的 chunks 型 session：索引與鏡像都有、`session.md` 與每一段 raw 的 md5 與 fake Drive 相同、整份 raw 已在鏡像；未標記；不在 outbox（三種形狀）與刪除佇列；沒有待補索引標記；沒有 pending 記錄；索引已 ready；設定檔裡已有目前資料夾名的根目錄 ID（v6）；`last-sync` 過期；沒有背景 uploader 在跑。
 
 | 編號 | 層 | 輸入 | 輸出或錯誤 |
 |---|---|---|---|
@@ -240,15 +257,16 @@ else:                                                       # 沒有定論：今
 | C-3 | cli | 基本前置；`seen_current` 換成記錄用的替身，分別回一份 header、回 `None` | 順序：第一次 `_refuse_cross_agent_source`（本機索引）在 `seen_current` 之前。三個案例分開測——(a) 回一份允許的 header：對**那一份** header 做了 cross-agent 檢查，`_sync_for`／`_refuse_if_gone` 沒被呼叫，`_start_child` 被呼叫，`state["parent"]` 與回傳的 header 相等。(b) 回一份會被拒的 header（索引裡的那一列是允許的）：拒絕、非 0 結束，`_start_child`、`_sync_for`、`_refuse_if_gone` 都沒被呼叫。(c) 回 `None`：依序呼叫 `_sync_for`、`_refuse_cross_agent_source`、`_refuse_if_gone` 各一次 |
 | C-4 | cli | 基本前置，但 fake Drive 上的 `session.md` 已是另一版；新版所記的每一段 raw 都在 fake Drive 上、md5 相符、是這個版本讀得懂的格式（`sync` 才會收，不當成未完成的 session）；完整列表成功 | stderr 有「直接查 … 沒有定論（內容與本機不同）…」；邊界 P 之前完整列表 ≥1；`state["parent"]` 是 Drive 的那一版 |
 | C-5 | store | 基本前置 | 回傳的 header 等於 `index.row(ulid)` 的 header；對 Drive 的呼叫只有一次目標單查；`list_one` 收到的 `timeout` 等於 `look_timeout()`；沒有說話 |
-| C-6 | store | 下列各一：在 outbox；只有 `.old-`；只有 `.done-`；在刪除佇列；有待補索引標記；索引沒有這一列；索引的 md5 是空的；已標「雲端沒有」；鏡像沒有 `session.md`；鏡像的 `session.md` 與索引 md5 不符 | 每一種都回 `None`、對 Drive 的呼叫 0、不說話；outbox 裡的 `.old-` 沒有被改名 |
+| C-6 | store | 下列各一：在 outbox；只有 `.old-`；只有 `.done-`；在刪除佇列；有待補索引標記；索引沒有這一列；索引的 md5 是空的；已標「雲端沒有」；鏡像沒有 `session.md`；鏡像的 `session.md` 與索引 md5 不符；（v6，用真的 `Drive`＋fake rclone，不傳 `drive`）設定檔不存在；設定檔有 `folders` 但沒有目前資料夾名；`AGORA_FOLDER_NAME` 設成沒記過的名字；設定檔只有舊格式的 `folder_id`；設定檔是合法 JSON 但不是物件 | 每一種都回 `None`、對 Drive 的呼叫 0（`calls.log` 沒有新的列，含 `mkdir` 與 `lsjson gdrive:`）、不說話；outbox 裡的 `.old-` 沒有被改名；設定的五種另驗：設定檔內容（或不存在）前後相同、`_config_lock` 沒被進入 |
 | C-7 | store | 單查的結果（可控的 `list_one` 替身）各一：一般 `StoreError`；逾時的 `StoreError`；`returncode=3`；「directory not found」；空資料夾；有檔但沒有 `session.md`；`session.md` md5 不同；`session.md` md5 是空的；少一段 raw；某一段 raw 的 md5 不同；header 的 raw 是這個版本不讀的格式 | 每一種都回 `None`、說一行對應原因、沒有第二次對 Drive 的呼叫 |
-| C-8 | store | 本機讀取失敗各一（替身注入）：`index.row` 丟 `sqlite3.OperationalError`；`md5_file` 丟 `OSError`；`queued_for_trash`／`outbox_folders` 丟 `OSError`；索引那一列的 header 解不開 | 每一種都回 `None`、說一行「本機狀態讀不到…」、不往上拋；發生在單查之前的，對 Drive 的呼叫 0 |
+| C-8 | store | 本機讀取失敗各一（替身注入）：`index.row` 丟 `sqlite3.OperationalError`；`md5_file` 丟 `OSError`；`queued_for_trash`／`outbox_folders` 丟 `OSError`；索引那一列的 header 解不開；（v6，不傳 `drive`，其餘基本前置）設定檔不是合法 JSON；設定檔讀取丟 `OSError` | 每一種都回 `None`、說一行「本機狀態讀不到…」、不往上拋；發生在單查之前的，對 Drive 的呼叫 0 |
 | C-9 | store＋cli | 基本前置（保證走到第 5 步；測試先確認同前置下 C-5 成立），`AGORA_LOOK_TIMEOUT_SECONDS=abc` | store：`StoreError` 往上拋，不是 `None`。cli：非 0 結束、`_start_child` 沒被呼叫、完整列表 0 |
-| C-10 | store | C-5～C-8 的每一種，傳入已 ready 的 `Index` | (a) 呼叫期間 `Index._tx` 沒被進入、傳入連線的 `total_changes` 不變、沒有建立新的 `Index`；(b) `write_atomic`、`copy_atomic`、`Drive` 除 `list_one` 以外的方法都沒被呼叫；(c) `<state>`、鏡像、outbox、刪除佇列、`<cache>/pending-index` 的「相對路徑→(內容雜湊, mtime_ns)」前後相同；(d) `sessions`、`cloud_missing` 兩張表的列前後相同 |
+| C-10 | store | C-5～C-8 的每一種，傳入已 ready 的 `Index` | (a) 呼叫期間 `Index._tx` 沒被進入、傳入連線的 `total_changes` 不變、沒有建立新的 `Index`；(b) `write_atomic`、`copy_atomic`、`_config_lock` 都沒被進入；`Drive` 的公開方法只有 `known_root` 與 `list_one` 被呼叫（`list_one` 內部經 `_run`、`folder_id` 的直接回傳分支不算）；用真的 `Drive` 的案例另驗 rclone 的 argv 只有那一次目標單查；設定檔與 `config.json.lock` 前後相同（不存在的仍不存在）；(c) `<state>`、鏡像、outbox、刪除佇列、`<cache>/pending-index` 的「相對路徑→(內容雜湊, mtime_ns)」前後相同；(d) `sessions`、`cloud_missing` 兩張表的列前後相同 |
 | C-11 | store | 單查回來之後、第 6 步之前（在 `list_one` 替身裡做）各一：另一個連線對目標 `add_missing`；另一個連線把這一列換成另一份 header（md5 同或不同各一）；把目標放進 outbox；放進刪除佇列；建待補索引標記；改掉鏡像的 `session.md` | 每一種都回 `None`；替身做的改動原樣留著（標記還在） |
 | C-12 | cli | 基本前置，但鏡像沒有 raw 檔（其餘不變）；**單查之後到 agent 被執行為止 fake Drive 不變** | 邊界 P 之前完整列表 0、下載 0；邊界 A 之前完整列表 0，下載只有這個 session 的 raw 段；agent 啟動時讀到的 raw，md5 等於 `state["parent"]` 所記的 raw md5。（Drive 在這段期間變了的情況走既有 `fetch_raw` 的行為，見 2.5，這條不規定） |
 | C-13 | cli | 用既有的寫回流程在這台做一次接續並寫回（`AGORA_UPLOAD=inline`，上傳完成），之後再 `continue` 同一個 id | 第二次的邊界 P 之前：完整列表 0、目標單查 1。**這條證不出來（寫回後 md5 對不上、或目標留在 outbox）就停下回報，不改條件硬過** |
 | C-14 | cli | 基本前置下的 `show <id>`、`edit <id>`（假編輯器不改內容）、`merge <id>`、`search` | 各自對 Drive 的完整呼叫序列（argv 列表）與改動前相同；期望序列在 main 上先錄下來寫進測試，前置與假 agent 固定 |
+| C-15 | store | （v6）`Drive(paths).known_root()`，設定檔各一：有目前資料夾名的非空字串 ID；`AGORA_FOLDER_NAME` 換名且該名有記；不存在；沒有 `folders`；`folders` 沒有這個名字；值是空字串；`folders` 不是物件；整份不是物件；只有舊格式 `folder_id` | 前兩種回那個 ID，其餘回 `None`；每一種：rclone 呼叫 0、`_config_lock` 沒被進入、設定檔前後相同、`drive.settings` 與呼叫前相等（沒有被 `pop`／`setdefault`）。另一條：回非 `None` 之後同一個物件的 `list_one` 只產生一次 rclone 呼叫（目標單查），設定檔不變 |
 
 ## 6. 測試策略
 
@@ -262,7 +280,7 @@ else:                                                       # 沒有定論：今
 
 ## 7. PR 切分
 
-一個實作 PR：`store.seen_current`、`Index.row` ＋ `cmd_continue` 的分支與 cross-agent 判斷式的抽取 ＋ 新測試檔 ＋ README／`docs` 裡描述 `continue` 開啟流程的段落（若有）＋ 主 spec `session-continue` 的條文（J-3；PM 派作者寫，內容要涵蓋命中條件、沒有定論時退回完整同步、2.5 的差異與時間窗，不寫成保證）。本設計、D-42 與總圖在同一個 branch。
+一個實作 PR：`store.seen_current`、`Index.row`、`Drive.known_root` ＋ `cmd_continue` 的分支與 cross-agent 判斷式的抽取 ＋ 新測試檔 ＋ README／`docs` 裡描述 `continue` 開啟流程的段落（若有）＋ 主 spec `session-continue` 的條文（J-3；PM 派作者寫，內容要涵蓋命中條件、沒有定論時退回完整同步、2.5 的差異與時間窗，不寫成保證）。本設計、D-42 與總圖在同一個 branch。
 
 ## 8. 風險與未決
 
@@ -276,6 +294,7 @@ else:                                                       # 沒有定論：今
 | R-6 | 真機上單查一個資料夾的耗時沒有量 | 本人授權才量 |
 | R-7 | 單查若回過期結果（最終一致性），快路徑會以本機版開啟；見 2.5「少做的事」2。沒驗到 | 記錄；主 spec 條文要寫到 |
 | R-8 | 索引未 ready 或版本不符時，`cmd_continue` 既有的那一次 `Index` 建構會建表或重建（清標記）。這是今天就有的行為、兩條路徑相同；重建後標記不見，快路徑靠單查，今天的路徑靠列表＋單查 | 記錄 |
+| R-10 | （v6）設定裡沒有根目錄 ID（第一次使用、換了 `AGORA_FOLDER_NAME`、設定檔被移除）時快路徑不命中，走今天的路徑。這台同步過目標 session 而設定卻沒有 ID 的情況多常見，沒驗到。`migrate` 裡有一處同樣的查法（直接讀 `drive.settings`），這張單不改它 | 記錄 |
 | R-9 | SQLite 讀取在 WAL 模式下可能更新 `-shm`；不視為快路徑的寫入（C-10 排除） | 記錄 |
 
 ### 判斷點（PM 已裁）
@@ -288,10 +307,10 @@ else:                                                       # 沒有定論：今
 ## 9. 架構清單（給非作者審查者）
 
 1. 模組切割（2.2）：`seen_current` 用到的每個函式是否都不寫入；`cli` 有沒有長出刪除判定。
-2. 介面（2.3）：六步與四類回 `None` 的處理是否窮盡；回傳的 header 是否就是之後唯一使用的那一份。
+2. 介面（2.3）：各步（含 v6 的 4a 與 `Drive.known_root`）與四類回 `None` 的處理是否窮盡；回傳的 header 是否就是之後唯一使用的那一份。
 3. 依賴方向（2.4）：沒有新邊、沒有環。
 4. SOLID（第 3 節）。
 5. 2.5 的每一句是否有程式依據（含 raw 取得沿用 `fetch_raw` 的那一段）、有沒有殘留的絕對句；與 Q4、#152／#159、V6、D-41、#119 是否一致。
-6. 契約（第 5 節）：C-1…C-14 是否可測、是否對得到 2.3 的每一步與每一類失敗。
+6. 契約（第 5 節）：C-1…C-15 是否可測、是否對得到 2.3 的每一步與每一類失敗。
 7. 測試策略（第 6 節）與 PR 切分（第 7 節）。
 8. 風險（第 8 節）是否如實；D-42 與總圖是否與本文一致、狀態字樣是否屬實。
