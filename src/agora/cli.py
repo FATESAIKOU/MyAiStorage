@@ -2284,12 +2284,12 @@ def cmd_continue(args, paths: store.Paths) -> int:
         raise InputError("--headless 的 opencode 要給 --headless-port")
     source_id = _the_id(args)
     index = store.Index(paths)
-    _refuse_cross_agent_source(index, [source_id], agent.name)
+    _refuse_cross_agent_source(index, [source_id], agent.name)  # local: no sync
     parent = store.seen_current(paths, index, _ulid_of(source_id))
     if parent is None:
         index = _sync_for(paths, [source_id])
-        _refuse_cross_agent_source(index, [source_id], agent.name)
-        _refuse_if_gone(paths, index, source_id)
+        _refuse_cross_agent_source(index, [source_id], agent.name)  # only on Drive
+        _refuse_if_gone(paths, index, source_id)  # T1 3.3: no agent is opened for it
         parent = _header_for(index, source_id)
     else:
         _refuse_cross_agent_header(parent, agent.name)

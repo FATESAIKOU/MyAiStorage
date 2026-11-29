@@ -1670,7 +1670,7 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
 
     try:
         before = local()
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as e:
+    except (OSError, sqlite3.Error, ValueError) as e:
         warn(f"本機狀態讀不到（{e}），改走完整同步")
         return None
     if before is None:
@@ -1683,7 +1683,11 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
             return None
     if drive.known_root() is None:
         return None
-    look = _directed_look(drive, ulid)
+    try:
+        look = _directed_look(drive, ulid)
+    except (ValueError, TypeError, KeyError, AttributeError):   # rclone said 0 but the output is not what list_one reads (v7 B)
+        warn(f"直接查 {ulid} 沒有定論（回應讀不懂），改走完整同步")
+        return None
     reason = {"failed": "查詢失敗或逾時", "gone": "不存在", "empty": "空資料夾", "orphans": "只剩孤兒檔"}.get(_folder_state(look))
     if reason is None and look.files.get("session.md") != before[0]:
         reason = "內容與本機不同"
@@ -1698,7 +1702,7 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
         return None
     try:
         after = local()
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as e:
+    except (OSError, sqlite3.Error, ValueError) as e:
         warn(f"本機狀態讀不到（{e}），改走完整同步")
         return None
     return before[1] if after == before else None
@@ -2924,6 +2928,8 @@ class Index:
         row = self.db.execute("SELECT md5, header FROM sessions WHERE ulid=?", (ulid,)).fetchone()
         if not row:
             return None
+        if not isinstance(row[1], str):   # NULL or a non-text cell: "unreadable", not a TypeError (v7 A)
+            raise ValueError("index header is not text")
         header = json.loads(row[1])
         if not isinstance(header, dict):
             raise ValueError("index header is not a mapping")

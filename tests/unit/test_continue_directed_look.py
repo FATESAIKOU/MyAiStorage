@@ -63,10 +63,11 @@ import copy
 import hashlib
 import json
 import sqlite3
+import sys
 
 import pytest
 
-from test_store import remote, _save, _header, calls
+from test_store import remote, _save, _header, calls, FAKE
 
 
 @pytest.fixture
@@ -207,7 +208,7 @@ def test_c7_c10_directed_miss(ready, monkeypatch, condition, reason):
     assert len(drive.calls) == 1
 
 
-@pytest.mark.parametrize('condition', ['row', 'md5', 'trash', 'outbox', 'bad_header'])
+@pytest.mark.parametrize('condition', ['row', 'md5', 'trash', 'outbox', 'bad_header', 'null_header', 'not_object'])
 def test_c8_c10_local_error(ready, monkeypatch, condition):
     p, index, ulid, _ = ready
     def fail(*args, **kwargs):
@@ -216,11 +217,61 @@ def test_c8_c10_local_error(ready, monkeypatch, condition):
     elif condition == 'md5': monkeypatch.setattr(store, 'md5_file', fail)
     elif condition == 'trash': monkeypatch.setattr(store, 'queued_for_trash', fail)
     elif condition == 'outbox': monkeypatch.setattr(store, 'outbox_folders', fail)
+    elif condition == 'null_header': index.db.execute('UPDATE sessions SET header=NULL WHERE ulid=?', (ulid,))
+    elif condition == 'not_object': index.db.execute('UPDATE sessions SET header=? WHERE ulid=?', ('[]', ulid))
     else: index.db.execute('UPDATE sessions SET header=? WHERE ulid=?', ('{bad', ulid))
     drive = Look(files_for(ready))
     result, warnings = checked_seen(ready, drive, monkeypatch)
     assert result is None and len(warnings) == 1 and '本機狀態讀不到' in warnings[0]
     assert not drive.calls
+
+
+@pytest.mark.parametrize('exc', [ValueError('bad json'), TypeError('bad type'),
+                                 KeyError('Name'), AttributeError('bad attr')],
+                         ids=['ValueError', 'TypeError', 'KeyError', 'AttributeError'])
+def test_c7_unreadable_response(ready, monkeypatch, exc):
+    """C-7 (v7 B): list_one raises one of the four response-reading errors -> None, one line, one look."""
+    p, index, ulid, _ = ready
+    drive = Look(files_for(ready), error=exc)
+    result, warnings = checked_seen(ready, drive, monkeypatch)
+    assert result is None and len(warnings) == 1 and '回應讀不懂' in warnings[0]
+    assert len(drive.calls) == 1
+
+
+def test_c7_real_drive_not_json(ready, monkeypatch, tmp_path):
+    """C-7 (v7 B, real Drive): rclone exits 0 for the one look but prints something that is not JSON."""
+    p, index, ulid, _ = ready
+    seen = tmp_path / 'garbage-look.log'
+    wrapper = tmp_path / 'rclone-not-json'
+    wrapper.write_text(f'#!/bin/sh\n'
+                       f'case "$*" in *"lsjson gdrive:sessions/{ulid}"*) echo "$*" >> {seen}; echo "not json"; exit 0;; esac\n'
+                       f'exec {sys.executable} {FAKE} "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv('AGORA_RCLONE', str(wrapper))
+    warnings = []
+    assert store.seen_current(p, index, ulid, warn=warnings.append) is None
+    assert len(warnings) == 1 and '回應讀不懂' in warnings[0]
+    assert len(seen.read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize('step', ['before', 'after'])
+def test_c8b_type_error_propagates(ready, monkeypatch, step):
+    """C-8b (v7 A): md5_file raising TypeError is a program error: it propagates, not None.
+    'before' is the step-4 mirror check; 'after' is the step-6 re-check after the look."""
+    p, index, ulid, _ = ready
+    real_md5 = store.md5_file
+    looked = []
+    def md5(path):
+        if step == 'before' or looked:
+            raise TypeError('md5 input')
+        return real_md5(path)
+    monkeypatch.setattr(store, 'md5_file', md5)
+    drive = Look(files_for(ready), action=lambda: looked.append(True))
+    warnings = []
+    with pytest.raises(TypeError):
+        store.seen_current(p, index, ulid, drive, warn=warnings.append)
+    assert warnings == []
+    assert len(drive.calls) == (0 if step == 'before' else 1)
 
 
 def test_c9_bad_timeout(ready, monkeypatch):
