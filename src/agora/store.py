@@ -1308,6 +1308,17 @@ def index_pending(paths: Paths, index: "Index", warn=warn) -> None:
         marker.unlink(missing_ok=True)
 
 
+def pending_index_count(paths: Paths) -> int:
+    """How many written sessions the index has not taken yet (#610): one ULID marker each.
+
+    Read only: no directory is 0, and a file whose name is not a ULID is not a marker.
+    """
+    pending = paths.cache / PENDING_INDEX
+    if not pending.is_dir():
+        return 0
+    return sum(1 for marker in pending.iterdir() if _ULID_NAME.fullmatch(marker.name))
+
+
 def _index_outbox(paths: Paths, index: "Index") -> None:
     """Sessions still waiting in the outbox are searchable here, marked as not uploaded.
 
@@ -2875,6 +2886,14 @@ class Index:
     def known(self) -> dict[str, str]:
         return dict(self.db.execute("SELECT ulid, md5 FROM sessions"))
 
+    def md5(self, ulid: str) -> str | None:
+        """The session.md md5 this row holds; None without a row (#610).
+
+        Only the md5 column is read: the header is not parsed (`row` raises on a broken one).
+        """
+        row = self.db.execute("SELECT md5 FROM sessions WHERE ulid=?", (ulid,)).fetchone()
+        return row[0] if row else None
+
     def put(self, ulid: str, md5: str, header: dict, body: str) -> None:
         source = h.agora_of(header).get("source") or {}
         text = normalize("\n".join([
@@ -3182,6 +3201,19 @@ def sync_due(paths: Paths) -> bool:
     return now() - last >= SYNC_THROTTLE_S
 
 
+def _local_ahead(paths: Paths, index: "Index", ulid: str, guard: set[str], before: dict[str, str]) -> bool:
+    """#610: True when this round must not drop, overwrite or unlink the local row of `ulid`.
+
+    The local version is newer than this round's listing when it was in flight at the start
+    (`guard`), when its row changed since the start (another write-back, another sync), or
+    when it is in flight now. Only reads: no row, no mirror file. The md5 is read from the
+    row, not the header, so a broken header cannot raise here (`Index.md5`).
+    """
+    if ulid in guard or index.md5(ulid) != before.get(ulid):
+        return True
+    return ulid in waiting_ulids(paths)
+
+
 def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
          kick: bool = True, strict: bool = False, strict_missing: bool = False,
          warn=warn) -> Index:
@@ -3216,6 +3248,11 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
     drive = drive or Drive(paths)
     if kick:
         kick_uploader(paths)
+    # #610: what this round is allowed to take from Drive. The index is read before the
+    # outbox, and both before the listing: a write-back stages first and indexes after, so
+    # a write-back missed by `guard` is already in `before` (design 2.2). Do not swap them.
+    before = index.known()
+    guard = waiting_ulids(paths)
     try:
         remote = drive.list_sessions()
     except StoreError as e:
@@ -3238,15 +3275,19 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
     # them back into the list, and do not call them "deleted on another machine" - they
     # were deleted here (change local-first-writes 2.4).
     trashing = queued_for_trash(paths)
-    known = index.known()
     unfinished = _unfinished(paths)
     still_unfinished: dict[str, dict] = {}
     changed = []
     for u, f in remote.items():
+        if u in guard:
+            # #610: in flight when this round started - not compared, not downloaded, not dropped.
+            if u in unfinished:
+                still_unfinished[u] = unfinished[u]
+            continue
         if not f.get("session.md") or u in trashing:
             continue
         seen = unfinished.get(u)
-        if known.get(u) == f["session.md"] and (paths.mirror / u / "session.md").exists():
+        if before.get(u) == f["session.md"] and (paths.mirror / u / "session.md").exists():
             if seen and seen["legacy"] and seen["session_md5"] == f["session.md"]:
                 still_unfinished[u] = seen       # still a raw we do not read: remember it
             continue
@@ -3259,6 +3300,9 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
             # offline rebuild (G3) without downloading it again; the message was said
             # when this state was first seen. Any change to either value - the raw
             # appearing, or a new session.md - falls through and is read again.
+            if _local_ahead(paths, index, u, guard, before):
+                still_unfinished[u] = seen      # #610: a local write-back is newer: keep the row
+                continue
             index.drop(u)
             (paths.mirror / u / "session.md").unlink(missing_ok=True)
             still_unfinished[u] = seen
@@ -3286,6 +3330,15 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         except (StoreError, h.HeaderError, UnicodeDecodeError) as e:
             say(f"{ulid} 讀不到，先跳過：{e}")
             continue
+        if _local_ahead(paths, index, ulid, guard, before):
+            # #610: the local version is newer than this listing: keep the row and the records.
+            # The file just downloaded is not the indexed version either way: take it away, unless
+            # the outbox is still holding the local one - `_index_outbox` writes that one back (2.3).
+            if ulid not in waiting_ulids(paths) and md5_file(local) != index.md5(ulid):
+                local.unlink(missing_ok=True)
+            if ulid in unfinished:
+                still_unfinished[ulid] = unfinished[ulid]
+            continue
         raw = h.agora_of(hdr).get("raw")
         state = raw_state(raw, remote[ulid])
         if state is False:
@@ -3311,7 +3364,7 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         # The listing is complete, so this is the one moment markers may move.
         # Not up yet and in flight are not "deleted on another machine".
         staged = waiting_ulids(paths)
-        local = set(known) | set(index.known())
+        local = set(before) | set(index.known())     # #610: "known" is what this round started with
         _trim_staging(paths, remote)      # same rule for the staging copy (#364, C-4′)
         # The listing is what Drive said on one call, and a bad day can drop a live folder from it
         # (#152). A marker steers the person to `--not-exist-upload` / `--not-exist-delete`, so a
@@ -3321,7 +3374,8 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         marked = set(index.missing_in_cloud())
         drive = drive or Drive(paths)
         candidates = sorted(u for u in local - set(remote)
-                            if u not in staged and u not in trashing and not continuing(paths, u))
+                            if u not in staged and u not in guard and u not in trashing
+                            and not continuing(paths, u))
         index.unmark_missing(marked - set(candidates))     # a short transaction, before any look (#600)
         _confirm_missing(paths, drive, index, [u for u in candidates if u not in marked], say)
     _index_outbox(paths, index)

@@ -456,3 +456,30 @@ Drive 上不再有新的整份 `raw-*`；新寫入 MUST NOT 產生它。**舊 Se
 - **WHEN** 一個 Session 已經是 `chunks/1`
 - **THEN** 它被標成 `new-format`、`droppable: false`（`not_droppable_reason: class-not-local-present`），不會出現在 `drop_list` 裡
 
+
+### Requirement: 同步不得丟掉或覆蓋本機尚未確認上傳的版本
+`agora sync`（含各指令先跑的同步）MUST NOT 丟掉、覆蓋本機還沒確認上傳到 Drive 的版本的索引列。「還沒確認上傳」分兩類：
+
+- **第一類**：這一輪同步開始時該 Session 還在 outbox（或被暫存為 `.old-`／`.done-`）。這一輪 MUST 不比對它、MUST 不下載它、MUST 不說「還沒寫完」，也 MUST 不被當成「雲端沒有」去查存在。
+- **第二類**：這一輪中途它的索引列因寫回而改變，或中途進了 outbox。這一輪 MUST 不丟掉、不覆蓋它的索引列。這一類可能已先下載了 Drive 的版本；這一輪結束時 mirror 的 `session.md` MUST 要嘛與索引列同版、要嘛不存在（不存在時由下一次完整同步補回）。移除的只是本輪剛下載的那一份，不是本機的版本。
+
+上傳確認之後的下一次完整同步 MUST 照 Drive 的版本比對。
+
+#### Scenario: 寫回還在上傳，同步的列表是舊版
+- **WHEN** 一個 Session 的 v1 已在 Drive，v2 剛寫回、還在 outbox，這時同步開始（第一類）
+- **THEN** 這一輪同步不下載這個 Session；索引列與 mirror 仍是 v2；`search --filter tags~=…` 用 v2 的 tag 找得到它
+
+#### Scenario: 上傳在同步的列表之後完成
+- **WHEN** 同步開始時 v2 還在 outbox（第一類），列表是 v1 的（或不完整的），v2 的上傳在列表之後完成
+- **THEN** 索引列仍是 v2 的 header 與 md5，不會被列表上的舊版蓋掉；不說「還沒寫完」；上傳確認後的下一次同步照 Drive 的版本比對
+
+#### Scenario: 同步中途才寫回
+- **WHEN** 同步開始時 Drive 與索引都是 v1，列表之後、下載之前或之間，v2 寫回（索引列改成 v2，v2 還在 outbox 或已上傳）（第二類）
+- **THEN** 這一輪結束時索引列仍是 v2；mirror 的 `session.md` 與索引列同版或不存在；下一次完整同步之後 mirror 的 `session.md` 與索引列同版
+
+### Requirement: search 在索引未齊時要說
+`agora search`（預設、`--no-sync`、`--strict`）取得索引之後，若還有寫回沒進索引的標記，MUST 在 stderr 多說一行固定文字；結束碼 MUST 維持 0，stdout 不變。
+
+#### Scenario: 索引還沒收下的寫回
+- **WHEN** `search` 執行時還有寫回沒進索引的標記（`pending-index` 裡有 ULID 檔名）
+- **THEN** 結果照常印在 stdout，stderr 多一行 `[agora] 索引未齊：<N> 筆寫回還沒進索引，這次的結果可能缺列`，結束碼仍是 0；沒有標記時沒有這一行
