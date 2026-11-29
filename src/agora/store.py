@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -561,7 +562,7 @@ class Drive:
         self.fetched = 0                  # downloads so far: pull tells a skip from a pull (P3)
         self.settings = json.loads(self.settings_file.read_text()) if self.settings_file.exists() else {}
 
-    def _run(self, *args: str, root: bool = True) -> str:
+    def _run(self, *args: str, root: bool = True, timeout: float | None = None) -> str:
         cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false"]
         if root:
             cmd += ["--drive-root-folder-id", self.folder_id()]
@@ -571,7 +572,9 @@ class Drive:
             # fight the agent for the keyboard - or hang until the write-back's own
             # timeout, holding the session back (design「不弄亂 agent 的畫面」, P9/P15).
             proc = subprocess.run(cmd + list(args), capture_output=True, text=True,
-                                  stdin=subprocess.DEVNULL)
+                                  stdin=subprocess.DEVNULL, timeout=timeout)
+        except subprocess.TimeoutExpired:   # a look that took too long says nothing either way (#600)
+            raise StoreError(f"rclone {args[0]} 超過 {timeout} 秒沒有回應") from None
         except OSError as e:   # rclone missing or not executable: a Drive problem, not a bad file (R1)
             raise StoreError(f"叫不起 rclone（{self.rclone}）：{e}") from None
         if proc.returncode != 0:
@@ -664,8 +667,8 @@ class Drive:
         out = self._run("lsjson", "gdrive:sessions", "--dirs-only")
         return {e["Name"]: e["ID"] for e in json.loads(out or "[]") if e.get("ID")}
 
-    def list_one(self, ulid: str) -> dict[str, str]:
-        out = self._run("lsjson", f"gdrive:sessions/{ulid}", "--hash", "--files-only")
+    def list_one(self, ulid: str, *, timeout: float | None = None) -> dict[str, str]:
+        out = self._run("lsjson", f"gdrive:sessions/{ulid}", "--hash", "--files-only", timeout=timeout)
         return {e["Name"]: _md5(e) for e in json.loads(out or "[]")}
 
     def upload(self, local: Path, ulid: str, name: str) -> None:
@@ -1576,6 +1579,34 @@ class _Look:
     error: StoreError | None = None
 
 
+#: #600: how much of one sync may go to asking Drive about sessions the listing left out.
+MISSING_LOOKS_MAX = 30        # at most this many directed looks in one round
+MISSING_LOOK_BUDGET_S = 20    # ... or this many seconds, whichever comes first
+LOOK_TIMEOUT_S = 10           # one directed look gives up after this long (a failed look, not a deletion)
+MISSING_CURSOR = "missing-look"       # <state>/: the last ULID asked, so the next round carries on after it
+MISSING_LOCK = "missing-look.lock"    # <state>/: only one process asks at a time
+
+
+def missing_looks_max() -> int:
+    """`AGORA_MISSING_LOOKS`: directed looks per sync round (default 30)."""
+    return _env_positive_int("AGORA_MISSING_LOOKS", MISSING_LOOKS_MAX)
+
+
+def missing_look_budget() -> int:
+    """`AGORA_MISSING_LOOK_SECONDS`: seconds a sync round may spend on those looks (default 20)."""
+    return _env_positive_int("AGORA_MISSING_LOOK_SECONDS", MISSING_LOOK_BUDGET_S)
+
+
+def look_timeout() -> int:
+    """`AGORA_LOOK_TIMEOUT_SECONDS`: seconds one directed look may take (default 10)."""
+    return _env_positive_int("AGORA_LOOK_TIMEOUT_SECONDS", LOOK_TIMEOUT_S)
+
+
+def _tick() -> float:
+    """The clock the look budget runs on; a test swaps it."""
+    return time.monotonic()
+
+
 def _directed_look(drive: Drive, ulid: str) -> _Look:
     """One look at `sessions/<ulid>`: the one place that tells「不存在」from a failed look.
 
@@ -1583,8 +1614,9 @@ def _directed_look(drive: Drive, ulid: str) -> _Look:
     status, with "directory not found"). Everything else that goes wrong is a look
     that failed, never a deletion: not seeing is not seeing it gone (V6).
     """
+    timeout = look_timeout()  # a bad value is a setting error: raise, never "not seen"
     try:
-        return _Look(True, drive.list_one(ulid))
+        return _Look(True, drive.list_one(ulid, timeout=timeout))
     except StoreError as e:
         # The fake says the same words with rc=1; a real rclone can answer either way.
         if e.returncode == 3 or "directory not found" in str(e):
@@ -1642,6 +1674,55 @@ def _really_gone(drive: Drive, ulid: str, say) -> bool:
         return False
     say(f"存在檢查 {ulid}：列表裡沒有，直接查是空的，不能確認被刪，留到下一輪")
     return False
+
+
+def _read_look_cursor(path: Path) -> str:
+    """The last ULID asked, or "" for a missing, unreadable or malformed cursor file."""
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return value if re.fullmatch(r"[0-9A-Za-z]{26}", value) else ""
+
+
+def _confirm_missing(paths: Paths, drive: Drive, index: Index, pending: list[str], say) -> None:
+    """#600: ask Drive about the sessions a complete listing left out, a bounded number a round.
+
+    `pending` is sorted and holds only the newly missing (not yet marked). Each one is asked
+    directly (`_really_gone`, #159) and, when gone, marked at once in its own transaction, so a
+    process that is killed keeps everything confirmed so far. A round asks at most
+    `missing_looks_max()` of them and stops once `missing_look_budget()` seconds are used (the
+    first is always asked); the rest wait for the next round. A cursor in `<state>/missing-look`
+    makes the rounds take turns, so ones that never come out "gone" cannot hold the front of the
+    line. Only one process asks at a time; the others skip the round. An unasked session is
+    unmarked, the same as one whose look failed: unknown is not deleted (V6).
+    """
+    if not pending:
+        return
+    paths.state.mkdir(parents=True, exist_ok=True)
+    cursor = paths.state / MISSING_CURSOR
+    limit, budget = missing_looks_max(), missing_look_budget()
+    with open(paths.state / MISSING_LOCK, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            say(f"存在檢查：另一個 agora 正在確認，這一輪不問（{len(pending)} 筆待確認）")
+            return
+        last = _read_look_cursor(cursor)
+        order = [u for u in pending if u > last] + [u for u in pending if u <= last]
+        started = _tick()
+        asked = gone = 0
+        for ulid in order:
+            if asked >= limit or (asked and _tick() - started >= budget):
+                break
+            asked += 1
+            if _really_gone(drive, ulid, say):
+                index.add_missing([ulid])      # on disk before the next look; then the cursor
+                gone += 1
+            write_atomic(cursor, ulid)
+    left = len(order) - asked
+    if left:
+        say(f"存在檢查：這次問了 {asked} 筆，確認不在 {gone} 筆，還有 {left} 筆留到下一輪")
 
 
 def _recreated_by_us(drive: Drive, ulid: str, ours: set[str], say, blocked: list | None = None) -> bool:
@@ -2753,16 +2834,22 @@ class Index:
         self.db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
         self.db.execute("DELETE FROM cloud_missing WHERE ulid=?", (ulid,))
 
-    def mark_missing(self, ulids) -> None:
-        """Which sessions Drive does not have.
+    def add_missing(self, ulids: Iterable[str]) -> None:
+        """Mark sessions Drive does not have, one short transaction (#600).
 
-        Only ever called with a complete listing (Q4): a half-read drive must not
-        move a single marker, or an offline machine would declare the whole
-        library deleted on the next start.
+        Only ever called for a session that a complete listing left out *and* a directed
+        look said is not there (Q4, #159): a half-read drive must not move a single marker,
+        or an offline machine would declare the whole library deleted on the next start.
+        Incremental, so each confirmed session is on disk before the next look starts.
         """
         with self._tx():
-            self.db.execute("DELETE FROM cloud_missing")
             self.db.executemany("INSERT OR IGNORE INTO cloud_missing VALUES (?)",
+                                [(ulid,) for ulid in sorted(ulids)])
+
+    def unmark_missing(self, ulids: Iterable[str]) -> None:
+        """Drop markers for sessions a complete listing shows again (or no longer candidates)."""
+        with self._tx():
+            self.db.executemany("DELETE FROM cloud_missing WHERE ulid=?",
                                 [(ulid,) for ulid in sorted(ulids)])
 
     def cloud_has(self, ulid: str) -> bool:
@@ -3160,7 +3247,8 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         drive = drive or Drive(paths)
         candidates = sorted(u for u in local - set(remote)
                             if u not in staged and u not in trashing and not continuing(paths, u))
-        index.mark_missing(u for u in candidates if u in marked or _really_gone(drive, u, say))
+        index.unmark_missing(marked - set(candidates))     # a short transaction, before any look (#600)
+        _confirm_missing(paths, drive, index, [u for u in candidates if u not in marked], say)
     _index_outbox(paths, index)
     paths.state.mkdir(parents=True, exist_ok=True)
     if not missing and still_unfinished != unfinished:

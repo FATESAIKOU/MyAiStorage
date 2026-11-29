@@ -184,7 +184,7 @@ def test_import_rows_is_the_old_by_source_answer_in_one_pass():
         (_import_header("01EEEEEEEEEEEEEEEEEEEEEEEE", "ses_gone", "2026-10-02T00:00:00Z"), "## user\nx\n"),
         (_import_header("01FFFFFFFFFFFFFFFFFFFFFFFF", "ses_shared", "2026-10-02T00:00:00Z", agent="claude"), "## user\nx\n"),
     )
-    store.Index(paths).mark_missing(["01EEEEEEEEEEEEEEEEEEEEEEEE"])   # deleted on another machine
+    store.Index(paths).add_missing(["01EEEEEEEEEEEEEEEEEEEEEEEE"])   # deleted on another machine
     paths.state.mkdir(parents=True, exist_ok=True)
     (paths.state / "unsaved-launches").write_text("opencode:ses_copy\n")
     agents = [
@@ -1454,7 +1454,7 @@ def test_the_cloud_column_says_where_each_session_is():   # spec 3.1
     """✓ on Drive, ✗ deleted by another machine, 未上傳 still in the outbox."""
     paths, _ = _index((_hdr("01AAAAAAAAAAAAAAAAAAAAAAAA", "在雲端", sid="s1"), "## user\nx\n"),
                       (_hdr("01BBBBBBBBBBBBBBBBBBBBBBBB", "被刪了", sid="s2"), "## user\nx\n"))
-    store.Index(paths).mark_missing(["01BBBBBBBBBBBBBBBBBBBBBBBB"])   # deleted elsewhere
+    store.Index(paths).add_missing(["01BBBBBBBBBBBBBBBBBBBBBBBB"])   # deleted elsewhere
     staged = store.stage(paths, _hdr("01CCCCCCCCCCCCCCCCCCCCCCCC", "還沒上傳"),
                          "## user\nx\n", None)
     store.remember(paths, staged, store.Index(paths))     # saved here, not on Drive yet
@@ -1576,7 +1576,7 @@ def test_continuing_a_session_the_cloud_lost_is_refused_on_screen():   # spec 3.
     """No agent is opened, and the message is the command mode's own - with the
     two commands that settle it."""
     paths, _ = _index((_hdr("01AAAAAAAAAAAAAAAAAAAAAAAA", "被刪了", sid="s1"), "## user\\nx\\n"))
-    store.Index(paths).mark_missing(["01AAAAAAAAAAAAAAAAAAAAAAAA"])
+    store.Index(paths).add_missing(["01AAAAAAAAAAAAAAAAAAAAAAAA"])
     app = tui.AgoraApp(paths, FakeCli(), agents=[], check_setup=False)
     launched = []
     app.spawn, started = _spawn()
@@ -2057,7 +2057,7 @@ def test_continue_confirm_tab_and_shift_tab_do_not_switch_app_tab():
 
 def test_editing_a_session_the_cloud_lost_is_refused_too():
     paths, _ = _index((_hdr("01AAAAAAAAAAAAAAAAAAAAAAAA", "被刪了", sid="s1"), "## user\\nx\\n"))
-    store.Index(paths).mark_missing(["01AAAAAAAAAAAAAAAAAAAAAAAA"])
+    store.Index(paths).add_missing(["01AAAAAAAAAAAAAAAAAAAAAAAA"])
     app = tui.AgoraApp(paths, FakeCli(), agents=[], check_setup=False)
     launched = []
     app.outside = lambda argv: launched.append(argv) or 0
@@ -2076,7 +2076,7 @@ def test_the_refusal_is_the_command_modes_own_wording():
     """One wording for both (T2 3.3): the screen asks the data, not cli.py."""
     from agora import cli
     paths, index = _index((_hdr("01AAAAAAAAAAAAAAAAAAAAAAAA", "被刪了", sid="s1"), "## user\\nx\\n"))
-    store.Index(paths).mark_missing(["01AAAAAAAAAAAAAAAAAAAAAAAA"])
+    store.Index(paths).add_missing(["01AAAAAAAAAAAAAAAAAAAAAAAA"])
     refusal = store.cloud_gone(store.Index(paths), "agora:01AAAAAAAAAAAAAAAAAAAAAAAA")
     assert refusal == cli._cloud_lost("agora:01AAAAAAAAAAAAAAAAAAAAAAAA")
 

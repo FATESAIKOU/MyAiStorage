@@ -39,7 +39,7 @@ def _lose_from_listing(monkeypatch, ulid):
 
 
 def _look_fails(monkeypatch):
-    def broken(self, ulid):
+    def broken(self, ulid, **kw):
         raise store.StoreError("rclone lsjson 失敗（rc=1）：500 backend error")
     monkeypatch.setattr(store.Drive, "list_one", broken)
 
@@ -131,9 +131,9 @@ def test_delete_keeps_everything_when_the_direct_look_cannot_say_it_is_gone(worl
     if how == "look-fails":
         _look_fails(monkeypatch)
     elif how == "look-empty":
-        monkeypatch.setattr(store.Drive, "list_one", lambda self, ulid: {})
+        monkeypatch.setattr(store.Drive, "list_one", lambda self, ulid, **kw: {})
     else:
-        monkeypatch.setattr(store.Drive, "list_one", lambda self, ulid: {"seg-0001-0000-aaaaaaaaaaaa.part": "m"})
+        monkeypatch.setattr(store.Drive, "list_one", lambda self, ulid, **kw: {"seg-0001-0000-aaaaaaaaaaaa.part": "m"})
 
     with pytest.raises(store.StoreError):
         store.delete_session(paths, store.Drive(paths), x)
@@ -180,7 +180,7 @@ def test_pull_not_exist_delete_keeps_the_copy_when_the_look_cannot_say(world, mo
     if how == "look-fails":
         _look_fails(monkeypatch)
     else:
-        monkeypatch.setattr(store.Drive, "list_one", lambda self, ulid: {})
+        monkeypatch.setattr(store.Drive, "list_one", lambda self, ulid, **kw: {})
 
     _pull_delete(paths, x)
 
@@ -233,7 +233,7 @@ def test_sync_marks_a_session_that_is_really_gone_and_does_not_ask_again(world, 
 
     asked = []
     real = store.Drive.list_one
-    monkeypatch.setattr(store.Drive, "list_one", lambda self, ulid: asked.append(ulid) or real(self, ulid))
+    monkeypatch.setattr(store.Drive, "list_one", lambda self, ulid, **kw: asked.append(ulid) or real(self, ulid, **kw))
     store.sync(paths)
     assert store.Index(paths).missing_in_cloud() == [x]
     assert asked == [], "already marked and still absent: no new look"

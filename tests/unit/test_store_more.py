@@ -488,7 +488,7 @@ def test_sources_answers_every_by_source_in_one_pass():  # #486 F1
     put(e, "opencode", "ses_gone")
     put(f, "opencode", None)                 # no source id
     put(g, "opencode", "")                   # empty source id
-    index.mark_missing([e])
+    index.add_missing([e])
 
     groups = index.sources()
     for key in (("opencode", "ses_three"), ("claude", "ses_three"), ("opencode", "ses_gone"),

@@ -1517,7 +1517,7 @@ def test_a_directed_look_that_comes_back_empty_waits(env, monkeypatch):
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)
-    monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid: {})
+    monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid, **kw: {})
     said: list[str] = []
 
     assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == [ulid]
@@ -1541,7 +1541,7 @@ def test_a_recheck_whose_directed_look_is_empty_also_waits(env, monkeypatch):
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)
     monkeypatch.setenv("FAKE_RCLONE_OMIT_FROM", "2")     # the re-check, not the first
-    monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid: {})
+    monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid, **kw: {})
     said: list[str] = []
 
     assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == [ulid]
@@ -1673,7 +1673,7 @@ def test_a_confirmation_that_loses_a_file_is_not_a_deletion(env, monkeypatch):
     monkeypatch.setenv("FAKE_RCLONE_OMIT_FILES_FROM", "3")   # the confirmation only
     looks: list[str] = []
     monkeypatch.setattr(store.Drive, "list_one",
-                        lambda self, looked_at: looks.append(looked_at) or {})
+                        lambda self, looked_at, **kw: looks.append(looked_at) or {})
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
@@ -1721,7 +1721,7 @@ def test_an_id_change_with_an_empty_directed_look_does_not_purge(env, monkeypatc
     ulid, _ = _update_with_old_raw(env, paths)
     trigger = _purge_after_raws(env, ulid)
     monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
-    monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid: {})
+    monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid, **kw: {})
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
@@ -1742,7 +1742,7 @@ def test_an_id_change_with_a_failed_directed_look_does_not_purge(env, monkeypatc
     trigger = _purge_after_raws(env, ulid)
     monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
 
-    def failed(self, _ulid):
+    def failed(self, _ulid, **kw):
         raise store.StoreError("injected failure")
 
     monkeypatch.setattr(store.Drive, "list_one", failed)
@@ -1764,7 +1764,7 @@ def test_an_id_change_with_a_not_found_look_waits_for_the_next_round(env, monkey
     trigger = _purge_after_raws(env, ulid)
     monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
 
-    def gone(self, _ulid):
+    def gone(self, _ulid, **kw):
         raise store.StoreError("error listing: object not found", returncode=3)
 
     monkeypatch.setattr(store.Drive, "list_one", gone)
@@ -1810,7 +1810,7 @@ def test_a_normal_update_round_does_not_look_at_the_folder_again(env, monkeypatc
     ulid, _ = _update_with_old_raw(env, paths)
     looks: list[str] = []
 
-    def spy(self, looked_at):
+    def spy(self, looked_at, **kw):
         looks.append(looked_at)
         return {}
 
