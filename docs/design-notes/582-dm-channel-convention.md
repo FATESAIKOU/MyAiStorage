@@ -94,6 +94,49 @@ uv run python <團隊目錄>/verify-582/verify_role_fake.py > <團隊目錄>/ver
 
 fake 的兩個 id 模擬正在使用的 PM 位址；**沒有對真實「在跑」agent 或 sidecar 做端到端測試**。實際 angareion CLI 的建頻道、收件、廣播與定向分流均有斷言；aicomm send／inbox 以相同 CLI 接 fake backend，攔截 `_wake_one` 記錄目標，僅證明 mention 會進入叫醒候選，不能證明真 sidecar 已叫醒。App、真 GitHub、全艦隊 pin 與換頁不在本次實測範圍。
 
+### 5.1 腳本沒有單獨守住的收件與去重路徑
+
+上面的腳本斷言不單獨守住下列幾項（#589 所述：改壞 M1／M3／M5／M6／M8 不轉紅）。它們目前由原始碼閱讀與既有測試支持，§5 的腳本不單獨守住它們：
+
+- 「to 是別人、mentions 含我」的收件：`src/angareion/backend.py:589-595`（`recipient_matches`）與 `:598-604`（`mention_matches`）。對應測試 `tests/unit/test_angareion_mentions.py::test_a_mention_only_message_is_read_by_to_me_and_by_at_me`（:190，01CCCC 為 `to=OTHER_AI`、`mentions=[ME]`）與 `::test_at_me_spans_channels`（:217）。
+- `--mentioned`（只收 to 我或點名我，不收廣播）：`tests/unit/test_angareion_mentions.py::test_a_broadcast_is_in_to_me_but_not_in_at_me`（:198）；CLI 層 `tests/unit/test_angareion_new_identity.py::test_mentioned_read_keeps_starting_from_the_beginning`（:191，`read --mentioned --json`）；aicomm 轉送 `tests/unit/test_aicomm_inbox.py::test_mentioned_goes_to_both_wait_and_read`（:60）。
+- aicomm 的 to＋同 id mention 去重：`src/aicomm/cli.py:624-626`（合併 `--to` 與 `--mention` 並去重）。對應 `tests/unit/test_aicomm_send.py::test_to_and_mentions_are_each_judged_once`（:344；`to` 預設 `demo-pm-t1`，再加 `--mention demo-pm-t1` 與重複的 `--mention demo-arch-t1`，只查各一次、只叫醒兩位）。
+- 排除自己：`src/aicomm/cli.py:625`（`name != me`）。`--to` 指向自己：`tests/unit/test_aicomm_send.py::test_nobody_pokes_themselves`（:354）。**`--mention` 指向自己：無對應測試**。
+
+### 5.2 repo 外重做的關鍵指令
+
+以下指令的旗標已用 `uv run angareion <子命令> --help` 與 `uv run aicomm send --help` 核對。腳本本身在團隊目錄、不隨 repo（舊的腳本 docstring 檔名不改）。步驟 3～8 若在沒有假後端的環境執行會打真的 GitHub 後端並需要 token，**不要用真 token 照做**；要重做應在 FakeBackend 下執行（團隊腳本即如此）。
+
+```sh
+# 1. 隔離：暫存根目錄，家目錄、TMPDIR、Agora 與 Angareion 路徑都指進去，清掉 XDG_* 與外來設定
+export ISO="$(mktemp -d)"
+export HOME="$ISO/home" TMPDIR="$ISO/tmp" AGORA_CONFIG="$ISO/agora/config" AGORA_CACHE_DIR="$ISO/agora/cache" AGORA_STATE_DIR="$ISO/agora/state" AGORA_CODEX_HOME="$ISO/codex"
+export ANGAREION_CONFIG="$ISO/angareion/config.json" ANGAREION_STATE_DIR="$ISO/angareion/state" ANGAREION_TOKEN_FILE="$ISO/angareion/token"
+mkdir -p "$HOME" "$TMPDIR"; unset $(compgen -e | grep '^XDG_') CLAUDE_CONFIG_DIR OPENCODE_CONFIG_CONTENT CODEX_HOME ANGAREION_IDENTITY
+
+# 2. 斷言隔離（同一行程；不符即中止）：Paths.from_env() 的 config／cache／state 與 HOME、TMPDIR 都要在 $ISO 底下
+uv run python -c 'import os; from agora.store import Paths; r = os.path.realpath(os.environ["ISO"]) + os.sep; p = Paths.from_env(); assert all(os.path.realpath(x).startswith(r) for x in (str(p.config), str(p.cache), str(p.state), os.environ["HOME"], os.environ["TMPDIR"])), "NOT ISOLATED"'
+
+# 3. 建頻道（PMO 身分）
+ANGAREION_IDENTITY=mypmo-pm-m1 uv run angareion channel create role-myaistorage-pm --backend aicompany-channel
+
+# 4. 兩個 PM 各自第一次讀取，建立游標
+ANGAREION_IDENTITY=myaistorage-pm-w1 uv run angareion read --json
+ANGAREION_IDENTITY=myaistorage-pm-w2 uv run angareion read --json
+
+# 5. 只 mention、不帶 to（廣播式點名）
+ANGAREION_IDENTITY=myaientry-secretary-p1 uv run angareion send --channel role-myaistorage-pm --mention myaistorage-pm-w1 --body mention-only
+
+# 6. 定向：to 與同 id mention 一起送
+ANGAREION_IDENTITY=myaientry-secretary-p1 uv run angareion send --channel role-myaistorage-pm --to myaistorage-pm-w1 --mention myaistorage-pm-w1 --body targeted
+
+# 7. 收件驗證：w2 的 --mentioned 不應收到上面兩則（應為 []）；一般 read 與 --channel 的對照見上文輸出
+ANGAREION_IDENTITY=myaistorage-pm-w2 uv run angareion read --mentioned --json
+
+# 8. aicomm 叫醒候選：只 mention 也會進候選；wake 本身要在測試層攔截（記錄 `aicomm.cli._wake_one` 的目標），不是真 sidecar
+ANGAREION_IDENTITY=myaientry-secretary-p1 uv run aicomm send --channel role-myaistorage-pm --mention myaistorage-pm-w1 --body aicomm-mention
+```
+
 以下為成功執行的合併 stdout／stderr 原樣輸出（若有隔離絕對路徑以 `<暫存目錄>` 代換）：
 
 ```text
@@ -273,7 +316,7 @@ ALL CHECKS PASSED (fake wake assumes eligible running/idle agent; no real sideca
 
 現有 `channels.json` 的團隊頻道推得專案：life、llmgateway、myaientry、myaistorage、mycodequality、mycostcontrol、mylinuxpool、mypmo。以相應最短席位可通過 ainame 驗證；其中 `team-mylinuxpool` 是歷史無 team 名稱，`team-mylinuxpool-wN-b`、`team-mypmo-m1-b` 是既有另用頻道，**不**因此多推 `mylinuxpool-wN` 或 `mypmo-m1` 專案。test／實驗頻道不算專案。
 
-以下 16 個頻道目前尚未出現在設定中；由 PMO 在有註冊簿授權與 channel token 的環境建立，本設計未執行真實建立。執行前重新查映射，已存在就跳過，不刪除重建；等重建落地後交 App 刷新。
+以下 16 個頻道目前尚未出現在設定中；由 PMO 在有註冊簿授權與 channel token 的環境建立，本設計未執行真實建立。執行前重新查映射，已存在就跳過，不刪除重建；等重建落地後交 App 刷新。建好 role-* 頻道後，AI 讀者最多約等 `config_pull_interval`（預設 900 秒，`src/angareion/config.py:13`）才會因周期拉取（`src/angareion/channel_config.py:230-240`，`ensure_fresh`）讀到新頻道；`--channel <名>` 查不到時的事件拉取（`channel_config.py:376-384`，`resolve` 呼叫 `refresh_for_lookup`，`:242-247`，節流 30 秒）可能更快。公布前先以 `angareion read --channel <頻道>` 確認看得到。以上是依原始碼的推論，**未實機驗**。
 
 ```sh
 angareion channel create role-life-pm --backend aicompany-channel
