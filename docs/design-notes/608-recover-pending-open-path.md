@@ -13,6 +13,7 @@
 | v1 | 初版（作者）。 |
 | v2 | 架構師核准時的修改：C-3 改成「先單查、說不在才用完整列表確認」（保住 `sessions/` 不存在時的答案）；C-1／C-8a 的筆數只數鎖是空的記錄；C-4 的位置、fork 與 `--no-sync`；`main` 取 `only` 不得丟例外；`recover_pending` 維持回傳 `None`；T-9 不改 `calls.log` 的行格式；(b) 補存後這一次開啟不會命中快路徑；PR 切分；J-6 的前後次數。見第 9 節 |
 | v2.2 | 照非作者審查（1 中 4 低）與 PM 第三輪裁定 J-12、J-13：C-8b／C-8c 的文字改老實（不含前綴、記錄位置、不要刪、不說會再試）、列出 C-5 的文字；第 3、4 節與 7.2 的 T-6／T-9 就地改成第 9 節的版本；C-3 把「回應讀不懂」與「設定錯」分開並補 T-6 兩格、寫明 `edit` 的行為變動（C-17）；補 T-11、T-8 的 `--no-sync`；互動模式的結論 |
+| v2.3 | PM／PMO 的 J-14：C-8b／C-8c 一行就看得懂（原因、哪個 session、記錄在哪、出口是開新對話），因此 `recover_pending` 改成交出原因（回傳 `str | None`）；新增 9.12「對呼叫端的影響」；被擋時記錄不動的契約 C-18 與測試 T-12 |
 | v2.1 | PM 第二輪裁定 J-7…J-11：C-4 對 fork 也擋（只擋鎖是空的記錄）；`--no-sync` 的文字 C-8c；C-15、C-16；主 spec 跟著 PR-1／PR-3；設計先單獨合（9.4、9.8、9.9、9.11） |
 
 ## 1. 現況
@@ -120,9 +121,10 @@ src/agora/cli.py:3146
 
 ```python
 def recover_pending(paths: store.Paths, *, notice_only: bool = False,
-                    only: str | None = None) -> None:
+                    only: str | None = None) -> str | None:
     """…既有說明…。only：只補這個 ulid 的記錄（開啟路徑用）；其他記錄不讀內容、不改名、不寫、
-    不補存，只探測鎖來數筆數並印 C-8a。only 為 None 時補全部（現況）。"""
+    不補存，只探測鎖來數筆數並印 C-8a。only 為 None 時補全部（現況）。
+    回傳：only 那一筆這次沒補成而留著時的原因（一行字）；其餘情況 None（9.3）。"""
 ```
 
 （v2.2：本節已就地改成第 9 節的定案；細節與理由在 9.1、9.3、9.4。）
@@ -206,6 +208,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 - **T-9 N-5 前景與背景分開數**：`AGORA_UPLOAD` 不設（非 inline），開啟 c5 之後，由測試行程（開啟者）發出的完整列表 = 0；上傳行程的另計。計數的做法照 9.6（不改 `calls.log` 的行格式）；要等上傳行程結束時用既有的 `_wait_for`（`test_cli_sync.py`）。
 - **T-11 C-13**：`continue` 不帶 id、帶兩個 id、不帶 `--agent` 三種，stderr 與結束碼和基底相同，而且別的 session 的記錄照現況被補存（`only=None`）。
 - **T-3f、T-3n**：見 9.9 的 C-15、C-16。
+- **T-12 C-18**：一般、`--fork`、`--no-sync` 三種被擋的情況，指令前後記錄檔仍在、bytes 相同；stderr 的最後一行是 C-8b（或 C-8c）的整行，含原因、`agora:<ULID>`、記錄檔路徑與「開新對話」。補存失敗的替身要在碰記錄之前就失敗（例如 `_collect_new` 丟例外），見 9.12 的「沒驗到」。
 - **T-10 search 的成本（S1）**：c5 下 `search` 的完整列表 = 節流同步（0 或 1）+ 5 × 上傳的 3 次；單查 = 5（inline）。（推論，實作後驗。）
 
 ### 7.3 不改的既有測試
@@ -270,7 +273,12 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 
 ### 9.3 `recover_pending` 與 `main`
 
-- 簽名：`recover_pending(paths, *, notice_only=False, only: str | None = None) -> None`。**維持回傳 `None`**：C-8a 那一行由 `recover_pending` 自己印（其他幾行也是它印的），呼叫端不需要筆數。
+- 簽名：`recover_pending(paths, *, notice_only=False, only: str | None = None) -> str | None`。C-8a 那一行由 `recover_pending` 自己印，不回傳筆數。**回傳值是「`only` 那一筆這次試了補存、沒補成、記錄留著」的原因**（J-14 要 C-8b 一行就帶原因，而原因只有這裡知道）：
+  - 補存丟例外 → 例外的字串（與既有「補存 … 失敗，下次再試：…」那一行的原因同一個字串；那一行照舊印）；
+  - 沒有例外但記錄被留著（`pending_kept`）→ 固定字串 `目標的狀態這次確認不了`；
+  - 其餘（`only=None`、沒有那一筆、補成了、`notice_only`、取不到鎖）→ `None`。
+  - 原因裡的換行換成空白，保持一行。
+- `main` 把回傳值放在 `args.unsaved_reason`（`main` 已經這樣在 `args` 上放 `agent_arg_dash`）；`cmd_continue` 用 `getattr(args, "unsaved_reason", None)` 讀，讀不到或是 `None` 時原因寫 `這次沒有試補存`。拒不拒絕**不看這個值**，只看「記錄還在、沒人持鎖」（9.4）；這個值只決定訊息裡的原因。
 - `only` 有值時：只處理 `pending/<only>.json`；`*.json.tmp` 的清理照舊。其他記錄**不讀內容、不改名、不寫、不補存**。
 - **C-1／C-8a 的筆數只數「鎖是空的」的記錄**（用與 `store.continuing` 相同的探測：開檔、非阻塞取鎖、立刻放掉）。原提案寫「不開、不鎖」，但那樣只能數檔名，會把別的終端機正在跑的接續也說成「中斷的接續」。探測不讀內容；它與另一個行程的 `recover_pending` 同時發生時，對方那一輪可能跳過那一筆、下一個指令再補（既有的行為：取不到鎖就 `continue`）。
 - `notice_only`（`--no-sync`）時 `only` 不改變行為：照現況對每一筆鎖是空的記錄印既有的那一行，不印 C-8a。
@@ -286,10 +294,11 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 - **`--no-sync`（PM 裁定 J-8）**：`continue --no-sync` 時 `recover_pending` 不補，來源自己的中斷記錄一定還在，C-4 照樣拒絕（`EXIT_ERROR`），但文字改用 C-8c，不說「重跑會再試」。`cmd_continue` 用 `args.no_sync` 選文字。
 - **C-8 的文字（定案；J-12、J-13）**。`<路徑>` 是 `paths.pending / "<ULID>.json"` 的完整路徑：
   - C-8a（`recover_pending` 自己印）：`[agora] 有 <N> 筆中斷的接續待補存（不是這個 session 的；下一個不開啟 session 的指令會補存）`；N 只數鎖是空的記錄（J-9）。
-  - C-8b（不帶 `--no-sync`）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟；原因見上面「補存 … 失敗」那一行，排除原因後重跑 continue。記錄在 <路徑>，不要刪`
-  - C-8c（帶 `--no-sync`）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟；請不帶 --no-sync 重跑 continue。記錄在 <路徑>，不要刪`
+  - C-8b（不帶 `--no-sync`）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟（原因：<原因>）。排除原因後重跑 continue，或開新對話（不接續這個 session）。記錄在 <路徑>，不要刪`
+  - C-8c（帶 `--no-sync`）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟（原因：帶了 --no-sync，這次沒有補存）。請不帶 --no-sync 重跑 continue，或開新對話（不接續這個 session）。記錄在 <路徑>，不要刪`
+  - 兩行都是單獨一行就完整（J-14）：哪個 session（`<id>` 是 `agora:<ULID>`）、原因、記錄檔的位置、出口。只用 agora 自己的說法，不寫任何呼叫端的參數名。
   - C-5（防禦，正常流程不應出現）：`[agora] session <id> 已有一筆還沒補存的接續記錄，不覆寫：<路徑>`
-- **失敗原因怎麼帶（J-12）**：原因由既有的那一行帶出——`recover_pending` 在同一次指令裡、C-8b 之前已經印了 `[agora] 補存 <ULID> 失敗，下次再試：<原因>`（離線、agent 端的檔不在等，都是那個例外的字串）。C-8b 不重複原因字串，只指向那一行。這樣做的理由是形狀：原因只有 `recover_pending` 知道，`cmd_continue` 的檢查看的是「記錄還在」這個事實（這樣 fork、`pending_kept` 與別的行程留下的記錄都是同一個檢查），不必為了一個字串在 `main` 與 `cmd_continue` 之間多傳一個值。代價：`pending_kept`（目標狀態不明、沒有例外）時上面沒有「失敗」那一行，只有補存當時說的話；既有那一行的「下次再試」字樣不改（它對其他指令仍然成立）。PM 若要原因字串直接出現在 C-8b 那一行，需要讓 `recover_pending` 把原因交出來，請回覆，我改 9.3。
+- **失敗原因怎麼帶（J-12、J-14）**：原因字串直接寫在 C-8b 那一行，來源是 `recover_pending` 的回傳值（9.3）。既有的 `[agora] 補存 <ULID> 失敗，下次再試：<原因>` 那一行照舊在前面印（文字不改，它對其他指令仍然成立），所以原因會出現兩次；呼叫端只帶回最後一行也看得懂。離線與壞掉不分兩句，原因字串帶出來即可。
 - **沒有出口的情況（J-12）**：補存一直失敗時，這個 session 的 `continue`（與 `--fork`）會持續被擋；這是接受的（不丟資料優先）。#608 不加新參數、不加丟棄的路；出口是開新對話，或由人處理那筆記錄。「明確放棄那一段」另開後續的 d。
 - **互動模式**（審查者讀到的，我沒有另外驗）：不帶參數的 `agora` 走 `tui.main`，不經過 `main` 的 `recover_pending`；TUI 的接續是再呼叫 `cli.main`／子行程帶 `continue session …`，所以仍然經過 `main` → `recover_pending(only=…)` → `cmd_continue`，C-4 與命令列相同。依據只有 `tui.py` 的兩個呼叫行，沒有追完整的畫面流程。
 
@@ -335,6 +344,7 @@ C-1（9.3 修）、C-2、C-3（9.1 改寫）、C-4（9.4 修）、C-5（9.4 修�
 - **C-15** `continue --fork`：來源的記錄還在而且鎖是空的 → 不開 agent、不建 fork、`EXIT_ERROR`、C-8b（或 C-8c）；來源的記錄被持鎖 → 照現況放行。（測試 T-3f：兩種各一。）
 - **C-16** `continue --no-sync`（含 `--fork`）遇到來源自己的中斷記錄 → 不開 agent、記錄原樣、`EXIT_ERROR`、stderr 是 C-8c 而不是 C-8b。（測試 T-3n。）
 - **C-17** `AGORA_LOOK_TIMEOUT_SECONDS` 是壞值時 `_lost_in_cloud` 丟 `StoreError`（不回 `False`、不列表）；回應讀不懂時回 `False`、不列表（9.1；T-6 的最後兩格）。
+- **C-18** 被擋時那筆記錄不被動到：C-4 拒絕（一般、`--fork`、`--no-sync` 三種）前後，`pending/<來源 ULID>.json` 仍在、bytes 相同；`cmd_continue` 從檢查到丟例外之間不寫、不改名、不刪任何 pending 檔，也不建 `.json.tmp`。（測試 T-12：三種各一，比指令前後的 bytes。）
 - **C-14** `_lost_in_cloud` 在 `sessions/` 不存在時回 `False`（T-6 的那一格）；`edit` 與 `continue` 沒命中在這個狀態下不說「雲端沒有」。
 
 無專屬測試的：**C-9**（沒有新參數與結束碼；由 T-3、T-3f、T-3n 的結束碼斷言間接涵蓋）、**C-11**（`search` 的同步與節流不動；既有測試原樣通過即是）、**C-10**（由 T-1、T-3 的「記錄原樣」斷言涵蓋）、**C-12**（現況，不動）。
@@ -353,8 +363,21 @@ C-1（9.3 修）、C-2、C-3（9.1 改寫）、C-4（9.4 修）、C-5（9.4 修�
 
 | PR | 內容 | 契約 | 測試 | 依賴 |
 |---|---|---|---|---|
-| PR-1 | `cmd_continue` 的拒絕（含 fork、`--no-sync`）、`_write_pending` 不覆寫、C-8b／C-8c；主 spec 的這一部分（J-10） | C-4、C-5、C-8b、C-8c、C-9、C-10、C-15、C-16 | T-3（先紅後綠，留在 repo）、T-3f、T-3n、T-4、T-5 | 無 |
+| PR-1 | `recover_pending` 回傳原因（還沒有 `only`：回傳的是「這個指令的目標那一筆」的原因，`main` 在 `continue` 恰好一個 id 時取它）、`cmd_continue` 的拒絕（含 fork、`--no-sync`）、`_write_pending` 不覆寫、C-8b／C-8c；主 spec 的這一部分（J-10） | C-4、C-5、C-8b、C-8c、C-9、C-10、C-15、C-16、C-18 | T-3（先紅後綠，留在 repo）、T-3f、T-3n、T-4、T-5、T-12 | 無 |
 | PR-2 | `_lost_in_cloud` 先單查 | C-3、C-6、C-11、C-14、C-17 | T-6、T-7；`test_recover_pending_608.py` 的 (b) 改數字 | 無 |
 | PR-3 | `recover_pending(only=)`、`main` 傳 `only`、C-8a；主 spec 的這一部分（J-10） | C-1、C-2、C-7、C-8a、C-12、C-13 | T-1、T-2、T-8、T-9、T-10、T-11；(c1)(c5) 改數字 | 建議在 PR-1 之後（C-1 讓「只補自己的」成為開啟前唯一的補存，C-4 先在比較單純） |
 
 PR-2 行為不變，不動主 spec（J-10）。設計文件、D-44 與總圖先以單獨的設計 PR 合，再派 PR-1（J-11）。架構師不寫 `openspec/`。
+
+### 9.12 對呼叫端的影響（J-14）
+
+呼叫端指的是替使用者或別的程式執行 `agora continue session <id> …` 的東西（例如開隊員的服務）。agora 不知道呼叫端是誰，下面只用 agora 的說法。
+
+- **什麼情況會被擋**：要接續（或 `--fork`）的 session 在這台機器上有一筆中斷的接續還沒補存（`pending/<ULID>.json` 在、沒人持鎖），而這一次補存沒有成功（離線、agent 端那一段對話的檔不在了、目標狀態確認不了…），或帶了 `--no-sync` 所以沒有補。
+- **看到什麼**：結束碼 `EXIT_ERROR`（2），沒有開 agent；stderr 最後一行是 C-8b 或 C-8c，一行裡有 session id、原因、記錄檔的位置與出口。呼叫端把這一行原樣帶回給操作的人就夠。
+- **和以前的差別**：以前這種情況會照樣開 agent，而且把那筆記錄蓋掉——接上的是少一段的對話，而且沒有任何提示。現在是被擋，不是悄悄少一段。
+- **「帶著原 session 重開」的路都會遇到**：凡是最後落到 `continue` 原 session 的做法（包括切換失敗後退回去接原 session 的回退路徑），在上面的情況下都會被擋。重試只有在原因排除之後才會過；原因排除不了時，不要一直重試。
+- **出口**：開新對話（不接續這個 session），由操作的人用交接檔接手；那筆記錄留在原地等人處理，不要刪。#608 不提供「放棄那一段」的參數（J-12；後續另開單）。
+- **那筆記錄不會被動到**（C-18）：被擋前後檔案還在、內容相同。
+- **不受影響的**：session 正被另一個接續持鎖時仍是 `EXIT_LOCKED`（4）與 `agora-locked <id>` 那一行；`--fork` 在來源被持鎖時照舊放行。
+- **沒驗到**：補存在失敗之前會不會已經改寫過那筆記錄（例如先存了一部分再失敗），我沒有逐條讀 `_write_one` 之後的路徑；C-18 保證的是 `cmd_continue` 的拒絕本身不動記錄，T-12 用「碰記錄之前就失敗」的替身。實作時若發現補存失敗的路上本來就會改寫記錄，在實作報告列出，不在這張單改它。
