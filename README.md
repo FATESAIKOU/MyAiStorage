@@ -256,7 +256,7 @@ agy 的對話是一個 SQLite 檔（`~/.gemini/antigravity-cli/conversations/<id
 
 ## Angareion 本機 REST 使用量
 
-CLI 預設以 best-effort 記錄每次 REST transport 嘗試；設定 `ANGAREION_USAGE=off` 或 `0` 可停用，未知值也會停用。紀錄在 state 目錄的 `usage/requests.jsonl`（上一代為 `.1`）；新目錄權限 0700，檔案 0600，每代最多 4 MiB。欄位為版本、UTC 時間、身分、命令、方法、路徑類別、狀態、條件請求與可選的額度累計值；不保存 URL、token 或內容。鎖競爭、輪替、磁碟錯誤及程序終止可能造成遺失，不是稽核紀錄。支援本機 POSIX 檔案系統。保留期量級：`wait` 每 15 秒一筆、每筆約 130 B，多個身分共用同一 state 目錄時，4 MiB 兩代約一天上下，離線彙整要在輪替前收。
+CLI 預設以 best-effort 記錄每次 REST transport 嘗試；設定 `ANGAREION_USAGE=off` 或 `0` 可停用，未知值也會停用。紀錄在 state 目錄的 `usage/requests.jsonl`（上一代為 `.1`）；新目錄權限 0700，檔案 0600，每代最多 4 MiB。`.1` 若是 symlink 或非 regular file 等不安全的檔，記帳會整個停掉。欄位為版本、UTC 時間、身分、命令、方法、路徑類別、狀態、條件請求與可選的額度累計值；不保存 URL、token 或內容。鎖競爭、輪替、磁碟錯誤及程序終止可能造成遺失，不是稽核紀錄。支援本機 POSIX 檔案系統。保留期量級：`wait` 每 15 秒一筆、每筆約 130 B，多個身分共用同一 state 目錄時，4 MiB 兩代約一天上下，離線彙整要在輪替前收。
 
 離線彙整：`python scripts/angareion_usage.py path/to/requests.jsonl.1 path/to/requests.jsonl`。輸出為 TSV 的觀測次數，額度累計值不會加總為消耗量。
 

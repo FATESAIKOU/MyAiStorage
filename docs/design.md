@@ -417,7 +417,7 @@ Claude 用過 `/clear` 時，照常存 `/clear` 之前的部分，並印出之�
 - **先在本機不見，再談 Drive**（2026-10-03，change `local-first-writes`）：前景把這個 Session 從**本機鏡像與索引拿掉**、寫墓碑到 `<state>/deleted`、**拿掉 outbox 裡那一筆**（還沒上傳的編輯不會先被傳上去，L3）、把 ULID 放進 `<state>/trash-queue/`（空檔即可），然後啟動背景。指令不等垃圾桶。
 - **背景**對佇列裡每個 ULID 跑**一次 `purge`**（不是逐檔刪再加 rmdirs：那樣 Drive 垃圾桶裡會是零散檔案），沿用下面 S1-4／S1-4b 的判斷；成功的從佇列移除，**失敗的留在佇列裡等下一個指令**並說一聲，而且不擋住後面那幾筆。
 - **雲端沒有的 Session 只刪本機，不進佇列**（L6）：沒有東西要 purge。指令的結尾句也只在真的有排隊時才說「背景移到 Drive 垃圾桶」。
-- **佇列裡的 ULID**：`sync` 列檔看到時不放進索引、也不算進 `mark_missing`（所以不會被當成「別台刪掉的」又冒出來）；**`pull`、`push` 都拒絕**，說「正在刪除」（M5），兩個都用同一個 `store.queued_for_trash(paths)` 判斷（N10）；每個指令開頭提醒「有 N 個等著移到 Drive 垃圾桶」（L4），背景正在跑時不提醒。
+- **佇列裡的 ULID**：`sync` 列檔看到時不放進索引、也不算進候選（`candidates`）（已標記者依同步候選集合以 `unmark_missing` 清除）（所以不會被當成「別台刪掉的」又冒出來）；**`pull`、`push` 都拒絕**，說「正在刪除」（M5），兩個都用同一個 `store.queued_for_trash(paths)` 判斷（N10）；每個指令開頭提醒「有 N 個等著移到 Drive 垃圾桶」（L4），背景正在跑時不提醒。
 - Drive 上 `sessions/<ULID>/` 整個**移到 Drive 垃圾桶**（30 天內可以在 Drive 網頁還原）。裡面的 `session.md`、所有 `seg-*`、舊格式的 `raw-*.json` 一起進去——**舊 raw 沒有逐檔刪的程式，丟舊 Session 就是它唯一的下場**。
 - 一定要加 `--yes`，沒加就只印出會刪什麼，exit 1。
 - 有子 Session（別的 Session 的 `parents` 指向它，fork 出來的也算）時不刪，列出那些子 Session，exit 1。

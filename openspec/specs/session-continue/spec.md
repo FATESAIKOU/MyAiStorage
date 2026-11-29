@@ -50,6 +50,19 @@
 - **WHEN** A 已經有 fork 出來的 B，原本的 agent session 又多了對話，再 `agora import` 它
 - **THEN** A 原地更新，沒有另建新的 Session
 
+### Requirement: 附加 role tag 時的 title（#595）
+import、continue（含 fork）與 edit 在套用 header overlay 後，若本次 `--add-tag` 真正新增有效 role tag，且使用者 updates 沒有 `title` 鍵，MUST 將 title 設為去重後最後新增的有效 role 的完整後綴，原樣保留空白。有效 role 是大小寫敏感的 `role:` 前綴，後綴非空且不全是空白。明示 `title`（含 null、空字串與 header-file）MUST 優先。
+
+只用 header 改 tags、純 `$EDITOR` 編輯、重加 overlay 後已有的 role、merge，MUST NOT 因 role 推導 title；歷史資料 MUST NOT 回填。continue 的更新仍依既有寫回時機進行。
+
+#### Scenario: overlay 後新增多個 role
+- **WHEN** overlay 後已有 `role:A`，依序附加 `role:B`、`role:C`、`role:B`、`role:A`，且沒有明示 title
+- **THEN** 去重後最後新增的 role 是 C，title 為 `C`；已有的 A 與重複的 B 不改變順序
+
+#### Scenario: overlay 已有 role 或明示 title
+- **WHEN** header 已設 `tags=[role:R]` 再 `--add-tag role:R`，或同時明示 `title` 並新增 role
+- **THEN** 前者不推導 title；後者保留明示 title
+
 ### Requirement: 接續期間定期寫回
 `agora continue`（含 `--fork`）啟動 agent 之後，agent 執行期間 MUST 每隔 `--sync-period` 分鐘把 agent 目前的整份對話寫回接續的那個 Session，並和其他寫入一樣先存在本機、再由背景上傳到 Google Drive。
 
