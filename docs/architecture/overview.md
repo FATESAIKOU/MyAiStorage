@@ -232,11 +232,11 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ## agora continue 的開啟單查（#602 (a2)；設計審查中、待實作）
 
-決定見 decisions D-42；設計 `docs/design-notes/602-continue-directed-look.md`（v3；v1、v2 被非作者審查退回，v3 待複審）。以下是設計，程式還沒有。沒有新的模組邊（`cli → store`）。
+決定見 decisions D-42；設計 `docs/design-notes/602-continue-directed-look.md`（v4；v1、v2、v3 被非作者審查退回，v4 待複審）。以下是設計，程式還沒有。沒有新的模組邊（`cli → store`）。
 
 - **呼叫鏈**：`cmd_continue` → `store.Index(paths)`（原本就有的那一次）→ `_refuse_cross_agent_source` → `store.seen_current(paths, index, ulid)` → `{queued_for_trash, outbox_folders, Index.row／cloud_has（SELECT）, md5_file, _directed_look → Drive.list_one, _folder_state, raw_complete}`。回 header → 對這一份 header 做 cross-agent 檢查，之後 `_refuse_unreadable_raw` → … → `_start_child` 都用這一份；回 `None` → 原本的 `_sync_for` → `_refuse_cross_agent_source` → `_refuse_if_gone` → `_header_for`。
 - **`seen_current` 的界線**：不建構 `Index`、不呼叫索引的寫入方法、不下載、不寫檔、不呼叫 `Drive.list_sessions`／`index_pending`／`kick_uploader`／`outbox_ulids`；`None` 的意思是「這裡不下結論」，不是「不在」。刪除判定仍只在 `_lost_in_cloud` 與 `sync`。`Index` 的建構本身可能有寫入（未 ready 時建表、版本不符時重建），那發生在 `seen_current` 之外、原本就有的位置。
-- **沒有消除的**：觀察之後到 agent 啟動之間，Drive 或本機被別的行程改動的時間窗，與原本的路徑同等；「還在」只靠一次單查；這次開啟不做完整列表順帶的維護。細節見設計 2.5。
+- **沒有消除的**：觀察之後到 agent 啟動之間，Drive 或本機被別的行程改動的時間窗，與原本的路徑同等；「還在」只靠一次單查；這次開啟不做完整列表順帶的維護；raw 仍由子行程的 `fetch_raw` 照原本的做法取得（段消失時跟隨新版 manifest，header 與 raw 可能不同版，原本的路徑也一樣）。細節見設計 2.5。
 - **設定**：沒有新的；單查的 timeout 是既有的 `look_timeout()`，值不合法照 D-41 往上拋。
 - **診斷**：問過 Drive 而沒有定論、或本機狀態讀不到時，經 `warn` 各說一行（stderr）。
 - **範圍外**：`show`／`edit`／`merge`／`search` 仍走 `_sync_for`／`sync`；`recover_pending` 的完整列表不變。
