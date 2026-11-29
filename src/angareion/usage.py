@@ -10,6 +10,7 @@ import stat
 from typing import Protocol
 from urllib.parse import urlsplit
 
+from ainame import is_valid
 from angareion.transport import HttpTransport
 
 COMMANDS = frozenset(('read', 'wait', 'send', 'log', 'decision', 'channel'))
@@ -19,20 +20,7 @@ MAX_LINE = 1024
 
 
 def _identity(value):
-    if not isinstance(value, str) or len(value) > 32 or not re.fullmatch(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)+', value):
-        return None
-    parts = value.split('-')
-    roles = {'pm', 'secretary', 'arch', 'impl', 'test', 'rev'}
-    indices = [i for i, p in enumerate(parts) if i and p in roles]
-    if not indices:
-        return None
-    i = indices[-1]
-    if i + 1 >= len(parts) or not re.fullmatch(r'[a-z][a-z0-9]{0,7}', parts[i + 1]):
-        return None
-    tail = parts[i + 2:]
-    if parts[i] in ('pm', 'secretary'):
-        return value if not tail else None
-    return value if len(tail) == 1 and re.fullmatch(r'[1-9][0-9]?', tail[0]) else None
+    return value if is_valid(value) else None
 
 
 def path_class(url):

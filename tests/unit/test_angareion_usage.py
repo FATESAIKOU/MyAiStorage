@@ -389,22 +389,44 @@ def test_c11_rollback_failure_repairs_next_write(monkeypatch, tmp_path):
     assert len(lines) == 2 and all(json.loads(line) for line in lines)
 
 
-def test_c12_identity_matches_reference():
+def _load_script():
     import importlib.util
-    from ainame import is_valid
     script = Path(__file__).resolve().parents[2]/'scripts/angareion_usage.py'
     spec = importlib.util.spec_from_file_location('usage_script', script); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+
+
+def test_c12_script_enums_match_writer():
+    from angareion import usage
+    mod = _load_script()
+    assert mod.COMMANDS == usage.COMMANDS | {'unknown'}
+    assert mod.METHODS == usage.METHODS | {'OTHER'}
+    assert mod.CLASSES == usage.CLASSES
+
+
+def test_c12_identity_matches_reference():
+    import ainame
+    from ainame import is_valid
+    from angareion.usage import _identity
+    mod = _load_script()
     names = ['project-pm-w1', 'p-impl-w1-1', 'p-rev-test-1', 'p-impl-pm-1', 'p-pm-w1-1', 'p-impl-w1-01', 'p-pm-1', 'x'*30+'-pm-a', 'p--pm-a', 'p-arch-a-99']
-    roles = ['pm', 'secretary', 'arch', 'impl', 'test', 'rev', 'x']
+    # boundaries: exactly MAX_LEN, one over, exactly TEAM_MAX_LEN, one over
+    team = 't'*ainame.TEAM_MAX_LEN
+    pad = 'p'*(ainame.MAX_LEN - len(f'-pm-{team}'))
+    names += [f'{pad}-pm-{team}', f'p{pad}-pm-{team}', f'p-pm-{team}', f'p-pm-{team}x']
+    roles = list(ainame.ROLES) + ['x']
     for project in ['p', 'p-impl', '1', 'p--x']:
         for role in roles:
             for team in ['w1', 'pm', '1', 'longteam9']:
                 for suffix in ['', '-1', '-0', '-01', '-99', '-100']:
                     names.append(f'{project}-{role}-{team}{suffix}')
-    from angareion.usage import _identity
+    assert any(len(n) == ainame.MAX_LEN and is_valid(n) for n in names)
+    assert any(is_valid(n) is False and len(n) == ainame.MAX_LEN + 1 for n in names)
     for name in names:
         assert bool(mod.IDENTITY.fullmatch(name)) == is_valid(name), name
-        assert (_identity(name) is not None) == is_valid(name), name
+        assert (_identity(name) == name) == is_valid(name), name
+    for bad in (None, 5, b'p-pm-w1', ['p-pm-w1'], 'p-pm-w1' + 'x'*300, ''):
+        assert _identity(bad) is None
 
 
 def test_c12_multifile_bad_lines_and_offline(monkeypatch, tmp_path, capsys):
