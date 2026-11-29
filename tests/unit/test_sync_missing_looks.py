@@ -463,6 +463,16 @@ def test_m1_look_timeout_default_override_and_bad_values(world, monkeypatch):
         monkeypatch.setenv("AGORA_LOOK_TIMEOUT_SECONDS", bad)
         with pytest.raises(store.StoreError):
             store.look_timeout()
+        calls = []
+
+        class Drive:
+            def list_one(self, ulid, timeout=None):
+                calls.append(ulid)
+                return {}
+
+        with pytest.raises(store.StoreError):
+            store._directed_look(Drive(), ghosts[0])
+        assert calls == [], "a bad setting must not reach list_one"
 
 
 def test_m2_killed_inside_add_missing_leaves_the_cursor_on_the_previous_one(world, monkeypatch):

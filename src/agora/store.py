@@ -1614,8 +1614,9 @@ def _directed_look(drive: Drive, ulid: str) -> _Look:
     status, with "directory not found"). Everything else that goes wrong is a look
     that failed, never a deletion: not seeing is not seeing it gone (V6).
     """
+    timeout = look_timeout()  # a bad value is a setting error: raise, never "not seen"
     try:
-        return _Look(True, drive.list_one(ulid, timeout=look_timeout()))
+        return _Look(True, drive.list_one(ulid, timeout=timeout))
     except StoreError as e:
         # The fake says the same words with rc=1; a real rclone can answer either way.
         if e.returncode == 3 or "directory not found" in str(e):
