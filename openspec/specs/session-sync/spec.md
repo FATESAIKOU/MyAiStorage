@@ -48,9 +48,9 @@
 - **THEN** 拒絕這一個、exit 非 0，說明沒有原地轉存、要重匯請用 `agora import … --as-new`；Drive 原樣不動
 
 ### Requirement: 雲端沒有的 Session 保留在本機並標記
-同步時，**只有在這次列檔完整成功**時，本機有、列檔沒有、而且不在 outbox、也不是**正在接續中**（`pending/<ULID>.json` 的鎖有人拿著；只是留下來、沒有人拿鎖的記錄不算）的 Session，經直接查詢確認雲端沒有後 MUST 被標成「雲端沒有」，鏡像與索引 MUST 保留。列檔失敗、離線或 Drive 上沒有 `sessions/` 時，MUST NOT 新增或清除任何標記。雲端又出現時，下一次同步 MUST 清除標記。還在 outbox 的 MUST 顯示為「未上傳」，不算雲端沒有。已標記但本輪不再是候選（進了 outbox、正在接續或在刪除佇列）的 Session MUST 在直接查詢前的步驟 A 清除標記；已標記且仍是候選的 MUST NOT 重問。
+同步時，**只有在這次列檔完整成功**時，本機有、列檔沒有、而且不在 outbox、也不是**正在接續中**（`pending/<ULID>.json` 的鎖有人拿著；只是留下來、沒有人拿鎖的記錄不算）的 Session，經直接查詢確認雲端沒有後 MUST 被標成「雲端沒有」，鏡像與索引 MUST 保留。列檔失敗、離線或 Drive 上沒有 `sessions/` 時，MUST NOT 新增或清除任何標記。雲端又出現時，下一次同步 MUST 清除標記。還在 outbox 的 MUST 顯示為「未上傳」，不算雲端沒有。已標記但本輪不再是候選（進了 outbox、正在接續或在刪除佇列）的 Session MUST 在任何直接查詢之前清除標記；已標記且仍是候選的 MUST NOT 重問。
 
-每輪對未標記的候選直接查詢最多 `AGORA_MISSING_LOOKS` 筆（預設 30），或到 `AGORA_MISSING_LOOK_SECONDS` 秒（預設 20）為止；至少查一筆，時間在兩筆之間檢查，故單筆可超過整輪預算。`AGORA_LOOK_TIMEOUT_SECONDS` 限制單筆查詢（預設 10 秒）。三者須為正整數，未設或空值用預設，無效值 MUST 報錯。
+每輪對未標記的候選直接查詢最多 `AGORA_MISSING_LOOKS` 筆（預設 30），或到 `AGORA_MISSING_LOOK_SECONDS` 秒（預設 20）為止；至少查一筆，時間在兩筆之間檢查，故單筆可超過整輪預算。`AGORA_LOOK_TIMEOUT_SECONDS` 限制單筆查詢（預設 10 秒）。三者須為正整數，未設或空值用預設。有待確認候選時，無效的 `AGORA_MISSING_LOOKS`／`AGORA_MISSING_LOOK_SECONDS` MUST 報錯（不論鎖忙）；無效的 `AGORA_LOOK_TIMEOUT_SECONDS` 只在實際發出查詢時報錯。沒有待確認候選時三者都不解析，壞值不報錯。
 
 MUST 只由一個行程確認；鎖忙的行程跳過該輪。每筆確認不在即持久標記並記錄查詢進度，中斷後已完成的結果保留，後續輪次從進度繼續輪詢。未查、逾時或查詢失敗、以及空資料夾均非刪除證據（V6），MUST NOT 標為雲端沒有；明確不存在或只剩沒有 `session.md` 的孤兒檔才算確認不在。查詢有剩餘或鎖忙時 MUST 輸出診斷；一般 CLI 診斷在 stderr，MUST NOT 污染 `--json` 的 stdout。
 
