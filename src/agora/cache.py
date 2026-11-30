@@ -170,7 +170,7 @@ def pull(paths: store.Paths, ids: list[str], agents: dict, *,
                 before = drive.fetched
                 _pull_agora(paths, drive, index, remote, bare, not_exist_delete)
                 fresh = (drive.fetched == before and bare in (remote or {})   # fetched nothing,
-                         and not (paths.outbox / bare).is_dir() and index.header(bare) is not None)
+                         and not _waiting(paths, bare) and index.header(bare) is not None)
             else:
                 if kind not in listed:
                     listed[kind] = _listed(agents, kind)
@@ -213,6 +213,18 @@ def _absent(paths: store.Paths, ulid: str, said: str) -> None:
     _line(f"{ulid} 雲端沒有，{said}")
 
 
+def _waiting(paths: store.Paths, ulid: str) -> bool:
+    """True when a version of this id has not been confirmed on Drive yet.
+
+    The same answer the sync guard uses (#610): `store.waiting_ulids` is the one
+    definition of "not on Drive yet" - a plain outbox entry, a `.old-` a crashed
+    stage left, or a `.done-` an uploader set aside to compare (H1). Read at the
+    moment of the decision, never cached for the batch: an uploader can claim the
+    entry between two ids, and a write-back can start after the listing was taken.
+    """
+    return ulid in store.waiting_ulids(paths)
+
+
 def _pull_agora(paths: store.Paths, drive: store.Drive, index: store.Index,
                 remote: dict | None, ulid: str, not_exist_delete: bool) -> None:
     """One `agora:` id from Drive, into the mirror and the index."""
@@ -224,7 +236,7 @@ def _pull_agora(paths: store.Paths, drive: store.Drive, index: store.Index,
         if not not_exist_delete:
             _absent(paths, ulid, "本機的不動")
             return
-        if (paths.outbox / ulid).is_dir():
+        if _waiting(paths, ulid):
             _line(f"{ulid} 還沒上傳，不能刪")
             return
         if store.continuing(paths, ulid):
@@ -245,9 +257,11 @@ def _pull_agora(paths: store.Paths, drive: store.Drive, index: store.Index,
         store.forget_local(paths, ulid)
         _line(f"{ulid} 雲端沒有，本機的副本已刪")
         return
-    if (paths.outbox / ulid).is_dir():
+    if _waiting(paths, ulid):
         # What is in the outbox is newer than anything on Drive: pulling would put
         # the older copy in the mirror and the session would go backwards (S2-7).
+        # `waiting_ulids` also counts the `.done-` an uploader has set aside to
+        # compare, which is the same "not on Drive yet" (design #613).
         _line(f"{ulid} 還沒上傳，不覆蓋本機這一份")
         return
     # S1/G3: an unfinished session (its header names a raw that is not there yet)
