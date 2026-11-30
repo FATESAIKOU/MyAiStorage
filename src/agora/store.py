@@ -1719,18 +1719,33 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
     return before[1] if after == before else None
 
 
-def _really_gone(drive: Drive, ulid: str, say) -> bool:
+def really_gone(drive: Drive, ulid: str, say) -> bool:
     """#152 / #164: is an id a listing left out (or showed without a session.md) gone?
 
-    The one rule for every "is it still there" decision: a listing can lose a folder
-    when Drive has a bad day (10-12, 10-21 - two long-running continues were saved as
-    new sessions that were still on Drive), so one directed look at that folder decides.
-    Only rclone saying the folder is not there, or a folder with files but no
-    `session.md` (orphans: nothing a reader could resume, and completing it would
-    bring a purged session back), means gone. Everything else waits a round.
+    The one public rule for every "is it still there" decision: a listing can lose a
+    folder when Drive has a bad day (10-12, 10-21 - two long-running continues were
+    saved as new sessions that were still on Drive), so one directed look at that
+    folder decides.
 
-    Not seeing is not seeing it gone (V6): a look that fails leaves the entry for the
-    next round, exactly like a listing that fails.
+    `say` is a ``Callable[[str], None]``: it is handed one line for the failed, alive,
+    orphan and empty answers.
+
+    Answers:
+      True   rclone says the folder is not there (rc=3 / "directory not found"), or the
+             folder holds files but no `session.md` (orphans: nothing a reader could
+             resume, and completing it would bring a purged session back).
+      False  the folder holds a `session.md`, the folder is empty, or the look itself
+             failed (timeout, 5xx, permission, offline). Not seeing is not seeing it
+             gone (V6): a look that fails leaves the entry for the next round, exactly
+             like a listing that fails.
+
+    Raises:
+      StoreError        `AGORA_LOOK_TIMEOUT_SECONDS` is not a positive integer (read by
+                        `look_timeout()` here); other rclone failures are a failed look
+                        and answer `False`.
+      ValueError, TypeError, KeyError, AttributeError
+                        rclone exited 0 but its output is not the JSON `list_one` reads
+                        (or has the wrong shape); that is raised, never read as `False`.
     """
     look = _directed_look(drive, ulid)
     state = _folder_state(look)
@@ -1764,7 +1779,7 @@ def _confirm_missing(paths: Paths, drive: Drive, index: Index, pending: list[str
     """#600: ask Drive about the sessions a complete listing left out, a bounded number a round.
 
     `pending` is sorted and holds only the newly missing (not yet marked). Each one is asked
-    directly (`_really_gone`, #159) and, when gone, marked at once in its own transaction, so a
+    directly (`really_gone`, #159) and, when gone, marked at once in its own transaction, so a
     process that is killed keeps everything confirmed so far. A round asks at most
     `missing_looks_max()` of them and stops once `missing_look_budget()` seconds are used (the
     first is always asked); the rest wait for the next round. A cursor in `<state>/missing-look`
@@ -1791,7 +1806,7 @@ def _confirm_missing(paths: Paths, drive: Drive, index: Index, pending: list[str
             if asked >= limit or (asked and _tick() - started >= budget):
                 break
             asked += 1
-            if _really_gone(drive, ulid, say):
+            if really_gone(drive, ulid, say):
                 index.add_missing([ulid])      # on disk before the next look; then the cursor
                 gone += 1
             write_atomic(cursor, ulid)
@@ -2274,11 +2289,11 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
         gone = []
         # A folder with files but no session.md is not a session either (#164, 2.3): it
         # is what a purge leaves when the first big copy after it broke, and completing
-        # it would bring the purged session back. `_really_gone` settles both the same way.
+        # it would bring the purged session back. `really_gone` settles both the same way.
         for ulid in (u for u in updates
                      if remote is not None
                      and (u not in remote or "session.md" not in remote[u])):
-            if not _really_gone(drive, ulid, say):
+            if not really_gone(drive, ulid, say):
                 # The listing missed it or the look failed. Do not send it from a list
                 # we know is wrong, and do not rescue it: it waits for the next round.
                 entries.pop(ulid, None)
@@ -2331,7 +2346,7 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
         elif isinstance(again, dict):
             for ulid in [u for u in updates if u in entries]:
                 if ulid not in again or "session.md" not in again[ulid]:
-                    if not _really_gone(drive, ulid, say):
+                    if not really_gone(drive, ulid, say):
                         # Same rule as the first check (#152): one listing missing an
                         # id is not proof, and a failed look is not either. It waits.
                         entries.pop(ulid, None)

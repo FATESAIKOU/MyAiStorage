@@ -224,10 +224,10 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 決定見 decisions D-41。只動 `store.py`，沒有新的模組邊。
 
-- **呼叫鏈**：`sync`（完整列表的分支）→ `Index.unmark_missing(已標記但不再是候選的)` → `_confirm_missing(paths, drive, index, pending, say)` → `{_really_gone → _directed_look → Drive.list_one → Drive._run, Index.add_missing}`；之後 `_index_outbox` → `_write_unfinished` → 寫 `last-sync` 的順序不變。`sync` 自己不再跑 look 迴圈；「這一輪問誰、問到哪、落盤、游標、診斷行」在 `_confirm_missing`，判斷仍只在 `_really_gone`。
+- **呼叫鏈**：`sync`（完整列表的分支）→ `Index.unmark_missing(已標記但不再是候選的)` → `_confirm_missing(paths, drive, index, pending, say)` → `{really_gone → _directed_look → Drive.list_one → Drive._run, Index.add_missing}`；之後 `_index_outbox` → `_write_unfinished` → 寫 `last-sync` 的順序不變。`sync` 自己不再跑 look 迴圈；「這一輪問誰、問到哪、落盤、游標、診斷行」在 `_confirm_missing`，判斷仍只在 `really_gone`。
 - **狀態檔**（`<state>/`，與 `last-sync`、`unfinished.json` 同層）：`missing-look`（游標：最後問過的 ULID；丟了或壞了只是從頭輪，沒有正確性後果）、`missing-look.lock`（非阻塞 `flock`；同時只有一個行程在問，其他的這一輪略過）。`cloud_missing` 表的 schema 與 `_INDEX_TABLES` 沒變。
 - **設定**（都走 `_env_positive_int`：沒設或空字串視為未設、用預設值；不是整數或不是正數才是 `StoreError`）：`missing_looks_max()`（`AGORA_MISSING_LOOKS`，預設 `MISSING_LOOKS_MAX`＝30）、`missing_look_budget()`（`AGORA_MISSING_LOOK_SECONDS`，預設 20；只在兩筆之間檢查，已開始的一筆會做完或逾單筆 timeout，不是硬上限，預設下最壞約 20＋10 秒）、`look_timeout()`（`AGORA_LOOK_TIMEOUT_SECONDS`，預設 `LOOK_TIMEOUT_S`＝10）。前兩個只在有待確認的候選時讀；`look_timeout()` 在 `_directed_look` 的 `try` 之外讀，壞值不會被歸成「查不到」。時鐘是可替換的 `_tick()`。
-- **timeout 的範圍**：`Drive._run(..., timeout=None)`、`Drive.list_one(ulid, *, timeout=None)` 預設不限時；只有 `_directed_look` 帶 `look_timeout()`，所以所有經 `_directed_look`／`_really_gone` 的「還在不在」判斷都有（`store` 的 upload 存在檢查、`_recreated_by_us`、purge 失敗後的確認；`cache` 的 `--not-exist-delete`／`--not-exist-upload` 與對 `sessions/` 本身的那一筆；`cli` 的一處）。逾時是 `StoreError`（`returncode=None`）→ `_folder_state` 的 `failed`，不是 gone。其餘直接呼叫 `list_one` 的地方不帶 timeout。
+- **timeout 的範圍**：`Drive._run(..., timeout=None)`、`Drive.list_one(ulid, *, timeout=None)` 預設不限時；只有 `_directed_look` 帶 `look_timeout()`，所以所有經 `_directed_look`／`really_gone` 的「還在不在」判斷都有（`store` 的 upload 存在檢查、`_recreated_by_us`、purge 失敗後的確認；`cache` 的 `--not-exist-delete`／`--not-exist-upload` 與對 `sessions/` 本身的那一筆；`cli` 的一處）。逾時是 `StoreError`（`returncode=None`）→ `_folder_state` 的 `failed`，不是 gone。其餘直接呼叫 `list_one` 的地方不帶 timeout。
 - **診斷**：只經 `say`（預設到 stderr），只在有候選留到下一輪、或別的行程拿著鎖時各一行；不進 stdout。
 
 ## agora continue 的開啟單查（#602 (a2)；PR #606 已 merge）
@@ -255,7 +255,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 決定見 decisions D-44；設計 `docs/design-notes/608-recover-pending-open-path.md`（v2.15，第 9 節為準；三個 PR 都已合：#618、#621、#623）。只動 `cli.py`（`main`、`recover_pending`、`_lost_in_cloud`、`cmd_continue`、`_write_pending`），`store.py` 不動，沒有新的模組邊、狀態檔或設定。
 
-- **呼叫鏈（`continue`）**：`main` → `recover_pending(only=<目標>, report=<目標>)` →（只有目標自己的記錄）`_final_write` → `_write_target` → `_lost_in_cloud` → `store._really_gone`（單查）→ 說不在才 `Drive.list_sessions`（確認）→ 仍不在才 `store.sync` 找 rescue；之後 `cmd_continue` → `store.seen_current`（#602）。其他指令：`recover_pending(only=None)`，補全部。
+- **呼叫鏈（`continue`）**：`main` → `recover_pending(only=<目標>, report=<目標>)` →（只有目標自己的記錄）`_final_write` → `_write_target` → `_lost_in_cloud` → `store.really_gone`（單查）→ 說不在才 `Drive.list_sessions`（確認）→ 仍不在才 `store.sync` 找 rescue；之後 `cmd_continue` → `store.seen_current`（#602）。其他指令：`recover_pending(only=None)`，補全部。
 - **`_lost_in_cloud` 的呼叫端**：`_write_target`（補存、最後一次寫回）與 `_refuse_if_gone`（`continue` 沒命中、`edit`）。答案不變，目標還在時不做完整列表。
 - **界線**：被略過的記錄不讀內容、不改名、不寫；`recover_pending` 自己印提示，回傳的只有「目標那一筆這次沒補成」的原因（給拒絕訊息用；由獨立的可選參數 `report` 指定是哪一筆，與 `only` 互不依賴；`main` 經 `args` 交給 `cmd_continue`）；被擋時那筆記錄不動。對呼叫端的影響見設計 9.12。來源自己的記錄還在（沒人持鎖）時 `cmd_continue` 不開 agent（含 `--fork`、`--no-sync`）；`_write_pending` 不覆寫既有記錄；`_move_pending` 不取代既有檔（碰撞就先留著），補存與持鎖的最後寫回沒補成就把記錄名字改回原名（設計 9.13；與 C-4、C-5 同一個 PR，已合）；`_write_pending` 用 `link` 原子取名（設計 9.4）。
 - **沒有消除的**：來源的補存一直失敗時，這個 session 的 `continue` 持續被擋（不加丟棄的路）；補存寫回了新內容的那一次開啟，目標在 outbox 裡，`seen_current` 不會命中（走節流同步）；只跑 `continue` 的使用者，別的 session 的記錄會留到下一個其他指令。
