@@ -229,7 +229,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **設定**（都走 `_env_positive_int`：沒設或空字串視為未設、用預設值；不是整數或不是正數才是 `StoreError`）：`missing_looks_max()`（`AGORA_MISSING_LOOKS`，預設 `MISSING_LOOKS_MAX`＝30）、`missing_look_budget()`（`AGORA_MISSING_LOOK_SECONDS`，預設 20；只在兩筆之間檢查，已開始的一筆會做完或逾單筆 timeout，不是硬上限，預設下最壞約 20＋10 秒）、`look_timeout()`（`AGORA_LOOK_TIMEOUT_SECONDS`，預設 `LOOK_TIMEOUT_S`＝10）。前兩個只在有待確認的候選時讀；`look_timeout()` 在 `_directed_look` 的 `try` 之外讀，壞值不會被歸成「查不到」。時鐘是可替換的 `_tick()`。
 - **timeout 的範圍**：`Drive._run(..., timeout=None)`、`Drive.list_one(ulid, *, timeout=None)` 預設不限時；只有 `_directed_look` 帶 `look_timeout()`，所以所有經 `_directed_look`／`really_gone` 的「還在不在」判斷都有（`store` 的 upload 存在檢查、`_recreated_by_us`、purge 失敗後的確認；`cache` 的 `--not-exist-delete`／`--not-exist-upload` 與對 `sessions/` 本身的那一筆；`cli` 的一處）。逾時是 `StoreError`（`returncode=None`）→ `_folder_state` 的 `failed`，不是 gone。其餘直接呼叫 `list_one` 的地方不帶 timeout。
 - **診斷**：只經 `say`（預設到 stderr），只在有候選留到下一輪、或別的行程拿著鎖時各一行；不進 stdout。
-- **讀不懂的單查回應（#607，已實作，D-48）**：`Drive.list_one` 是邊界——rclone rc=0 但輸出不是檔案清單的 JSON 時丟 `StoreError`（不是 `ValueError` 等；非 UTF-8 的輸出不在本單，`UnicodeDecodeError` 照舊穿出，既有的 `except` 都保留，J-11），所以 `_directed_look` 回 `failed`、`really_gone` 回 `False`（根 ID 已設定時；未設定的 bootstrap 例外見設計 C-5，所以 `cli._lost_in_cloud` 保留 `except`）。「不存在」仍只有 rc=3／`directory not found`。整份列表的讀不懂不在這張（另開 d 單）。詳見 `docs/design-notes/607-unreadable-look-response.md`。
+- **讀不懂的單查回應（#607，已實作，D-48）**：`Drive.list_one` 是邊界——rclone rc=0 但輸出不是檔案清單的 JSON 時丟 `StoreError`（不是 `ValueError` 等；非 UTF-8 的輸出不在本單，`UnicodeDecodeError` 照舊穿出，既有的 `except` 都保留，J-11），所以 `_directed_look` 回 `failed`、`really_gone` 回 `False`（根 ID 已設定時；未設定的 bootstrap 例外見設計 C-5，所以 `cli._lost_in_cloud` 保留 `except`）。「不存在」仍只有 rc=3／`directory not found`。整份列表的讀不懂由 #633（D-52，設計）處理：`list_sessions`／`list_sessions_with_ids`／`folder_ids` 讀不懂一律 `StoreError`，同步走既有離線分支、垃圾桶佇列不被擋。詳見 `docs/design-notes/607-unreadable-look-response.md`。
 
 ## agora continue 的開啟單查（#602 (a2)；PR #606 已 merge）
 
@@ -281,3 +281,13 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **delete 與背景**：`cli` 的 `delete` 一併清 `.old-`／`.tmp-`；`background._waiting` 改用 `store.waiting_ulids`。
 - **已知限制**：沒有下一次寫回時 F1 停在 waiting，上傳器與 `push` 不送它（非節流的 sync 才會把最新版索引到 mirror；節流中不跑 `_index_outbox`）；沒有 writer 鎖（其他 F／O／T 寫入者與同 ULID 的並行 `stage` 不在本設計）；`restore_done` 把舊 `.done-` 放回 `outbox/<ULID>` 會遮住 F1（M-2：本機版本未送就丟、Drive 收到舊版）；M-1 的 `StoreError` 只保護那一次呼叫（`outbox/<ULID>` 被別的版本佔住時，下一次 `stage` 會刪 `.old-`／`.tmp-`，後果與 M-2 同型）；`cloud_missing` 的 rescue 會清掉 `.old-`／`.tmp-`、不保留 `T`（M-3）；T-only／partial `.tmp-` 仍是既有未處理；F2／F4 不改。另開 d 的清單在設計第 8 節。
 - **證據**：副本原型的 12 個探針與第 6 節的既有測試（27 個單元檔 1229 passed；integration 的 `test_pull_push.py` 因 opencode 2.x 的整合指令跳過）在設計 1.3、6；真 Drive、macOS 未驗。
+
+## agora 整份 `sessions/` 列表讀不懂的回應（#633；設計）
+
+決定見 decisions D-52；設計 `docs/design-notes/633-unreadable-listing-response.md`（v1）。只動 `store.py` 的三個列表方法與 `upload_batch` 確認階段的一句話，沒有新模組、新設定、新公開名；一個實作 PR。
+
+- **邊界**：`Drive.list_sessions`／`list_sessions_with_ids`／`folder_ids` 的「讀回應」處——rc=0 但回應不是它讀的形狀（非 JSON、不是 list、元素不是 dict、該方法讀的欄位缺或型別不對、`RecursionError`）→ `StoreError`（`returncode=None`、固定訊息、不含輸出與 `directory not found`）；解析結果必須是 JSON list。`_run`、`folder_id()` 的 bootstrap、`list_one` 不動；`None` 仍只代表沒有 `sessions/`。
+- **不擴大嚴格度**：只收斂今天會丟 `ValueError`／`TypeError`／`KeyError`／`AttributeError`／`RecursionError` 的形狀；`_md5` 的寬鬆值域與 `IsDir`／`ID`／`ModTime` 的型別不新增檢查（D-48 的 J-7 只收斂一半）。
+- **呼叫端**：`sync`（離線分支；標記／游標／staging／`unfinished.json`／`last-sync` 不動）、`delete_session`→`process_trash_queue`（每筆接住、下一筆照做）、`cli._lost_in_cloud`（`False`）、`migrate`（`MigrateError`）、`upload_batch`（更新留 outbox、新 id 照送；`folder_ids` 失敗 → 補查失敗＋fail-closed）、`pull`／`push`（每個 id「連不上 Drive」，不再把後面的 id 讀成雲端沒有）都不改程式；`upload_batch` 確認階段多一句區分 StoreError 與 `None`。`{}` 回覆不再被讀成空列表（今天會讓 `_lost_in_cloud` 回「已刪」、`pull --not-exist-delete` 在 root 設錯時刪本機副本）。
+- **範圍外**：#634 的 `UnicodeDecodeError`（`_run`，含 `folder_id()` 的 bootstrap）、`folder_id()` 的設定檔／根目錄解析、`_md5` 的嚴格度。
+- **測試**：新測試檔＋17 個既有單元檔（設計 6.2 的 654 passed 基準）；主 spec 不改（設計 10.2）。真 Drive、macOS 未驗。
