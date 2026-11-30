@@ -1,6 +1,6 @@
 # #607 讀不懂的單查回應：`Drive.list_one` 當邊界，所有呼叫端一起當成查詢失敗
 
-狀態：**設計提案 v1**（架構師作者模式；#607 必經架構師）。需要非作者審查者照第 7 節的架構清單審。沒有改 `src/`、`tests/`、`openspec/`。
+狀態：**設計提案 v2**（架構師作者模式；#607 必經架構師）。需要非作者審查者照第 7 節的架構清單審。沒有改 `src/`、`tests/`、`openspec/`。
 
 ## 1. 要回答的問題
 
@@ -46,10 +46,13 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
         if not isinstance(entries, list): raise ValueError
         files = {}
         for e in entries:
-            name, md5 = e["Name"], _md5(e)        # e 不是 dict、沒有 Name、Hashes 不是 dict → 例外
+            name = e["Name"]                      # e 不是 dict、沒有 Name → 例外
+            hashes = e.get("Hashes")              # 不用 `_md5`：它的 `or {}` 會把 [] / 0 / "" / false 當成「沒有」
+            if hashes is not None and not isinstance(hashes, dict): raise ValueError
+            md5 = (hashes or {}).get("md5", "")   # 只有缺或 null 才是「沒有 Hashes」；這裡 hashes 只可能是 None 或 dict
             if not isinstance(name, str) or not name or not isinstance(md5, str): raise ValueError
             files[name] = md5
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise StoreError("rclone lsjson 的回應讀不懂（不是檔案清單的 JSON）") from None
     return files
 ```
@@ -82,8 +85,8 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 
 每一條的測試名稱與層級在第 6 節。「讀不懂」指 rclone rc=0 且 stdout 不是 `lsjson` 的檔案清單。
 
-- **C-1（`list_one` 的好路徑，不變）** rc=0 且 stdout 是 JSON list、每個元素是 dict、`Name` 是非空字串、`Hashes` 缺或 `null` 或 dict、md5（有的話）是字串 → 回 `{Name: md5}`（沒有 md5 的檔是 `""`）。stdout 為空字串或 `[]` → `{}`。
-- **C-2（`list_one` 讀不懂 → `StoreError`）** rc=0 且下列任一：stdout 不是合法 JSON；JSON 不是 list（物件、字串、數字、`null`）；元素不是 dict；元素沒有 `Name`、或 `Name` 不是字串、或是空字串；`Hashes` 存在但不是 dict；md5 不是字串 → 丟 `StoreError`，`returncode is None`，訊息以「rclone lsjson 的回應讀不懂」開頭，**不含 rclone 的輸出內容**、**不含 `directory not found`**（即使輸出本身含這幾個字）。不回傳部分結果。
+- **C-1（`list_one` 的好路徑，不變）** rc=0 且 stdout 是 JSON list、每個元素是 dict、`Name` 是非空字串、`Hashes` 缺或 `null` 或 dict（只有「缺」與 `null` 算沒有 Hashes）、md5（有的話）是字串 → 回 `{Name: md5}`（沒有 md5 的檔是 `""`）。stdout 為空字串或 `[]` → `{}`。
+- **C-2（`list_one` 讀不懂 → `StoreError`）** rc=0 且下列任一：stdout 不是合法 JSON；JSON 不是 list（物件、字串、數字、`null`）；元素不是 dict；元素沒有 `Name`、或 `Name` 不是字串、或是空字串；`Hashes` 存在、不是 `null` 也不是 dict（`[]`、`0`、`""`、`false`、字串等 falsy 或 truthy 一律算；**不沿用 `_md5` 的 `or {}`**）；md5 不是字串；`json.loads` 丟 `RecursionError`（深巢狀輸入）→ 丟 `StoreError`，`returncode is None`，訊息以「rclone lsjson 的回應讀不懂」開頭，**不含 rclone 的輸出內容**、**不含 `directory not found`**（即使輸出本身含這幾個字）。不回傳部分結果。
 - **C-3（`_run` 不是 UTF-8，可選，J-1）** rclone 的 stdout 或 stderr 不是合法 UTF-8 → `StoreError`（`returncode` 是 `None`；訊息說哪個指令），不丟 `UnicodeDecodeError`。（rc≠0 時也一樣：丟掉 `returncode` 是安全的方向，變成 `failed`，不是 `gone`。）
 - **C-4（`_directed_look`）** 讀不懂 → `_Look(there=None, files={}, error=<C-2 的 StoreError>)`，`_folder_state` 是 `"failed"`；**不得**是 `gone`、`orphans`、`empty`。`AGORA_LOOK_TIMEOUT_SECONDS` 不合法仍丟 `StoreError`（在 try 之前，不變）。
 - **C-5（`really_gone`）** 讀不懂 → 回 `False`，`say` 收到一行，含「直接查也失敗」與「回應讀不懂」；不丟。docstring 的 Raises 只剩 `StoreError`（逾時設定）。
@@ -94,7 +97,7 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 - **C-10（`cli._lost_in_cloud`）** 讀不懂 → `False`；`cli.py` 不再有 `except (ValueError, TypeError, KeyError, AttributeError)` 包它。`edit`、補存、`continue` 的行為與 #608 的 T 表相同（C-17 的格子「回應讀不懂」答案不變）。
 - **C-11（`pull --not-exist-delete`）** 讀不懂 → 本機副本不動，輸出含「確認不了雲端真的沒有它，本機的副本不動」，不是「拉不到：…」。
 - **C-12（`push --not-exist-upload`、`_fresh_drive`）** 單查讀不懂 → 該 id 被拒（`_push_back` 的「Drive 上查不動 … 這次不傳」；`_fresh_drive` 的「直接查 sessions/ 也失敗」），Drive 沒被寫，`push` 其他 id 繼續。
-- **C-13（`seen_current`）** 讀不懂 → `None`，**恰好一個**警告（以「直接查 <ulid> 沒有定論（」開頭、「）。改走完整同步」結尾；括號裡是 `查詢失敗或逾時`），**恰好一次** rclone 單查；`seen_current` 不再有包 `_directed_look` 的 `except`；`md5_file` 的 `TypeError` 仍往上拋（#602 C-8b 不變）。
+- **C-13（`seen_current`）** 讀不懂 → `None`，**恰好一個**警告（以「直接查 <ulid> 沒有定論（」開頭、「），改走完整同步」結尾，與現行 `seen_current` 的字串一致；括號裡是 `查詢失敗或逾時`），**恰好一次** rclone 單查；`seen_current` 不再有包 `_directed_look` 的 `except`；`md5_file` 的 `TypeError` 仍往上拋（#602 C-8b 不變）。
 - **C-14（`_segments_gone`／`_ensure_segmented`）** 下載段失敗後，單查讀不懂 → `_segments_gone` 回 `False`；呼叫端丟的是「{ulid} 的 raw 段下載失敗：<下載自己的錯>」，不是 `ValueError`。
 - **C-15（推送路徑）** `_push_chunked` 的 `on_drive`（傳之前）讀不懂 → 該 id 丟 `StoreError`、**一個 rclone 複製都不做**（不得讀成「資料夾不在，全部重傳」）；`_push_session_md_only`／`_push_chunked` 傳之後的驗證讀不懂 → 丟 `StoreError`（訊息是 C-2 的），不是 md5 不符的訊息、不是成功；`push` 把該 id 算失敗、其他 id 繼續。
 
@@ -102,11 +105,11 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 
 **一律走真的 `Drive`＋假 rclone 包裝腳本**（`tests/fakes/fake_rclone.py` 外面再包一層，對 `lsjson gdrive:sessions/<ulid>` 回壞輸出，照 `test_c7_real_drive_not_json` 的做法），或 `monkeypatch.setattr(store.Drive, "_run", …)` 回壞字串。**不要**再用「替身的 `list_one` 直接丟 `ValueError`」當讀不懂的接縫——那個接縫在 C-2 之後不是真實的失敗路徑（`list_one` 不會丟那些例外），留著等於測一條不存在的路。
 
-**壞輸出的案例表**（C-2 參數化，同一張表給 C-4、C-5 用）：`not json`、`""`（空，**這一格是 C-1：回 `{}`**）、`{}`（物件）、`"abc"`、`null`、`[1]`、`[{"Path": "x"}]`（沒有 `Name`）、`[{"Name": 5}]`、`[{"Name": ""}]`、`[{"Name": "session.md", "Hashes": []}]`、`[{"Name": "session.md", "Hashes": {"md5": 5}}]`、`directory not found`（非 JSON，內容含「不在」的字樣）、`{"error": "directory not found"}`（合法 JSON、不是 list）。拒絕情境的重點是最後兩格與 `[{"Name": 5}]`：**不得**變成 `gone`／`orphans`。
+**壞輸出的案例表**（C-2 參數化，同一張表給 C-4、C-5 用）：`not json`、`""`（空，**這一格是 C-1：回 `{}`**）、`{}`（物件）、`"abc"`、`null`、`[1]`、`[{"Path": "x"}]`（沒有 `Name`）、`[{"Name": 5}]`、`[{"Name": ""}]`、`[{"Name": "session.md", "Hashes": []}]`、`[{"Name": "x.bin", "Hashes": []}]`、`[{"Name": "x.bin", "Hashes": 0}]`、`[{"Name": "x.bin", "Hashes": false}]`（H-1：只有孤兒檔、Hashes 壞，**`really_gone` 不得回 `True`**）、`"[" * 100000`（`RecursionError`）、`[{"Name": "session.md", "Hashes": {"md5": 5}}]`、`directory not found`（非 JSON，內容含「不在」的字樣）、`{"error": "directory not found"}`（合法 JSON、不是 list）。拒絕情境的重點是 `directory not found` 兩格、`[{"Name": 5}]` 與三個 `x.bin`＋壞 `Hashes` 的格子（C-4 期望 `failed`、C-5 期望 `False`）：**不得**變成 `gone`／`orphans`。
 
 | 測試（建議名，檔案） | 驗 | 層級 |
 |---|---|---|
-| `test_list_one_good_shapes`（`tests/unit/test_list_one_607.py`，新檔） | C-1：好形狀與空輸出 | 單元，假 rclone |
+| `test_list_one_good_shapes`（`tests/unit/test_list_one_607.py`，新檔，**第一行 `import _guard`**，照 AGENTS.md「測試隔離」） | C-1：好形狀與空輸出 | 單元，假 rclone |
 | `test_list_one_unreadable_raises_store_error[<案例>]`（同） | C-2：每個案例 `StoreError`、`returncode is None`、訊息以固定開頭、不含 `directory not found`、不含輸出內容 | 單元 |
 | `test_list_one_unreadable_keeps_config_errors_apart`（同） | C-2 的邊界：設定檔壞掉的 `ValueError`（`folder_id()` 內）不被改成「rclone 回應讀不懂」 | 單元（`Drive._run` 不包在 try 裡） |
 | `test_run_non_utf8_output_is_store_error`（同；J-1 才有） | C-3 | 單元，假 rclone 印 `\xff` |
@@ -136,13 +139,14 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 
 ## 7. 架構清單（給非作者審查者）
 
-審查者逐項核對：（a）第 2 節 15 列每一列都有結論、行號對得上；（b）`list_one` 的 try 只包讀輸出、不包 `_run`（C-2 的設定錯誤邊界測試）；（c）C-2 的訊息不含輸出、不含 `directory not found`，且 `[{"Name": 5}]` 不會變成 `gone`；（d）刪掉的兩個 `except` 確實沒有別的來源（`really_gone`、`_directed_look` 的呼叫鏈上沒有別的路徑丟那四種例外：`_folder_state`、`raw_complete`、`md5_file` 各自的例外不在這四種裡，或照 #602 C-8b 本來就該往上拋）；（e）第 6 節的接縫改動不是把測試弄弱；（f）依賴方向不變、沒有新的跨模組私有名；（g）`really_gone` docstring 與 `overview.md`、D-44、D-47 的字樣一致。
+審查者逐項核對：（a）第 2 節 15 列每一列都有結論、行號對得上；（b）`list_one` 的 try 只包讀輸出、不包 `_run`（C-2 的設定錯誤邊界測試）；（c）C-2 的訊息不含輸出、不含 `directory not found`，且 `[{"Name": 5}]` 不會變成 `gone`；（d）刪兩個 `except` 之後，單查的**讀輸出**這一步不再丟那四種例外；**仍有的來源**：`Drive._run` 在 try 之前呼叫 `folder_id()`，尚未設定 root ID 時它會讀設定檔、`json.loads` 根目錄列表（`store.py:613、625、626`），壞回應照舊丟 `ValueError`／`KeyError`／`TypeError`——這是既有行為、本單不改（`seen_current` 因 `known_root()` 先擋住不受影響；`_lost_in_cloud` 之後的 `list_sessions()` 也本來就會同樣丟）。其餘（`_folder_state`、`raw_complete`、`md5_file`）的例外不在這四種裡，或照 #602 C-8b 本來就該往上拋；（e）第 6 節的接縫改動不是把測試弄弱；（f）依賴方向不變、沒有新的跨模組私有名；（g）`really_gone` docstring 與 `overview.md`、D-44、D-47 的字樣一致。
 
 ## 8. 風險與未決
 
 - **J-1（PM）：C-3（`_run` 的 `UnicodeDecodeError`）要不要一起做。** 建議做：兩行、方向安全、沒有它 C-2 在「非 UTF-8 輸出」這一格是破洞。不做的話，C-2 只管「合法 UTF-8 但不是檔案清單」，`UnicodeDecodeError` 繼續是已知殘留（要寫進 PR 描述）。
 - **J-2（PM）：`seen_current` 的警告字樣。** 今天讀不懂說「回應讀不懂」，這個設計之後說「查詢失敗或逾時」（與逾時、5xx 同一句）。診斷精度掉了一點（原因在 `look.error`，沒有印出來）。選項：維持（建議，最簡單）；或把 `failed` 那一格改成「查詢失敗（<原因>）」（會動 #602 的其他字樣測試，不建議在這張單做）。
 - **J-3（PM）：整份列表（`list_sessions` 等）讀不懂要不要另開單。** 我的建議：**另開 d 單，不併入**。理由：列表讀不懂不產生「不在」的誤判，只產生中斷（`_listing_with_md5` 只接 `StoreError`），而且那裡的契約（`None`＝沒有 `sessions/`、回傳 `StoreError` 當值）不同，要另外設計；併進來會讓這個 PR 的審查面翻倍。
+- **J-4（PM 已裁，M-1）：C-9 與 C-10 只覆蓋單查。** `delete_session` 在單查之前先呼叫 `drive.list_sessions()`（`store.py:3525`），`_lost_in_cloud` 在單查說「不在」之後也呼叫它（`cli.py:351`）；整份列表 rc=0 但讀不懂時丟 `ValueError`／`KeyError`／`TypeError`，仍會穿出 `delete_session`（`process_trash_queue` 只接 `StoreError`，佇列同樣被擋）與 `_lost_in_cloud`。**本單不處理**（列表解析牽涉所有 `list_sessions` 呼叫端，含同步），另開 d 單（J-3），由 PM 收尾時開。D-48 與 PR 說明要寫同一句。
 - 沒驗到：真 rclone 在什麼情況下 rc=0 卻印非 JSON（沒有重現，只有 #602 的實作報告提到這個情況；假 rclone 的包裝腳本是構造的）；`UnicodeDecodeError` 在真 rclone 上會不會出現（`lsjson` 的檔名是 UTF-8，這是推論）；`background.run` 在例外穿出時的實際行為是讀碼推論（沒有跑）。
 - **殘留（不處理）**：rc=0、輸出是合法的檔案清單但內容是錯的（例如 Drive 壞日子回了不完整的清單）——這是 #152 的範圍，由「單查之後還有完整列表確認」處理，本單不管。
 
@@ -154,8 +158,8 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 - `src/agora/cli.py`：`_lost_in_cloud` 刪 `except`，docstring 的「A look whose answer we cannot read is unknown too (C-17)」改成指向 `really_gone`。
 - `src/agora/cache.py`：**不動**。
 - 測試：第 6 節。
-- 主 spec：**建議在 `openspec/specs/session-sync/spec.md` 加一條**（由實作者寫）：「單查（directed look）的 rclone 回應讀不懂時 MUST 視為查詢失敗（沒有定論），MUST NOT 視為資料夾不存在，且 MUST NOT 中斷同一輪的其他處理。」Scenario：輸出非 JSON 時，缺失確認不標記、上傳的該筆留在 outbox 其餘照送。`session-continue` 已寫「單查沒有定論時 MUST 退回既有流程」，不用改。
-- 總圖：`docs/architecture/overview.md` 的「缺失確認」一節加一句（本 PR 已附）；D-48 見 `decisions.md`。
+- 主 spec（由實作者寫，**只改一處**）：`openspec/specs/local-first-writes/spec.md` 已有規則「定向查詢逾時／其他錯誤／權限／空結果／退出碼非 0 MUST 當成不確定」（「定向查詢」那一段，與 Scenario「列表少了資料夾但定向查詢說它還在」），在那串列舉裡加「rclone 回 0 但輸出讀不懂」，並在那個 Scenario 的括號加同一詞；**不另加 `session-sync` 的條文**（同一規則不兩處寫）。`session-continue` 已寫「單查沒有定論時 MUST 退回既有流程」，不用改。
+- 總圖：`docs/architecture/overview.md` 的「缺失確認」一節加一句（本設計 PR 已附）；**另有兩行在實作 PR 要改**：`overview.md:242`「問過 Drive 而沒有定論（含回應讀不懂）」改成不含「回應讀不懂」（J-2：與逾時同一句）、`:243`「`_directed_look` 其他呼叫端遇到讀不懂的回應仍往上拋（另開 #607）」改成已處理（指向 D-48）。D-48 見 `decisions.md`。
 
 **完整清單只在這一處**：契約 C-1～C-15（第 5 節）、測試（第 6 節）、呼叫端結論（第 2 節）。報告、decisions、overview 都只指回這裡。
 
@@ -164,3 +168,4 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 | 版本 | 內容 |
 |---|---|
 | v1 | 初稿：15 個呼叫端的結論、邊界放在 `Drive.list_one`、C-1～C-15、一個 PR |
+| v2 | 照審查（Haiku）與 PM 裁定 J-1～J-5：H-1 `Hashes` 規則寫死（不沿用 `_md5` 的 `or {}`）、案例表加 `x.bin`＋壞 `Hashes`；M-1 明寫 C-9／C-10 只覆蓋單查（J-4）；L-1 改寫 §7(d)；L-2 `RecursionError`；L-3 C-13 字串；L-4 overview 兩行；L-5 `import _guard`；L-6 spec 只改 `local-first-writes` |
