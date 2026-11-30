@@ -25,6 +25,7 @@
 | v2.12 | 照補記審查（J-27）：「改回失敗後每輪再試」的說法刪掉，改寫成明確殘留（改回失敗後 C-4 看不到這筆記錄、佔用者消失後也不會自動搬回；實作缺口另開 #619）；決定 8 第三條改成回傳碰撞前的目標 id |
 | v2.13 | 補記二（PR-3 已合，#621；main `899d9f3`）：`main` 傳 `only` 的條件加「且有 `--agent`」；T-11 的無 id（`continue session --agent …`）與無 `--agent` 兩種寫清楚；T-10 pin 住 `search` 的現況數字、PR-2 同步改 T-10 與 (b)；PR 表標示 PR-3 已合、PR-2 實作中 |
 | v2.14 | 補記二照審查：§3 `main` 那條的「兩者的目標 ulid」改成分開寫（`report` 是目標 ulid；`only` 是目標 ulid 且 `--agent` 有值，否則 `None`）；§3 的行號改成現況（PR-3 合後）；T-10 註明 20＝5 筆 × 每筆 4 次 |
+| v2.15 | 收尾補記（三個 PR 都已合，#608 已關）：7.1 的 (f-miss) 改 `directed 1`、(b)／T-10 記為預測成立；9.11 的 PR-2 動了主 spec（C-17）、三個 PR 都標已合；#602 的 C-14 基線 `edit` 一格有意更新；新增 9.14（殘留、後續、未驗） |
 | v2.1 | PM 第二輪裁定 J-7…J-11：C-4 對 fork 也擋（只擋鎖是空的記錄）；`--no-sync` 的文字 C-8c；C-15、C-16；主 spec 跟著 PR-1／PR-3；設計先單獨合（9.4、9.8、9.9、9.11） |
 
 ## 1. 現況
@@ -204,9 +205,11 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 | (c5) 別人 pending 5 筆 | full 20 / directed 1 / other 10 | full 0 / directed 1 / other 0 | C-1 |
 | (d)(e) | full 0 / directed 1 | 不變 | — |
 | (f) 命中 | full 0 / directed 1 | 不變 | C-2 |
-| (f) 沒命中 | full 1 | 不變 | C-6／非本單 |
+| (f) 沒命中 | full 1 | **directed 1（v2.15 更正：原預測「不變」是錯的）** | 這一次列表來自最後寫回的 `_write_target` → `_lost_in_cloud`；C-3 管的正是這個函式的所有呼叫端，所以那次列表也變成單查。不是 C-6 |
 
 每個 (c) 的斷言改成 `full == 0`，註解改為「#608 已達成（C-1）」。
+
+**實測結果（v2.15 補記，三個 PR 都已合）**：(b) full 3 / directed 2 / other 2（預測成立）；(c1)(c5) directed 1（PR-3，預測成立）；(f-miss) directed 1（預測錯，見上）；T-10 的 `search`：full 15 / directed 5 / other 10（15＝5 筆×3、5＝每筆一次單查，預測成立）。
 
 ### 7.2 新增測試
 
@@ -241,6 +244,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 - O1 的累積（只用 continue 的人）實際多快：沒量，只有推論。
 - 第 7.1 的「新數字」全部是推論，實作後以實測替換。
 - 1.4 的覆寫結果只在暫存測試（`SyncAgent`）量過，沒有在真實 agent session 上驗。
+- （v2.15）實作完成後仍沒驗的清單見 9.14。
 
 ## 9. 架構師核准時的修改（v2；與前文不一致時以本節為準）
 
@@ -363,6 +367,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 
 C-1（9.3 修）、C-2、C-3（9.1 改寫）、C-4（9.4 修）、C-5（9.4 修）、C-6、C-7、C-8（a 的筆數依 9.3）、C-9、C-10、C-11、C-12 不變。新增：
 
+- **#602 的 C-14 基線有意更新（v2.15 補記）**：`tests/unit/test_continue_directed_look.py` 的 `C14_BASELINE` 把各指令的 rclone 呼叫序列釘死；C-3 讓 `edit` 的存在檢查從完整列表變成單查，所以 `edit` 那一格有意更新（PR-2 #623 已改，檔內有註解），其他指令不變。**教訓**：之後凡是釘「呼叫序列或次數」的測試檔（`test_continue_directed_look.py`、`test_recover_pending_608.py`、`test_recover_only_608.py` 的 T-9／T-10、`test_directed_confirm.py` 等），改動 `_lost_in_cloud`、`recover_pending` 或 `Drive` 的呼叫時都要檢查一遍。
 - **C-20…C-24**（記錄檔名：不覆蓋、碰撞先留著、改回原名、存檔後的 `_follow`；v2.6 起）的契約文字與測試（T-14…T-20）都在 9.13，這張表不重複；實作報告照 9.13 的契約與測試對。
 - **C-19** `recover_pending(report=T)`：T 的補存丟例外 → 回傳那個例外的字串（一行）、記錄仍在；T 補成了、沒有 T 的記錄、`report=None`、`notice_only` → 回傳 `None`；帶不帶 `report`，補了哪些記錄與 stderr 都相同。（測試 T-13。）
 - **C-13** `main` 取目標 ulid 不丟例外：`continue` 沒給 id 或給了兩個以上時，`recover_pending` 照 `only=None`、`report=None` 跑，之後的拒絕訊息與結束碼和現況相同。（測試 T-11。）
@@ -389,10 +394,10 @@ C-1（9.3 修）、C-2、C-3（9.1 改寫）、C-4（9.4 修）、C-5（9.4 修�
 | PR | 內容 | 契約 | 測試 | 依賴 |
 |---|---|---|---|---|
 | PR-1 | 記錄檔名的處理（9.13：`_move_pending` 不覆蓋、`_follow` 先搬後改狀態、`_write_one` 碰撞先留著、`_keep_pending` 加原因、`_restore_pending_name`、存檔成功後的 `_follow` 不丟）＋`recover_pending` 加 `report` 與回傳原因（9.3；仍補全部），`main` 在 `continue` 恰好一個 id 時傳 `report` 並把回傳放進 `args.unsaved_reason`＋`cmd_continue` 的拒絕（含 fork、`--no-sync`）＋`_write_pending` 不覆寫＋C-8b／C-8c；主 spec 的這一部分（J-10）。**單一 PR，可分多個 commit**（J-19） | C-4、C-5、C-8b、C-8c、C-9、C-10、C-15、C-16、C-18、C-19、C-20、C-21、C-22、C-23、C-24 | T-3（先紅後綠，留在 repo）、T-3f、T-3n、T-4、T-5、T-12、T-13、T-14（先紅後綠，留在 repo）…T-20 | 無。**已合**：PR #618（main `b737862`）；實際加了 T-21…T-25（9.13） |
-| PR-2 | `_lost_in_cloud` 先單查 | C-3、C-6、C-11、C-14、C-17 | T-6、T-7；`test_recover_pending_608.py` 的 (b) 改數字 | 無 |
+| PR-2 | `_lost_in_cloud` 先單查 | C-3、C-6、C-11、C-14、C-17 | T-6、T-7；`test_recover_pending_608.py` 的 (b)、(f-miss) 改數字；T-10 的 pin；`test_continue_directed_look.py` 的 `edit` 一格 | 無。**已合**：PR #623（main `b9cd33b`）；有動主 spec（C-17） |
 | PR-3 | `recover_pending` 加 `only`（`report`、回傳值與 `args.unsaved_reason` 不動）、`main` 多傳 `only`（同一個 ulid）、C-8a；主 spec 的這一部分（J-10） | C-1、C-2、C-7、C-8a、C-12、C-13 | T-1、T-2、T-8、T-9、T-10、T-11；(c1)(c5) 改數字 | 建議在 PR-1 之後（C-1 讓「只補自己的」成為開啟前唯一的補存，C-4 先在比較單純）。**已合**：PR #621（main `899d9f3`）；T-10 pin 住 `search` 現況數字 |
 
-PR-2 行為不變，不動主 spec（J-10）。設計文件、D-44 與總圖先以單獨的設計 PR 合，再派 PR-1（J-11）。PR-1 不切（J-19，理由見 9.13「PR 切分」）；PR-1 已合（#618，main `b737862`），PR-3 已合（#621，main `899d9f3`），**PR-2 實作中**；PR-2 合進來時負責同步改 T-10 與 (b) 的預期（T-10 在 PR-3 pin 住了 `search` 的現況數字；誰後合誰改）。架構師不寫 `openspec/`。
+PR-2 **只有 C-17 一處行為變動**（`edit` 在 `AGORA_LOOK_TIMEOUT_SECONDS` 壞掉時由靜默成功變成 exit 2；補存會印失敗、記錄留著；`continue` 本來就先讀這個設定，不變），所以主 spec 加了一個 Requirement 與三個 Scenario（edit、補存、continue）；原寫的「PR-2 行為不變，不動主 spec」不對（v2.15 更正；實作者第一次就為此停下來問）。設計文件、D-44 與總圖先以單獨的設計 PR 合，再派 PR-1（J-11）。PR-1 不切（J-19，理由見 9.13「PR 切分」）。**三個 PR 都已合**：PR-1 #618（main `b737862`）、PR-3 #621（main `899d9f3`）、PR-2 #623（main `b9cd33b`）；#608 已關。PR-2 與 PR-3 的測試預期（T-10、(b)）已由後合的 PR-2 同步。架構師不寫 `openspec/`。
 
 ### 9.12 對呼叫端的影響（J-14）
 
@@ -507,3 +512,23 @@ PR-1 實作者發現的既有問題，在 C-4 依賴的路上；與 C-4、C-5 �
 - 事實 2、3 的重現是實作者的暫存測試（我沒重跑）；事實 4 是我的暫存探針，只驗了鎖與改名的關係。
 - 1481 可達性（C-24）是推論。
 - `link` 與 `unlink` 都失敗時的兩個名字：下一輪補存各處理一次，第二次是否只是重寫同樣內容是推論，沒驗。
+
+### 9.14 收尾：殘留、後續與沒驗到的（v2.15；三個 PR 都已合，#608 已關）
+
+**殘留與後續單**
+- **#619**：改回原名被別的記錄佔用後，C-4 看不到那筆記錄；佔用者消失後也不會自動搬回來源名（9.13 決定 8 第一條）。必經架構師。
+- **`store._really_gone` 提公開入口**：`cli.py`（`_lost_in_cloud`）與 `cache.py:242` 都在跨模組呼叫私有名；另開 d 單 #624，會動 `store.py`，所以不在 #608。
+- **T-23 缺段頭註解**：`tests/unit/test_pending_rename_608.py` 的 `test_t23_…` 前少了與其他 T 一致的段頭註解；#619 或下一個實作 PR 順手補。
+- **總圖版本字樣**：`docs/architecture/overview.md` 的版本字樣隨設計版本更新（v2.15）。
+- 可選：`PendingNameTaken` 定義在使用它的 `_move_pending` 之後（9.13 決定 8）。
+- 不在範圍、另開：明確放棄一段（J-12）。
+
+**設計「沒驗到」清單（實作完成後仍成立）**
+1. 真的 rclone 對 `sessions/` 不存在的回應（C-14 只用假 rclone）。
+2. 沒有硬連結的檔案系統：`_move_pending` 的降級與 `_write_pending` 的退回路徑只有測試替身（T-16、T-23）；worker 的檔案系統是否支援也沒查。
+3. `link` 與 `unlink` 之間被殺：留下同 inode 的兩個名字，下次補存可能存出兩份同內容 session（9.13 風險）。
+4. 改回失敗後 C-4 失效（#619）。
+5. `_unheld` 與別的行程同時探鎖（9.3 提過的競爭）。
+6. 非 inline 上傳的數字（T-9 只數了行程內的呼叫，背景上傳行程沒分開數）。
+7. 互動模式（`tui.main`）：只讀到呼叫行，沒有跑。
+8. 另：真實 Drive、真實 agent session 上的覆寫與補存，一律只在假 rclone／`SyncAgent` 驗過。
