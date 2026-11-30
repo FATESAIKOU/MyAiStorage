@@ -23,6 +23,7 @@
 | v2.10 | J-21：C-21 條文與 T-15 第二格改成有條件（改回成功時保證 `pending/<來源>.json` 在；改回失敗時原名底下是別人的記錄，我們的記錄留在目標名下） |
 | v2.11 | 補記（PR-1 已合，#618；main `b737862`）：實作與設計的 4 個偏離（9.13 決定 8）、C-5 改用 `link` 原子取名與退回路徑殘留（9.4）、T-18 的預期、T-21…T-25（J-22…J-26）、同 inode 兩個名字的殘留、PR 表標示 PR-1 已合 |
 | v2.12 | 照補記審查（J-27）：「改回失敗後每輪再試」的說法刪掉，改寫成明確殘留（改回失敗後 C-4 看不到這筆記錄、佔用者消失後也不會自動搬回；實作缺口另開 #619）；決定 8 第三條改成回傳碰撞前的目標 id |
+| v2.13 | 補記二（PR-3 已合，#621；main `899d9f3`）：`main` 傳 `only` 的條件加「且有 `--agent`」；T-11 的無 id（`continue session --agent …`）與無 `--agent` 兩種寫清楚；T-10 pin 住 `search` 的現況數字、PR-2 同步改 T-10 與 (b)；PR 表標示 PR-3 已合、PR-2 實作中 |
 | v2.1 | PM 第二輪裁定 J-7…J-11：C-4 對 fork 也擋（只擋鎖是空的記錄）；`--no-sync` 的文字 C-8c；C-15、C-16；主 spec 跟著 PR-1／PR-3；設計先單獨合（9.4、9.8、9.9、9.11） |
 
 ## 1. 現況
@@ -140,7 +141,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 
 （v2.2：本節已就地改成第 9 節的定案；細節與理由在 9.1、9.3、9.4。）
 
-- `main`（`cli.py:3146`）：`args.action == "continue"` 而且 `args.ids` 恰好一個時 `only` 與 `report` 都是 `_ulid_of(args.ids[0].rstrip(","))`，否則都是 `None`；不呼叫 `_the_id`（9.3）。`notice_only` 時不補，只印現有的提示（`cli.py:2037–2040`），不印 C-8a。
+- `main`（`cli.py:3146`）：`args.action == "continue"` 而且 `args.ids` 恰好一個時 `report` 是目標 ulid；**`only` 還要 `args.agent` 有值**（v2.13，實作 PR-3 與主 spec 如此：沒有 `--agent` 的 `continue` 本來就會被拒絕，所以保留補全部）；兩者的目標 ulid 都是 `_ulid_of(args.ids[0].rstrip(","))`，否則都是 `None`；不呼叫 `_the_id`（9.3）。`notice_only` 時不補，只印現有的提示（`cli.py:2037–2040`），不印 C-8a。
 - `_lost_in_cloud(paths, agora_id)`（`cli.py:328`）：保留 `waiting_ulids` 與 `never_confirmed` 的前段；之後先單查（`store._really_gone`），說不在才用 `drive.list_sessions()` 確認（9.1）。
 - `cmd_continue`（`cli.py:2242`）：緊接在 `store.continuing` 檢查（`cli.py:2302–2308`）之後，若沒人持鎖而 `paths.pending / f"{ulid}.json"` 存在 → 拒絕（C-4；fork 也一樣，9.4）。
 - `_write_pending`（`cli.py:1004`）：`os.rename` 之前，若 `path` 已存在 → 收拾後丟 `store.StoreError`，不覆寫（C-5，9.4）。
@@ -217,12 +218,15 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 - **T-7 C-6 gone 目標仍完整同步**：目標在 Drive 上被刪、有 rescue → 仍找到 rescue（`store.sync` 的呼叫數 ≥ 1），與現況相同。
 - **T-8 C-8a 的字**：N=0 不印；N>0 印；N 不含被持鎖的記錄；`continue --no-sync` 時不印 C-8a（印的是既有的 `--no-sync` 提示）；字與 9.4 一致。
 - **T-9 N-5 前景與背景分開數**：`AGORA_UPLOAD` 不設（非 inline），開啟 c5 之後，由測試行程（開啟者）發出的完整列表 = 0；上傳行程的另計。計數的做法照 9.6（不改 `calls.log` 的行格式）；要等上傳行程結束時用既有的 `_wait_for`（`test_cli_sync.py`）。
-- **T-11 C-13**：`continue` 不帶 id、帶兩個 id、不帶 `--agent` 三種，stderr 與結束碼和基底相同，而且別的 session 的記錄照現況被補存（`only=None`）。
+- **T-11 C-13**（v2.13 寫清楚三種）：stderr 與結束碼都和基底相同。
+  - **無 id**：`continue session --agent …`（型態字有、`ids` 空）：`report=None`、`only=None`，別的 session 的記錄照現況被補存，之後 `cmd_continue` 的 `_the_id` 拒絕。（`continue --agent …` 連型態字都沒有，擋在 `main` 的型態檢查、早於 `recover_pending`，記錄不會被補存，也不動；那是另一個既有的拒絕，不是 C-13 的無 id。）
+  - **兩個 id**：`only=None`，補全部，之後拒絕。
+  - **無 `--agent`**（`continue session <id>`）：`only=None`（本節 9.3 的條件），補全部，之後拒絕。
 - **T-3f、T-3n**：見 9.9 的 C-15、C-16。
 - **T-14…T-20**：見 9.13。
 - **T-13 C-19**：直接呼叫 `recover_pending`，兩筆記錄 T、U：`report=T` 而 T 的補存失敗 → 回傳原因字串、U 照樣被補存；T 補成 → `None`；不帶 `report` 的同一情境 stderr 與留下的檔相同。
 - **T-12 C-18**：一般、`--fork`、`--no-sync` 三種被擋的情況，指令前後記錄檔仍在、bytes 相同；stderr 的最後一行是 C-8b（或 C-8c）的整行，含原因、`agora:<ULID>`、記錄檔路徑與「開新對話」。補存失敗的替身要在碰記錄之前就失敗（例如 `_collect_new` 丟例外），見 9.12 的「沒驗到」。
-- **T-10 search 的成本（S1）**：c5 下 `search` 的完整列表 = 節流同步（0 或 1）+ 5 × 上傳的 3 次；單查 = 5（inline）。（推論，實作後驗。）
+- **T-10 search 的成本（S1）**：c5 下 `search` 的完整列表 = 節流同步（0 或 1）+ 5 × 上傳的 3 次；單查 = 5（inline）。（推論，實作後驗。）**v2.13**：PR-3 的測試把 `search` 的**現況**數字 pin 住（`{'full': 20, 'other': 10}`，每筆 4 次完整列表）；PR-2（`_lost_in_cloud` 先單查）一合這些數字會變。PR-2 與 PR-3 誰後合，由後合的那個 PR 同步改 T-10 與 7.1 (b) 的預期。
 
 ### 7.3 不改的既有測試
 
@@ -297,7 +301,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 - `only` 有值時：只處理 `pending/<only>.json`；`*.json.tmp` 的清理照舊。其他記錄**不讀內容、不改名、不寫、不補存**。
 - **C-1／C-8a 的筆數只數「鎖是空的」的記錄**（用與 `store.continuing` 相同的探測：開檔、非阻塞取鎖、立刻放掉）。原提案寫「不開、不鎖」，但那樣只能數檔名，會把別的終端機正在跑的接續也說成「中斷的接續」。探測不讀內容；它與另一個行程的 `recover_pending` 同時發生時，對方那一輪可能跳過那一筆、下一個指令再補（既有的行為：取不到鎖就 `continue`）。
 - `notice_only`（`--no-sync`）時 `only` 不改變行為：照現況對每一筆鎖是空的記錄印既有的那一行，不印 C-8a。
-- `main` 取目標 ulid（給 `report`，PR-3 之後也給 `only`）**不得丟例外、不得改變既有拒絕的先後**：`args.action == "continue"` 而且 `args.ids` 恰好一個時，取 `_ulid_of(args.ids[0].rstrip(","))`；否則兩者都是 `None`（照現況補全部，之後由 `cmd_continue` 自己拒絕）。不要在這裡呼叫 `_the_id`（它會丟 `InputError`，搶在 `--agent` 等檢查之前）。
+- `main` 取目標 ulid（給 `report`，PR-3 之後也給 `only`）**不得丟例外、不得改變既有拒絕的先後**：`args.action == "continue"` 而且 `args.ids` 恰好一個時，取 `_ulid_of(args.ids[0].rstrip(","))` 給 `report`，且 `args.agent` 有值時也給 `only`（v2.13）；否則 `only` 是 `None`（`report` 在 id 不是恰好一個時也是 `None`），照現況補全部，之後由 `cmd_continue` 自己拒絕。不要在這裡呼叫 `_the_id`（它會丟 `InputError`，搶在 `--agent` 等檢查之前）。
 - `continue --fork` 也帶 `report` 與 `only`（來源的 ulid）。
 
 ### 9.4 C-4、C-5
@@ -385,9 +389,9 @@ C-1（9.3 修）、C-2、C-3（9.1 改寫）、C-4（9.4 修）、C-5（9.4 修�
 |---|---|---|---|---|
 | PR-1 | 記錄檔名的處理（9.13：`_move_pending` 不覆蓋、`_follow` 先搬後改狀態、`_write_one` 碰撞先留著、`_keep_pending` 加原因、`_restore_pending_name`、存檔成功後的 `_follow` 不丟）＋`recover_pending` 加 `report` 與回傳原因（9.3；仍補全部），`main` 在 `continue` 恰好一個 id 時傳 `report` 並把回傳放進 `args.unsaved_reason`＋`cmd_continue` 的拒絕（含 fork、`--no-sync`）＋`_write_pending` 不覆寫＋C-8b／C-8c；主 spec 的這一部分（J-10）。**單一 PR，可分多個 commit**（J-19） | C-4、C-5、C-8b、C-8c、C-9、C-10、C-15、C-16、C-18、C-19、C-20、C-21、C-22、C-23、C-24 | T-3（先紅後綠，留在 repo）、T-3f、T-3n、T-4、T-5、T-12、T-13、T-14（先紅後綠，留在 repo）…T-20 | 無。**已合**：PR #618（main `b737862`）；實際加了 T-21…T-25（9.13） |
 | PR-2 | `_lost_in_cloud` 先單查 | C-3、C-6、C-11、C-14、C-17 | T-6、T-7；`test_recover_pending_608.py` 的 (b) 改數字 | 無 |
-| PR-3 | `recover_pending` 加 `only`（`report`、回傳值與 `args.unsaved_reason` 不動）、`main` 多傳 `only`（同一個 ulid）、C-8a；主 spec 的這一部分（J-10） | C-1、C-2、C-7、C-8a、C-12、C-13 | T-1、T-2、T-8、T-9、T-10、T-11；(c1)(c5) 改數字 | 建議在 PR-1 之後（C-1 讓「只補自己的」成為開啟前唯一的補存，C-4 先在比較單純） |
+| PR-3 | `recover_pending` 加 `only`（`report`、回傳值與 `args.unsaved_reason` 不動）、`main` 多傳 `only`（同一個 ulid）、C-8a；主 spec 的這一部分（J-10） | C-1、C-2、C-7、C-8a、C-12、C-13 | T-1、T-2、T-8、T-9、T-10、T-11；(c1)(c5) 改數字 | 建議在 PR-1 之後（C-1 讓「只補自己的」成為開啟前唯一的補存，C-4 先在比較單純）。**已合**：PR #621（main `899d9f3`）；T-10 pin 住 `search` 現況數字 |
 
-PR-2 行為不變，不動主 spec（J-10）。設計文件、D-44 與總圖先以單獨的設計 PR 合，再派 PR-1（J-11）。PR-1 不切（J-19，理由見 9.13「PR 切分」）；PR-1 已合，**PR-2、PR-3 還沒開**。架構師不寫 `openspec/`。
+PR-2 行為不變，不動主 spec（J-10）。設計文件、D-44 與總圖先以單獨的設計 PR 合，再派 PR-1（J-11）。PR-1 不切（J-19，理由見 9.13「PR 切分」）；PR-1 已合（#618，main `b737862`），PR-3 已合（#621，main `899d9f3`），**PR-2 實作中**；PR-2 合進來時負責同步改 T-10 與 (b) 的預期（T-10 在 PR-3 pin 住了 `search` 的現況數字；誰後合誰改）。架構師不寫 `openspec/`。
 
 ### 9.12 對呼叫端的影響（J-14）
 
