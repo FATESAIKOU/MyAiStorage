@@ -203,6 +203,8 @@ agora show session agora:01K6… --raw
 
 - `continue` 的 agent 失敗（#76）：舊行為是只看寫回結果，agent 死掉又沒有新內容時回 0；第一版改成回 agent 原碼，但原碼會與 agora 自己的 1／2／3／4 撞碼。新行為是寫回仍然照做（死前的內容不丟），但 agent 以 `returncode != 0` 結束（排除 130／143、-2／-15，以及轉送過 SIGTERM／SIGHUP 之後的結束（不論 agent 回什麼碼）；-9／-11 都算失敗）時，stderr 印固定一行 `agora-agent-failed rc=<原碼>`（負值照印，如 `rc=-9`），寫回成功回固定的 5，寫回失敗維持 3。正常結束（0）、使用者離開、被 SIGTERM 溫和停下（exit 0；#107 之後 headless 與互動版都一樣，互動版連 SIGHUP 也當同一個訊號）不變。0／1／2／3／4 的原語意完全不變：絕不把 agent 原碼當 exit code，sidecar 靠 exit 4＝locked 判斷不受影響。
 
+- `continue` 遇到這個 Session 自己有一筆中斷的接續還沒補存（`pending/<ULID>.json` 在、沒有人持鎖）時（#608）：先試補存，補不成（離線、agent 那邊的對話檔不在了、目標狀態確認不了…）或帶了 `--no-sync` 就**不開 agent**，回 2（`--fork` 同樣）。stderr 最後一行說明 session、原因、記錄檔的位置與出口：排除原因後重跑 `continue`，或開新對話（不接續這個 session）。那筆記錄原樣留著，不要刪。
+
 **`agora continue` exit code 新舊對照（#76）：**
 
 | code | 意思 | 舊行為 | 新行為 | stderr 訊號 |

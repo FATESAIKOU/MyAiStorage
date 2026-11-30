@@ -160,6 +160,38 @@ import、continue（含 fork）與 edit 在套用 header overlay 後，若本次
 - **WHEN** A 正在接續中，`agora continue session A --agent claude --fork`
 - **THEN** 照常 fork 並接續新的 Session，exit 0
 
+### Requirement: 自己有未補存的接續時不開 agent（#608）
+Session A 留著一筆中斷的接續（`pending/<ULID>.json` 在、沒有人持鎖）時，`continue A`（含 `--fork`）MUST 先試補存這一筆；補存沒有成功，或帶了 `--no-sync` 沒有補，MUST NOT 啟動 agent、MUST NOT 覆蓋或改動那筆記錄，回 exit 2（`EXIT_ERROR`）。拒絕 MUST 發生在拿到鎖、啟動 agent 之前的檢查（`store.continuing` 為真時仍是 exit 4，不變）。
+
+stderr 最後一行 MUST 是單獨一行、足以說明：`[agora] session agora:<ULID> 有中斷的接續還沒補存，先不開啟（原因：<原因>）。排除原因後重跑 continue，或開新對話（不接續這個 session）。記錄在 <記錄檔完整路徑>，不要刪`。`--no-sync` 時原因 MUST 是 `帶了 --no-sync，這次沒有補存`，後半改為請不帶 `--no-sync` 重跑。原因是補存丟出的例外（換行換成空白）；補存沒有例外但記錄留著時，一般是 `目標的狀態這次確認不了`；改名碰撞（目標名下另有一筆未補存的記錄）時是「目標那邊另有一筆還沒補存的記錄（<目標 id>）；請先讓它補存完（對它執行 continue，或執行任何不是 continue 的指令），再重跑 continue」那一句；沒有試補存時是 `這次沒有試補存`。
+
+寫入記錄時，已有同名的未上鎖記錄 MUST NOT 被覆蓋：丟 `StoreError`（`session agora:<ULID> 已有一筆還沒補存的接續記錄，不覆寫：<路徑>`），不啟動 agent。（正常流程在 C-4 就已拒絕；這是防禦。）
+
+#### Scenario: 補存失敗時 continue 不開 agent
+- **WHEN** A 留著一筆未補存的接續，補存這一次失敗（例如離線），再 `agora continue session A --agent claude`
+- **THEN** exit 2；沒有啟動 agent；`pending/<ULID>.json` 的位元組與指令前相同；最後一行是上面的拒絕訊息，原因是補存的例外
+
+#### Scenario: --no-sync 不補存
+- **WHEN** A 留著一筆未補存的接續，再 `agora continue session A --agent claude --no-sync`
+- **THEN** exit 2；沒有啟動 agent；記錄原樣；最後一行的原因是 `帶了 --no-sync，這次沒有補存`，並請使用者不帶 `--no-sync` 重跑
+
+#### Scenario: 補存成功就照常開
+- **WHEN** A 留著一筆未補存的接續，這一次補存成功
+- **THEN** 記錄被刪除，之後照常接續 A，exit 0
+
+### Requirement: 記錄改名不覆蓋別人的記錄，補存沒補成就改回原名（#608）
+補存或最後一次寫回把 Session 的寫入改到目標名下（`pending/<來源 ULID>.json` 改成 `pending/<目標 ULID>.json`，鎖跟著 inode 走）時：目標名下 MUST NOT 有別的記錄被取代；目標名下已有一筆未補存的記錄時，這一輪 MUST NOT 往目標寫，記錄留在原名，stderr 印 `[agora] 目標 <目標 id> 那邊另有一筆還沒補存的記錄，這筆先留在 pending，下次補存會再試`，等目標的記錄先補存完再重跑。
+
+補存或最後一次寫回沒有成功（丟例外，或結果是沒寫）時，記錄 MUST 改回來源自己的名字，位元組不變；改回失敗（原名已被別的記錄佔用）時不丟例外，記錄留在目標名下並印 `[agora] 記錄留在 <路徑>，不要刪`，原名底下的檔不動。週期寫不改回（鎖仍在，最後一次寫回處理）。
+
+#### Scenario: 救援時目標已有自己的未補存記錄
+- **WHEN** 來源 A 的記錄要寫到 B，而 `pending/B.json` 是 B 自己未補存的記錄，補存 A
+- **THEN** `pending/B.json` 的位元組不變；`pending/A.json` 還在、位元組不變；沒有寫入 B；stderr 有碰撞那一行
+
+#### Scenario: 補存失敗後記錄回到原名
+- **WHEN** A 的記錄已改名到 `pending/B.json`，存檔丟例外
+- **THEN** 記錄回到 `pending/A.json`、位元組不變；之後 `continue A` 被拒絕（exit 2，沒有開 agent）
+
 ### Requirement: agent 死掉要傳出來
 agent 子行程以 `returncode != 0` 結束（排除 130／143、-2／-15，以及轉送過 SIGTERM 之後的結束（不論 agent 回什麼碼）；-9／-11 都算失敗）時，`agora continue` MUST 照做寫回（死前的內容 MUST NOT 丟），stderr MUST 印固定一行 `agora-agent-failed rc=<原碼>`（#54 的風格，負值照印如 `rc=-9`）；寫回成功時 MUST 回固定的 5（`EXIT_AGENT_FAILED`），寫回失敗時 MUST 維持寫回自己的失敗碼（3，同樣印那一行）。舊行為是只看寫回結果，agent 死掉又沒有新內容時回 0；第一版回 agent 原碼，但原碼會與 agora 自己的 1／2／3／4 撞碼，故改固定 5。新行為下正常結束（0）、使用者離開、headless 被 SIGTERM 溫和停下（exit 0）MUST 不變。
 

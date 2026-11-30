@@ -1013,7 +1013,7 @@ def _write_pending(paths: store.Paths, record: dict):
     * `pending/<ULID>.json` held (the destination probe) - that run got here first;
     * `pending/<ULID>.json.tmp` held - only a `_write_pending` in flight holds it, and
       only this Session ever uses that name. Opening it must not truncate first, or a
-      concurrent run would wipe the record that is about to be renamed into place.
+      concurrent run would wipe the record that is about to be linked into place.
 
     Either way the record is not written, no agent is started, and `EXIT_LOCKED` goes out.
     """
@@ -1035,9 +1035,34 @@ def _write_pending(paths: store.Paths, record: dict):
     lock.write(json.dumps(record, ensure_ascii=False, indent=2))
     lock.flush()
     os.fsync(lock.fileno())      # the record is the only thing a crash leaves behind (design P17)
-    os.rename(tmp, path)                         # appears already locked
+    # #608 C-5 (J-23): an unlocked record of this Session is still unsaved. `cmd_continue`
+    # refuses before it gets here (C-4); this take is the guard. `link` never replaces a name,
+    # so the check and the take are one step - a record that appears in between is refused,
+    # not replaced.
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        lock.close()
+        tmp.unlink(missing_ok=True)
+        raise _pending_taken(record, path) from None
+    except OSError:              # a filesystem without hard links: check, then rename (as before)
+        if path.exists():
+            lock.close()
+            tmp.unlink(missing_ok=True)
+            raise _pending_taken(record, path) from None
+        os.rename(tmp, path)
+    else:
+        try:
+            tmp.unlink(missing_ok=True)      # the record is under its name; the lock is on the inode
+        except OSError:
+            pass                             # a leftover *.json.tmp is cleaned up after a day (recover_pending)
     _fsync_dir(paths.pending)                    # and the name pointing at it
     return path, lock
+
+
+def _pending_taken(record: dict, path: Path) -> "store.StoreError":
+    """The C-5 refusal: this Session already has an unsaved record of its own (#608)."""
+    return store.StoreError(f"session {record['agora_id']} 已有一筆還沒補存的接續記錄，不覆寫：{path}")
 
 
 def _move_pending(path: Path, lock, record: dict, new_id: str) -> Path:
@@ -1051,11 +1076,68 @@ def _move_pending(path: Path, lock, record: dict, new_id: str) -> Path:
 
     The lock is on the inode, which a rename does not replace, so the agent that
     inherited it still holds the file that is now under the new name.
+
+    #608 C-20 (J-15): the name is taken with `link` and the old one given up with `unlink`,
+    so a record already under the new name is never replaced - `PendingNameTaken` instead,
+    and nothing moved. When the name cannot be taken otherwise (no hard links here, or the old
+    name cannot be removed) the record stays where it is and the answer is the old path: the
+    write still goes to the target, and only the lock's follow to the new name is lost.
     """
     new_path = path.with_name(f"{_ulid_of(new_id)}.json")
-    os.rename(path, new_path)
+    if new_path == path:
+        return path
+    try:
+        os.link(path, new_path)            # FileExistsError if taken: link never replaces
+    except FileExistsError:
+        raise PendingNameTaken(new_path) from None
+    except OSError as e:                   # no hard links on this filesystem (N4)
+        print(f"[agora] 記錄無法改名（{e}），留在 {path}", file=sys.stderr)
+        return path
+    try:
+        os.unlink(path)
+    except OSError as e:                   # M2: the new name is ours alone - take it back
+        try:
+            os.unlink(new_path)
+        except OSError as e2:
+            print(f"[agora] 記錄無法改名（{e}），留在 {path}；另一個名字 {new_path} 也還在（{e2}）", file=sys.stderr)
+            return path
+        print(f"[agora] 記錄無法改名（{e}），留在 {path}", file=sys.stderr)
+        return path
     _fsync_dir(path.parent)
     return new_path
+
+
+class PendingNameTaken(Exception):
+    """The name a pending record is moving to belongs to another record (#608 C-20).
+
+    Not an `OSError`, so no `except OSError` elsewhere swallows it: each caller decides
+    (`_write_one` keeps the work, `_follow` leaves the run's target where it was).
+    """
+
+    def __init__(self, path: Path):
+        super().__init__(f"pending 名字已被佔用：{path}")
+        self.path = path
+
+
+def _restore_pending_name(run: "_Run") -> None:
+    """Put a moved record back under its own name when its finish did not save it (#608 C-21).
+
+    Called where a finish gave up - `recover_pending` (failed, or kept) and the last write-back
+    of `cmd_continue` (failed, or kept, while the lock is still held) - so that an unsaved
+    record is under the name it started with again: `continue <source>` is refused by that name (C-4),
+    and the bytes are the ones it had. Never raises. When the own name is taken by another
+    record, the record stays under the target's name and that is said out loud; the other
+    record is not touched.
+    """
+    if run.pending is None or run.origin is None or run.pending.name == run.origin.name:
+        return
+    own = run.origin
+    try:
+        run.pending = _move_pending(run.pending, run.lock, run.record, own.stem)
+    except (PendingNameTaken, OSError):
+        pass
+    if run.pending.name != own.name:
+        print(f"[agora] 記錄留在 {run.pending}，不要刪", file=sys.stderr)
 
 
 class _Run:
@@ -1073,6 +1155,7 @@ class _Run:
         self.paths = paths
         self.record = record
         self.pending = pending        # current path; renamed when the target moves
+        self.origin = pending         # the name it had when this run took it (#608 C-21 restores to it)
         self.lock = lock
         self.last_md5 = last_md5 if last_md5 is not None else record.get("saved_md5")
         self.fingerprint = None
@@ -1084,6 +1167,7 @@ class _Run:
         self.target = record["agora_id"]
         self.first_note: str | None = None    # the first move's explanation, for the summary
         self.pending_kept: bool = False
+        self.kept_reason: str | None = None    # why the work is kept, when pending_kept (#608 C-23)
         self.logger = None
 
 
@@ -1305,9 +1389,11 @@ def _follow(run: "_Run", target_id: str, *, note: bool = True) -> str | None:
     """
     if _ulid_of(target_id) == _ulid_of(run.target):
         return None
-    frm, run.target = run.target, target_id
+    # #608 C-22: the file moves first. `PendingNameTaken` leaves the run's target, pending
+    # name, first note and log tag as they were (the caller decides what the collision means).
     if run.pending is not None:
         run.pending = _move_pending(run.pending, run.lock, run.record, target_id)
+    frm, run.target = run.target, target_id
     if run.logger is not None:
         run.logger.tag = run.target
     if not note or run.first_note is not None:
@@ -1408,11 +1494,26 @@ class AdoptCollision(Exception):
 
 def _keep_pending(run: "_Run", target_id: str, note: str | None, *, periodic: bool = False) -> tuple[None, str, str | None]:
     run.pending_kept = True
+    run.kept_reason = "目標的狀態這次確認不了"
     if periodic:
         store.say("[agora] 目標 Session 還沒進本機索引，這一輪先不寫，交給最後一次寫回")
     else:
         store.say("[agora] 寫回失敗：目標 Session 未入索引且無法確認；工作保留在 pending，下次補存會再試")
     return None, target_id, note
+
+
+def _collided(run: "_Run", target_id: str) -> tuple[None, str, None]:
+    """The target already has an unsaved record of its own: this round does not write (#608 C-23).
+
+    Nothing is staged and nothing is saved. The record stays under its own name, the lock
+    stays on it, and the target's own record is finished first (M1, M3). The reason names
+    that record, so the caller can say what to do (N3).
+    """
+    run.pending_kept = True
+    run.kept_reason = (f"目標那邊另有一筆還沒補存的記錄（{target_id}）；請先讓它補存完"
+                       f"（對它執行 continue，或執行任何不是 continue 的指令），再重跑 continue")
+    store.say(f"[agora] 目標 {target_id} 那邊另有一筆還沒補存的記錄，這筆先留在 pending，下次補存會再試")
+    return None, run.target, None
 
 
 def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent: Agent, *,
@@ -1425,10 +1526,14 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
     target is new, in which case even identical bytes still need a live session (P2).
     """
     run.pending_kept = False
+    run.kept_reason = None
     record = run.record
     target_id, hdr, is_new = _write_target(paths, run, check_drive=check_drive)
     was = run.target
-    note = _follow(run, target_id)
+    try:
+        note = _follow(run, target_id)
+    except PendingNameTaken:
+        return _collided(run, target_id)
     _say_note(run, note)
     moved_here = run.target != was
     if exported is None:
@@ -1462,7 +1567,10 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         # once more - the target is indexed by now in the adopt case - and save there
         # instead of failing the round; the raw error of a second collision propagates.
         target_id, hdr, is_new = _write_target(paths, run, check_drive=check_drive)
-        note = _follow(run, target_id) or note
+        try:
+            note = _follow(run, target_id) or note
+        except PendingNameTaken:
+            return _collided(run, target_id)
         _say_note(run, note)
         moved_here = run.target != was
         if exported is None and not is_new:
@@ -1478,7 +1586,14 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
             raise again.cause from None
     run.last_md5 = md5      # P8: only after `_save` came back
     run.wrote = True
-    _follow(run, saved[0], note=False)
+    try:
+        _follow(run, saved[0], note=False)
+    except (PendingNameTaken, OSError):
+        # #608 C-24: the work is saved already. A name that cannot be taken now is not a
+        # failed write - the record stays under its current name, and the target is the saved one.
+        run.target = saved[0]
+        if run.logger is not None:
+            run.logger.tag = run.target
     _say_note(run, create_note)
     return saved, saved[0], note or create_note
 
@@ -2011,15 +2126,23 @@ def _final_write(run: "_Run", agent: Agent) -> tuple[tuple[str, bool] | None, st
     return _write_one(run.paths, run, exported, agent, check_drive=True)
 
 
-def recover_pending(paths: store.Paths, *, notice_only: bool = False) -> None:
+def recover_pending(paths: store.Paths, *, notice_only: bool = False,
+                    report: str | None = None) -> str | None:
     """Finish continue runs whose agora and agent both ended before collecting (S3).
 
     The lock is held by agora and inherited by the agent (pass_fds), so it is
     only free once both are gone (N2, C1).
+
+    `report` is the ULID of the one record the caller is about to continue. The return
+    value is why that record is still unsaved after this try - the reason `cmd_continue`
+    quotes when it refuses (#608 C-19) - or None when it was saved, was never seen, or
+    was not tried (`notice_only`). It changes nothing else: every record is finished the
+    same way with or without it.
     """
     if not paths.pending.exists():
-        return
-    for tmp in paths.pending.glob("*.json.tmp"):   # left by a crash before the rename
+        return None
+    reason: str | None = None
+    for tmp in paths.pending.glob("*.json.tmp"):   # left by a crash before the link, or before the tmp is unlinked
         if store.now() - tmp.stat().st_mtime > 86400:
             tmp.unlink(missing_ok=True)
     for path in sorted(paths.pending.glob("*.json")):
@@ -2049,12 +2172,20 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False) -> None:
             try:
                 saved, _, _ = _final_write(run, load_agent(record["agent"]))
             except Exception as e:   # a bug or outage while finishing: keep the record and retry (R4)
+                _restore_pending_name(run)   # #608 C-21: unsaved - back under its own name
                 print(f"[agora] 補存 {path.stem} 失敗，下次再試：{e}", file=sys.stderr)
+                if path.stem == report:
+                    reason = " ".join(str(e).splitlines()) or type(e).__name__
                 continue
             if not run.pending_kept:
                 run.pending.unlink(missing_ok=True)   # the current path: a rescue may have renamed it
+            else:
+                _restore_pending_name(run)            # #608 C-21: kept - back under its own name
+                if path.stem == report:
+                    reason = run.kept_reason or "目標的狀態這次確認不了"
         if saved:
             print(f"[agora] 補存了中斷的接續：{saved[0]}", file=sys.stderr)
+    return reason
 
 
 def _fork_base(parent: dict, source_id: str, parent_md5: str | None, updates: dict) -> dict:
@@ -2239,6 +2370,28 @@ def _load_for_launch(paths: store.Paths, state: dict) -> dict:
             "saved_fork": list(saved_fork) if saved_fork else None}
 
 
+def _refuse_unsaved(paths: store.Paths, source_id: str, args) -> None:
+    """#608 C-4 / C-8b / C-8c: refuse while this Session's own interrupted run is unsaved.
+
+    The record is there and nobody holds its lock, so an earlier run was cut short and its
+    finish did not save it (`recover_pending` just tried, unless `--no-sync`). Opening an
+    agent on top of it would hand the agent a conversation missing that part and overwrite
+    the record. The reason is the one `recover_pending` returned for this record (C-19).
+    """
+    ulid = _ulid_of(source_id)
+    path = paths.pending / f"{ulid}.json"
+    if not path.exists():
+        return
+    if getattr(args, "no_sync", False):
+        raise store.StoreError(
+            f"session agora:{ulid} 有中斷的接續還沒補存，先不開啟（原因：帶了 --no-sync，這次沒有補存）。"
+            f"請不帶 --no-sync 重跑 continue，或開新對話（不接續這個 session）。記錄在 {path}，不要刪")
+    reason = getattr(args, "unsaved_reason", None) or "這次沒有試補存"
+    raise store.StoreError(
+        f"session agora:{ulid} 有中斷的接續還沒補存，先不開啟（原因：{reason}）。"
+        f"排除原因後重跑 continue，或開新對話（不接續這個 session）。記錄在 {path}，不要刪")
+
+
 def cmd_continue(args, paths: store.Paths) -> int:
     if not args.agent:
         private_tmp.sweep(paths.state)   # preserve cleanup for a refused, missing target
@@ -2299,13 +2452,18 @@ def cmd_continue(args, paths: store.Paths) -> int:
     agora = h.agora_of(parent)
     _refuse_unreadable_raw(parent)    # 3.15: before any agent half starts
     fork = bool(getattr(args, "fork", False))
-    if not fork and store.continuing(paths, _ulid_of(source_id)):
+    busy = store.continuing(paths, _ulid_of(source_id))
+    if not fork and busy:
         # This machine is already writing this session back; a second run would
         # overwrite its pending record and then delete it when the first one ends
         # (design「同一台機器上不能同時接續同一個 Session」P5). A fork writes a new
         # session, so it is not affected. #54: its own exit code and a fixed line,
         # so a caller driving the continue can tell this from an input error.
         raise _locked(paths, source_id)
+    if not busy:
+        # #608 C-4 / C-15 / C-16: an unlocked record of this Session is an interrupted run
+        # whose finish did not save it. Refused before any agent half, the same for --fork.
+        _refuse_unsaved(paths, source_id, args)
     interval = _sync_interval_seconds(args)
     src = agora.get("source") or {}
     src_dir = src.get("dir") if src.get("dir") and Path(src["dir"]).is_dir() else None
@@ -2490,13 +2648,20 @@ def cmd_continue(args, paths: store.Paths) -> int:
         try:
             saved, target, final_note = _final_write(run, agent)
         except Exception:
+            # #608 C-21: the record was not saved - back under the source's name while the
+            # lock is still ours, so the refusal by name (C-4) sees it.
+            _restore_pending_name(run)
             # Minor3: the write-back itself blew up (main turns it into exit 2) -
             # the agent's death is still said out loud before the exception goes on.
             if failed is not None:
                 _say_protocol(paths, f"agora-agent-failed rc={failed}")
             raise
-        if not run.pending_kept:
-            run.pending.unlink()          # the current path: a rescue may have renamed it
+        if run.pending_kept:
+            _restore_pending_name(run)    # #608 C-21: still ours, before the lock goes
+        else:
+            # the current path: a rescue may have renamed it. Gone already (a name that could
+            # not be followed, #608 C-20): the answer is still the save, not an error.
+            run.pending.unlink(missing_ok=True)
         lock.close()
         if run.first_note is not None and final_note is None:
             # The move happened mid-run; its explanation went to the log, so say it again
@@ -3143,7 +3308,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[agora] {args.action} 不吃 --sort／--limit（只有 search 吃）", file=sys.stderr)
         return EXIT_INPUT
     try:
-        recover_pending(paths, notice_only=args.no_sync)
+        # #608 C-19: a continue of exactly one Session names that record, so its refusal can
+        # say why it is unsaved. Anything else passes no name (the same finish as before).
+        report = _ulid_of(args.ids[0].rstrip(",")) if args.action == "continue" and len(args.ids) == 1 else None
+        args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync, report=report)
         for line in store.take_notices(paths):
             print(f"[agora] {line}", file=sys.stderr)
         if waiting := store.outbox_count(paths):
