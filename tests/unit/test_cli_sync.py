@@ -1821,6 +1821,7 @@ def test_a_second_continue_is_refused_while_the_first_still_holds_the_lock(env, 
     record = {"agora_id": a, "agent": "opencode", "agent_session_id": "ses_x", "dir": "/tmp",
               "before_count": 0, "parent": {"id": a, "raw_md5": None}}
     path, lock = cli._write_pending(paths(), record)
+    before = path.read_bytes()
     try:
         code, out, err = _continue(capsys, a)
         assert code == cli.EXIT_LOCKED == 4 and out == ""    # 4 is the number the caller sees
@@ -1829,8 +1830,14 @@ def test_a_second_continue_is_refused_while_the_first_still_holds_the_lock(env, 
     finally:
         lock.close()
 
-    code, out, _ = _continue(capsys, a)      # nobody holds it any more: the record is stale
-    assert code == 0 and out == a
+    # Nobody holds it any more: the record is stale, and its finish cannot save it here (its
+    # agent session is not in this fake agent). #608 C-4: refused with exit 2, not continued
+    # over it - the record is left as it was. (Before #608 this continued and overwrote it.)
+    code, out, err = _continue(capsys, a)
+    assert code == cli.EXIT_ERROR == 2 and out == "", err
+    assert err.splitlines()[-1].startswith(f"[agora] session {a} 有中斷的接續還沒補存，先不開啟（原因："), err
+    assert not env.launched
+    assert path.read_bytes() == before
 
 
 def test_a_lock_held_by_another_process_is_seen_without_any_mocking(env, capsys):
