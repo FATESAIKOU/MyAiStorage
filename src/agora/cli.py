@@ -2126,12 +2126,29 @@ def _final_write(run: "_Run", agent: Agent) -> tuple[tuple[str, bool] | None, st
     return _write_one(run.paths, run, exported, agent, check_drive=True)
 
 
+def _unheld(path: Path) -> bool:
+    """#608 C-1: the lock probe `store.continuing` uses, for counting only. True when nobody
+    holds the record; the file is opened and released, never read."""
+    try:
+        with open(path) as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
 def recover_pending(paths: store.Paths, *, notice_only: bool = False,
+                    only: str | None = None,
                     report: str | None = None) -> str | None:
     """Finish continue runs whose agora and agent both ended before collecting (S3).
 
     The lock is held by agora and inherited by the agent (pass_fds), so it is
     only free once both are gone (N2, C1).
+
+    `only` is the ULID of the one record an opening `continue` takes (#608 C-1). Every
+    other record is not read, renamed, written or finished; it is only counted by the
+    lock probe, and C-8a says how many. None finishes every record (the old behaviour).
+    `notice_only` ignores `only`: the old line is printed for each unlocked record.
 
     `report` is the ULID of the one record the caller is about to continue. The return
     value is why that record is still unsaved after this try - the reason `cmd_continue`
@@ -2142,10 +2159,15 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
     if not paths.pending.exists():
         return None
     reason: str | None = None
+    skipped = 0
     for tmp in paths.pending.glob("*.json.tmp"):   # left by a crash before the link, or before the tmp is unlinked
         if store.now() - tmp.stat().st_mtime > 86400:
             tmp.unlink(missing_ok=True)
     for path in sorted(paths.pending.glob("*.json")):
+        if only is not None and not notice_only and path.stem != only:
+            if _unheld(path):   # #608 C-1: someone else's record - counted, never read or touched
+                skipped += 1
+            continue
         try:
             f = open(path)
         except FileNotFoundError:
@@ -2185,6 +2207,9 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                     reason = run.kept_reason or "目標的狀態這次確認不了"
         if saved:
             print(f"[agora] 補存了中斷的接續：{saved[0]}", file=sys.stderr)
+    if skipped:   # #608 C-8a: the other sessions' records this open left for a later command
+        print(f"[agora] 有 {skipped} 筆中斷的接續待補存（不是這個 session 的；下一個不開啟 session 的指令會補存）",
+              file=sys.stderr)
     return reason
 
 
@@ -3311,7 +3336,10 @@ def main(argv: list[str] | None = None) -> int:
         # #608 C-19: a continue of exactly one Session names that record, so its refusal can
         # say why it is unsaved. Anything else passes no name (the same finish as before).
         report = _ulid_of(args.ids[0].rstrip(",")) if args.action == "continue" and len(args.ids) == 1 else None
-        args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync, report=report)
+        # #608 C-1 / C-13: the opening continue takes only its own record. Without --agent it is
+        # refused anyway, so it keeps the finish of every record (only=None).
+        only = report if report is not None and args.agent else None
+        args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync, only=only, report=report)
         for line in store.take_notices(paths):
             print(f"[agora] {line}", file=sys.stderr)
         if waiting := store.outbox_count(paths):

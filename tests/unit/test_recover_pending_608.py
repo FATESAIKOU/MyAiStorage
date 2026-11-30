@@ -118,10 +118,9 @@ def test_c_other_sessions_pending_first_open(env, capsys, monkeypatch, calls_log
         _leave_pending(sid, f"ses_o{i}")
     counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
     print(f"\n(c{n_other})", dict(counts))
-    # #608 wants full == 0 here. Each pending record is finished by recover_pending, and each
-    # finish asks Drive for the whole listing (see _write_one / _lost_in_cloud).
-    assert counts["full"] == 4 * n_other, counts
-    assert counts["directed"] == 1, counts
+    # #608 already gives full == 0 here (C-1): an opening continue leaves the other sessions'
+    # records alone (only counted by the lock probe), so nothing is finished and nothing listed.
+    assert counts == Counter({"directed": 1}), counts
 
 
 def test_d_other_session_in_outbox_first_open(env, capsys, monkeypatch, calls_log):

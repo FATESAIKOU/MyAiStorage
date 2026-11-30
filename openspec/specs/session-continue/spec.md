@@ -192,6 +192,19 @@ stderr 最後一行 MUST 是單獨一行、足以說明：`[agora] session agora
 - **WHEN** A 的記錄已改名到 `pending/B.json`，存檔丟例外
 - **THEN** 記錄回到 `pending/A.json`、位元組不變；之後 `continue A` 被拒絕（exit 2，沒有開 agent）
 
+### Requirement: 開啟 Session 只補存自己的未補存接續（#608）
+`continue <A>`（恰好一個 id 而且有 `--agent`；含 `--fork`，來源是 A）開啟時，只補存 `pending/<A>.json`。其他 Session 的未補存記錄 MUST NOT 被讀內容、改名、寫入或補存，也 MUST NOT 等它們；只數鎖是空的記錄（同 `continuing` 的探測，不讀內容），數出 N 筆且 N > 0 時 stderr MUST 印一行 `[agora] 有 <N> 筆中斷的接續待補存（不是這個 session 的；下一個不開啟 session 的指令會補存）`。被鎖住的記錄（另一個接續正在跑）MUST NOT 計入 N。
+
+其他指令（`search`、`import`、`pull`、`push`、`edit`、`delete`、`merge` 等）與沒有 id、兩個以上 id、沒有 `--agent` 的 `continue`，MUST 照舊補存全部未補存記錄。`--no-sync` 時不做這個限制，照既有的「有中斷的接續待補存」提示，不印 N 那一行。開啟路徑對別人的記錄 MUST NOT 做完整列表（Drive 的成本與別人的記錄筆數無關）。
+
+#### Scenario: 開啟 A 時別人的 5 筆留著
+- **WHEN** 別的 Session 留著 5 筆未補存的接續（鎖是空的），再 `agora continue session A --agent claude`，A 沒有未補存的記錄
+- **THEN** 那 5 筆的位元組、mtime 與 inode 不變；stderr 印 `有 5 筆中斷的接續待補存（不是這個 session 的；下一個不開啟 session 的指令會補存）`；之後照常開 A
+
+#### Scenario: 其他指令補存全部
+- **WHEN** 同上留著 5 筆，再跑 `agora import …` 或 `agora search …`
+- **THEN** 5 筆都被補存（pending 目錄沒有這 5 筆）；沒有 N 那一行
+
 ### Requirement: agent 死掉要傳出來
 agent 子行程以 `returncode != 0` 結束（排除 130／143、-2／-15，以及轉送過 SIGTERM 之後的結束（不論 agent 回什麼碼）；-9／-11 都算失敗）時，`agora continue` MUST 照做寫回（死前的內容 MUST NOT 丟），stderr MUST 印固定一行 `agora-agent-failed rc=<原碼>`（#54 的風格，負值照印如 `rc=-9`）；寫回成功時 MUST 回固定的 5（`EXIT_AGENT_FAILED`），寫回失敗時 MUST 維持寫回自己的失敗碼（3，同樣印那一行）。舊行為是只看寫回結果，agent 死掉又沒有新內容時回 0；第一版回 agent 原碼，但原碼會與 agora 自己的 1／2／3／4 撞碼，故改固定 5。新行為下正常結束（0）、使用者離開、headless 被 SIGTERM 溫和停下（exit 0）MUST 不變。
 
