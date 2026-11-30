@@ -1,6 +1,6 @@
 # #607 讀不懂的單查回應：`Drive.list_one` 當邊界，所有呼叫端一起當成查詢失敗
 
-狀態：**設計提案 v5**（架構師作者模式；#607 必經架構師）。需要非作者審查者照第 7 節的架構清單審。沒有改 `src/`、`tests/`、`openspec/`。
+狀態：**設計提案 v6**（架構師作者模式；#607 必經架構師）。需要非作者審查者照第 7 節的架構清單審。沒有改 `src/`、`tests/`、`openspec/`。
 
 ## 1. 要回答的問題
 
@@ -26,9 +26,9 @@
 | 10 | `cache.py:242` `_pull_agora` 的 `--not-exist-delete`（經 `really_gone`） | 例外穿出 `_pull_agora`，被 `pull` 迴圈的 `except Exception` 接成「{id} 拉不到：JSONDecodeError…」 | 沒有誤刪、沒有中斷整輪（每個 id 各自接），但說的話不對（沒說「確認不了，本機不動」） | **行為改變（不改碼）**（靠 3）：走既有的 `_line("…確認不了雲端真的沒有它，本機的副本不動；下一次再試")` |
 | 11 | `cache.py:390` `_fresh_drive` 的 `_directed_look(drive, "")`（`sessions/` 本身） | 例外穿出，`push` 迴圈的 `except Exception` 接成「傳不上去」 | 沒有誤判（沒讓 revive 通過）、沒中斷整輪；字樣不對 | **行為改變（不改碼）**（靠 1）：`failed` → 既有的 `StoreError("…直接查 sessions/ 也失敗（…）")` |
 | 12 | `cache.py:421` `_push_back`（`--not-exist-upload`） | 例外穿出，同 11 | 沒有誤判、沒傳 | **行為改變（不改碼）**（靠 1）：`look.there is None` → 既有的「Drive 上查不動 … 這次不傳」 |
-| 13 | `store.py:1382` `_push_session_md_only`、`1437` `_push_chunked` 上傳後驗證（`list_one`） | 例外穿出 `push_mirror` | 檔已經傳了，驗證沒結論。`push` 迴圈各自接，這個 id 算失敗、下次重試；沒有誤報成功 | **不改邏輯**，靠 C-1 變成 `StoreError`（訊息從「Expecting value: line 1…」變成讀得懂的一句）。**不得**因為讀不懂就當成「md5 不符」以外的結論；`StoreError` 本來就是這兩處的失敗 |
+| 13 | `store.py:1382` `_push_session_md_only`、`1437` `_push_chunked` 上傳後驗證（`list_one`） | 例外穿出 `push_mirror` | 檔已經傳了，驗證沒結論。`push` 迴圈各自接，這個 id 算失敗、下次重試；沒有誤報成功 | **不改邏輯**，靠 C-2 變成 `StoreError`（訊息從「Expecting value: line 1…」變成讀得懂的一句）。**不得**因為讀不懂就當成「md5 不符」以外的結論；`StoreError` 本來就是這兩處的失敗 |
 | 14 | `store.py:1405` `_push_chunked` 傳之前的 `on_drive` | 例外穿出 | 還沒傳東西，這個 id 失敗。**不得**讀成 `{}`（那是「資料夾不在，全部重傳」，只有 rc=3 或 `directory not found` 才是） | **不改邏輯**：`StoreError` 且 `returncode is None`、訊息沒有 `directory not found`，既有的 `else: raise` 就是這條。C-2 的訊息要保證這點 |
-| 15 | `store.py:3637` `_segments_gone`（下載段失敗後問「是不是 Drive 已經沒有」） | 例外穿出（它只接 `StoreError`） | 原本的下載錯誤（`failure`）被蓋掉，變成 `ValueError`；`show --raw`／`continue`／`edit` 的訊息是「非預期的錯誤」 | **行為改變（不改碼）**（靠 C-1）：`StoreError` 被既有的 `except StoreError: return False` 接住，「下載自己的錯誤照舊」 |
+| 15 | `store.py:3637` `_segments_gone`（下載段失敗後問「是不是 Drive 已經沒有」） | 例外穿出（它只接 `StoreError`） | 原本的下載錯誤（`failure`）被蓋掉，變成 `ValueError`；`show --raw`／`continue`／`edit` 的訊息是「非預期的錯誤」 | **行為改變（不改碼）**（靠 C-2）：`StoreError` 被既有的 `except StoreError: return False` 接住，「下載自己的錯誤照舊」 |
 
 **不在這張單、但同類（列出，不做）**：`Drive.list_sessions`（`store.py:643`）、`list_sessions_with_ids`（`663`）、`folder_ids`（`678`）、`folder_id()`（`625`，bootstrap 讀壞回應見 C-5）的 `json.loads`／`e["Name"]` 讀不懂時同樣丟例外。`_listing_with_md5`（`1583`）也只接 `StoreError`，所以完整列表讀不懂會讓 `sync`／`upload_batch` 的列表分支整個中斷。這是**整份列表**，不是單查；列表有自己的「沒有定論」語意（`StoreError` 回傳給呼叫端、`None` 是沒有 `sessions/`），而且 `list_sessions` 讀不懂不會產生「不在」的誤判（完整列表本來就只當證據之一，缺失還要單查確認）。要不要統一是**另一張單**（見 J-3）。
 
@@ -62,7 +62,7 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 要點：
 - **接這四種是對的，因為 try 只包「讀 rclone 輸出」這幾行**，不包 `_run`（`_run` 內的 `folder_id()` 會讀設定檔，設定檔壞掉的 `ValueError` 不能被當成「rclone 回應讀不懂」）。
 - **訊息規則（C-2）是本單最重要的負面條件**：`_directed_look` 與 `_push_chunked` 都用子字串判斷「資料夾不在」，訊息若帶輸出，含這幾個字的壞回應就會被讀成「不在」（後果是刪本機副本或重傳）。條文只在 C-2。
-- **`UnicodeDecodeError`**（rclone 的 stdout／stderr 不是 UTF-8，`subprocess.run(text=True)` 丟出）今天也穿過 `_run` 的 `except`。它是 `ValueError`，會繞過 `list_one` 的 try（那個 try 不包 `_run`）。在 `_run` 的 `except OSError` 旁加一條 `except UnicodeDecodeError` 轉 `StoreError`（C-3）；這會擴到所有 rclone 呼叫，方向是「往已處理的 `StoreError` 走」。**J-1 已裁定：做**。
+- **編碼（rclone 輸出不是 UTF-8）不在本單**：`_run` 不動，這種輸出的行為今天怎樣就怎樣（J-1 撤回，另開 d 單，見 §8）。本單的「讀不懂」只指 rc=0 但輸出不是檔案清單的 JSON。
 - 刪掉 `seen_current` 的 `except`：留著不會錯，但它吞掉 `TypeError`／`AttributeError`，而且讓下一個讀碼的人以為單查還會丟。**同一個 PR 刪**，不留死碼。`cli._lost_in_cloud` 的 `except` **不刪**（J-6）：它還接 bootstrap 的壞回應，不是死碼。
 
 被捨棄的方案：
@@ -73,7 +73,7 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 
 ## 4. 結構檢查（SOLID 與依賴方向）
 
-- **模組切割**：只動 `store.Drive.list_one` 與 `_run`（C-3）；`seen_current` 刪一個 `except`；`cli.py` 只改 `_lost_in_cloud` 的 docstring 與註解；`cache.py` 不動程式（行為跟著變）。沒有新模組、沒有新私有名、沒有新公開名。
+- **模組切割**：只動 `store.Drive.list_one`；`seen_current` 刪一個 `except`；`really_gone` 與 `_directed_look` 只改 docstring（C-5，§9）；`cli.py` 只改 `_lost_in_cloud` 的 docstring 與註解；`cache.py` 不動程式（行為跟著變）。沒有新模組、沒有新私有名、沒有新公開名。
 - **依賴方向**：不變。
 - **S（單一職責）**：符合，且更好——「把 rclone 的輸出讀成檔案清單、讀不了就是 `StoreError`」屬於 `Drive.list_one`，「這個失敗算不算不在」屬於 `_directed_look`／`_folder_state`，各一處。
 - **O／L**：`list_one` 的回傳型別不變、失敗型別收斂到 `StoreError`（它的簽名本來就會丟 `StoreError`）；單查讀不懂時 `really_gone` 的例外集合縮小（拿掉四種），呼叫端既有的 `except` 變成多餘而非錯誤；bootstrap 的來源不在縮小範圍內（J-6）。
@@ -86,9 +86,9 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 
 - **C-1（`list_one` 的好路徑，不變）** rc=0 且 stdout 是 JSON list、每個元素是 dict、`Name` 是非空字串、`Hashes` 缺或 `null` 或 dict（只有「缺」與 `null` 算沒有 Hashes）、md5（有的話）是字串 → 回 `{Name: md5}`（沒有 md5 的檔是 `""`）。stdout 為空字串或 `[]` → `{}`；只有空白或換行（如 `"\n"`）不算空，照 C-2 是讀不懂。
 - **C-2（`list_one` 讀不懂 → `StoreError`）** rc=0 且下列任一：stdout 不是合法 JSON；JSON 不是 list（物件、字串、數字、`null`）；元素不是 dict；元素沒有 `Name`、或 `Name` 不是字串、或是空字串；`Hashes` 存在、不是 `null` 也不是 dict（`[]`、`0`、`""`、`false`、字串等 falsy 或 truthy 一律算；**不沿用 `_md5` 的 `or {}`**）；md5 不是字串；`json.loads` 丟 `RecursionError`（深巢狀輸入）→ 丟 `StoreError`，`returncode is None`，訊息以「rclone lsjson 的回應讀不懂」開頭，**不含 rclone 的輸出內容**、**不含 `directory not found`**（即使輸出本身含這幾個字）。不回傳部分結果。（為什麼 `Name` 要驗：`[{"Name": 5}]` 今天回 `{5: ""}`，`_folder_state` 讀成 `orphans`、`really_gone` 回 `True`，是真的誤判成「不在」。空輸出照舊讀成 `{}`＝`empty`，不會是 `gone`，不改。）
-- **C-3（`_run` 解碼失敗，J-1 已裁定：做）** rclone 的 stdout 或 stderr 不能用 `subprocess.run(text=True)` 的編碼解碼（現行是 locale 編碼；契約**不依賴 locale**：測試在 `_run` 用的 `subprocess.run` 這一層丟 `UnicodeDecodeError`，見第 6 節）→ `StoreError`（`returncode` 是 `None`；訊息說哪個指令），不丟 `UnicodeDecodeError`。（rc≠0 時解碼也在檢查 rc 之前，所以 rc=3＋非 UTF-8 stderr 同樣丟 `returncode=None`：安全的方向，變成 `failed`，不是 `gone`；測試要驗這一格。）
+- **C-3（已撤，J-10）** 編號保留不重排（讓 C-4…C-15 與測試名、報告的引用不變）；原條文（`_run` 的解碼失敗轉 `StoreError`）撤回，另開 d 單。
 - **C-4（`_directed_look`）** 讀不懂 → `_Look(there=None, files={}, error=<C-2 的 StoreError>)`，`_folder_state` 是 `"failed"`；**不得**是 `gone`、`orphans`、`empty`。`AGORA_LOOK_TIMEOUT_SECONDS` 不合法仍丟 `StoreError`（在 try 之前，不變）。
-- **C-5（`really_gone`）** 單查讀不懂（根 ID 已設定）→ 回 `False`，`say` 收到一行，含「直接查也失敗」與「回應讀不懂」；不丟。**根 ID 未設定時 bootstrap 讀壞根目錄列表照舊丟 `ValueError`／`KeyError`／`TypeError`（既有，J-6，不改）**；docstring 的 Raises 寫「`StoreError`（逾時設定）」與這一句。
+- **C-5（`really_gone`）** 單查讀不懂（根 ID 已設定）→ 回 `False`，`say` 收到一行，含「直接查也失敗」與「回應讀不懂」；不丟。**根 ID 未設定時 bootstrap 讀壞根目錄列表（JSON 讀不懂這一種）照舊丟 `ValueError`／`KeyError`／`TypeError`（既有，J-6，不改）**；docstring 的 Raises 寫「`StoreError`（逾時設定）」與這一句。
 - **C-6（`sync`／`_confirm_missing`）** 一輪裡某個候選的單查讀不懂：該筆不標記，游標前進到它，後面的候選照問，`sync` 正常結束並寫 `last-sync`，不丟。（對照今天：丟、游標不動、下一輪同一筆再丟。）
 - **C-7（`upload_batch` 的存在檢查）** 一筆 update 的單查讀不懂（第一次檢查或第二次檢查）：該筆留在 outbox（出現在回傳的 `left`），**同一輪的其他 entry 照送**，不丟；`_rescue_deleted` 不被呼叫（不當成已刪）。
 - **C-8（`_recreated_by_us`）** 讀不懂 → 回 `False`，`say` 含「直接查也失敗」與「回應讀不懂」；`blocked` 不被填。（呼叫端既有的處理：留在 outbox 等下一輪。）
@@ -112,7 +112,6 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 | `test_list_one_empty_output_is_empty_dict[<輸出>]`（同） | C-1 的空輸出：stdout `""` 與 `[]` → `{}` | 單元，假 rclone |
 | `test_list_one_unreadable_raises_store_error[<案例>]`（同） | C-2：每個案例 `StoreError`、`returncode is None`、訊息以固定開頭、不含 `directory not found`、不含輸出內容 | 單元 |
 | `test_list_one_unreadable_keeps_config_errors_apart`（同） | C-2 的邊界：設定檔壞掉的 `ValueError`（`folder_id()` 內）不被改成「rclone 回應讀不懂」。**順序**：`Drive(paths)` 建構時就會讀設定檔，所以先建 `Drive`（`folders` 未設定），**之後**才把 `config.json` 寫壞，再呼叫 `list_one`（`folder_id()` 在鎖內才重讀，`store.py:611–616`）；順序反了，測試會在建構時就紅、測不到 `list_one` | 單元（`Drive._run` 不包在 try 裡） |
-| `test_run_non_utf8_output_is_store_error`（同） | C-3：**不靠 locale**：`monkeypatch` 替 `subprocess.run`（`store` 模組內那個）直接丟 `UnicodeDecodeError`（解碼在 rc 檢查之前，丟出點與真實相同）；分「stdout 壞」「stderr 壞」兩格，外加「rc=3 時 stderr 壞」一格（期望 `failed`，不是 `gone`） | 單元，替身 `subprocess.run` |
 | `test_directed_look_unreadable_is_failed[<案例>]`（同） | C-4：`_folder_state == "failed"`；案例含 `directory not found` 那兩格與 `[{"Name": 5}]` | 單元 |
 | `test_directed_look_bad_timeout_still_raises`（同；已有同義測試，**指回** `tests/unit/test_really_gone_public_624.py::test_t2_a_bad_look_timeout_is_a_StoreError` 與 `tests/unit/test_lost_in_cloud_608.py` 的 `_bad_timeout`，不重寫） | C-4 的設定錯誤照舊 | 單元 |
 | `test_really_gone_unreadable_is_false`（`tests/unit/test_really_gone_public_624.py`，**取代** `test_t1_an_unreadable_response_is_raised_not_read_as_false`） | C-5：根 ID 已設定；斷言回 `False`，且 `say` 的字串含「直接查也失敗」與「回應讀不懂」 | 單元 |
@@ -141,27 +140,28 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 
 ## 7. 架構清單（給非作者審查者）
 
-審查者逐項核對：（a）第 2 節 15 列（`list_one` 呼叫端 5 個）每一列都有結論、行號對得上；（b）`list_one` 的 try 只包讀輸出、不包 `_run`（C-2 的設定錯誤邊界測試）；（c）C-2 的訊息不含輸出、不含 `directory not found`，且 `[{"Name": 5}]` 不會變成 `gone`；（d）刪掉 `seen_current` 的 `except` 之後，單查的**讀輸出**不再丟那四種例外；bootstrap 的例外來源與其影響只在 C-5（`seen_current` 因 `known_root()` 先擋住所以可刪；`_lost_in_cloud` 因此保留 `except`，見 C-10）；（e）第 6 節的接縫改動不是把測試弄弱；（f）依賴方向不變、沒有新的跨模組私有名；（g）`really_gone` docstring 與 `overview.md`、D-44、D-47 的字樣一致。
+審查者逐項核對：（a）第 2 節 15 列（`list_one` 呼叫端 5 個）每一列都有結論、行號對得上；（b）`list_one` 的 try 只包讀輸出、不包 `_run`（C-2 的設定錯誤邊界測試）；（c）C-2 的訊息不含輸出、不含 `directory not found`，且 `[{"Name": 5}]` 不會變成 `gone`；（d）刪掉 `seen_current` 的 `except` 之後，單查的**讀輸出**不再丟那四種例外；bootstrap 的例外來源與其影響的完整敘述在 C-5，C-10 與第 2 節第 9 列只有簡短指回（`seen_current` 因 `known_root()` 先擋住所以可刪；`_lost_in_cloud` 因此保留 `except`，見 C-10）；（e）第 6 節的接縫改動不是把測試弄弱；（f）依賴方向不變、沒有新的跨模組私有名；（g）`really_gone` docstring 與 `overview.md`、D-44、D-47 的字樣一致。
 
 ## 8. 風險與未決
 
-- **J-1（PM 已裁：做）：** C-3（`_run` 的 `UnicodeDecodeError` 轉 `StoreError`）一起做：兩行、方向安全，沒有它 C-2 在「非 UTF-8 輸出」這一格是破洞。
+- **J-1（撤回，J-10）：另開 d 單（PM 開）。** 原案是 `_run` 把 `UnicodeDecodeError` 轉 `StoreError`（會擴到所有 rclone 呼叫、含 bootstrap，與 C-5 打架）。#607 的主題是「rc=0 但輸出不是檔案清單 JSON」，編碼是另一件事；`UnicodeDecodeError` 今天本來就穿出，行為不變，沒有丟掉已定的安全性。與整份列表那張單（J-3、J-4）一起，PM 收尾時開。
 - **J-2（PM 已裁：接受）：`seen_current` 的警告字樣。** 今天讀不懂說「回應讀不懂」，這個設計之後說「查詢失敗或逾時」（與逾時、5xx 同一句）。診斷精度掉了一點（原因在 `look.error`，沒有印出來）。選項：維持（建議，最簡單）；或把 `failed` 那一格改成「查詢失敗（<原因>）」（會動 #602 的其他字樣測試，不建議在這張單做）。
 - **J-3（PM 已裁：不併入）：整份列表（`list_sessions` 等）讀不懂要不要另開單。** 我的建議：**另開 d 單，不併入**。理由：列表讀不懂不產生「不在」的誤判，只產生中斷（`_listing_with_md5` 只接 `StoreError`），而且那裡的契約（`None`＝沒有 `sessions/`、回傳 `StoreError` 當值）不同，要另外設計；併進來會讓這個 PR 的審查面翻倍。
 - **J-4（PM 已裁，M-1）：C-9 與 C-10 只覆蓋單查。** `delete_session` 在單查之前先呼叫 `drive.list_sessions()`（`store.py:3525`），`_lost_in_cloud` 在單查說「不在」之後也呼叫它（`cli.py:351`）；整份列表 rc=0 但讀不懂時丟 `ValueError`／`KeyError`／`TypeError`，仍會穿出 `delete_session`（`process_trash_queue` 只接 `StoreError`，佇列同樣被擋）與 `_lost_in_cloud`。**本單不處理**（列表解析牽涉所有 `list_sessions` 呼叫端，含同步），另開 d 單（J-3），由 PM 收尾時開。D-48 與 PR 說明要寫同一句。
 - **J-6（PM 已裁，round-2 M-1，選 b）：保留 `cli._lost_in_cloud` 的 `except`，不把 `folder_id()` bootstrap 拉進邊界。** 理由：拉進邊界要動 `folder_id` 與設定寫入，超出 #607。事實與契約只在 C-5、C-10；§6 有兩個不替換 `_run` 的 bootstrap 測試。
 - **J-7（PM 已裁，L-6）：兩套「可讀」定義並存。** `list_one`（單查，嚴格：規則見 C-2）與 `list_sessions`／`list_sessions_with_ids`（整份列表，沿用 `_md5` 的寬鬆規則；嚴格那邊的形狀定義只見 C-2）。**完整列表保留寬鬆規則**，不隨本單改；D-48 同記。
 - **J-8（PM 已裁，第三輪退回）：範圍不改。** 第三輪無高、方向沒被質疑，只剩測試表缺格與文件重述；確認審查限縮為逐條驗證已修＋diff。D-45／D-47 狀態更新留在本 PR（同一個 `decisions.md`，PR 說明寫明）。
-- **J-9（PM 已裁，第四輪）：** 殘留重述降為低、順手刪；新低-1…5 全修；C-3 的測試不依賴 locale（測試替 `subprocess.run` 丟 `UnicodeDecodeError`）；J-8、J-9 補進本節；確認審查只驗已修，不再開新條目除非高。
+- **J-9（PM 已裁，第四輪）：** 殘留重述降為低、順手刪；新低-1…5 全修；（原 C-3 測試不依賴 locale 的修法隨 C-3 撤回而作廢，J-10）；J-8、J-9 補進本節；確認審查只驗已修，不再開新條目除非高。
+- **J-10（PM 已裁，第五輪，改範圍＝縮小）：** 撤回 J-1（見上）；C-3 已撤；C-5／C-10／D-48／overview 的 bootstrap 句子只剩 JSON 讀不懂一種；低-1…3 全修，低-4（C-3 測試）因 C-3 撤回而作廢。
 - **新增的嚴格度、未驗**：`list_one` 比 `_md5` 嚴（C-2）：C-2 列的 `Hashes` 形狀今天列表照收，現在單查判成讀不懂。若真 rclone 會輸出這些形狀，該資料夾的單查會一直是 `failed`，缺失確認與 `--not-exist-delete` 一直留著；方向安全（不誤判為不在），但**真 rclone 是否輸出這些形狀沒驗到**（`lsjson --hash` 對沒有 md5 的後端通常省略該鍵；推論）。案例表已釘住 `md5: null`。
-- 沒驗到：真 rclone 在什麼情況下 rc=0 卻印非 JSON（沒有重現，只有 #602 的實作報告提到這個情況；假 rclone 的包裝腳本是構造的）；`UnicodeDecodeError` 在真 rclone 上會不會出現（`lsjson` 的檔名是 UTF-8，這是推論）；`background.run` 在例外穿出時的實際行為是讀碼推論（沒有跑）。
+- 沒驗到：真 rclone 在什麼情況下 rc=0 卻印非 JSON（沒有重現，只有 #602 的實作報告提到這個情況；假 rclone 的包裝腳本是構造的）；`background.run` 在例外穿出時的實際行為是讀碼推論（沒有跑）。
 - **殘留（不處理）**：rc=0、輸出是合法的檔案清單但內容是錯的（例如 Drive 壞日子回了不完整的清單）——這是 #152 的範圍，由「單查之後還有完整列表確認」處理，本單不管。
 
 ## 9. 實作範圍與 PR 切分
 
 **一個 PR**（預期；改動小、各處互相依賴：`really_gone` 不再丟之後，`seen_current` 的 `except` 才能刪、T-1 才翻）。
 
-- `src/agora/store.py`：`Drive.list_one`（C-1、C-2）；`_run` 加 `except UnicodeDecodeError`（C-3，J-1）；`seen_current` 刪 `except`（C-13）；`really_gone` docstring（C-5，含 bootstrap 例外）。**不改邏輯**：`_directed_look`、`_recreated_by_us`、`delete_session`、`upload_batch`、`_confirm_missing`、`_segments_gone`、`_push_*`（行為隨 `list_one` 變；`_directed_look` 只改 docstring 一句，說「讀不懂也是 failed」，其餘不動）。
+- `src/agora/store.py`：`Drive.list_one`（C-1、C-2）；`seen_current` 刪 `except`（C-13）；`really_gone` docstring（C-5，含 bootstrap 例外）。`_run` 不動。**不改邏輯**：`_directed_look`、`_recreated_by_us`、`delete_session`、`upload_batch`、`_confirm_missing`、`_segments_gone`、`_push_*`（行為隨 `list_one` 變；`_directed_look` 只改 docstring 一句，說「讀不懂也是 failed」，其餘不動）。
 - `src/agora/cli.py`：`_lost_in_cloud` 的 `except` **保留**（J-6）；docstring 的「A look whose answer we cannot read is unknown too (C-17)」改成指向 `really_gone`，並說明 `except` 接的是根 ID 未設定時 bootstrap 的壞回應。
 - `src/agora/cache.py`：**不動**。
 - 測試：第 6 節。
@@ -169,7 +169,7 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 - 主 spec（由實作者寫，**只改一處**）：`openspec/specs/local-first-writes/spec.md` 已有規則「定向查詢逾時／其他錯誤／權限／空結果／退出碼非 0 MUST 當成不確定」（「定向查詢」那一段，與 Scenario「列表少了資料夾但定向查詢說它還在」），在那串列舉裡加「rclone 回 0 但輸出讀不懂」，並在那個 Scenario 的括號加同一詞；**不另加 `session-sync` 的條文**（同一規則不兩處寫）。`session-continue` 已寫「單查沒有定論時 MUST 退回既有流程」，不用改。
 - 總圖：`docs/architecture/overview.md` 的「缺失確認」一節加一句（本設計 PR 已附）；`:242`（診斷：「含回應讀不懂」→ 不含，J-2）與 `:243`（範圍外：「仍往上拋（另開 #607）」→ 指向 D-48）也已在本設計 PR 改掉（L-7，J-7）。D-48 見 `decisions.md`。
 
-**規則來源**：契約只在第 5 節（C-1～C-15；讀不懂的條件與訊息規則在 C-2、bootstrap 例外在 C-5）。第 2、3、8 節只指回 C-編號，不重述條件；第 6 節的案例表只列測試格子；decisions、overview 只摘要並指回。
+**規則來源**：契約只在第 5 節（C-1～C-15，其中 C-3 已撤；讀不懂的條件與訊息規則的完整文字只在 C-2、bootstrap 例外的完整文字只在 C-5）。第 2、3、8 節與 C-10 只指回 C-編號並帶一句簡述，不重寫條件；第 6 節的案例表只列測試格子；decisions、overview 只摘要並指回。
 
 ## 10. 版本
 
@@ -180,3 +180,4 @@ def list_one(self, ulid, *, timeout=None) -> dict[str, str]:
 | v3 | 照第二輪審查（Haiku）與 PM 裁定 J-6、J-7：M-1 保留 `cli._lost_in_cloud` 的 `except`（C-5／C-10／§2 第 9 列／§7(d)／§9 同步，§6 補兩個 bootstrap 測試）；L-1 D-48 與 sketch 都指回 C-2；L-2 J-1 已裁定（C-3 去「可選」）；L-3 呼叫端 4→5；L-4 C-9／C-10 加「整份列表不在此條」、C-9 測試接縫、C-5／C-8 的 `say` 斷言；L-5 C-3 寫明編碼假設；L-6 兩套可讀定義與 `md5: null` 寫進 §8；L-7 overview 242／243 同 PR 改 |
 | v4 | 照第三輪審查（Haiku）與 PM 裁定 J-8（範圍不改）：中-1 案例表加 `md5: null`、C-1 列形狀；中-2 規則收到 C-2／C-5 一處（§3、§7、§8、C-10 改指回）；低-1 空白輸出；低-2 C-3 加 rc≠0 格；低-3 bootstrap 測試順序；低-4 §2 分「改碼」與「行為改變」；低-5 PR 說明；低-6 §8 擴寫；低-7 timeout 測試指回 |
 | v5 | 照第四輪審查（Haiku）與 PM 裁定 J-9：新中-1 刪 §8、§2、§3 的規則重述、§9 規則來源改成實情；新低-1 §9 「不動」與 docstring 一致；新低-2 J-8、J-9 補進 §8；新低-3 C-1 測試拆「空輸出」與「`Hashes` 形狀」；新低-4 C-3 測試改不靠 locale；新低-5 D-48 狀態與裁定名（J-1…J-9）對齊 |
+| v6 | 照第五輪審查（Haiku）與 PM 裁定 J-10（縮小範圍）：撤回 J-1，C-3 已撤（編號保留）並刪其測試與 §3、§9 的 `_run` 句；C-5 只剩 JSON 一種；低-1 §2 第 13、15 列改指 C-2；低-2 §4 補 `really_gone`／`_directed_look` docstring；低-3 §7(d)、§9 規則來源的宣稱改成與實際一致 |
