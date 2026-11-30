@@ -20,7 +20,7 @@
 - 結論先講：
   1. **邊界放在三個列表方法的「讀回應」處**：`Drive.list_sessions`（`store.py:634-647`）、`Drive.list_sessions_with_ids`（`:649-672`）、`Drive.folder_ids`（`:674-678`）。這與 #607 的 `list_one` 是同一個**位置**；**不共用 reader、不共用訊息**（3.1）。rc=0 但回應不是它讀的形狀 → `StoreError`（`returncode is None`、固定訊息）。`_run` 與「`directory not found` → `None`」的既有分支不動。
   2. **只加一個明確的形狀檢查：解析結果必須是 JSON list。** 這是「內容壞、今天不丟例外、卻被讀成別的東西」的形狀：`{}` 迭代成空 → 被讀成「Drive 什麼都沒有」。**0 位元組同類**（H-1）：今天 `out or "[]"` 先把它變成 `"[]"`，也走成空列表；v2 讓 `json.loads("")` 自己丟 `JSONDecodeError`，同樣轉成 `StoreError`。真的 `[]` 才是空結果。探針顯示 `{}`／`""` 會讓 `sync` 把本機每一筆都當缺失候選、`_lost_in_cloud` 回 `True`（說已刪）、`pull --not-exist-delete` 在 root 設錯時刪掉本機副本（v1 探針；H-1 的 0 位元組版本由審查者的副本驗過，v2 原型也重跑）。這正是 V6「未查、逾時、查詢失敗不是刪除證據」要擋的。
-  3. **其餘「讀不懂」的判定不擴大**：只把今天會丟 `ValueError`／`TypeError`／`KeyError`／`AttributeError`／`RecursionError` 的形狀轉成 `StoreError`；`_md5` 的寬鬆值域（#607 J-7／D-48）、`IsDir`／`ID`／`ModTime` 的型別、重複的鍵都不做新檢查（3.3）。要更嚴格是另一張 d（R-7、R-10），本單不開。
+  3. **其餘「讀不懂」的判定不擴大**：只收斂兩類：讀的動作丟 `ValueError`／`TypeError`／`KeyError`／`AttributeError`／`RecursionError` 這五種例外，或解析結果不是 JSON list（含 0 位元組、`{}`）；`_md5` 的寬鬆值域（#607 J-7／D-48）、`IsDir`／`ID`／`ModTime` 的型別、重複的鍵都不做新檢查（3.3）。要更嚴格是另一張 d（R-7、R-10），本單不開。
   4. **所有呼叫端都不改程式**：既有的 `except StoreError` 分支正好是「沒有定論」的語意。唯一要改的是 `upload_batch` 確認階段的一句話：現在 StoreError 會走到「`listed=False`」那條，句子卻說「Drive 上沒有 sessions/」——要分成 StoreError 與 `None` 兩句（C-14）。一個實作 PR：`store.py` ＋ 新測試檔 ＋ 主 spec 一句（J-633-1）。
   5. **同步不誤判（C-7）**：`sync` 在 `remote = remote or {}`、缺失確認、`_trim_staging`、`unfinished.json`、`last-sync` 之前就返回；標記、游標、staging 都不動。`{}`／`""` 的洞由第 2 點關掉。
   6. **垃圾桶佇列不再被擋（C-10）**：`delete_session` 既有的 nested `except StoreError: raise` 會把它變成 `StoreError`，`process_trash_queue` 的 per-ULID `except store.StoreError` 接住、印一行、下一筆照做。今天 `ValueError` 穿出，`for` 迴圈中斷（v1 探針：只 purge 1 個，兩個都留在佇列）。
@@ -129,7 +129,7 @@ issue 寫「`delete_session` 先呼叫整份列表」。在這個 commit，`dele
 | 2 | `cli.cmd_search --strict`（`cli.py:487-488`，呼叫點在 `cmd_search`） | 非 JSON／0 位元組 → 例外穿出 `sync`；`{}` → 不丟，被讀成空雲端 | 非 JSON／0 位元組：`main` 的 `except Exception`（`cli.py:3419-3423`）→「非預期的錯誤」exit 2；`{}`：不報錯，`sync` 照常回索引（與 2.1 的洞同型） | **不改程式**（行為改變）：`strict=True` 讓 `sync` 拋 `StoreError`，`main` 的 `except (h.HeaderError, store.StoreError, AgentError)`（`cli.py:3406-3408`）→ C-4 訊息、exit 2、stdout 沒有結果（C-7、T-17） |
 | 3 | `store.delete_session`（`store.py:3616-3622`） | 例外穿出 `delete_session` | `process_trash_queue` 的 `except store.StoreError`（`background.py:73`）接不到 → `for` 迴圈中斷，**排在後面的 ULID 全部卡住**；佇列檔都不刪 | **不改**：既有 nested `except StoreError: raise` 讓它變成 `StoreError`，佇列接住、下一筆照做（C-10） |
 | 4 | `cli._lost_in_cloud`（`cli.py:351-358`） | 例外穿出 `_lost_in_cloud`；`{}`／`""` → 回 `True`（說已刪） | `_refuse_if_gone`（`continue`／`edit`）變「非預期的錯誤」；`_write_target`（最後寫回，`cli.py:1475`）的例外由 `_final_write` 的 `except Exception` 還原 pending 後重拋；`{}`／`""` 是 2.3 的 `ANSWER: True` | **不改**：既有 `except store.StoreError: return False`＝不知道≠刪除（C-9） |
-| 5 | `migrate._listing`（`migrate.py:474-479`） | 例外穿出 `_listing` | `cmd_migrate` 只接 `MigrateError`（`cli.py:3315`）→ 非預期錯誤 | **不改**：既有 `except store.StoreError` → `MigrateError("列不出 Drive 的檔案：…")`（C-13） |
+| 5 | `migrate._listing`（`migrate.py:474-479`） | 例外穿出 `_listing` | `cmd_migrate` 接 `MigrateError`（`cli.py:3315`）與 `StoreError`（`cli.py:3318`）；今天只有非 `StoreError` 的例外是「非預期錯誤」 | **不改**：既有 `except store.StoreError` → `MigrateError("列不出 Drive 的檔案：…")`（C-13） |
 | 6 | `store.upload_batch` 第一次列表（`store.py:2374-2381`） | 例外穿出 `upload_batch` | 上傳程序死；下一個指令再起、再死；一筆壞列表擋住 outbox 全部 | **不改**：`_listing_with_md5` 把 `StoreError` 當值回傳，既有 `isinstance(remote, StoreError)` 分支讓更新留在 outbox，新 id 照送（C-12） |
 | 7 | `store.upload_batch` 第二次列表（`store.py:2424-2434`） | 同上（複製前） | 同上 | **不改**：同一個分支 |
 | 8 | `store.upload_batch` 確認列表（`store.py:2572-2586`） | 例外穿出 `upload_batch` | 段與 `session.md` 已送出、outbox 沒清；下一輪同一筆再撞 | **改字樣**：`listed=False` 已讓全部留在 outbox；但句子說「Drive 上沒有 sessions/ 可以確認」，對 `StoreError` 是錯的；分開一句（C-14、T-10） |
@@ -227,7 +227,7 @@ def _reading_listing(out: str):
 
 #607 D-48 的 J-7 寫「兩套『可讀』定義並存：單查嚴格，整份列表沿用 `_md5` 的寬鬆規則，不隨本單改」。本單把它收斂一半：
 
-- **會丟例外的形狀**（2.1 的表，含 0 位元組與 `{}`）→ `StoreError`。這是 issue 的症狀，也是唯一會中斷呼叫端的部分。
+- **讀不懂的形狀**（2.1 的表，含 0 位元組與 `{}`）→ `StoreError`。這是 issue 的症狀，也是唯一會中斷呼叫端的部分。
 - **今天讀得過去、只是值不對的形狀**（`Hashes.md5` 是數字、`ID` 是數字、`ModTime` 非字串、`IsDir` 是字串、`Path` 是空字串或切不出兩段而靜默跳過）→ **不改**。理由：(a) 它們不丟例外，不中斷任何呼叫端；(b) 一個怪 entry 讓整份列表失敗，代價是所有 sync／pull／push 一起離線，這是新的可用性風險；(c) `_iso_epoch` 對非字串 `ModTime` 已經回 `None`（安全方向），`ID` 的假值最壞走 fail-closed（R-7），被靜默跳過的 entry 只會讓該 ULID 不在列表裡，所有會下不可逆結論的路徑（`sync` 的缺失確認、`upload_batch` 的存在檢查、`pull --not-exist-delete`、`delete_session`、`_lost_in_cloud`）都還會再做一次定向查詢。要把它們也關掉是另一張 d（R-7）；PM 已裁定不開（J-633-4）。
 - **重複的鍵**（同一 `ULID/name`、同一 ULID 的 `.ids`、同一 `Name`）→ **後者勝出，不算讀不懂**（L-2）。理由：(a) 今天就是這樣，不丟例外、不中斷呼叫端；(b) 刪除判定只看「路徑在不在」，重複不影響在不在，會下不可逆結論的路徑仍會定向查詢；(c) 值（md5／ID／ModTime）以哪一筆為準，本設計不判定——真 Drive 是否會出現同路徑兩筆，本席沒有資料；把它升級成讀不懂會讓一份可用的列表整批離線，代價比「值可能取錯一筆」大。真要釘住值，另開 d（R-10，本單不開）。`list_one` 的 `files[name] = md5` 今天也是後者勝出，同樣不改（已知限制，3.1）。
 
@@ -305,7 +305,7 @@ def _reading_listing(out: str):
 | T-6 | `sync` 的 `{}` 不是空雲端 | 回 `{}` → 同 T-5（`StoreError`、0 次 `list_one`） | 是（今天 `LOOKS: 2`） |
 | T-7 | `_lost_in_cloud` 讀不懂 | 單查說不在＋整份列表壞 → `False`；`{}` → `False`；恰好 1 次單查、1 次列表 | 是（今天穿出或 `{}` 回 `True`） |
 | T-8 | 垃圾桶佇列不被擋 | 兩個 ULID 入佇列、`FAKE_RCLONE_FAIL=purge`＋整份列表壞 → `process_trash_queue` 正常返回；2 次 purge、2 行警告、兩個佇列檔都還在 | 是（今天只 purge 1 個就穿出） |
-| T-9 | `upload_batch` 第一／第二次列表壞 | 一筆 update；列表壞 → 回傳含該 ULID、outbox 仍有它、訊息含「列不出 Drive 的檔案」、沒有 purge／`存在檢查` | 是（今天穿出） |
+| T-9 | `upload_batch` 第一／第二次列表壞 | 一筆 update；第一次列表壞 → 回傳含該 ULID、outbox 仍有它、訊息含「列不出 Drive 的檔案」（第二次列表壞的字樣是「上傳前再列一次 Drive 失敗」，期望要照第二次的字樣另寫）、沒有 purge／`存在檢查` | 是（今天穿出） |
 | T-10 | `upload_batch` 確認階段列表壞 | 前兩次列表正常、第三次壞（wrapper 用計數檔） → 回傳含該 ULID、outbox 仍有它、訊息是 C-14 的 StoreError 句（不是「沒有 sessions/」） | 是（今天穿出） |
 | T-11 | 資料夾 ID 補查壞（複製前） | update＋`FAKE_RCLONE_NO_DIR_ID=1`＋第一次 `--dirs-only` 回壞（`not json` 或 `[{"ID":"x"}]`） → 回傳含該 ULID、訊息含「補查資料夾 ID 失敗」與「拿不到資料夾 ID」、Drive 不變（沒有 copy） | 是（今天 `KeyError` 穿出） |
 | T-11b | 資料夾 ID 補查壞（確認時） | update＋`FAKE_RCLONE_NO_DIR_ID=1`＋第一次 `--dirs-only` 正常、第二次回壞（wrapper 用計數檔） → copy 已完成、回傳含該 ULID、outbox 仍有它、訊息含「補查資料夾 ID 失敗」與「確認時拿不到資料夾 ID」、沒有 purge | 是（今天 `KeyError` 穿出，停在確認階段） |
@@ -389,7 +389,7 @@ def _reading_listing(out: str):
 
 - 整份 `sessions/` 列表（`list_sessions`／`list_sessions_with_ids`／`folder_ids`）的回應讀不懂 → `StoreError`（`returncode=None`、固定訊息、不含輸出與 `directory not found`）；解析結果必須是 list；**0 位元組是讀不懂**。
 - `_run` 與 `directory not found → None` 不動；真的 `[]` 是空結果；`folder_id()` 的 bootstrap 與 #634 的解碼不在本單；`list_one` 不改（0 位元組是已知限制，3.1）。
-- 只收斂「會丟五種例外」的形狀；`_md5` 的寬鬆值域、`IsDir`／`ID`／`ModTime` 的型別、重複的鍵不做新檢查（D-48 的 J-7 收斂一半）。
+- 只收斂兩類（讀的動作丟五種例外，或解析結果不是 JSON list，含 0 位元組）；`_md5` 的寬鬆值域、`IsDir`／`ID`／`ModTime` 的型別、重複的鍵不做新檢查（D-48 的 J-7 收斂一半）。
 - 呼叫端的結論：`sync`／`delete_session`／`_lost_in_cloud`／`migrate`／`upload_batch`（三處）／`_ids_of`／`pull`／`push` 都不改程式，走既有的 `StoreError` 分支；`upload_batch` 確認階段多一句區分 StoreError 與 `None`。
 - `search --strict` 走 `sync(strict=True)`，CLI 是 C-4 訊息、exit 2、stdout 沒有結果（M-1）。
 - 同步：`StoreError` ＝ 列表失敗，標記／游標／staging／`unfinished.json`／`last-sync` 都不動（V6）。
