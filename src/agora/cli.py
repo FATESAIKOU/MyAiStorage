@@ -2945,6 +2945,10 @@ def cmd_delete(args, paths: store.Paths) -> int:
             shutil.rmtree(paths.outbox / ulid, ignore_errors=True)
             # and a set-aside copy (K1): the next background would put it back and send it
             shutil.rmtree(paths.outbox / f".done-{ulid}", ignore_errors=True)
+            # a stage killed between its two renames leaves the previous version in `.old-`
+            # and the newest in `.tmp-`; neither may bring the deleted session back (#640 H-1)
+            shutil.rmtree(paths.outbox / f".old-{ulid}", ignore_errors=True)
+            shutil.rmtree(paths.outbox / f".tmp-{ulid}", ignore_errors=True)
             if in_cloud:
                 # Drive has it: queue for the background to purge (design「背景刪除」).
                 paths.trash_queue.mkdir(parents=True, exist_ok=True)

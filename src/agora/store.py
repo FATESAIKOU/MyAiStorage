@@ -1039,6 +1039,11 @@ def stage(paths: Paths, header: dict, body: str,
     folder = paths.outbox / ulid
     tmp = paths.outbox / f".tmp-{ulid}"
     old = paths.outbox / f".old-{ulid}"
+    # Before anything here is deleted: a stage that died between its two renames left the
+    # previous complete entry in `.old-` and this round's version in `.tmp-`. Put the
+    # newest complete one back as the entry, so the version replaced by this call is that
+    # one and not the stale `.old-` (design #640 2.4 #1).
+    _finish_crashed_swap(paths, ulid, folder, tmp, old)
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
     try:
@@ -1097,6 +1102,7 @@ def stage(paths: Paths, header: dict, body: str,
         shutil.rmtree(old, ignore_errors=True)
         if folder.exists():
             folder.rename(old)
+        _fault("between-swap-renames")     # a crash here leaves `.old-` + `.tmp-` and no entry
         tmp.rename(folder)
         shutil.rmtree(old, ignore_errors=True)
         # `.done-<ULID>` is left alone (review R1): an uploader may be comparing it right
@@ -1195,7 +1201,9 @@ def _restorable_old(paths: Paths) -> dict[str, Path]:
     """`.old-<ULID>` with no `outbox/<ULID>` and no stage in flight (`.tmp-<ULID>`): {ULID: folder}.
 
     What a `stage` that crashed between its two renames leaves - the previous complete entry.
-    `outbox_ulids` puts these back; a read-only caller (`outbox_folders`) only names them."""
+    `outbox_ulids` puts these back; a read-only caller (`outbox_folders`) only names them.
+    A `.old-` with a `.tmp-` beside it is not this shape: it is F1, reported by
+    `_swap_remnants` and finished by the `stage` that follows (design #640)."""
     found = {}
     if paths.outbox.exists():
         for old in paths.outbox.glob(".old-*"):
@@ -1205,8 +1213,52 @@ def _restorable_old(paths: Paths) -> dict[str, Path]:
     return found
 
 
+def _swap_remnants(paths: Paths) -> dict[str, Path]:
+    """F1: `outbox/<ULID>` gone, `.old-<ULID>` a folder and `.tmp-<ULID>/session.md` a file.
+
+    What a `stage` killed between `folder.rename(old)` and `tmp.rename(folder)` leaves.
+    The newest complete version is the staging folder (session.md is written and fsynced
+    before the swap); `.old-` is the version it replaced. Read-only: the readers report
+    this shape and the next `stage` finishes it (`_finish_crashed_swap`); a plain `.old-`
+    (no `.tmp-`) stays `_restorable_old`'s and is still put back by `outbox_ulids`
+    (design #640 C-1 / C-2)."""
+    found: dict[str, Path] = {}
+    if paths.outbox.exists():
+        for tmp in paths.outbox.glob(".tmp-*"):
+            ulid = tmp.name[len(".tmp-"):]
+            if (not (paths.outbox / ulid).exists()
+                    and (paths.outbox / f".old-{ulid}").is_dir()
+                    and (tmp / "session.md").is_file()):
+                found[ulid] = tmp
+    return found
+
+
+def _finish_crashed_swap(paths: Paths, ulid: str, folder: Path, tmp: Path, old: Path) -> None:
+    """Finish F1 for this ULID before `stage` deletes anything: `.tmp-` becomes the entry.
+
+    Only `stage` does this (design #640 2.1 (2)); the readers never rename. A rename that
+    fails is complete only when it was another finisher that did it - `.tmp-` is gone and
+    `folder` is a directory - and then `.old-` is cleared the same way. Anything else (the
+    entry is somebody else's version, the staging folder is still there) raises StoreError
+    and leaves `.old-` and `.tmp-` alone: a lost write is worse than a failed stage
+    (design #640 C-6 / C-7; the protection is for this call only, see L-2)."""
+    if ulid not in _swap_remnants(paths):
+        return
+    try:
+        tmp.rename(folder)
+    except OSError as e:
+        if tmp.exists() or not folder.is_dir():
+            raise StoreError(
+                f"{ulid} 的 outbox 殘骸補不完（.tmp- 挪不進 outbox/<ULID>）：{e}") from None
+    shutil.rmtree(old, ignore_errors=True)
+
+
 def outbox_ulids(paths: Paths) -> set[str]:
-    """The ULIDs waiting in the outbox. Never touches the upload lock (T3-sec3 R6)."""
+    """The ULIDs waiting in the outbox. Never touches the upload lock (T3-sec3 R6).
+
+    Only an entry named exactly after its ULID counts; a plain `.old-` is put back here,
+    while the F1 shape (`.old-` plus `.tmp-`) is reported by `_swap_remnants` and finished
+    by `stage` (design #640)."""
     if not paths.outbox.exists():
         return set()
     for ulid, old in _restorable_old(paths).items():
@@ -1217,9 +1269,10 @@ def outbox_ulids(paths: Paths) -> set[str]:
 def outbox_folders(paths: Paths) -> dict[str, Path]:
     """`waiting_ulids` without any repair: {ULID: the folder that holds its entry}.
 
-    The same three shapes - a plain entry, a `.old-` that `outbox_ulids` would put back, a
-    `.done-` set aside - found by the same rules, but nothing is renamed. For the commands
-    that must not touch the outbox (`migrate inventory`)."""
+    A plain entry first, then a `.old-` that `outbox_ulids` would put back, then a
+    `.done-` set aside, and last F1's `.tmp-` (the newest complete version; `_swap_remnants`).
+    Nothing is renamed - for the commands that must not touch the outbox (`migrate
+    inventory`) and for indexing the newest version the outbox holds (design #640 C-5)."""
     found: dict[str, Path] = {}
     if not paths.outbox.exists():
         return found
@@ -1230,6 +1283,8 @@ def outbox_folders(paths: Paths) -> dict[str, Path]:
         found.setdefault(ulid, old)
     for ulid, done in _set_aside(paths).items():
         found.setdefault(ulid, done)
+    for ulid, tmp in _swap_remnants(paths).items():
+        found.setdefault(ulid, tmp)
     return found
 
 
@@ -1248,13 +1303,14 @@ def _set_aside(paths: Paths) -> dict[str, Path]:
 
 
 def waiting_ulids(paths: Paths) -> set[str]:
-    """Everything not yet confirmed on Drive: the outbox plus what was set aside (K1).
+    """Everything not yet confirmed on Drive: the outbox, what was set aside, and F1 (K1).
 
     For the commands that do not send - starting the uploader, the reminders, sync
     keeping its hands off the mirror. The ones that send hold the lock, put the set-aside
-    ones back first, and use `outbox_ulids`.
-    """
-    return outbox_ulids(paths) | set(_set_aside(paths))
+    ones back first, and use `outbox_ulids`. F1 (a `.old-` and a complete `.tmp-`, no
+    entry; `_swap_remnants`) counts: its newest version is in `.tmp-` and Drive has not
+    confirmed it (design #640 C-1)."""
+    return outbox_ulids(paths) | set(_set_aside(paths)) | set(_swap_remnants(paths))
 
 
 def index_file(index: "Index", session_md: Path) -> None:
@@ -1353,9 +1409,10 @@ def _index_outbox(paths: Paths, index: "Index") -> None:
 
     The set-aside ones too (K1): Drive may still have an older version, and the sync
     that just mirrored it must not be the last word, or the next edit starts from it.
+    `outbox_folders` also names F1's `.tmp-`, the newest complete version a crashed
+    stage left - index that one, not the `.old-` it replaced (design #640 C-4).
     """
-    folders = {ulid: paths.outbox / ulid for ulid in outbox_ulids(paths)}
-    for ulid, folder in {**_set_aside(paths), **folders}.items():
+    for ulid, folder in outbox_folders(paths).items():
         try:
             remember(paths, folder, index, ulid)
         except (h.HeaderError, OSError, UnicodeDecodeError):
