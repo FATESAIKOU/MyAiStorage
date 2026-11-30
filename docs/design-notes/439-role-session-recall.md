@@ -4,8 +4,9 @@
 - **第二版（2026-11-10）**：本人同意「先開 M6 設計」，期六範圍以 session 為單位組合（#439 留言）。專案架構師（myaistorage-arch-w1-16，claude-opus-5-5）以作者模式增修：§0（結論）、§1（已完成的 PR）、§3／§4（請求名、codex、完成狀態）、§8、§11（四點改寫）、§12（對照成本控制三步與沉澱五問）、§13（三張圖）、§14（未決項／下一步）。已裁定的 U-1／U-2／U-3／U-13 與 #441／#443／#446／#449 已 merge 的契約都不動。**全文行號以 `0516139`（main）為準**；第一版的行號已逐條對到這一版。
 - **第三版（2026-11-10，myaistorage-arch-w1-17，claude-opus-5-5）**：照 PMO 裁定處理第二版非作者審查（§10 末）。本稿是 public repo 的文件，**不轉述 MyLinuxPool（私有 repo）的內部設計**：跨 repo 只寫 agora 側事實與「對 MLP 的要求」（§14.2）。改了 header、§0、§1、§3、§4、§6（U-4）、§8、§10、§11、§12、§13、§14、§15；四點、§12 的對照、三張圖、契約 C-1～C-7 保留。
 - **第四版（2026-11-10，myaistorage-arch-w1-18，claude-opus-5-5）**：照第三版非作者審查的 P-1～P-7，把跨 repo 的句子都改成「agora 側事實＋對 MLP 的要求」語氣，不再描述 MLP 的現況。改了 §1、§3、§4、§6（U-4）、§7、§9、§11、§13、§14.2。
-- **第五版（2026-11-12，措辭對齊）**：照本人 2026-11-10 的決定（召回不分角色、預設記、啟動方每次可明示不記；任何 id 都能依 `role:<id>` 接回），對齊 MAS 側措辭：§0、§2、§3、§4、§6（U-5、U-6）、§7、§11、§12、§13、§14.2、`docs/design.md:102-108` 與 `session-continue` spec 的 Scenario 名。agora 側契約（C-1～C-7）與設計不變，只改措辭與召回範圍的現行規則。
-- **附錄 A（2026-11-27，專案架構師 myaistorage-arch-w1，claude-opus-5-5）**：召回與孿生壓縮（`462-v1-recall-instead-of-resend.md` §12、`atelier/worker-team/pm/v9.md` 的「長對話壓縮（孿生）」）的交會。只加附錄 A；§0～§15 的契約、U-編號、R-1～R-7 都不動。附錄 A 的行號以 `8941cf8`（main）為準。同日照非作者審查（中 4、低 6）與 PMO 11-27 的裁定修正：補 H-5、H-6，T 在探針判「對」之後才加 `role:R`，回退先摘 tag 再開 S，新增 A.9（設計 vs sidecar 現況）與 Q-5 的「明示不記」四行（待本人）。
+- **第五版（2026-11-12，措辭對齊）**：照本人 2026-11-10 的決定（召回不分角色、預設記、啟動方每次可明示不記；任何 id 都能依 `role:<id>` 接回；其中「明示不記」已由本人 2026-11-30 Q-5 裁定 A 拿掉，見第六版與 R-1），對齊 MAS 側措辭：§0、§2、§3、§4、§6（U-5、U-6）、§7、§11、§12、§13、§14.2、`docs/design.md:102-108` 與 `session-continue` spec 的 Scenario 名。agora 側契約（C-1～C-7）與設計不變，只改措辭與召回範圍的現行規則。
+- **附錄 A（2026-11-27，專案架構師 myaistorage-arch-w1，claude-opus-5-5）**：召回與孿生壓縮（`462-v1-recall-instead-of-resend.md` §12、`atelier/worker-team/pm/v9.md` 的「長對話壓縮（孿生）」）的交會。只加附錄 A；§0～§15 的契約、U-編號、R-1～R-7 都不動。附錄 A 的行號以 `8941cf8`（main）為準。同日照非作者審查（中 4、低 6）與 PMO 11-27 的裁定修正：補 H-5、H-6，T 在探針判「對」之後才加 `role:R`，回退先摘 tag 再開 S，新增 A.9（設計 vs sidecar 現況）與 Q-5 的「明示不記」四行（待本人；已於 2026-11-30 裁定 A：不做，見 A.9 D-b）。
+- **第六版（2026-11-30，myaistorage-arch-w1，Q-5 裁定 A）**：本人 2026-11-30 裁定 Q-5 選 A：「明示不記」不做，拿掉。R-1 的值域改成兩種、照現況寫：`remember:false`＝`fresh`（不查找，但仍存回並帶 `role:<id>`）。全文同語意的敘述一起改（§2、§3 第 5 步、§6 U-2／U-5／U-6／U-11、§7、§11 ①、§12.1／12.3、附錄 A.0／A.5／A.9）；§11 ④ 的對應驗收列依裁定刪除（註明「Q-5 裁定 A，刪」）。順手把 R-4 的引用改成現況的 `_refuse_cross_agent_header`（`cli.py:440-447`，`622211f`；原引 `cli.py:422-425` 是 #606 拆函式前的行號）。不改程式、不改 spec。
 - 範圍：只設計，不寫程式、不改 openspec 的 Requirement（本版只改 spec 的 Scenario 名）。agora 側的實作已由 #441（PR #442）、#446（PR #447）完成；第二版只改本 note。sidecar 在別的 repo（MyLinuxPool），本 note 只寫「對 sidecar 的要求」，不碰它的程式。
 - 本人原則：介面簡單、不加多餘機制。
 
@@ -53,7 +54,7 @@
 
 **結論：用一個約定好的 tag，存在 Session header 的 `tags` 裡；不新增欄位、不新增檔案、不新增指令。**
 
-- 鍵＝id：`role:<ANGAREION_IDENTITY>` 完整原字串，例如 `role:mylinuxpool-pm-w2`、`role:myaistorage-arch-w1-1`。任何 id 都能召回（§6 U-6），id 不去序號，不必另定「去序號」的推導，sidecar 也不必解析身分格式；代理接手時沿用同一個名字。**隊員序號會循環（上限 99）**：序號重用時，新持有者會接回上一個持有者的 Session（明寫接受，啟動方可以每次明示不記來避開）。
+- 鍵＝id：`role:<ANGAREION_IDENTITY>` 完整原字串，例如 `role:mylinuxpool-pm-w2`、`role:myaistorage-arch-w1-1`。任何 id 都能召回（§6 U-6），id 不去序號，不必另定「去序號」的推導，sidecar 也不必解析身分格式；代理接手時沿用同一個名字。**隊員序號會循環（上限 99）**：序號重用時，新持有者會接回上一個持有者的 Session（明寫接受；要避開就帶 `fresh`，不查找，但該次仍會存回並帶 `role:<id>`，見 U-6、R-1）。
 - 值是字串全等比對（`--filter tags=role:mylinuxpool-pm-w2`），不需要新的比對方式。
 - 存放：Session 自己的 header（隨 Session 上 Drive，換機器也在）。**不**另建「id→Session」對照表——對照表是第二份真相，會和 Session 不同步。
 - 「最近的一個」就是時序：同一個 `role:` tag 下，`search … --strict --sort updated --json`（不加 `--limit`），依 JSON 的 `missing_in_cloud`／`agent` 取最新的合格者（§3 第 1、2 步）。時序不另存。
@@ -71,7 +72,7 @@
 2. **挑**：取**最新的合格者**。JSON 上的初篩只有兩條：`missing_in_cloud` 不是 true，且 agent 接得了（同 agent，或 claude↔opencode；agy 只能接 agy，`cli.py:404`）。不做「同 agent 優先」，也**不過濾 `locked`**。初篩過了不等於真能接（見 §6 U-11）：**相容性規則：目標是 claude／opencode 才查找接回**（agy 的 headless 被擋，`cli.py:2226-2227`）。**codex 目標不查找**（以 codex 開的 open，初篩的目標就是 codex，沒有任何來源接得了，`443-codex-import.md` §8），**但 codex 跑的 Session 可以被記下**：匯入時帶 `role:R`（import 帶 `role:`），下次以 claude／opencode 開同一個 id 就接得回；codex 來源也可以被 claude／opencode 接（#443，`docs/design.md:106`）。**agy 不支援召回。**
 3. **接**：把挑到的 id 當成要接的 agora session，走 MLP 帶 agora session 接續的同一條路（R-1），用 `agora continue` 的旗標（`--headless`、`--headless-port`、`--harness-file`、`--agent-arg` 都已存在，`cli.py:2998`、`3000`、`3002`、`3004`），**再加 `--add-tag role:R`**。對已有的 tag 是 no-op（去重）；跨 agent 接續也是寫回原 Session、`source.agent` 換成新 agent、tag 保留，帶一次只是保險。
 4. **最新的被鎖**：`agora continue` 回 exit 4＋`agora-locked <id>`（agora 側約定給呼叫方對成 409，`docs/design.md:397`、`:409`）；要求 sidecar 回 409（R-3）。**沿用，不往下挑舊的**：鎖住代表這台機器上同一個 id 已經在跑，再開一個會讓同一身分同時有兩個 agent（違反「同一個身分只留一個讀者」），記憶也分成兩條線。
-5. **沒找到**（第一次、列表為空、全部被刪）→ 開全新的 agent。agent 結束後 `agora import … --add-tag role:R` 記下，之後找得到。**啟動方也可以要求這次不查找、直接開新的並記下**（例如確定要換一條線；明示不記的那一次則不查找、也不記）。
+5. **沒找到**（第一次、列表為空、全部被刪）→ 開全新的 agent。agent 結束後 `agora import … --add-tag role:R` 記下，之後找得到。**啟動方也可以要求這次不查找、直接開新的並記下**（例如確定要換一條線；R-1 (2)，現況是 `fresh`，不查找但仍會記下）。
 6. **查找本身失敗**（agora 非 0，含 `--strict` 下 Drive 列舉失敗或 `sessions/` 找不到的 exit 2）→ sidecar 回錯誤給 PM，由 PM 決定；**不自動開全新的、不接舊的**（U-2 失敗時 (b)，本人 2026-11-08 裁定）。**不比對 stderr 文字。**
 
 ## 4. 與 agora continue／sidecar open 的分工與最小介面
@@ -80,7 +81,7 @@
 
 **sidecar 側（MyLinuxPool，別的 repo，只提要求、不實作）：**
 
-- 要求（R-1）：記憶旗標為真（欄位名由 MLP 定，MyLinuxPool#638）、沒帶 `session` 時，先跑一次「找」，把結果交給 MLP 帶 agora session 接續的同一條路；沒找到就開全新的 agent。**不新增第二套起 agent 的方式。**
+- 要求（R-1）：記憶旗標為真（預設；欄位名由 MLP 定，MyLinuxPool#638）、沒帶 `session` 時，先跑一次「找」，把結果交給 MLP 帶 agora session 接續的同一條路；沒找到就開全新的 agent。**不新增第二套起 agent 的方式。**
 - sidecar 不存「id→Session」，每次問 agora（Drive 是真相）。
 - 結束後的「記」由 sidecar 在退出流程做（§6 U-4）。
 
@@ -110,18 +111,18 @@
 | # | 問題 | 選項 | 建議 |
 |---|---|---|---|
 | U-1 | 協作（旁人）關聯要不要做 | (a) 本期不做，只 `role:`；(b) 加 `with:<角色>` 前綴，召回時只當唯讀參考列出，不接續 | **已裁定（本人 2026-11-08）：(a) 本期不做。**理由：#205 本人說「先設計」，且最小介面原則；(b) 需要「怎麼把協作 session 餵給 agent」的產品決定，不是 tag 的問題 |
-| U-2 | 查找失敗時（含如何辨識） | **怎麼辨識**：(A) 只看 exit code，不加介面（**被否決，備查**）；**(B) `search --strict`**，另開 d 單加一個旗標。**失敗時怎麼辦**：(a) 開全新 agent＋警告；(b) sidecar 回錯誤，由 PM 決定（PM 真要開就明示「要求這次不查找」＝不查找、開新的並記下，R-1 (2)，或「明示不記」＝不查找、也不記，R-1 (3)，再重開；不帶記憶旗標＝預設記，還是會查找） | **已裁定（本人 2026-11-08）：辨識＝(B)；失敗時＝(b)**（sidecar 回錯誤，由 PM 決定，不自動開新）。**事實**：`search` 在 Drive 連不上時退回本機索引仍 **exit 0**（`store.py:3020-3024` 回 `return index`，`cli.py:488` `return 0`）；`store.sync(strict=True)`（`store.py:2984-2985`、`3022`，`cli.py:1339` 已在用）才會往上拋，但 CLI 的 `search` 沒有這個旗標。**不把 stderr 文字（`連不上 Drive`、`讀不到，先跳過`、`Drive 上找不到 sessions/`）寫成 sidecar 的契約**：那是人讀、會改的文字；且 `讀不到，先跳過` 無法限定角色——Drive 上任何一筆無關的壞 Session 永遠不進索引、每次真同步都會再印（`store.py:3044-3065`、`3079-3087`），會讓所有角色的召回一起失敗。**(A) 只看 exit code（被否決，備查一句）**：Drive 連不上時照本機索引召回。同機角色自己的寫入已進本機索引（`_index_outbox`，`store.py:3125`），多數情況仍接得到；**殘餘風險**只剩「容器重建後本機索引為空、又剛好連不上 Drive」→ 開全新、換線；throttle 期間（300 秒，`store.py:3013-3014`）也沿用上次同步的結果。agora 與 sidecar 都沒有新東西。**(B) `search --strict`（定案）**：沿用 `store.sync(strict=True)`；不走 throttle；Drive 列舉失敗 exit 2（`EXIT_ERROR`，`cli.py:56`；`strict=True` 拋出的 `StoreError` 由 `main` 對成 exit 2，`cli.py:3132-3134`，`cmd_search` 本身不必另接）；`sessions/` 找不到也要 exit 2（現有 strict 只在列舉拋錯時 raise，`sessions/` 找不到只印訊息，`store.py:3108`，d 單要補這一處）；**逐筆讀不到不算失敗**（避免一筆壞資料擋住全部角色）；`cmd_search` 在 `--strict` 時用 `throttle=False`。契約是 exit code，和 exit 4 的慣例一致。**(B) 的限制**：最新那一筆剛好讀不到、或對方 raw 還沒寫完（U-13），仍可能取到舊列，明寫接受（殘餘風險）。`--no-sync` 完全不驗新鮮，sidecar 不應對召回使用。**失敗時 (a) 的長期後果**：退出時的「記」會把這個沒有脈絡的新 Session 標成 `role:R`，它是最新的，之後每次召回都拿它，舊脈絡永久換線，不只失憶一次。(b) 的代價是延後開，不丟資料（席位跨 session 記憶本以交接檔為準）。 |
+| U-2 | 查找失敗時（含如何辨識） | **怎麼辨識**：(A) 只看 exit code，不加介面（**被否決，備查**）；**(B) `search --strict`**，另開 d 單加一個旗標。**失敗時怎麼辦**：(a) 開全新 agent＋警告；(b) sidecar 回錯誤，由 PM 決定（PM 真要開就明示「要求這次不查找」＝不查找、開新的並記下，R-1 (2)，再重開；不帶旗標＝預設記，還是會查找；沒有「不記」的請求，R-1） | **已裁定（本人 2026-11-08）：辨識＝(B)；失敗時＝(b)**（sidecar 回錯誤，由 PM 決定，不自動開新）。**事實**：`search` 在 Drive 連不上時退回本機索引仍 **exit 0**（`store.py:3020-3024` 回 `return index`，`cli.py:488` `return 0`）；`store.sync(strict=True)`（`store.py:2984-2985`、`3022`，`cli.py:1339` 已在用）才會往上拋，但 CLI 的 `search` 沒有這個旗標。**不把 stderr 文字（`連不上 Drive`、`讀不到，先跳過`、`Drive 上找不到 sessions/`）寫成 sidecar 的契約**：那是人讀、會改的文字；且 `讀不到，先跳過` 無法限定角色——Drive 上任何一筆無關的壞 Session 永遠不進索引、每次真同步都會再印（`store.py:3044-3065`、`3079-3087`），會讓所有角色的召回一起失敗。**(A) 只看 exit code（被否決，備查一句）**：Drive 連不上時照本機索引召回。同機角色自己的寫入已進本機索引（`_index_outbox`，`store.py:3125`），多數情況仍接得到；**殘餘風險**只剩「容器重建後本機索引為空、又剛好連不上 Drive」→ 開全新、換線；throttle 期間（300 秒，`store.py:3013-3014`）也沿用上次同步的結果。agora 與 sidecar 都沒有新東西。**(B) `search --strict`（定案）**：沿用 `store.sync(strict=True)`；不走 throttle；Drive 列舉失敗 exit 2（`EXIT_ERROR`，`cli.py:56`；`strict=True` 拋出的 `StoreError` 由 `main` 對成 exit 2，`cli.py:3132-3134`，`cmd_search` 本身不必另接）；`sessions/` 找不到也要 exit 2（現有 strict 只在列舉拋錯時 raise，`sessions/` 找不到只印訊息，`store.py:3108`，d 單要補這一處）；**逐筆讀不到不算失敗**（避免一筆壞資料擋住全部角色）；`cmd_search` 在 `--strict` 時用 `throttle=False`。契約是 exit code，和 exit 4 的慣例一致。**(B) 的限制**：最新那一筆剛好讀不到、或對方 raw 還沒寫完（U-13），仍可能取到舊列，明寫接受（殘餘風險）。`--no-sync` 完全不驗新鮮，sidecar 不應對召回使用。**失敗時 (a) 的長期後果**：退出時的「記」會把這個沒有脈絡的新 Session 標成 `role:R`，它是最新的，之後每次召回都拿它，舊脈絡永久換線，不只失憶一次。(b) 的代價是延後開，不丟資料（席位跨 session 記憶本以交接檔為準）。 |
 | U-3 | 最新的被鎖時 | (a) 往下挑舊的／開新的；(b) 拒絕＝沿用 agora 既有的 exit 4（`agora-locked`），由 MLP 對應成 409（R-3） | **(b)**（見 §3 第 4 步）：不是新機制，少一個分支；(a) 會讓同身分兩個 agent、記憶分線 |
 | U-4 | 「記」（import）誰做 | (a) sidecar 在 agent 退出時做；(b) agent 自己在收尾做；(c) 啟動時就預先 import 一個空殼 | (a)。(b) 依賴 agent 守規矩，被打斷就漏；(c) 增加空殼 Session。**只有「第一次全新開」那一段靠退出時 import**；接續以後由 `agora continue` 執行中自己寫回。**前提見 R-5**（對 MLP 的要求）。agora 側的理由：outbox 沒清空時，上一次沒上傳完的 raw 在另一台或重建後的容器開時還沒寫完（U-13 第②層） |
-| U-5 | 角色名 | (a) 完整身分原字串；(b) 去序號；(c) 只用 `<專案>-<角色>` | (a)。id 是完整原字串，不必另定推導規則；不同 team 不混。pm、secretary 不帶序號；其他角色帶序號、會循環（上限 99），序號重用時會接回上一個持有者的 Session（明寫接受；要避開就由啟動方明示不記，見 U-6） |
-| U-6 | 哪些 id 要召回 | (a) 全部；(b) 只有部分 id（原草案的「長期角色」：pm、arch、secretary/PMO） | **已裁定（本人 2026-11-10，取代原 (b)）：(a) 不分角色。** 預設記，啟動方每次可明示不記（不記＝不存、也不查找）。由 sidecar 的記憶旗標決定（MyLinuxPool#638），agora 不管。隊員一單一開時，啟動方可以明示不記，避免舊脈絡污染新單 |
+| U-5 | 角色名 | (a) 完整身分原字串；(b) 去序號；(c) 只用 `<專案>-<角色>` | (a)。id 是完整原字串，不必另定推導規則；不同 team 不混。pm、secretary 不帶序號；其他角色帶序號、會循環（上限 99），序號重用時會接回上一個持有者的 Session（明寫接受；要避開就帶 `fresh`，見 U-6、R-1） |
+| U-6 | 哪些 id 要召回 | (a) 全部；(b) 只有部分 id（原草案的「長期角色」：pm、arch、secretary/PMO） | **已裁定（本人 2026-11-10，取代原 (b)）：(a) 不分角色。** 預設記，也會查找。要這次不查找就帶 `fresh`（不查找、直接開新的；退出時仍會記下並帶 `role:<id>`，R-1）。**沒有「明示不記」**（本人 2026-11-30 Q-5 裁定 A：不做）。由 sidecar 的 `remember`／`fresh` 決定（MyLinuxPool#638），agora 不管。隊員一單一開時，啟動方可以帶 `fresh`，避免舊脈絡進到這次；該次的 Session 仍會記在 id 下 |
 | U-7 | 召回時要接多久以前的 | (a) 不限；(b) 超過 N 天就當沒找到 | (a)。N 是新參數；上下文過長的壓縮是 agent 自己的事。有問題再加 |
 | U-8 | 跨機器：兩台機器各有同角色的 Session | 現況：`locked` 只判斷本機（`docs/design.md:267`） | 接受**既有限制**：跨機同時接續同一個 Session 是**後寫的贏、沒有衝突偵測**，另一台中途改的 header（title、tags）會被本機舊版蓋回（`docs/design.md:412`）。「被刪」救援只處理 Session 被刪，**不是**並行衝突保護。決策者接受的是：兩台同角色同時跑會丟其中一邊的對話；本期不加跨機鎖，靠「同角色只在一台開」的營運約定 |
 | U-9 | 跨 agent（claude↔opencode）接續是否合格 | 同 agent 優先，或取最新的合格者 | **取最新的合格者**（§3 第 2 步），不做同 agent 優先，否則會捨棄較新的 Session。跨 agent 接續不產生新 Session：仍寫回同一個 agora id，`source.agent` 換成新 agent（`cli.py:1558`）；另存只發生在被刪救援（`cli.py:1513-1537`），不是跨 agent 的判斷 |
 | U-10 | tag 前綴名 `role:` 是否和既有慣例衝突 | 現有範例 `ai:claude-work`、`workdir:/…`（`docs/design.md:274`）是使用者自訂 | 沿用「`前綴:值`」格式；`role:` 本 repo 內未見使用（`grep`），可用。要不要改成 `ai:<角色>` 讓人以為是同一類——不建議，語意不同 |
 | U-14 | 召回結果日誌與換線掃描要不要做 | (a) 不做；(b) sidecar 每次召回記一行（查詢的 id、挑到的 Session id 或「無」、exit code）並定期掃「`role:R` 下 Session 多於一筆」 | 屬 sidecar 側，由 MLP 決定；**本設計不做**（符合「不加多餘機制」），agora 不動；§11 ①③ 只是建議 |
 | U-13 | 同步部分失敗的殘餘風險（可能取舊列／誤開全新） | 隨 U-2：(A) 只看 exit code，下列風險全部接受（被否決）；(B) `--strict`，只消除「Drive 列舉失敗／`sessions/` 找不到／throttle 內沿用」，下列第②層仍在 | **已裁定（本人 2026-11-08）：隨 U-2＝(B)，殘餘風險明寫、接受。**風險有兩層：①throttle 讓不完整結果沿用約 300 秒（`last-sync` 照寫，`store.py:3131-3132`）——(B) 不走 throttle，可消除；②session 的 raw 還沒寫完（`raw_state` 為 False）時，該列被 `index.drop`（`store.py:3090-3093`）排除，首次會印「還沒寫完」，之後只要 session.md 的雜湊與遠端 raw 指紋不變，就走 `store.py:3052-3064` 的略過路徑（同樣 `index.drop`、**不再提示**），缺列可跨多次同步持續存在而沒有任何訊息——(B) 也不消除，原因是對方 raw 沒寫完，不是本機同步失敗；前提只有「上一次上傳沒完成，這次在另一台／重建後容器開」，營運上用 U-4③處理。後果是接到舊脈絡或多開一次全新（換線，見 U-2 (a) 的後果）。 |
-| U-11 | 初篩合格但真的接不了 | 選到後 continue 失敗：(a) 回錯誤；(b) 跳過往下挑 | **(a)**，與 U-2 同理（跳過會讓記憶換線）。已知情況：opencode 1.x 的 v1 格式 Session 不能用 opencode 接（`opencode.py:1600-1609`）；agy headless 被擋（`cli.py:2226-2227`，故本期限定 claude／opencode）。continue 非 0（且不是 exit 4 的鎖）→ sidecar 回錯誤＋agora 的訊息給 PM；PM 可以明示「要求這次不查找」（不查找、開新的並記下，R-1 (2)）或「明示不記」（不查找、也不記，R-1 (3)）重開；不帶記憶旗標＝預設記，會再查找。不在 JSON 上猜版本 |
+| U-11 | 初篩合格但真的接不了 | 選到後 continue 失敗：(a) 回錯誤；(b) 跳過往下挑 | **(a)**，與 U-2 同理（跳過會讓記憶換線）。已知情況：opencode 1.x 的 v1 格式 Session 不能用 opencode 接（`opencode.py:1600-1609`）；agy headless 被擋（`cli.py:2226-2227`，故本期限定 claude／opencode）。continue 非 0（且不是 exit 4 的鎖）→ sidecar 回錯誤＋agora 的訊息給 PM；PM 可以明示「要求這次不查找」（不查找、開新的並記下，R-1 (2)，現況是 `fresh`）重開；不帶旗標＝預設記，會再查找；沒有「不記」的請求（R-1）。不在 JSON 上猜版本 |
 | U-12 | 傳了 `session` 又要求記憶 | (a) `session` 優先、不查找；(b) 以記憶旗標為準 | **(a)**（§4 已寫記憶旗標為真＋沒帶 `session` 才查找）；有記憶旗標時接續仍帶 `--add-tag role:R`，讓顯式指定的 Session 也被記到該 id 下 |
 
 ## 7. 驗證方式（日後實作的可驗判準）
@@ -140,7 +141,7 @@
 
 **sidecar 側補強驗收**（不在本 repo，列給 MyLinuxPool）：(i) 最新列不合格（`missing_in_cloud` 或 agy）而第二筆合格 → 接第二筆；(ii) 最新合格列被鎖 → 回 409，不改挑舊列、不另開；(iii) 同時傳 `session` 與記憶旗標（U-12）→ 以 `session` 接、不查找、仍帶 `--add-tag`；(iv) 第一次全新開的退出 import 失敗 → 要有可見錯誤，並由 sidecar 保留該 agent session id 供重試（R-5）；(v) 選中的 Session continue 失敗（v1 opencode 等，U-11）→ 回錯誤、不跳過。
 
-整體驗收（人工，sidecar 側）：開一個 `mylinuxpool-pm-w2`，對話幾句，關掉，再用同一個身分開，它的第一個畫面看得到上次的對話；另一個 id 開起來看不到；明示不記的那一次不存、不查找，所以**不記的那一次不會被記下，之後也就不會被接回（該 id 若先前記過，仍會接回先前那一個）**。**此項屬 sidecar 側驗收（R-7），本稿未驗。**
+整體驗收（人工，sidecar 側）：開一個 `mylinuxpool-pm-w2`，對話幾句，關掉，再用同一個身分開，它的第一個畫面看得到上次的對話；另一個 id 開起來看不到；要求這次不查找（`fresh`）的那一次不查找，**看不到舊脈絡，但退出時仍會存回並帶 `role:<id>`**，所以下次不帶 `fresh` 開同一個 id 時，接回的是這一條新的 Session（不是先前那一個）。**此項屬 sidecar 側驗收（R-7），本稿未驗。**
 
 ## 8. 範圍與下一步
 
@@ -189,7 +190,7 @@
 - **量召回結果。** sidecar 每次召回記一行：查詢的 id、挑到的 Session id 或「無」、exit code。有了這一行，才知道查找失敗、換線一週各發生幾次。這是建議，屬 sidecar（U-14），不重開 U-2。
 - **從第一天記 Session 的大小。** 召回會一直接同一個 Session（U-7 不限時間），context 只增不減。專家會記下每個記憶為真的 id 目前 Session 的大小，或每個 request 的 token 數，當作日後編輯機制的基線（§12）。agora 的 header 只有 `generated.by`（agent 與模型，`docs/design.md:50`），沒有 token 數，也沒有 request 數。
 - **假設約定會被繞過。** tag 誰都能寫（§5）；寫錯或被改掉，召回就靜默找不到、開新的。換線掃描（`role:R` 底下多於一筆）就是拿來抓這類問題的。
-- **不記就沒有記憶。** 記不記由啟動方每次決定；明示不記的那一次不存、不查找，所以不記的那一次不會被記下，之後也就不會被接回（該 id 若先前記過，仍會接回先前那一個）；該 id 先前沒記過時，下次用同一個 id 開就是全新的。
+- **不查找不等於不記。** 啟動方可以要求這次不查找（`fresh`）；那一次看不到舊脈絡，但退出時仍會存回並帶 `role:<id>`，所以下次不帶 `fresh` 開同一個 id 時，接回的是這一條新的 Session（不是先前那一條）。**沒有任何請求可以「明示不記」**：本人 2026-11-30 Q-5 裁定 A，不做（R-1）。
 
 ### ② 一手資料
 
@@ -226,9 +227,10 @@
 | 退出時重複「記」，不會把舊 Session 頂成最新 | `test_import_tag_noop.py`（#449） | **已通過** |
 | 被鎖時 exit 4 | `test_cli_sync.py` 的鎖測試 | **已通過** |
 | 被鎖時回 409、不改挑舊的；同時給 `session` 和記憶旗標時，以 `session` 為準；挑最新的合格者 | sidecar 補強驗收 (i)～(v) | 屬 MLP 驗收（R-3、R-7），本稿未驗 |
-| **重開後第一個畫面看得到上次的對話，另一個 id 看不到；明示不記的那一次不會被接回** | 人工整體驗收（§7 末） | **未驗**，屬 MLP 驗收（R-7） |
 | 「有用」的量化 | 建議：重開後不讀交接檔，也答得出上次在做什麼（可以埋一個標記字串）；營運上，`role:R` 底下多於一筆就是換線 | 未定，屬 sidecar／PM |
 | 省成本 | 不是本單的目標；基線要靠成本控制第一步（可視化） | 延後（§12） |
+
+原有一列「重開後第一個畫面看得到上次的對話，另一個 id 看不到；明示不記的那一次不會被接回」（人工整體驗收，§7 末）：**Q-5 裁定 A，刪**（本人 2026-11-30）。
 
 ## 12. 對照本人 11-09 的成本控制三步與沉澱五問
 
@@ -237,7 +239,7 @@
 ### 12.1 「期六以 session 為單位組合」的範圍（推論，待 Q-1 確認）
 
 - **單位是整個 agora Session**。Session 內部不切、不選、不摘要。
-- **本單**：一個記憶為真的 id 重開時，接回 `role:R` 底下最新的那一個 Session（§3）；明示不記的那一次不查找、也不記。
+- **本單**：一個記憶為真的 id 重開時，接回 `role:R` 底下最新的那一個 Session（§3）；要求這次不查找（`fresh`）的那一次不查找，但仍會記下（R-1）。
 - **同一個 id 的其他 Session**：要不要、怎麼給 agent 參照（例如只列標題），屬 sidecar 側，不在本單；本單只保證它們仍在 Drive 上、帶著原本的 tag。
 - 「以 session 為單位組合」＝以整個 Session 為單位挑、接、列，不動 Session 內部。本人 11-09 說的第三步（session 編輯）不在期六範圍內。
 
@@ -256,7 +258,7 @@
 | 1. 沉澱下來的東西怎麼存 | **有答案** | 本期沒有另外的沉澱物。記憶就是 Drive 上原樣的 agora Session；角色關聯記在它 header 的 `role:R` tag，不另建對照表（§2）。**延後**：沉澱物本身的格式。**接上點**：沉澱物也做成一個 agora Session（12.4 E-1），儲存不必再設計第二套 |
 | 2. 何時沉澱 | **延後** | 本期只有「記」：第一次全新開的那一段在退出時 import（R-5），之後 continue 執行中自己寫回。**延後理由**：期六不做編輯；「事情做到一個段落」要先定義段落點，那屬 harness 與 PMO 的流程。**接上點**（推論，不設計）：段落點可以沿用已有的訊號，例如交接檔最新一節寫完的時候 |
 | 3. 沉澱的內容怎麼選 | **本期的答案是「不選」** | 整個 Session 原樣接回；只選「接哪一個 Session」＝`role:R` 底下最新的合格者（§3）。**延後**：Session 內容的取捨。**延後理由**：選內容要有評估標準（第 5 問），評估標準又要先有 ① 的數字 |
-| 4. 何時、以什麼 trigger、怎麼召回 | **有答案** | 時機：sidecar 開一個記憶為真的 id 時，在開 agent 之前。trigger：open 的記憶旗標有效為真、沒帶 `session`（旗標怎麼表達見 R-1 與 MyLinuxPool#638）。方式：`search --strict` → 挑最新的合格者 → 用既有的 `continue` 加 `--add-tag role:R`；找不到就開新的、退出時記下；啟動方可要求這次不查找、直接開新的並記下（R-1 (2)）；查找失敗回 PM，不自動開新的（§3）。不分角色（U-6，預設記（R-1 (1)）、啟動方每次可明示不記（不查找、也不記，R-1 (3)））；相容性：claude／opencode 才查找接回，codex 目標不查找（但可被記下），agy 不支援（§3 第 2 步） |
+| 4. 何時、以什麼 trigger、怎麼召回 | **有答案** | 時機：sidecar 開一個記憶為真的 id 時，在開 agent 之前。trigger：open 的記憶旗標有效為真、沒帶 `session`（旗標怎麼表達見 R-1 與 MyLinuxPool#638）。方式：`search --strict` → 挑最新的合格者 → 用既有的 `continue` 加 `--add-tag role:R`；找不到就開新的、退出時記下；啟動方可要求這次不查找、直接開新的並記下（R-1 (2)，現況是 `fresh`；仍會記下）；查找失敗回 PM，不自動開新的（§3）。不分角色（U-6：預設記、會查找；要這次不查找就用 `fresh`，仍會記下）；相容性：claude／opencode 才查找接回，codex 目標不查找（但可被記下），agy 不支援（§3 第 2 步） |
 | 5. 怎麼知道機制好 | **只答「機制正確」** | §7 的驗收，加上 78＋7 個測試通過；人工整體驗收未驗（§11 ④）。**延後**：「好」的成本面，因為沒有可視化就沒有基線。**接上點**（推論）：同一個 id、同一類工作，比較編輯前後每個 request 的快取 context token 數（本人的基線約 36.8 萬），同時看「重開後答不答得出上次在做什麼」 |
 
 ### 12.4 和日後 session 編輯機制的接上點（只寫介面，不設計機制）
@@ -264,7 +266,7 @@
 召回只認一件事：**`role:R` 底下，`--sort updated` 最新的合格者**。所以編輯機制只要滿足下面幾條，召回這邊一行都不用改：
 
 - **E-1**：編輯的產物是一個 agora Session，帶 `role:R`，而且是 `role:R` 底下 `updated_at` 最新的一筆。
-- **E-2**：產物要能被 claude／opencode 接。兩種都可以：有 `source.agent`（claude 或 opencode）；或是 merge 出來的 Session（JSON 的 `agent` 是 null，`cli.py:511`、`:517`）。agora 允許 claude／opencode 接續 merge 出來的 Session（`cli.py:422-425` 對 claude／opencode 目標只擋 agy 來源；相關：`spec.md:197-199`）。本單 §3 第 2 步的初篩「agent 接得了」沒寫 `agent` 是 null 的列怎麼判，見 R-4。
+- **E-2**：產物要能被 claude／opencode 接。兩種都可以：有 `source.agent`（claude 或 opencode）；或是 merge 出來的 Session（JSON 的 `agent` 是 null，`cli.py:511`、`:517`）。agora 允許 claude／opencode 接續 merge 出來的 Session（判準與行號見 R-4；相關：`spec.md:197-199`）。本單 §3 第 2 步的初篩「agent 接得了」沒寫 `agent` 是 null 的列怎麼判，見 R-4。
 - **E-3**：編輯完之後，**不要在保留 `role:R` 的情況下改舊 Session 的 header**。`--sort updated` 看的是 header 最後被動過的時間，`edit --add-tag` 也會刷新它（`docs/design.md:252`），舊的長 Session 會被頂回最新，召回又接回它。兩條路擇一：摘掉舊 Session 的 `role:R`（例如用 `edit --header tags=[…]` 整個重寫，`docs/design.md:115`；它離開集合，刷新時間也沒關係），或者完全不碰舊 Session。選哪條由編輯機制決定。
 - **E-4**：舊 Session 留在 Drive 上。之後 `role:R` 底下多於一筆是預期內的；U-14 的換線掃描要把「編輯產生的」那一筆排除，可以用 `relation`／`parents` 判斷（推論）。
 - **E-5**：退出時的「記」不會破壞 E-1。#449 之後，內容沒變的重複 import 不刷新 `updated_at`（`docs/design.md:279`，`test_import_tag_noop.py`）。
@@ -273,7 +275,7 @@
 
 ## 13. 三張圖
 
-三張圖和 §3、§4 的文字一致；圖只畫預設「查找＋記」那一條，不畫「要求這次不查找」與「明示不記」兩條分支（§3 第 5 步、R-1 的值域）。圖裡寫「PR 442」的地方就是 PR #442（mermaid 裡不寫 `#`）。sidecar 畫成黑盒：只畫它對 agora 的呼叫面，不畫內部。
+三張圖和 §3、§4 的文字一致；圖只畫預設「查找＋記」那一條，不畫「要求這次不查找」（`fresh`）那一條分支（§3 第 5 步、R-1 的值域）。圖裡寫「PR 442」的地方就是 PR #442（mermaid 裡不寫 `#`）。sidecar 畫成黑盒：只畫它對 agora 的呼叫面，不畫內部。
 
 ### 13.1 實體圖：誰擁有什麼
 
@@ -392,10 +394,10 @@ U-1、U-2、U-3、U-9、U-11、U-13 已裁定或隨之定案，下面的 R-3 只
 
 | # | 要求 | 依據 |
 |---|---|---|
-| R-1 | 記憶旗標的欄位名與取值由 MLP 定（MyLinuxPool#638），不得和 sidecar 的其他請求欄位名撞名。值域三種：**(1) 記憶為真（預設）**＝沒帶 `session` 時查找、接回（找到就 `continue`；找不到就開新的、退出時記下）；帶了 `session` 就以它為準、不查找、仍加 `--add-tag role:R`。**(2) 要求這次不查找**＝不查找，直接開新的並記下。**(3) 明示不記**＝不查找、也不記。不帶旗標＝預設 (1)，會再查找。召回找到的 id 要走 MLP 帶 agora session 接續的同一條路，不另開第二套起 agent 的方式（相關：MyLinuxPool#340） | §3、U-6、U-12 |
+| R-1 | 記憶旗標的欄位名與取值由 MLP 定（MyLinuxPool#638），不得和 sidecar 的其他請求欄位名撞名。值域兩種：**(1) 記憶為真（預設）**＝沒帶 `session` 時查找、接回（找到就 `continue`；找不到就開新的、退出時記下）；帶了 `session` 就以它為準、不查找、仍加 `--add-tag role:R`。**(2) 要求這次不查找**＝不查找，直接開新的，**退出時仍記下（帶 `role:R`）**。現況的 `remember:false` 等於 `fresh`（A.1 M-3）。**沒有「明示不記」**（本人 2026-11-30 Q-5 裁定 A：不做；沒有任何請求做得到「不存」）。不帶旗標＝預設 (1)，會再查找。召回找到的 id 要走 MLP 帶 agora session 接續的同一條路，不另開第二套起 agent 的方式（相關：MyLinuxPool#340） | §3、U-6、U-12 |
 | R-2 | 召回的鍵只認 `role:R`（R＝完整 AI 名）；`continue` 與 `import` 都帶 `--add-tag role:R`。不改用其他 tag 當鍵（U-10：語意不同） | §2、`docs/design.md:102-109` |
 | R-3 | 記憶為真的召回只用 §3 一套規則：`search --strict`，只看 exit code、不比 stderr；取最新的合格者，claude↔opencode 可互接、不做同 agent 優先、不先濾 `locked`；最新的被鎖回 409、不改挑舊的；查找或接續非 0 回錯誤給 PM、不自動開新、不跳過 | §3、U-2、U-3、U-9、U-11 |
-| R-4 | 初篩時，JSON 的 `agent` 是 null 的列（merge 出來的）對 claude／opencode 目標算「接得了」。這是補清楚 `docs/design.md:106` 的意思，不是新規則；有了編輯機制（E-2）會常見 | `cli.py:422-425`（相關：`spec.md:197-199`） |
+| R-4 | 初篩時，JSON 的 `agent` 是 null 的列（merge 出來的）對 claude／opencode 目標算「接得了」。這是補清楚 `docs/design.md:106` 的意思，不是新規則；有了編輯機制（E-2）會常見。判準在 `_refuse_cross_agent_header`：`from_agy = (agora.get("source") or {}).get("agent") == "agy"`，只有 `from_agy != (target_agent == "agy")`（或目標是 agy 且來源是 merge）才 raise `InputError(AGY_CROSS_AGENT)`；null 來源的 `from_agy` 是 False，所以對 claude／opencode 不拒絕、對 agy 拒絕。原引 `cli.py:422-425` 是 #606 把 `_refuse_cross_agent_source` 拆成兩支之前的行號 | `cli.py:440-447`（`622211f`，`_refuse_cross_agent_header`；相關：`spec.md:197-199`） |
 | R-5 | 第一次全新開的那一段要在退出前 import 並帶 `role:R`（sidecar 要拿得到 agent 的 session id；容器重建前也要 import 完，不能讓本機 session 檔隨重建消失）；import 失敗要有可見錯誤，並保留 agent 的 session id 供重試；容器重建前等 outbox 清空（營運） | U-4 |
 | R-6 | 相容性：目標是 claude／opencode 才查找接回；codex 目標不查找，但它的 Session 匯入時可帶 `role:` 被記下；agy 不支援召回 | §3 第 2 步、`docs/design.md:104` |
 | R-7 | 驗收：§3 第 1～6 步與 §7 補強驗收 (i)～(v)；召回日誌與換線掃描（U-14）由 MLP 決定要不要做 | §7、§15 的 S-1～S-5 |
@@ -468,7 +470,7 @@ U-1、U-2、U-3、U-9、U-11、U-13 已裁定或隨之定案，下面的 R-3 只
 
 這樣 R、S、C、Q 不會指兩件事；F、M、H、L 在附錄裡引用時都指本附錄的表。
 
-**和 MLP 回覆末段 11 項的關係**：本附錄只處理其中和孿生交會的幾項：第 2 項（明示不記）、第 3 項（`fresh`＋`session`）、第 1 項（跨 agent）、第 9 項（回應的 `session`）。PMO 11-27 對「設計 vs sidecar 現況」的裁定見 A.9；「明示不記」待本人（Q-5）。
+**和 MLP 回覆末段 11 項的關係**：本附錄只處理其中和孿生交會的幾項：第 2 項（明示不記，本人 11-30 已裁定 A：不做，見 A.9 D-b）、第 3 項（`fresh`＋`session`）、第 1 項（跨 agent）、第 9 項（回應的 `session`）。PMO 11-27 對「設計 vs sidecar 現況」的裁定見 A.9；「明示不記」已裁定不做（Q-5 A）。
 
 **和 `462-v1` 的關係**：`462-v1` §12.2 第 3 步（拋棄式 agent 用 `remember: false`）與 §12.7 V-1c 的「`role:$C` 再搜是空的」，是舊版 sidecar 的結果；**`remember:false` 的現況以本附錄 M-3 為準**（照樣帶 `role:<id>`，要照 A.3 第 5 步摘掉）。另外兩處也以本附錄為準：
 
@@ -497,7 +499,7 @@ U-1、U-2、U-3、U-9、U-11、U-13 已裁定或隨之定案，下面的 R-3 只
   - R-20 只留缺口：(c) 崩潰後的自動重開要沿用同一個 Session；(b) agora 另存成新 id 時要讓人看得到（低優先）。
   - 「轉送 open 的工具不准丟掉 `session`」是**對 PMO 開 PM 的工具**的要求（X-1，Q-7），不算在 sidecar 頭上（A.5 末）。
 - **agora 側不新增指令或旗標**，只補釘住既有行為的測試（C-14～C-16，d 單；C-13 併進既有的 C-12a）。
-- **待本人**：「明示不記」要不要補回（Q-5 的四行）。
+- **已決**（本人 2026-11-30，Q-5 A）：不做「明示不記」；現況 `remember:false`＝`fresh`，不查找、但仍存回並帶 `role:<id>`（R-1、M-3、A.9 D-b）。
 
 ### A.1 事實
 
@@ -522,7 +524,7 @@ U-1、U-2、U-3、U-9、U-11、U-13 已裁定或隨之定案，下面的 R-3 只
 |---|---|---|
 | M-1 | 帶了 `session` 就不查找，接的就是那一個 | A.2 順位 1 |
 | M-2 | `session` 加 `fresh:true` → 400；`session_select` 和非 null 的 `session`（或 `fresh:true`）一起給 → 400 | A.2 順位 1′；A.9 D-c |
-| M-3 | `remember` 的有效值恆為真：`session`＋`remember:false` 會忽略 `remember`（記一行 WARN），接續照樣帶 `--add-tag role:<開的 id>`，另外還有 `sidecar:`、`ai:`、`workdir:`、`host:` 這些 tag；這些 tag 照 F-4 **只在寫回時才加上**。單獨給 `remember:false` 就等於 `fresh:true`，照樣會記下。**R-1 (3)「明示不記」目前沒有任何請求做得到**（Q-5） | H-3；V-1c（11-21）實測時沒有加上 `role:$C`，和現況不同。推論是後來的 sidecar 改版（MyLinuxPool#1513）改了這一點，worker 上裝的是哪一版沒查。`462-v1` §12.2 第 3 步、§12.7 的說法以本列為準 |
+| M-3 | `remember` 的有效值恆為真：`session`＋`remember:false` 會忽略 `remember`（記一行 WARN），接續照樣帶 `--add-tag role:<開的 id>`，另外還有 `sidecar:`、`ai:`、`workdir:`、`host:` 這些 tag；這些 tag 照 F-4 **只在寫回時才加上**。單獨給 `remember:false` 就等於 `fresh:true`，照樣會記下。**「明示不記」已由本人 2026-11-30 Q-5 裁定 A 拿掉；沒有任何請求做得到「不存」**（R-1 已改成現況） | H-3；V-1c（11-21）實測時沒有加上 `role:$C`，和現況不同。推論是後來的 sidecar 改版（MyLinuxPool#1513）改了這一點，worker 上裝的是哪一版沒查。`462-v1` §12.2 第 3 步、§12.7 的說法以本列為準 |
 | M-4 | 回應的 `session`＝請求裡明指的 id，是照抄出來的；沒有讀回實際接上的 id 再核對一次。被刪救援另存成新 id 時（F-8），回應仍是舊的 id（推論，沒驗） | R-20 (b) |
 | M-5 | claude、opencode 帶 `session` 都接受（`tui` 被忽略，都在 pane 裡跑 `agora continue`）；codex、agy 帶 `session` → 400 | R-20 (a) 已經做到 |
 | M-6 | 召回只挑「同種類，或 `agent` 是 null」的列，不做 claude↔opencode 互接；順序照 agora 回來的，不重排 | H-4；和 §3 第 2 步不一致，PMO 11-27 裁定維持現況（A.9 D-a） |
@@ -617,7 +619,7 @@ U-1、U-2、U-3、U-9、U-11、U-13 已裁定或隨之定案，下面的 R-3 只
 | R-20 | **(a)** 帶 `session` 的 open：claude、opencode（含 tui）都接受；不支援的種類回 400，不准把 `session` 默默丟掉。**(b)** 回應和 `GET /agents/<id>` 的 `session` 是這次接續的 agora id。agora 把工作另存成新 id 時（被刪救援），要讓呼叫方看得到新的 id 或一行警告，不能一直報舊的 id。**(c)** 崩潰後的自動重開（PM、操作員都一樣），沿用原本接上的那個 Session，不重新跑召回 | (a) 已做（M-5）。(b) 平常的情況已做到，是照抄出來的；救援另存那種情況沒做（M-4），而孿生的步驟用 L-7 避開它，所以**低優先，要不要開單看 Q-8**。(c) `waiting-quota` 已做（M-7），崩潰重開沒寫 | A.2；A.3 的 H-2′、H-5、第 8 步 |
 | R-21 | `session` 和其他欄位一起給時，照 A.2：`session` 優先、不查找；`session`＋`fresh:true`，或 `session`＋`session_select` → 400；`session`＋`remember`（不管真假）→ 接 `session`，`remember` 被忽略，寫回時照樣帶 `role:<開的 id>`。`session_select` 單獨給時，要解出一個 id，再照順位 1 處理 | 除了 `session_select` 單獨給的語意，都已做到（M-1～M-3） | A.2 |
 
-R-21 就是把現況固定成契約。孿生這邊配合它（H-3 的摘 tag），不要求 sidecar 恢復「`remember:false` 不加 tag」。要不要補回「明示不記」，待本人（Q-5）；如果補回了，H-3 的摘 tag 要能省掉，**前提是 R-21 同步改**（`$C` 一律明指 `session: T`；見 Q-5 (b) 的「補回的成本」）。
+R-21 就是把現況固定成契約。孿生這邊配合它（H-3 的摘 tag），不要求 sidecar 恢復「`remember:false` 不加 tag」。**本人 2026-11-30 Q-5 裁定 A：不補回「明示不記」**，所以 H-3 的摘 tag 照留、R-21 不需要改（`$C` 一律明指 `session: T`）。
 
 **對 PMO 開 PM 的工具（不屬 sidecar；X-1，Q-7）**：轉送 open 的工具（包括 PMO 開 PM 的工具）不准丟掉 `session`；不支援就報錯，不准默默改走預設召回。這不是對 MLP 的要求，由 PMO 排；驗法見 S-21 的最後一步。
 
@@ -676,16 +678,16 @@ S-21～S-23 只用合成內容和沒用過的序號，和 V-1c 一樣，不碰�
 |---|---|---|---|
 | Q-3 | v9 的 T-9 要不要加「回退時摘掉 T 的 `role:R`」（`462-v1` §12.5 的「回退 1」有寫，T-9 沒有），**順序是 PM `exited` 之後、開 S 之前**（A.3 第 10 步） | PMO（atelier 照 harness 流程改） | **加**。可以關掉 H-2。`462-v1` §12.5 寫的是開 S「之後」摘，以本附錄的順序為準。atelier 的改動不在本 repo 的設計 PR 裡 |
 | Q-4 | 兩次 fork 的 `--header`：(a) 探針 P 用 `--header` 只留 `twin-probe:`；(b) T 用 `--header` 不帶 `role:R`，探針判「對」之後才 `edit --add-tag role:R`（第 3、7′ 步） | PMO | **兩個都要**。用的是現有的旗標；(a) 關掉 H-1，(b) 關掉 H-6（理由與代價見上面「H-6 的處置」）。「用完就刪」照舊 |
-| Q-5 | H-3 與「明示不記」：(a) 在操作步驟裡摘掉 `role:<$C>`（A.3 第 5 步）；(b) 要不要補回「明示不記」（**待本人**，見下面四行） | PMO（a）；**本人**（b，經 PMO） | **11-29 先用 (a)**，不用等任何人改程式。(b) 照下面四行由本人決定；補回了而且 R-21 同步改，才可以拿掉 (a) |
+| Q-5 | H-3 與「明示不記」：(a) 在操作步驟裡摘掉 `role:<$C>`（A.3 第 5 步）；(b) 「明示不記」要不要補回（已裁定 A：不做，見下面四行） | PMO（a）；**本人**（b，2026-11-30 已裁定） | **11-29 先用 (a)**，不用等任何人改程式。(b) **本人 2026-11-30 裁定 A：不做**；所以 (a) 照留（H-3 的摘 tag 仍要），R-21 不改 |
 | Q-6 | C-14～C-16 的 d 單誰開、什麼時候做 | PM | 和 11-29 的實跑無關，隨時可以做 |
 | Q-7 | X-1（PMO 開 PM 的工具不吃 `session`）要在 11-29 之前修，還是先靠核對 | PMO | 11-29 先做 S-20 的兩個核對（回應的 `session`、寫回之後的第一列）。工具照 A.5 末的要求另外排。**Q-3、Q-4 要在 11-29 之前落地**（S-20 的前提，見 A.6） |
 | Q-8 | R-20 (b)（另存新 id 時要看得到）、(c)（崩潰重開沿用 Session）要不要在 MLP 開單 | PM → MLP | (c) **可以開、不急**：照 A.3 第 10 步的順序摘 tag，H-2′ 就關掉了；只有摘 tag 漏做時才用得到（H-5 也已由探針擋下）。(b) 先不開：孿生步驟用 L-7 避開了，沒有其他用途再說 |
 
-**Q-5 (b)「明示不記」（待本人；PMO 會連同本附錄問本人）**：
-- **現況**：MyLinuxPool#1513 之後，`remember:false`＝`fresh:true`，仍存回並帶 `role:<id>`；沒有任何請求可以「明示不記」。
-- **原決定**：本人 2026-11-10「召回不分角色、預設記、啟動方每次可明示不記」（R-1 (3)）。
-- **補回的成本**：sidecar 加一個值（例如「不帶 `session` 的 `remember:false`」＝不查找、不 import、不加 tag）＋測試＋文件，大小由 MLP 估（#1513 取消它的理由我們不知道，這裡不猜）。對孿生：`$C` 一律明指 `session: T`，上面那個例子管不到它；要同時涵蓋帶 `session` 的 open，R-21 也要改（`session`＋不記時仍要把壓縮寫回 T，只是不加 role tag）；否則 H-3 的摘 tag 步驟仍要保留。
-- **不補的影響**：「一單一開、不想污染」的 agent 只能用 `fresh:true`（仍存回、帶 role tag；序號重用或不明指重開時可能被接到）；孿生的操作員要多一步摘 tag（H-3）；探針用完即刪，不受影響；一次性 agent 的 Session 也會上 Drive。
+**Q-5 (b)「明示不記」：本人 2026-11-30 裁定 A（不做）**：
+- **裁定**：不做，拿掉；不再有「不查找、也不記」這個值。設計照現況寫（R-1）；不改 sidecar、不改 R-21。
+- **現況**：MyLinuxPool#1513 之後，`remember:false`＝`fresh:true`：不查找，但仍存回並帶 `role:<id>`；沒有任何請求可以「不存」（M-3）。
+- **原決定**：本人 2026-11-10「召回不分角色、預設記、啟動方每次可明示不記」（舊 R-1 (3)）；由本人 2026-11-30 Q-5 選 A 取代。
+- **對孿生的影響**：H-3 的摘 tag（A.3 第 5 步）照留；R-21 不需要改。不查找的那一次仍會被記下，所以「一單一開、不想污染」只能做到「這次不進舊脈絡」；該次的 Session 仍會上 Drive，之後不帶 `fresh` 開同一個 id 會接到它（序號重用或不明指重開時也可能被接到）。
 
 ### A.8 架構清單（附錄 A）
 
@@ -719,7 +721,7 @@ S-21～S-23 只用合成內容和沒用過的序號，和 V-1c 一樣，不碰�
 | # | 設計的地方 | sidecar 現況（MLP 回覆） | 裁定 | 讀法 |
 |---|---|---|---|---|
 | D-a | 跨種類接續：§3 第 2 步、R-3、U-9 寫「claude↔opencode 可互接、不做同 agent 優先，取最新的合格者」 | 只挑同種類或 `agent` 是 null 的列，不互接（M-6） | **維持現況**，改設計文字（PMO 11-27） | 讀 §3 第 2 步、R-3、U-9 時，「接得了」改成「同種類，或 `agent` 是 null」。後果：同一個 id 中途換種類，會接到舊種類的舊 Session 或開新的（換線）；孿生要求 `$C` 和 PM 同種類（H-4） |
-| D-b | 「明示不記」：R-1 (3)、§3 第 5 步、U-2、U-11、§12.3 | 沒有任何請求做得到；`remember:false`＝`fresh:true`，仍存回帶 `role:<id>`（M-3） | **待本人**（Q-5 (b) 的四行） | 本人決定之前，讀到「明示不記」時當成「現在做不到」；需要不留記錄的地方照 H-3 事後摘 tag |
+| D-b | 「明示不記」：舊 R-1 (3)、§3 第 5 步、U-2、U-11、§12.3 | 沒有任何請求做得到；`remember:false`＝`fresh:true`，不查找、仍存回帶 `role:<id>`（M-3） | **本人 2026-11-30 裁定 A：不做**（D-50） | 讀 §0～§15 舊稿的「明示不記」時當成「現在做不到」；R-1 已改成現況（兩種值）；需要不留記錄的地方照 H-3 事後摘 tag |
 | D-c | `fresh`＋`session`：U-12、R-1 (1)「帶了 `session` 就以它為準」 | `session`＋`fresh:true` → 400（M-2） | **接受現況**（更嚴） | 「同時給 `session` 和記憶旗標以 `session` 為準」只對 `remember` 成立；`fresh` 和 `session` 互斥（R-21） |
 | D-d | codex／agy：§3 第 2 步「codex 目標不查找、agy 不支援召回」、R-6 | codex、agy 目標也會查找（查找失敗同樣回錯誤），條件不滿足就開新的；帶 `session` 仍 400（M-5） | **以程式為準**；sidecar 自己的文件由 MLP 修 | 讀 §3 第 2 步時，codex／agy 目標也會跑一次查找；「接不接得回」仍照 sidecar 的條件。agora 側的事實（agy 的 headless 被擋、codex 來源可被 claude／opencode 接）不變 |
 | D-e | §3 第 3 步「接：走 `agora continue` 加 `--add-tag role:R`」 | 本機條件都滿足時，用 agent 自己的 resume 接，不跑 `agora continue`（M-8） | **接受** | 只改「怎麼接」，不改「挑哪一個」；孿生的切換是明指的，不走這條 |
