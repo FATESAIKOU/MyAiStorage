@@ -268,5 +268,15 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 - **判斷**：`ulid in store.waiting_ulids(paths)`——一般 `outbox/<ULID>`、可放回的 `.old-<ULID>`、上傳者認領中的 `.done-<ULID>` 都算「還沒被 Drive 確認」（`store.waiting_ulids`、`store._set_aside`）。在當下讀，不為批次快取（上傳者可以在批次中間認領）。
 - **三處**：`pull` 的 `fresh`（與一般 outbox 一樣算「拉下」，不印「已經是新的」）；`_pull_agora` 的 `--not-exist-delete`（`還沒上傳，不能刪`，不做單查）；`_pull_agora` 的覆蓋拒絕（`還沒上傳，不覆蓋本機這一份`，不呼叫 `mirror_one`、mirror 一個位元組都不動）。
-- **沒有消除的**：判斷回答到 `mirror_one`／`forget_local` 之間沒有鎖（與 D-43 R-1 同一個取捨）；上傳確認之後的 pull 若拿到舊列表仍會下載舊版（與 D-43 R-2 同類）；被拒絕的 id 要等離開 outbox 之後的下一輪才收到 Drive 的變化（殘留 `.done-` 只靠 sync 的 kick 自癒，見設計 R-7）；`stage` 崩在兩次 rename 之間（`.old-`＋`.tmp-`）時 `waiting_ulids` 看不到，那是既有的界線；`pull` 的覆蓋拒絕不問活著的 `continue`（既有，另案）。
+- **沒有消除的**：判斷回答到 `mirror_one`／`forget_local` 之間沒有鎖（與 D-43 R-1 同一個取捨）；上傳確認之後的 pull 若拿到舊列表仍會下載舊版（與 D-43 R-2 同類）；被拒絕的 id 要等離開 outbox 之後的下一輪才收到 Drive 的變化（殘留 `.done-` 只靠 sync 的 kick 自癒，見設計 R-7）；`stage` 崩在兩次 rename 之間（`.old-`＋`.tmp-`）時 `waiting_ulids` 看不到，那是本節當時的界線，已由 #640 修（見下一節）；`pull` 的覆蓋拒絕不問活著的 `continue`（既有，另案）。
 - **與 #610 的分工**：D-43 管 `store.sync` 的 changed 迴圈與未完成捷徑（`_local_ahead`）；pull 不經過 `mirror_one` 的那條路，D-43 的程式一行都不動。主 spec 不改：`session-sync` 的「在 outbox……MUST NOT 被刪」本來就涵蓋 `.done-`。
+
+## agora 對 `stage` 中途被殺（`.old-`＋`.tmp-`）的保護（#640；設計）
+
+決定見 decisions D-51；設計 `docs/design-notes/640-stage-crash-mid-swap.md`（v1，`041280e`）。只動 `store.py`（`stage` 的開頭與 swap、`_restorable_old`、`outbox_ulids`、一個模組私有的判別），沒有新的模組邊、狀態檔或設定；`waiting_ulids` 仍是「還沒被 Drive 確認」的唯一定義。
+
+- **形狀**：`stage` 的兩個 rename 之間被殺 → `outbox/<ULID>` 不在、`.old-`（前一版）與 `.tmp-`（這次 stage 已寫完的新版）都在。`.tmp-` 的所有者用 `.tmp-/session.md` 的 `flock(LOCK_EX)` 表示：`stage` 在 swap 前鎖住、swap 完成才放；行程死掉（含 SIGKILL）由核心放掉。
+- **判斷**：`outbox/<ULID>` 不在時，`.old-` 在沒有 `.tmp-`、或 `.tmp-/session.md` 可以取得 `LOCK_EX`／`LOCK_NB` 時算殘骸（`waiting_ulids` 含它、`outbox_ulids` 放回）；被 live stage 持有、或 `.tmp-/session.md` 開不到（空 `.tmp-`、不支援 `flock`）時不動。
+- **寫回**：`stage` 開頭先把殘骸 `.old-` 放回 `outbox/<ULID>`（輸掉 race 就照常繼續），再清 `.tmp-`；下一次 swap 因此以未確認的前一版為前一版。`outbox_ulids` 的放回輸掉 race（entry 已在或 `.old-` 已不在）時不丟例外。
+- **影響**：pull 拒絕覆蓋（`還沒上傳，不覆蓋本機這一份`）與 `--not-exist-delete`（`還沒上傳，不能刪`）；sync 的 `guard`／`_local_ahead` 跳過，`_index_outbox` 把前一版補回 mirror／索引；上傳器送前一版；TUI／提醒看到未上傳。
+- **範圍外**：F2（`_waiting` 與 `mirror_one` 之間）不改，暫時舊版由 upload＋下一次 sync 補回；F4（`outbox/.bad`）不改，隔離版本仍在 `.bad`、不計入 waiting；殘骸的 `.tmp-` 留到下一個同 ULID 的 `stage` 才清（與現在相同）。主 spec 不改：`session-sync` 的同步條文已寫 `.old-`／`.done-`，pull 的條文說「在 outbox」。
