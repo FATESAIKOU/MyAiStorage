@@ -229,7 +229,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **設定**（都走 `_env_positive_int`：沒設或空字串視為未設、用預設值；不是整數或不是正數才是 `StoreError`）：`missing_looks_max()`（`AGORA_MISSING_LOOKS`，預設 `MISSING_LOOKS_MAX`＝30）、`missing_look_budget()`（`AGORA_MISSING_LOOK_SECONDS`，預設 20；只在兩筆之間檢查，已開始的一筆會做完或逾單筆 timeout，不是硬上限，預設下最壞約 20＋10 秒）、`look_timeout()`（`AGORA_LOOK_TIMEOUT_SECONDS`，預設 `LOOK_TIMEOUT_S`＝10）。前兩個只在有待確認的候選時讀；`look_timeout()` 在 `_directed_look` 的 `try` 之外讀，壞值不會被歸成「查不到」。時鐘是可替換的 `_tick()`。
 - **timeout 的範圍**：`Drive._run(..., timeout=None)`、`Drive.list_one(ulid, *, timeout=None)` 預設不限時；只有 `_directed_look` 帶 `look_timeout()`，所以所有經 `_directed_look`／`really_gone` 的「還在不在」判斷都有（`store` 的 upload 存在檢查、`_recreated_by_us`、purge 失敗後的確認；`cache` 的 `--not-exist-delete`／`--not-exist-upload` 與對 `sessions/` 本身的那一筆；`cli` 的一處）。逾時是 `StoreError`（`returncode=None`）→ `_folder_state` 的 `failed`，不是 gone。其餘直接呼叫 `list_one` 的地方不帶 timeout。
 - **診斷**：只經 `say`（預設到 stderr），只在有候選留到下一輪、或別的行程拿著鎖時各一行；不進 stdout。
-- **讀不懂的單查回應（#607，設計提案，D-48）**：`Drive.list_one` 是邊界——rclone rc=0 但輸出不是檔案清單的 JSON 時丟 `StoreError`（不是 `ValueError` 等），所以 `_directed_look` 回 `failed`、`really_gone` 回 `False`；呼叫端不接那四種例外。「不存在」仍只有 rc=3／`directory not found`。詳見 `docs/design-notes/607-unreadable-look-response.md`。
+- **讀不懂的單查回應（#607，設計提案，D-48）**：`Drive.list_one` 是邊界——rclone rc=0 但輸出不是檔案清單的 JSON 時丟 `StoreError`（不是 `ValueError` 等），所以 `_directed_look` 回 `failed`、`really_gone` 回 `False`（根 ID 已設定時；根 ID 未設定時 `folder_id()` 的 bootstrap 讀壞回應照舊丟，既有，所以 `cli._lost_in_cloud` 保留它的 `except`）。「不存在」仍只有 rc=3／`directory not found`。整份列表的讀不懂不在這張（另開 d 單）。詳見 `docs/design-notes/607-unreadable-look-response.md`。
 
 ## agora continue 的開啟單查（#602 (a2)；PR #606 已 merge）
 
@@ -239,8 +239,8 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **`seen_current` 的界線**：不建構 `Index`、不呼叫索引的寫入方法、不下載、不寫檔、設定裡沒有 Drive 根目錄 ID 時不單查（`Drive.known_root()` 是 `None` 就回 `None`，不走到 `folder_id` 的建立分支）、不呼叫 `Drive.list_sessions`／`index_pending`／`kick_uploader`／`outbox_ulids`；`None` 的意思是「這裡不下結論」，不是「不在」。刪除判定仍只在 `_lost_in_cloud` 與 `sync`。`Index` 的建構本身可能有寫入（未 ready 時建表、版本不符時重建），那發生在 `seen_current` 之外、原本就有的位置。
 - **沒有消除的**：觀察之後到 agent 啟動之間，Drive 或本機被別的行程改動的時間窗，與原本的路徑同等；「還在」只靠一次單查；這次開啟不做完整列表順帶的維護；raw 仍由子行程的 `fetch_raw` 照原本的做法取得（段消失時跟隨新版 manifest，header 與 raw 可能不同版，原本的路徑也一樣）。細節見設計 2.5。
 - **設定**：沒有新的；單查的 timeout 是既有的 `look_timeout()`，值不合法照 D-41 往上拋。
-- **診斷**：問過 Drive 而沒有定論（含回應讀不懂）、或本機狀態讀不到（`OSError`／`sqlite3.Error`／`ValueError`；其他例外不接）時，經 `warn` 各說一行（stderr）。
-- **範圍外**：`show`／`edit`／`merge`／`search` 仍走 `_sync_for`／`sync`；`recover_pending` 的完整列表不變（另開 #608）；`_directed_look` 其他呼叫端遇到讀不懂的回應仍往上拋（另開 #607）。
+- **診斷**：問過 Drive 而沒有定論（逾時或查詢失敗；讀不懂的回應也是同一句，D-48）、或本機狀態讀不到（`OSError`／`sqlite3.Error`／`ValueError`；其他例外不接）時，經 `warn` 各說一行（stderr）。
+- **範圍外**：`show`／`edit`／`merge`／`search` 仍走 `_sync_for`／`sync`；`recover_pending` 的完整列表不變（另開 #608）；`_directed_look` 其他呼叫端遇到讀不懂的回應已在 #607 處理（D-48）。
 
 ## agora sync 對本機未確認上傳版本的保護（#610；PR #614 已 merge）
 
