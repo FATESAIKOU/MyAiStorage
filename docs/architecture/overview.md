@@ -264,9 +264,9 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ## agora pull 對本機未確認上傳版本的保護（#613；設計）
 
-決定見 decisions D-49；設計 `docs/design-notes/613-pull-done-window.md`（v1，`1c5acec`）。只動 `cache.py`（`pull` 的 `fresh`、`_pull_agora` 的兩個拒絕，以及一個模組私有的 `_waiting`），`store.py` 不動，沒有新的模組邊、狀態檔或設定。
+決定見 decisions D-49；設計 `docs/design-notes/613-pull-done-window.md`（v2，`1c5acec`）。只動 `cache.py`（`pull` 的 `fresh`、`_pull_agora` 的兩個拒絕，以及一個模組私有的 `_waiting`），`store.py` 不動，沒有新的模組邊、狀態檔或設定。
 
 - **判斷**：`ulid in store.waiting_ulids(paths)`——一般 `outbox/<ULID>`、可放回的 `.old-<ULID>`、上傳者認領中的 `.done-<ULID>` 都算「還沒被 Drive 確認」（`store.waiting_ulids`、`store._set_aside`）。在當下讀，不為批次快取（上傳者可以在批次中間認領）。
 - **三處**：`pull` 的 `fresh`（與一般 outbox 一樣算「拉下」，不印「已經是新的」）；`_pull_agora` 的 `--not-exist-delete`（`還沒上傳，不能刪`，不做單查）；`_pull_agora` 的覆蓋拒絕（`還沒上傳，不覆蓋本機這一份`，不呼叫 `mirror_one`、mirror 一個位元組都不動）。
-- **沒有消除的**：判斷回答到 `mirror_one`／`forget_local` 之間沒有鎖（與 D-43 R-1 同一個取捨）；上傳確認之後的 pull 若拿到舊列表仍會下載舊版（與 D-43 R-2 同類）；被拒絕的 id 要等離開 outbox 之後的下一輪才收到 Drive 的變化；`stage` 崩在兩次 rename 之間（`.old-`＋`.tmp-`）時 `waiting_ulids` 看不到，那是既有的界線；`pull` 的覆蓋拒絕不問活著的 `continue`（既有，另案）。
+- **沒有消除的**：判斷回答到 `mirror_one`／`forget_local` 之間沒有鎖（與 D-43 R-1 同一個取捨）；上傳確認之後的 pull 若拿到舊列表仍會下載舊版（與 D-43 R-2 同類）；被拒絕的 id 要等離開 outbox 之後的下一輪才收到 Drive 的變化（殘留 `.done-` 只靠 sync 的 kick 自癒，見設計 R-7）；`stage` 崩在兩次 rename 之間（`.old-`＋`.tmp-`）時 `waiting_ulids` 看不到，那是既有的界線；`pull` 的覆蓋拒絕不問活著的 `continue`（既有，另案）。
 - **與 #610 的分工**：D-43 管 `store.sync` 的 changed 迴圈與未完成捷徑（`_local_ahead`）；pull 不經過 `mirror_one` 的那條路，D-43 的程式一行都不動。主 spec 不改：`session-sync` 的「在 outbox……MUST NOT 被刪」本來就涵蓋 `.done-`。
