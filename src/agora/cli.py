@@ -2128,7 +2128,11 @@ def _final_write(run: "_Run", agent: Agent) -> tuple[tuple[str, bool] | None, st
 
 def _unheld(path: Path) -> bool:
     """#608 C-1: the lock probe `store.continuing` uses, for counting only. True when nobody
-    holds the record; the file is opened and released, never read."""
+    holds the record; the file is opened and released, never read.
+
+    Not `not store.continuing(paths, path.stem)`: `continuing` answers False for a file that
+    vanished between the listing and this probe (`path.exists()` is False), so that record
+    would be counted although it is gone. Here a failed open is False and is not counted."""
     try:
         with open(path) as f:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)

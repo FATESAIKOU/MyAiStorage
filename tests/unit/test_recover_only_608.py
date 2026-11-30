@@ -120,16 +120,18 @@ def test_t2_fast_path_hit_with_other_pending_lists_nothing(env, capsys, monkeypa
 
 # ---- C-13: no id, two ids, no --agent: the old finish of every record ----------------------
 
-def test_t11_no_id_is_refused_before_the_finish_and_leaves_records(env, capsys):
-    # The shape check in `main` runs before recover_pending, both before and after #608 PR-3.
+def test_t11_no_id_finishes_every_record_and_refuses(env, capsys):
+    # The type word is there, the ids are not: report=None and only=None, so every record is
+    # finished (C-13, the old behaviour), and then cmd_continue refuses the missing id.
     _import(capsys)
     _five_others(env, capsys)
 
-    code, _, err = run(capsys, "continue", "--agent", "opencode")
+    code, _, err = run(capsys, "continue", "session", "--agent", "opencode")
 
     assert code == 1, err
-    assert "continue 的型態要寫 session" in err, err
-    assert len(list(paths().pending.glob("*.json"))) == 5   # not finished, not touched
+    assert "continue 要給一個 session id" in err, err
+    assert err.count("補存了中斷的接續") == 5, err
+    assert list(paths().pending.glob("*.json")) == []
 
 
 def test_t11_two_ids_finish_every_record_and_refuse(env, capsys):
