@@ -268,5 +268,13 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 - **判斷**：`ulid in store.waiting_ulids(paths)`——一般 `outbox/<ULID>`、可放回的 `.old-<ULID>`、上傳者認領中的 `.done-<ULID>` 都算「還沒被 Drive 確認」（`store.waiting_ulids`、`store._set_aside`）。在當下讀，不為批次快取（上傳者可以在批次中間認領）。
 - **三處**：`pull` 的 `fresh`（與一般 outbox 一樣算「拉下」，不印「已經是新的」）；`_pull_agora` 的 `--not-exist-delete`（`還沒上傳，不能刪`，不做單查）；`_pull_agora` 的覆蓋拒絕（`還沒上傳，不覆蓋本機這一份`，不呼叫 `mirror_one`、mirror 一個位元組都不動）。
-- **沒有消除的**：判斷回答到 `mirror_one`／`forget_local` 之間沒有鎖（與 D-43 R-1 同一個取捨）；上傳確認之後的 pull 若拿到舊列表仍會下載舊版（與 D-43 R-2 同類）；被拒絕的 id 要等離開 outbox 之後的下一輪才收到 Drive 的變化（殘留 `.done-` 只靠 sync 的 kick 自癒，見設計 R-7）；`stage` 崩在兩次 rename 之間（`.old-`＋`.tmp-`）時 `waiting_ulids` 看不到，那是既有的界線；`pull` 的覆蓋拒絕不問活著的 `continue`（既有，另案）。
+- **沒有消除的**：判斷回答到 `mirror_one`／`forget_local` 之間沒有鎖（與 D-43 R-1 同一個取捨）；上傳確認之後的 pull 若拿到舊列表，會用舊列表判 `raw_state`（#638 的探針：刪掉 mirror 的 `session.md` 與索引列、下一次 sync 補回；與 D-43 R-2 同類，見下一節）；被拒絕的 id 要等離開 outbox 之後的下一輪才收到 Drive 的變化（殘留 `.done-` 只靠 sync 的 kick 自癒，見設計 R-7）；`stage` 崩在兩次 rename 之間（`.old-`＋`.tmp-`）時 `waiting_ulids` 看不到，那是既有的界線；`pull` 的覆蓋拒絕不問活著的 `continue`——分析見下一節（#638：不成立，不作改動）。
 - **與 #610 的分工**：D-43 管 `store.sync` 的 changed 迴圈與未完成捷徑（`_local_ahead`）；pull 不經過 `mirror_one` 的那條路，D-43 的程式一行都不動。主 spec 不改：`session-sync` 的「在 outbox……MUST NOT 被刪」本來就涵蓋 `.done-`。
+
+## agora pull 對活著的 continue（#638；不改程式，建議作廢）
+
+分析與探針見 `docs/design-notes/638-pull-continuing.md`（v1，`041280e`）；決定見 decisions D-51。沒有程式改動。
+
+- **為什麼不用加 `continuing`**：本機的列／mirror 領先 Drive 的每一刻，這個 id 都在 `waiting_ulids` 裡（寫回一律先 `stage`（outbox）後 `remember`（mirror／索引）；上傳者只在 Drive 的 md5 確認後移除 entry，`waiting_ulids` 也含 `.done-`），#613 的 `_waiting` 已經拒絕；`mirror_one` 下載的是 Drive **當下**的檔案（`Drive.download` 是 `copyto gdrive:sessions/<ULID>/session.md`），不是列表的版本。
+- **剩下的窗**：pull 的列表是批次拿一次（`cache.py:167`）；某個 id 的寫回輪在列表之後被確認時，`mirror_one` 下載到新檔、卻用舊列表的 files 判 `raw_state` → 刪掉 mirror 的 `session.md` 與索引列。對所有寫回者一樣（不只 continue），下一次 sync／最後一次寫回補回；屬 D-49 R-2 已接受的類。要修另開 d，改的是「用舊列表判 raw」，不是 `continuing`。
+- **若 PM 要「pull 不碰活著的 continue」這條產品規則**：設計附錄 A 有完整的最小改法（`cache.py` 兩處）、契約與測試；採用與否由 PM 裁定。
