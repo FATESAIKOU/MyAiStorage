@@ -1951,3 +1951,80 @@ def test_a_listing_that_exits_non_zero_makes_no_deletion_call(env, monkeypatch):
     assert any("列不出 Drive 的檔案" in s for s in said), said      # no judgement was even tried
     assert not any("存在檢查" in s for s in said), said
     assert not any("已被別台刪除" in s for s in said), said
+
+
+# --- #607 C-7: an unreadable look on an update's existence check keeps the rest going -----------
+
+
+def _update_on_drive(env, paths, title="原本的") -> str:
+    """X on Drive, then staged again as an update (`.update`): the case the two checks guard."""
+    ulid = _stage(paths, title)
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    folder = store.stage(paths, _kept_header(ulid, title), f"## user\n{title}改過了\n", b'{"v": 2}')
+    store.remember(paths, folder)
+    store.mark_update(folder)
+    return ulid
+
+
+def _unreadable_look_for(tmp_path, monkeypatch, ulid) -> Path:
+    """rclone answers 0 with output that is not a file list for this one folder's directed look;
+    everything else is the fake. The wrapper answers that look itself, so it never reaches the
+    fake's calls.log: it writes its own looks.log, which is returned."""
+    looks = tmp_path / "looks.log"
+    wrapper = tmp_path / "rclone-look"
+    wrapper.write_text(f'#!/bin/sh\ncase "$*" in *"lsjson gdrive:sessions/{ulid}"*) '
+                       f'echo "$*" >> {looks}; echo "<html>500</html>"; exit 0;; esac\n'
+                       f'exec {sys.executable} {FAKE} "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
+    return looks
+
+
+def _sent_since(env, mark: int) -> list[list[str]]:
+    # the log is the whole argv: `--config <path> ... <verb> ...`, so look for the verb anywhere
+    return [c for c in _calls(env)[mark:] if any(v in c for v in ("copy", "copyto", "delete", "purge"))]
+
+
+
+
+def test_an_unreadable_look_on_the_first_check_keeps_the_rest_going(env, monkeypatch, tmp_path):
+    """C-7 (first check): the listing misses update X and its directed look reads unreadable.
+    X stays in the outbox, is not rescued and not sent; the new Y goes up in the same round."""
+    paths = store.Paths.from_env()
+    x = _update_on_drive(env, paths)
+    y = _stage(paths, "新的一筆")
+    monkeypatch.setenv("FAKE_RCLONE_OMIT", x)            # the whole listing misses X ...
+    looks = _unreadable_look_for(tmp_path, monkeypatch, x)   # ... and its own look cannot be read
+    rescued = []
+    monkeypatch.setattr(store, "_rescue_deleted", lambda *a, **k: rescued.append(a))
+    mark = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == [x]
+    assert len(looks.read_text().splitlines()) == 1       # its look was asked, once
+    assert rescued == []                                  # not taken for "deleted"
+    assert x in store.outbox_ulids(paths)
+    assert "改過了" not in (env / "agora" / "sessions" / x / "session.md").read_text(encoding="utf-8")
+    assert (env / "agora" / "sessions" / y / "session.md").is_file()     # Y went up
+    assert all(f"sessions/{x}" not in " ".join(c) for c in _sent_since(env, mark))
+
+
+def test_an_unreadable_look_on_the_second_check_keeps_the_rest_going(env, monkeypatch, tmp_path):
+    """C-7 (second check): the first listing still has X, the listing just before the copies does
+    not, and the directed look then reads unreadable. Same result: X waits, Y goes up."""
+    paths = store.Paths.from_env()
+    x = _update_on_drive(env, paths)
+    y = _stage(paths, "新的一筆")
+    monkeypatch.setenv("FAKE_RCLONE_OMIT", x)
+    monkeypatch.setenv("FAKE_RCLONE_OMIT_FROM", "2")     # only from the second whole listing on
+    looks = _unreadable_look_for(tmp_path, monkeypatch, x)
+    rescued = []
+    monkeypatch.setattr(store, "_rescue_deleted", lambda *a, **k: rescued.append(a))
+    mark = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == [x]
+    assert len(looks.read_text().splitlines()) == 1       # its look was asked, once: the second check
+    assert rescued == []
+    assert x in store.outbox_ulids(paths)
+    assert "改過了" not in (env / "agora" / "sessions" / x / "session.md").read_text(encoding="utf-8")
+    assert (env / "agora" / "sessions" / y / "session.md").is_file()
+    assert all(f"sessions/{x}" not in " ".join(c) for c in _sent_since(env, mark))

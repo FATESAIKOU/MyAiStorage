@@ -11,11 +11,12 @@ from __future__ import annotations
 import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve().parent.parent)); import _guard  # noqa: E402,F401  (T8: these helpers need isolation)
 
 import shutil
+import sys
 
 import pytest
 
 from agora import cache, cli, store
-from test_segment_write import _drive_folder, _stage, _update_session, data_of, env  # noqa: F401
+from test_segment_write import FAKE, _drive_folder, _stage, _update_session, data_of, env  # noqa: F401
 
 
 @pytest.fixture
@@ -270,3 +271,45 @@ def test_lost_in_cloud_is_false_when_the_look_fails_and_true_when_it_is_really_g
         _look_fails(m)
         assert cli._lost_in_cloud(paths, f"agora:{x}") is False
     assert cli._lost_in_cloud(paths, f"agora:{x}") is True
+
+
+# --- #607 C-9: one unreadable single look in the trash queue does not hold up the ones behind it ---
+
+
+def test_trash_queue_continues_past_an_unreadable_look(env, monkeypatch, tmp_path, capsys):
+    """C-9: `purge` fails for both queued sessions, and the whole listing is fine (it has a
+    session that is still there). A's directed look reads unreadable: A stays in the queue with its
+    outbox and mirror untouched. B's look says "not there": B goes. A comes first in ULID order,
+    so B is only processed because A did not stop the loop."""
+    from agora import background
+    paths = store.Paths.from_env()
+    _stage(paths, data_of(1))                    # a live session: sessions/ is in the listing
+    store.upload_batch(store.Drive(paths), paths)
+    a, b = "01" + "A" * 24, "01" + "B" * 24
+    paths.trash_queue.mkdir(parents=True, exist_ok=True)
+    for ulid in (a, b):
+        (paths.trash_queue / ulid).write_text("")
+    (paths.outbox / a).mkdir(parents=True)
+    (paths.outbox / a / "session.md").write_text("未上傳", encoding="utf-8")
+    (paths.mirror / a).mkdir(parents=True)
+    (paths.mirror / a / "session.md").write_text("本機", encoding="utf-8")
+    wrapper = tmp_path / "rclone-trash"
+    wrapper.write_text(f'#!/bin/sh\n'
+                       f'case "$*" in\n'
+                       f' *"purge gdrive:sessions/"*) echo "purge 失敗（測試）" >&2; exit 1;;\n'
+                       f' *"lsjson gdrive:sessions/{a}"*) echo "<html>500</html>"; exit 0;;\n'
+                       f' *"lsjson gdrive:sessions/{b}"*) echo "directory not found" >&2; exit 3;;\n'
+                       f'esac\n'
+                       f'exec {sys.executable} {FAKE} "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
+
+    background.process_trash_queue(paths, store.Drive(paths))      # must not raise
+
+    assert (paths.trash_queue / a).exists()                 # A stays queued for the next command
+    assert not (paths.trash_queue / b).exists()             # B was processed behind it
+    assert (paths.outbox / a / "session.md").is_file()      # nothing of A's was touched
+    assert (paths.mirror / a / "session.md").is_file()
+    err = capsys.readouterr().err
+    assert f"{a} 移到 Drive 垃圾桶失敗" in err and "直接查也失敗" in err and "回應讀不懂" in err
+    assert f"{b} 在 Drive 上已經沒有了" in err

@@ -10,6 +10,7 @@ sync, so the rescue that is only on Drive is still found.
 import json
 import os
 import shutil
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import pytest
 from agora import cli, store
 from test_cli_sync import env as sync_env, paths, run, _import, _record, _stage_rescue  # noqa: F401
 from test_directed_confirm import world  # noqa: F401
-from test_segment_write import _drive_folder, _stage, data_of, env  # noqa: F401
+from test_segment_write import FAKE, _drive_folder, _stage, data_of, env  # noqa: F401
 
 
 def _count(monkeypatch) -> Counter:
@@ -90,9 +91,9 @@ def _never_confirmed(paths_, env_, monkeypatch, x):
 
 
 def _unreadable_look(paths_, env_, monkeypatch, x):
-    def garbage(self, ulid, **kw):
-        return json.loads("<html>500</html>")      # rclone said 0; the output is not what list_one reads
-    monkeypatch.setattr(store.Drive, "list_one", garbage)
+    # #607 C-10: rclone said 0 with output that is not a file list; `_run` returns it, so
+    # the real `list_one` reads it (it used to be a JSONDecodeError from a fake list_one).
+    monkeypatch.setattr(store.Drive, "_run", lambda self, *a, **kw: "<html>500</html>")
     return x
 
 
@@ -132,6 +133,21 @@ def test_t6_lost_in_cloud_table(world, monkeypatch, case):
         assert cli._lost_in_cloud(paths, f"agora:{ulid}") is answer
     assert calls["directed"] == directed, dict(calls)
     assert calls["full"] == full, dict(calls)
+
+
+def test_lost_in_cloud_bootstrap_unreadable_is_false(world, monkeypatch, tmp_path):
+    """#607 C-10 / M-1 (J-6): the root ID is not set, so `folder_id()` reads the root listing
+    itself and gets a bad reply: that exception is the bootstrap's, not the look's, and the
+    kept `except` in `_lost_in_cloud` answers False. Nothing is deleted and nothing raises."""
+    paths, x, y, env_ = world
+    wrapper = tmp_path / "rclone-bad-root"
+    wrapper.write_text(f'#!/bin/sh\n'
+                       f'case "$*" in *"lsjson gdrive: --dirs-only"*) echo "not json"; exit 0;; esac\n'
+                       f'exec {sys.executable} {FAKE} "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
+    monkeypatch.setenv("AGORA_FOLDER_NAME", "agora-bootstrap-607")   # no root ID for this name yet
+    assert cli._lost_in_cloud(paths, f"agora:{x}") is False
 
 
 def test_t7_gone_target_with_a_rescue_on_drive_still_syncs_and_finds_it(sync_env, capsys, monkeypatch):

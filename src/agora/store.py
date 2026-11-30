@@ -678,8 +678,37 @@ class Drive:
         return {e["Name"]: e["ID"] for e in json.loads(out or "[]") if e.get("ID")}
 
     def list_one(self, ulid: str, *, timeout: float | None = None) -> dict[str, str]:
+        """{file name: md5} of `sessions/<ulid>`, one session folder's file list, as read from rclone.
+
+        rclone exited 0 but its output is not the file list this reads (not JSON, a
+        non-list, an entry without a usable `Name`, a `Hashes` that is neither absent,
+        null nor an object, a non-string md5, or JSON nested too deep): StoreError
+        with returncode None. The message never quotes the output, so it cannot be
+        mistaken for "directory not found" (#607 C-2). Only the reading is inside the
+        try: `_run` keeps its own errors (a bad config file is not "unreadable").
+        """
         out = self._run("lsjson", f"gdrive:sessions/{ulid}", "--hash", "--files-only", timeout=timeout)
-        return {e["Name"]: _md5(e) for e in json.loads(out or "[]")}
+        try:
+            entries = json.loads(out or "[]")
+            if not isinstance(entries, list):
+                raise ValueError("not a list")
+            files: dict[str, str] = {}
+            for e in entries:
+                if not isinstance(e, dict):
+                    raise ValueError("entry is not an object")
+                name = e["Name"]
+                if not isinstance(name, str) or not name:
+                    raise ValueError("Name is not a non-empty string")
+                hashes = e.get("Hashes")          # absent or null: no hashes (C-2; not `_md5`'s `or {}`)
+                if hashes is not None and not isinstance(hashes, dict):
+                    raise ValueError("Hashes is neither absent, null nor an object")
+                md5 = (hashes or {}).get("md5", "")
+                if not isinstance(md5, str):
+                    raise ValueError("md5 is not a string")
+                files[name] = md5
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            raise StoreError("rclone lsjson 的回應讀不懂（不是檔案清單的 JSON）") from None
+        return files
 
     def upload(self, local: Path, ulid: str, name: str) -> None:
         # copyto, never copy: copy treats the target as a directory and
@@ -1633,7 +1662,8 @@ def _directed_look(drive: Drive, ulid: str) -> _Look:
 
     rclone says a folder is not there with rc=3 (and, in builds that do not set the
     status, with "directory not found"). Everything else that goes wrong is a look
-    that failed, never a deletion: not seeing is not seeing it gone (V6).
+    that failed, never a deletion: not seeing is not seeing it gone (V6). That includes
+    rclone exiting 0 with output `list_one` cannot read: a failed look (#607 C-4).
     """
     timeout = look_timeout()  # a bad value is a setting error: raise, never "not seen"
     try:
@@ -1666,7 +1696,13 @@ def _folder_state(look: _Look) -> str:
 
 
 def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = None, *, warn=warn) -> dict | None:
-    """Return the verified local header when one directed look confirms it."""
+    """Return the verified local header when one directed look confirms it.
+
+    A look that gives no answer (failed, timed out, or output `list_one` cannot read,
+    #607 C-13) warns once and returns None: the caller does the full sync. The `except`
+    below still catches a non-UTF-8 output (`UnicodeDecodeError`, a `ValueError`) from
+    `_run`, which `list_one` does not turn into StoreError (#607 J-11).
+    """
     def local():
         if (ulid in queued_for_trash(paths) or ulid in outbox_folders(paths)
                 or (paths.cache / PENDING_INDEX / ulid).exists()):
@@ -1696,7 +1732,7 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
         return None
     try:
         look = _directed_look(drive, ulid)
-    except (ValueError, TypeError, KeyError, AttributeError):   # rclone said 0 but the output is not what list_one reads (v7 B)
+    except (ValueError, TypeError, KeyError, AttributeError):   # non-UTF-8 output (#607 C-13, J-11: kept; a JSON misread is already a StoreError)
         warn(f"直接查 {ulid} 沒有定論（回應讀不懂），改走完整同步")
         return None
     reason = {"failed": "查詢失敗或逾時", "gone": "不存在", "empty": "空資料夾", "orphans": "只剩孤兒檔"}.get(_folder_state(look))
@@ -1735,17 +1771,19 @@ def really_gone(drive: Drive, ulid: str, say) -> bool:
              folder holds files but no `session.md` (orphans: nothing a reader could
              resume, and completing it would bring a purged session back).
       False  the folder holds a `session.md`, the folder is empty, or the look itself
-             failed (timeout, 5xx, permission, offline). Not seeing is not seeing it
-             gone (V6): a look that fails leaves the entry for the next round, exactly
-             like a listing that fails.
+             failed (timeout, 5xx, permission, offline, or rclone's output unreadable).
+             Not seeing is not seeing it gone (V6): a look that fails leaves the entry
+             for the next round, exactly like a listing that fails.
 
     Raises:
       StoreError        `AGORA_LOOK_TIMEOUT_SECONDS` is not a positive integer (read by
-                        `look_timeout()` here); other rclone failures are a failed look
-                        and answer `False`.
+                        `look_timeout()` here). Other rclone failures, and rclone exiting
+                        0 with output that is not the file list `list_one` reads (#607
+                        C-2), are a failed look and answer `False`.
       ValueError, TypeError, KeyError, AttributeError
-                        rclone exited 0 but its output is not the JSON `list_one` reads
-                        (or has the wrong shape); that is raised, never read as `False`.
+                        when the root folder ID is not set yet (`folder_id()` then reads
+                        the root listing itself: the bootstrap, #607 C-5, J-6), or when
+                        the output is not decodable text (#607 J-11); neither is changed.
     """
     look = _directed_look(drive, ulid)
     state = _folder_state(look)
