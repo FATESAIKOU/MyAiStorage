@@ -1142,3 +1142,78 @@ def test_the_cloud_lost_hint_for_a_legacy_session_points_at_a_reimport(env):
 def test_the_segment_pattern_takes_ascii_digits_only():
     name = "seg-\u0660\u0660\u0660\u0661-0000-aaaaaaaaaaaa.part"          # Arabic-Indic digits
     assert not store._is_segment_name(name)
+
+
+# --- #607 C-15: an unreadable look before or after the copies never counts as "there" ----------
+
+UNREADABLE_SHAPE = "回應讀不懂"
+
+
+def _look_answers_unreadable_after(monkeypatch, ulid: str, after: int) -> None:
+    """`list_one` on this folder: the first `after` looks are the real fake, every later one gets
+    rclone's rc=0 output that is not a file list. Other calls are the fake."""
+    real = store.Drive._run
+    looks = {"n": 0}
+
+    def run(self, *args, **kw):
+        if args[:2] == ("lsjson", f"gdrive:sessions/{ulid}"):
+            looks["n"] += 1
+            if looks["n"] > after:
+                return "<html>500</html>"
+        return real(self, *args, **kw)
+
+    monkeypatch.setattr(store.Drive, "_run", run)
+
+
+def test_push_unreadable_pre_check_sends_nothing(env, monkeypatch):
+    """C-15 (before the copies): `_push_chunked` reads Drive's answer first. Unreadable: the
+    StoreError goes up, and not one copy is made (it must not read as "no folder, send all")."""
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(2))
+    store.upload_batch(store.Drive(paths), paths)
+    _look_answers_unreadable_after(monkeypatch, ulid, after=0)
+    mark = len(_log(env, "calls.log"))
+
+    with pytest.raises(store.StoreError) as info:
+        store.push_mirror(store.Drive(paths), paths, ulid, {})
+    assert UNREADABLE_SHAPE in str(info.value) and "md5 不符" not in str(info.value)
+    sent = [c for c in _log(env, "calls.log")[mark:] if "copy" in c or "copyto" in c]
+    assert sent == []
+
+
+def test_push_unreadable_post_check_is_not_success(env, monkeypatch):
+    """C-15 (after the copies): the copies went, and then the check of Drive's answer reads
+    unreadable. That is a failed push for this id (StoreError with the unreadable wording), not
+    an md5 mismatch and not a success."""
+    import shutil
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(2))
+    store.upload_batch(store.Drive(paths), paths)
+    shutil.rmtree(_drive_folder(env, ulid))              # Drive lost it: the push must send all of it
+    _look_answers_unreadable_after(monkeypatch, ulid, after=1)   # the pre-check looks, the post-check not
+    mark = len(_log(env, "calls.log"))
+
+    with pytest.raises(store.StoreError) as info:
+        store.push_mirror(store.Drive(paths), paths, ulid, {})
+    assert UNREADABLE_SHAPE in str(info.value) and "md5 不符" not in str(info.value)
+    sent = [c for c in _log(env, "calls.log")[mark:] if "copy" in c or "copyto" in c]
+    assert sent, "the copies should have gone before the check"
+
+
+def test_push_session_md_only_unreadable_post_check_is_not_success(env, monkeypatch):
+    """C-15 (no raw, `_push_session_md_only`): session.md goes up, then the one check of Drive's
+    answer reads unreadable. A StoreError with the unreadable wording, not a success."""
+    paths = store.Paths.from_env()
+    hdr = _header("只有 session.md")
+    ulid = hdr["id"].split(":", 1)[1]
+    folder = store.stage(paths, hdr, "## user\n只有 session.md\n", None)     # no raw: a merge
+    store.remember(paths, folder)
+    store.upload_batch(store.Drive(paths), paths)
+    _look_answers_unreadable_after(monkeypatch, ulid, after=0)
+    mark = len(_log(env, "calls.log"))
+
+    with pytest.raises(store.StoreError) as info:
+        store.push_mirror(store.Drive(paths), paths, ulid, {})
+    assert UNREADABLE_SHAPE in str(info.value) and "md5 不符" not in str(info.value)
+    sent = [c for c in _log(env, "calls.log")[mark:] if "copy" in c or "copyto" in c]
+    assert sent, "session.md should have gone up before the check"

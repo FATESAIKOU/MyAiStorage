@@ -3,7 +3,7 @@
 The rule itself does not change: a listing left the id out (or showed a folder without
 `session.md`), so one directed look decides. Only "not there" or "orphans" is gone; a
 folder that answers, an empty one, or a failed look is not a deletion; a response we
-cannot read is raised, never read as `False`. T-1 asks `really_gone` itself - the
+cannot read is a failed look too (#607: False, never raised, when the root ID is set). T-1 asks `really_gone` itself - the
 `_lost_in_cloud` answer (#608 T-6) is a different layer and is not reused here.
 """
 
@@ -13,12 +13,13 @@ import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve
 
 import inspect
 import shutil
+import sys
 
 import pytest
 
 from agora import cache, cli, store
 from test_directed_confirm import world  # noqa: F401
-from test_segment_write import _drive_folder, data_of, env  # noqa: F401
+from test_segment_write import FAKE, _drive_folder, data_of, env  # noqa: F401
 
 
 def _say():
@@ -64,14 +65,32 @@ def test_t1_really_gone_answers_the_six_way_table(world, monkeypatch, case, answ
         assert any(said in line for line in lines), lines
 
 
-def test_t1_an_unreadable_response_is_raised_not_read_as_false(world, monkeypatch):
-    """rclone exits 0 but the output is not the JSON `list_one` reads: the error goes up."""
+def test_really_gone_unreadable_is_false(world, monkeypatch):
+    """#607 C-5 (flips T-1): rclone exits 0 but the output is not the file list `list_one`
+    reads, with the root ID set. That is a failed look: False, one line that says so."""
     paths, x, y, env = world
     drive = store.Drive(paths)
     monkeypatch.setattr(store.Drive, "_run", lambda self, *a, **kw: "這不是 JSON\r\n")
 
+    lines, say = _say()
+    assert store.really_gone(drive, x, say) is False
+    assert len(lines) == 1 and "直接查也失敗" in lines[0] and "回應讀不懂" in lines[0], lines
+
+
+def test_really_gone_bootstrap_unreadable_still_raises(world, monkeypatch, tmp_path):
+    """#607 C-5 (bootstrap, J-6): with the root ID not set yet, `folder_id()` reads the root
+    listing itself; a bad reply there still raises (not changed by #607, kept on purpose)."""
+    paths, x, y, env = world
+    wrapper = tmp_path / "rclone-bad-root"
+    wrapper.write_text(f'#!/bin/sh\n'
+                       f'case "$*" in *"lsjson gdrive: --dirs-only"*) echo "not json"; exit 0;; esac\n'
+                       f'exec {sys.executable} {FAKE} "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
+    monkeypatch.setenv("AGORA_FOLDER_NAME", "agora-bootstrap-607")   # no root ID for this name yet
+
     with pytest.raises(ValueError):
-        store.really_gone(drive, x, lambda _line: None)
+        store.really_gone(store.Drive(paths), x, lambda _line: None)
 
 
 # --- T-2: a bad look-timeout setting is an error --------------------------------------------

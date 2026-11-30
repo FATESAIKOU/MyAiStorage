@@ -964,3 +964,98 @@ def test_the_directed_look_at_sessions_is_part_of_the_one_question_per_push(driv
 
     looks = [c for c in calls(drive)[mark:] if "lsjson" in c and "gdrive:sessions/" in c]
     assert len(looks) == 1, "asked once for the whole push, the answer is remembered"
+
+
+# --- #607 C-11 / C-12: an unreadable single look never deletes or sends anything --------------
+
+
+def _unreadable_look(tmp_path, monkeypatch, pattern: str) -> Path:
+    """rclone answers 0 with output that is not a file list for the one look whose argv holds
+    `pattern`; everything else is the fake. That wrapper writes its own looks.log (the answer
+    never reaches the fake's calls.log), and the file is returned."""
+    looks = tmp_path / "looks.log"
+    wrapper = tmp_path / "rclone-look"
+    wrapper.write_text(f'#!/bin/sh\ncase "$*" in *"{pattern}"*) echo "$*" >> {looks}; '
+                       f'echo "<html>500</html>"; exit 0;; esac\n'
+                       f'exec {sys.executable} {FAKE_RCLONE} "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
+    return looks
+
+
+def test_pull_not_exist_delete_unreadable_look_keeps_local(drive, monkeypatch, tmp_path, capsys):
+    """C-11: the listing lacks the session, its own look reads unreadable: the local copy stays,
+    and the line says the copy is kept (not the old 「拉不到」 wording)."""
+    paths = store.Paths.from_env()
+    ulid = _on_drive(paths)
+    assert cache.pull(paths, [ulid], {}) == (1, 0)              # a local copy to lose
+    capsys.readouterr()
+    monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)                 # the whole listing misses it ...
+    looks = _unreadable_look(tmp_path, monkeypatch, f"lsjson gdrive:sessions/{ulid}")  # ... its look is unreadable
+
+    cache.pull(paths, [ulid], {}, not_exist_delete=True)
+
+    assert len(looks.read_text().splitlines()) == 1
+    err = capsys.readouterr().err
+    assert "確認不了雲端真的沒有它，本機的副本不動" in err
+    assert "拉不到" not in err
+    assert (paths.mirror / ulid / "session.md").is_file()
+
+
+def test_push_not_exist_upload_unreadable_look_refuses(drive, monkeypatch, tmp_path, capsys):
+    """C-12: `push --not-exist-upload` on a session the listing lacks, whose own look reads
+    unreadable: refused, Drive is not written for it, and the other id in the same push still goes."""
+    paths = store.Paths.from_env()
+    gone_on_list = _on_drive(paths)
+    other = _on_drive(paths, body="## user\n另一筆\n", raw=b'{"x": 2}')
+    assert cache.pull(paths, [other], {}) == (1, 0)              # its mirror: a listed id goes up from it
+    monkeypatch.setenv("FAKE_RCLONE_OMIT", gone_on_list)
+    _unreadable_look(tmp_path, monkeypatch, f"lsjson gdrive:sessions/{gone_on_list}")
+    mark = len(calls(drive))
+    before = _uploaded(drive, gone_on_list)
+    capsys.readouterr()
+
+    done, failed = cache.push(paths, [f"agora:{gone_on_list}", f"agora:{other}"], {},
+                              not_exist_upload=True)
+
+    assert (done, failed) == (1, 1)
+    err = capsys.readouterr().err
+    assert "查不動" in err and "這次不傳" in err and "回應讀不懂" in err
+    assert copyto_since(drive, mark, gone_on_list) == []        # nothing was written for it
+    assert _uploaded(drive, gone_on_list) == before
+
+
+def test_fresh_drive_unreadable_look_refuses(drive, monkeypatch, tmp_path):
+    """C-12 (`_fresh_drive`): no `sessions/` in the root, and the look at `sessions/` itself reads
+    unreadable: the revive is refused (it is not "gone"), and nothing is created."""
+    paths = store.Paths.from_env()
+    store.Drive(paths).folder_id()                                # the root is there; no sessions/ yet
+    _unreadable_look(tmp_path, monkeypatch, "lsjson gdrive:sessions/ ")
+
+    with pytest.raises(store.StoreError) as info:
+        cache._fresh_drive(store.Drive(paths), 1)
+    assert "直接查 sessions/ 也失敗" in str(info.value) and "回應讀不懂" in str(info.value)
+    assert not sessions_on(drive).exists()
+
+
+def test_push_unreadable_check_fails_that_id_and_the_rest_go(drive, monkeypatch, capsys):
+    """C-15 (push): the id whose check of Drive's answer reads unreadable is counted as failed,
+    with the unreadable wording and no md5 mismatch; the other id in the same push still goes up."""
+    paths = store.Paths.from_env()
+    a = _on_drive(paths)
+    b = _on_drive(paths, body="## user\n另一筆\n", raw=b'{"x": 2}')
+    assert cache.pull(paths, [a, b], {}) == (2, 0)              # mirrors, so a listed id goes up from them
+    real = store.Drive._run
+
+    def run(self, *args, **kw):
+        if args[:2] == ("lsjson", f"gdrive:sessions/{a}"):
+            return "<html>500</html>"
+        return real(self, *args, **kw)
+
+    monkeypatch.setattr(store.Drive, "_run", run)
+    capsys.readouterr()
+
+    assert cache.push(paths, [f"agora:{a}", f"agora:{b}"], {}) == (1, 1)
+    err = capsys.readouterr().err
+    assert f"agora:{a} 傳不上去" in err and "回應讀不懂" in err
+    assert "md5 不符" not in err

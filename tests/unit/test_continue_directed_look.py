@@ -4,6 +4,7 @@ from pathlib import Path
 
 from agora import cli, store
 from test_cli_sync import env, _import, _continue, paths
+from test_list_one_607 import NON_UTF8, UNREADABLE
 
 
 def test_c13_written_session_reopens_without_full_listing(env, capsys, monkeypatch, tmp_path):
@@ -226,20 +227,33 @@ def test_c8_c10_local_error(ready, monkeypatch, condition):
     assert not drive.calls
 
 
-@pytest.mark.parametrize('exc', [ValueError('bad json'), TypeError('bad type'),
-                                 KeyError('Name'), AttributeError('bad attr')],
-                         ids=['ValueError', 'TypeError', 'KeyError', 'AttributeError'])
-def test_c7_unreadable_response(ready, monkeypatch, exc):
-    """C-7 (v7 B): list_one raises one of the four response-reading errors -> None, one line, one look."""
+@pytest.mark.parametrize('output', UNREADABLE + [NON_UTF8], ids=[repr(o)[:40] for o in UNREADABLE + [NON_UTF8]])
+def test_c7_unreadable_response(ready, monkeypatch, output):
+    """#607 C-13: rclone's output for the one look is not a file list (or not UTF-8) on the real
+    Drive -> None, exactly one warning, exactly one rclone look. The JSON cases are now a failed
+    look ("沒有定論（查詢失敗或逾時）"); the non-UTF-8 one still falls into the kept `except`
+    and says "回應讀不懂" (J-11)."""
     p, index, ulid, _ = ready
-    drive = Look(files_for(ready), error=exc)
-    result, warnings = checked_seen(ready, drive, monkeypatch)
-    assert result is None and len(warnings) == 1 and '回應讀不懂' in warnings[0]
-    assert len(drive.calls) == 1
+    looks = []
+    def run(self, *args, **kw):
+        looks.append(args)
+        if isinstance(output, Exception):
+            raise output
+        return output
+    monkeypatch.setattr(store.Drive, '_run', run)
+    warnings = []
+    assert store.seen_current(p, index, ulid, store.Drive(p), warn=warnings.append) is None
+    assert len(warnings) == 1, warnings
+    assert len(looks) == 1
+    if output is NON_UTF8:
+        assert '回應讀不懂' in warnings[0]
+    else:
+        assert f'直接查 {ulid} 沒有定論（查詢失敗或逾時），改走完整同步' == warnings[0]
 
 
 def test_c7_real_drive_not_json(ready, monkeypatch, tmp_path):
-    """C-7 (v7 B, real Drive): rclone exits 0 for the one look but prints something that is not JSON."""
+    """C-7 (v7 B, real Drive): rclone exits 0 for the one look but prints something that is not JSON.
+    #607 C-13: that is now a failed look, so the warning is the "查詢失敗或逾時" one."""
     p, index, ulid, _ = ready
     seen = tmp_path / 'garbage-look.log'
     wrapper = tmp_path / 'rclone-not-json'
@@ -250,7 +264,7 @@ def test_c7_real_drive_not_json(ready, monkeypatch, tmp_path):
     monkeypatch.setenv('AGORA_RCLONE', str(wrapper))
     warnings = []
     assert store.seen_current(p, index, ulid, warn=warnings.append) is None
-    assert len(warnings) == 1 and '回應讀不懂' in warnings[0]
+    assert len(warnings) == 1 and '沒有定論（查詢失敗或逾時）' in warnings[0] and '回應讀不懂' not in warnings[0]
     assert len(seen.read_text().splitlines()) == 1
 
 

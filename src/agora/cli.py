@@ -336,7 +336,8 @@ def _lost_in_cloud(paths: store.Paths, agora_id: str) -> bool:
     to be trusted on its own (S1-4b). Three things are not a deletion: being offline (F2),
     having no sessions/ to list (N12), and still sitting in our own outbox (F3, Q2). Each
     of those answers False: unknown is not deleted. A look whose answer we cannot read
-    is unknown too (C-17); a bad look-timeout setting is an error and is raised.
+    is unknown too: `really_gone` answers False for that (#607 C-10). A bad look-timeout
+    setting is an error and is raised.
     """
     ulid = _ulid_of(agora_id)
     if ulid in store.waiting_ulids(paths) and store.never_confirmed(paths, ulid):
@@ -345,7 +346,11 @@ def _lost_in_cloud(paths: store.Paths, agora_id: str) -> bool:
     try:
         if not store.really_gone(drive, ulid, lambda _line: None):
             return False           # there, empty, or the look failed: not a deletion
-    except (ValueError, TypeError, KeyError, AttributeError):   # rclone said 0, output unreadable
+    except (ValueError, TypeError, KeyError, AttributeError):
+        # Two sources, both "unknown": the root folder ID is not set yet, so the bootstrap
+        # listing in folder_id() read a bad reply (#607 C-5, J-6; kept on purpose); and
+        # output that is not decodable text (#607 J-11). A JSON misread of the look itself
+        # never gets here: really_gone already turns it into False.
         return False
     try:
         remote = drive.list_sessions()
