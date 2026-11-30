@@ -266,18 +266,18 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 決定見 decisions D-49；設計 `docs/design-notes/613-pull-done-window.md`（v2，`1c5acec`）。只動 `cache.py`（`pull` 的 `fresh`、`_pull_agora` 的兩個拒絕，以及一個模組私有的 `_waiting`），`store.py` 不動，沒有新的模組邊、狀態檔或設定。
 
-- **判斷**：`ulid in store.waiting_ulids(paths)`——一般 `outbox/<ULID>`、可放回的 `.old-<ULID>`（既有）、`stage` swap 的 F1 殘骸（`outbox/<ULID>` 不在、`.old-` 在、`.tmp-/session.md` 是檔案；#640 設計中，見下一節）、上傳者認領中的 `.done-<ULID>` 都算「還沒被 Drive 確認」（`store.waiting_ulids`、`store._set_aside`、`store._swap_remnants`）。在當下讀，不為批次快取（上傳者可以在批次中間認領）。
+- **判斷**：`ulid in store.waiting_ulids(paths)`——一般 `outbox/<ULID>`、可放回的 `.old-<ULID>`（既有）、`stage` swap 的 F1 殘骸（`outbox/<ULID>` 不在、`.old-` 在、`.tmp-/session.md` 是檔案；#640 設計中，見下一節）、上傳者認領中的 `.done-<ULID>` 都算「還沒被 Drive 確認」（`store.waiting_ulids`、`store._set_aside`；F1 由 #640 設計中的 `store._swap_remnants` 認）。在當下讀，不為批次快取（上傳者可以在批次中間認領）。
 - **三處**：`pull` 的 `fresh`（與一般 outbox 一樣算「拉下」，不印「已經是新的」）；`_pull_agora` 的 `--not-exist-delete`（`還沒上傳，不能刪`，不做單查）；`_pull_agora` 的覆蓋拒絕（`還沒上傳，不覆蓋本機這一份`，不呼叫 `mirror_one`、mirror 一個位元組都不動）。
-- **沒有消除的**：判斷回答到 `mirror_one`／`forget_local` 之間沒有鎖（與 D-43 R-1 同一個取捨）；上傳確認之後的 pull 若拿到舊列表仍會下載舊版（與 D-43 R-2 同類）；被拒絕的 id 要等離開 outbox 之後的下一輪才收到 Drive 的變化（殘留 `.done-` 只靠 sync 的 kick 自癒，見設計 R-7）；`stage` 崩在兩次 rename 之間（`.old-`＋`.tmp-`）時 `waiting_ulids` 看不到，那是本節當時的界線，由 #640 的 v3 設計處理中（未實作；見下一節）；`pull` 的覆蓋拒絕不問活著的 `continue`（既有，另案）。
+- **沒有消除的**：判斷回答到 `mirror_one`／`forget_local` 之間沒有鎖（與 D-43 R-1 同一個取捨）；上傳確認之後的 pull 若拿到舊列表仍會下載舊版（與 D-43 R-2 同類）；被拒絕的 id 要等離開 outbox 之後的下一輪才收到 Drive 的變化（殘留 `.done-` 只靠 sync 的 kick 自癒，見設計 R-7）；`stage` 崩在兩次 rename 之間（`.old-`＋`.tmp-`）時 `waiting_ulids` 看不到，那是本節當時的界線，由 #640 的 v4 設計處理中（未實作；見下一節）；`pull` 的覆蓋拒絕不問活著的 `continue`（既有，另案）。
 - **與 #610 的分工**：D-43 管 `store.sync` 的 changed 迴圈與未完成捷徑（`_local_ahead`）；pull 不經過 `mirror_one` 的那條路，D-43 的程式一行都不動。主 spec 不改：`session-sync` 的「在 outbox……MUST NOT 被刪」本來就涵蓋 `.done-`。
 
 ## agora 對 `stage` 中途被殺（`.old-`＋`.tmp-`）的保護（#640；設計）
 
-決定見 decisions D-51；設計 `docs/design-notes/640-stage-crash-mid-swap.md`（v3，`041280e`）。動 `store.py`（`stage` 的第一步與故障點、`_swap_remnants`／`_finish_crashed_swap`、`outbox_folders`／`waiting_ulids`／`_index_outbox`、docstring）、`background.py` 的一行、`cli.py` 的 `delete` 兩行；沒有新設定、新狀態目錄或新公開名。`waiting_ulids` 仍是「還沒被 Drive 確認」的唯一定義。
+決定見 decisions D-51；設計 `docs/design-notes/640-stage-crash-mid-swap.md`（v4，`041280e`）。動 `store.py`（`stage` 的第一步與故障點、`_swap_remnants`／`_finish_crashed_swap`、`outbox_folders`／`waiting_ulids`／`_index_outbox`、docstring）、`background.py` 的一行、`cli.py` 的 `delete` 兩行；沒有新設定、新狀態目錄或新公開名。`waiting_ulids` 仍是「還沒被 Drive 確認」的唯一定義。
 
 - **形狀**：`stage` 的兩個 rename 之間被殺 → `outbox/<ULID>` 不在、`.old-`（前一版）與 `.tmp-`（這次 stage 已寫完的新版）都在；`.tmp-/session.md` 在寫入＋fsync 之後才進 swap，所以 `.old-` 在時 `.tmp-` 是完整版。這叫 F1。
 - **讀者只回報**：`waiting_ulids` 含 F1；`outbox_folders` 指到 `.tmp-`；`outbox_ulids` 只有真正的 `outbox/<ULID>`；`_index_outbox` 用 `outbox_folders`，非節流的 sync 在跳過下載後把 `.tmp-` 的最新版寫進 mirror／索引。plain `.old-`（沒有 `.tmp-`）的放回仍是既有的 `outbox_ulids` 行為，不動。
-- **writer 補完**：只有 `stage` 的第一步；F1 → `.tmp-` 改名 `outbox/<ULID>`、清 `.old-`，之後照常；補不起來丟 `StoreError`、不動 `.old-`／`.tmp-`。
+- **writer 補完**：只有 `stage` 的第一步；F1 → `.tmp-` 改名 `outbox/<ULID>`、清 `.old-`，之後照常。完成判斷是「只有 `.tmp-` 已不存在且 `outbox/<ULID>` 在」才算另一個 finisher 完成；`outbox/<ULID>` 在、`.tmp-` 還在 → `StoreError`、不動 `.old-`／`.tmp-`（J-640-4 的 M-1）。
 - **delete 與背景**：`cli` 的 `delete` 一併清 `.old-`／`.tmp-`；`background._waiting` 改用 `store.waiting_ulids`。
-- **已知限制**：沒有下一次寫回時 F1 停在 waiting，上傳器與 `push` 不送它（非節流的 sync 才會把最新版索引到 mirror；節流中不跑 `_index_outbox`）；沒有 writer 鎖（其他 F／O／T 寫入者與同 ULID 的並行 `stage` 不在本設計）；T-only／partial `.tmp-` 仍是既有未處理；F2／F4 不改。另開 d 的清單在設計第 8 節。
-- **證據**：副本原型的 10 個探針與第 6 節的 21 個既有檔案（924 passed）在設計 1.3、6；integration、真 Drive、macOS 未驗。
+- **已知限制**：沒有下一次寫回時 F1 停在 waiting，上傳器與 `push` 不送它（非節流的 sync 才會把最新版索引到 mirror；節流中不跑 `_index_outbox`）；沒有 writer 鎖（其他 F／O／T 寫入者與同 ULID 的並行 `stage` 不在本設計）；`restore_done` 把舊 `.done-` 放回 `outbox/<ULID>` 會遮住 F1（M-2：本機版本未送就丟、Drive 收到舊版）；`cloud_missing` 的 rescue 會清掉 `.old-`／`.tmp-`、不保留 `T`（M-3）；T-only／partial `.tmp-` 仍是既有未處理；F2／F4 不改。另開 d 的清單在設計第 8 節。
+- **證據**：副本原型的 12 個探針與第 6 節的既有測試（27 個單元檔 1229 passed；integration 的 `test_pull_push.py` 因 opencode 2.x 的整合指令跳過）在設計 1.3、6；真 Drive、macOS 未驗。
