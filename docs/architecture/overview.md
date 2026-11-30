@@ -250,7 +250,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **`_local_ahead` 的界線**：不下載、不寫索引、不寫 mirror；帶著 `waiting_ulids` 既有的 `.old-` 修復；不解析索引裡的 header。`True` 的意思是「這一輪不動這個 ulid」，保護不延續到下一輪。
 - **沒有消除的**：`_local_ahead` 回答到寫索引之間沒有鎖；上傳確認之後才開始的同步若拿到舊列表，不在保護內；被保護而 mirror 不同版時刪檔，留下「有列無檔」到下一次完整同步（設計 R-1、R-2、R-5）；changed 迴圈裡下載成功但解析失敗的分支不經過詢問點（設計第 12 節）。
 - **`search` 的訊息**：`store.pending_index_count(paths)` 大於 0 時 stderr 一行 `[agora] 索引未齊：…`；stdout、`--json` 與結束碼（0）不變。
-- **範圍外**：「某個 id 剛關閉」的判斷與等待（sidecar；請求經 PMO 轉 MyLinuxPool）；`pull` 的 `.done-` 窄窗（設計 R-3，#613）；召回查找的耗時（#611）。
+- **範圍外**：「某個 id 剛關閉」的判斷與等待（sidecar；請求經 PMO 轉 MyLinuxPool）；`pull` 的 `.done-` 窄窗是 R-3，另開 #613（設計 `docs/design-notes/613-pull-done-window.md`；本節的 `_local_ahead` 不管 pull）；召回查找的耗時（#611）。
 
 ## agora continue 開啟路徑的補存範圍（#608；設計已核准；已實作並合併：PR-1 #618、PR-3 #621、PR-2 #623）
 
@@ -261,3 +261,12 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **界線**：被略過的記錄不讀內容、不改名、不寫；`recover_pending` 自己印提示，回傳的只有「目標那一筆這次沒補成」的原因（給拒絕訊息用；由獨立的可選參數 `report` 指定是哪一筆，與 `only` 互不依賴；`main` 經 `args` 交給 `cmd_continue`）；被擋時那筆記錄不動。對呼叫端的影響見設計 9.12。來源自己的記錄還在（沒人持鎖）時 `cmd_continue` 不開 agent（含 `--fork`、`--no-sync`）；`_write_pending` 不覆寫既有記錄；`_move_pending` 不取代既有檔（碰撞就先留著），補存與持鎖的最後寫回沒補成就把記錄名字改回原名（設計 9.13；與 C-4、C-5 同一個 PR，已合）；`_write_pending` 用 `link` 原子取名（設計 9.4）。
 - **沒有消除的**：來源的補存一直失敗時，這個 session 的 `continue` 持續被擋（不加丟棄的路）；補存寫回了新內容的那一次開啟，目標在 outbox 裡，`seen_current` 不會命中（走節流同步）；只跑 `continue` 的使用者，別的 session 的記錄會留到下一個其他指令。
 - **範圍外**：`search` 的節流同步與耗時（#611）；補存搬到背景行程；明確放棄一段沒補存的接續（後續另開單）。
+
+## agora pull 對本機未確認上傳版本的保護（#613；設計）
+
+決定見 decisions D-49；設計 `docs/design-notes/613-pull-done-window.md`（v1，`1c5acec`）。只動 `cache.py`（`pull` 的 `fresh`、`_pull_agora` 的兩個拒絕，以及一個模組私有的 `_waiting`），`store.py` 不動，沒有新的模組邊、狀態檔或設定。
+
+- **判斷**：`ulid in store.waiting_ulids(paths)`——一般 `outbox/<ULID>`、可放回的 `.old-<ULID>`、上傳者認領中的 `.done-<ULID>` 都算「還沒被 Drive 確認」（`store.waiting_ulids`、`store._set_aside`）。在當下讀，不為批次快取（上傳者可以在批次中間認領）。
+- **三處**：`pull` 的 `fresh`（與一般 outbox 一樣算「拉下」，不印「已經是新的」）；`_pull_agora` 的 `--not-exist-delete`（`還沒上傳，不能刪`，不做單查）；`_pull_agora` 的覆蓋拒絕（`還沒上傳，不覆蓋本機這一份`，不呼叫 `mirror_one`、mirror 一個位元組都不動）。
+- **沒有消除的**：判斷回答到 `mirror_one`／`forget_local` 之間沒有鎖（與 D-43 R-1 同一個取捨）；上傳確認之後的 pull 若拿到舊列表仍會下載舊版（與 D-43 R-2 同類）；被拒絕的 id 要等離開 outbox 之後的下一輪才收到 Drive 的變化；`stage` 崩在兩次 rename 之間（`.old-`＋`.tmp-`）時 `waiting_ulids` 看不到，那是既有的界線；`pull` 的覆蓋拒絕不問活著的 `continue`（既有，另案）。
+- **與 #610 的分工**：D-43 管 `store.sync` 的 changed 迴圈與未完成捷徑（`_local_ahead`）；pull 不經過 `mirror_one` 的那條路，D-43 的程式一行都不動。主 spec 不改：`session-sync` 的「在 outbox……MUST NOT 被刪」本來就涵蓋 `.done-`。
