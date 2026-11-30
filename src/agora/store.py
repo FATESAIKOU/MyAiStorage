@@ -3201,6 +3201,46 @@ def sync_due(paths: Paths) -> bool:
     return now() - last >= SYNC_THROTTLE_S
 
 
+#: #611 PR-3: how old the local index may get before `search --no-sync` says so.
+STALE_SYNC_MINUTES_DEFAULT = 15
+
+
+def sync_age(paths: Paths) -> float | None:
+    """Seconds since <state>/last-sync, or None when that is no usable time (#611 C-2).
+
+    Missing, unreadable, not a number, and nan/inf (including a number that overflows
+    to inf) all have no age. A negative value is a stamp in the future and is returned
+    as is: only the caller can tell that the clock is off. Reads one file, never Drive,
+    never writes (C-6).
+    """
+    try:
+        last = float((paths.state / "last-sync").read_text())
+    except (OSError, ValueError):
+        return None
+    if not math.isfinite(last):
+        return None
+    return now() - last
+
+
+def stale_sync_minutes() -> tuple[int, str | None]:
+    """`AGORA_STALE_SYNC_MINUTES`, and the raw value when it was rejected (#611 C-5).
+
+    A positive integer is the threshold; anything else falls back to the default 15
+    instead of failing the recall, and the raw value comes back so the caller can print
+    the one-line explanation. An empty string is unset, like `_env_positive_int`.
+    """
+    value = os.environ.get("AGORA_STALE_SYNC_MINUTES")
+    if value is None or value == "":
+        return STALE_SYNC_MINUTES_DEFAULT, None
+    try:
+        number = int(value)
+    except ValueError:
+        return STALE_SYNC_MINUTES_DEFAULT, value
+    if number <= 0:
+        return STALE_SYNC_MINUTES_DEFAULT, value
+    return number, None
+
+
 def _local_ahead(paths: Paths, index: "Index", ulid: str, guard: set[str], before: dict[str, str]) -> bool:
     """#610: True when this round must not drop, overwrite or unlink the local row of `ulid`.
 

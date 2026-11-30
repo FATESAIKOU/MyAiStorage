@@ -483,3 +483,30 @@ Drive 上不再有新的整份 `raw-*`；新寫入 MUST NOT 產生它。**舊 Se
 #### Scenario: 索引還沒收下的寫回
 - **WHEN** `search` 執行時還有寫回沒進索引的標記（`pending-index` 裡有 ULID 檔名）
 - **THEN** 結果照常印在 stdout，stderr 多一行 `[agora] 索引未齊：<N> 筆寫回還沒進索引，這次的結果可能缺列`，結束碼仍是 0；沒有標記時沒有這一行
+
+### Requirement: search --no-sync 在索引太久沒同步時要說
+`agora search --no-sync` 取得本機索引之後，MUST 看 `<state>/last-sync`；本機索引太久沒同步時，MUST 在 stderr 印下面三個字串之一（三者共用開頭 `[agora] 本機索引`，呼叫端只比對這個開頭），結束碼 MUST 維持 0，stdout（含 `--json`）MUST 與沒有這一行時完全相同：
+
+- **太久**（`last-sync` 距現在超過門檻）：`[agora] 本機索引上次同步在 <N> 分鐘前（超過 <M> 分鐘），結果可能落後；請確認有定期同步的更新者`。`<N>` 是實際分鐘數**無條件進位**（例：30.4 分鐘印 31），`<M>` 是生效的門檻。
+- **從未同步**（`last-sync` 不存在、讀不了、空檔、不是數字，或 `nan`／`inf` 這類不是有限數字的內容）：`[agora] 本機索引從未同步，結果可能不是最新；請確認有定期同步的更新者`
+- **時戳在未來**（`last-sync` 晚於現在，時鐘倒退或數字大到在未來）：`[agora] 本機索引的同步時戳在未來（時鐘不對？），結果可能不是最新；請確認有定期同步的更新者`。`sync_due` 的行為不變。
+
+門檻是 `AGORA_STALE_SYNC_MINUTES`，預設 15。值不是正整數時 MUST 退回預設 15（MUST NOT 讓召回失敗，exit 0），並先在 stderr 印一行 `[agora] AGORA_STALE_SYNC_MINUTES='<值>' 不是正整數，改用預設 15`，再照上面的三種情況判斷；每次召回都印那一行，才不會誤設而沒人發現。空字串 MUST 視為未設定：不印設定行，用預設 15。
+
+這個變數 MUST 只在 `search --no-sync` 讀；一般 `search`、`search --strict` 與其他指令 MUST NOT 印這些行、也 MUST NOT 讀它。告警只看 `last-sync`、只寫 stderr：MUST NOT 叫 rclone、MUST NOT 寫 `last-sync` 或任何狀態檔。既有的 `--no-sync` 待補記錄提示不變；兩者同時成立時兩行都在。
+
+#### Scenario: 太久沒同步
+- **WHEN** `last-sync` 是 16 分鐘前，執行 `agora search session --no-sync`
+- **THEN** stderr 多一行 `[agora] 本機索引上次同步在 16 分鐘前（超過 15 分鐘），結果可能落後；請確認有定期同步的更新者`，exit 0，stdout 不變
+
+#### Scenario: 從未同步
+- **WHEN** `last-sync` 不存在、是空檔或內容不是有限數字，執行 `agora search session --no-sync`
+- **THEN** stderr 多一行 `[agora] 本機索引從未同步，結果可能不是最新；請確認有定期同步的更新者`，exit 0
+
+#### Scenario: 時戳在未來
+- **WHEN** `last-sync` 的時戳晚於現在，執行 `agora search session --no-sync`
+- **THEN** stderr 多一行 `[agora] 本機索引的同步時戳在未來（時鐘不對？），結果可能不是最新；請確認有定期同步的更新者`，exit 0；一般 `search` 的 `sync_due` 行為不變
+
+#### Scenario: 新鮮時不印
+- **WHEN** `last-sync` 是 5 分鐘前（或剛好等於門檻），執行 `agora search session --no-sync`
+- **THEN** stderr 沒有以 `[agora] 本機索引` 開頭的行，stdout 與 exit 0 不變
