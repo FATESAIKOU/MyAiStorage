@@ -44,7 +44,10 @@ def _waiting(paths: store.Paths) -> set[tuple[str, str | None]]:
     the spec does not allow.
     """
     versions = set()
-    for ulid in store.outbox_ulids(paths):
+    # `waiting_ulids`, not `outbox_ulids`: a crash between `stage`'s two renames leaves the
+    # newest complete version in `.tmp-` with no entry, and that is still not on Drive
+    # (design #640 C-10). Its md5 cannot be read at `outbox/<ULID>`, so it is `(ulid, None)`.
+    for ulid in store.waiting_ulids(paths):
         try:
             versions.add((ulid, store.md5_file(paths.outbox / ulid / "session.md")))
         except OSError:
