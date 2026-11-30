@@ -506,3 +506,33 @@ def test_t20_last_write_back_puts_the_name_back(env, capsys, monkeypatch, branch
     if branch == "raises":
         assert attempted == [f"agora:{ulid_b}"], "the save was attempted against the target (the rename happened)"
         assert "模擬存檔失敗" in err, err
+
+
+# ---- T-25 (J-26; review 發現 1): recover_pending's kept branch puts the name back ---------
+
+def test_t25_recover_kept_after_the_move_puts_the_name_back(env, capsys, monkeypatch):
+    """The finish moves A's record to B (free name), then keeps it (the target's state cannot be
+    confirmed: `_keep_pending`). recover_pending must put the record back under A's own name, with
+    the same bytes, and report the kept reason. Removing its `_restore_pending_name` leaves the
+    record under B's name, so this test goes red."""
+    _, a, _ = _import(capsys)
+    ulid_a = a.split(":")[1]
+    ulid_b = _stage_rescue(a)
+    path_a = _unsaved(a)
+    before = path_a.read_bytes()
+    agent = cli.load_agent("opencode")
+    agent.sessions["ses_a"].append("ZZ 補存時的新發言")
+    exported = agent.export("ses_a")
+    monkeypatch.setattr(cli, "_collect_new", lambda run_, agent_: exported)
+    monkeypatch.setattr(cli, "_write_target",
+                        lambda paths_, run_, *, check_drive: (f"agora:{ulid_b}", {}, False))
+    capsys.readouterr()
+
+    reason = cli.recover_pending(paths(), report=ulid_a)
+    err = capsys.readouterr().err
+
+    assert path_a.exists() and path_a.read_bytes() == before, "back under the source's name, same bytes"
+    assert not (paths().pending / f"{ulid_b}.json").exists(), "the record is not left under the target's name"
+    assert reason == "目標的狀態這次確認不了", reason
+    assert "補存了中斷的接續" not in err, err
+    assert "工作保留在 pending" in err, err
