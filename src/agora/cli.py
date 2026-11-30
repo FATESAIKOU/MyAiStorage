@@ -1013,7 +1013,7 @@ def _write_pending(paths: store.Paths, record: dict):
     * `pending/<ULID>.json` held (the destination probe) - that run got here first;
     * `pending/<ULID>.json.tmp` held - only a `_write_pending` in flight holds it, and
       only this Session ever uses that name. Opening it must not truncate first, or a
-      concurrent run would wipe the record that is about to be renamed into place.
+      concurrent run would wipe the record that is about to be linked into place.
 
     Either way the record is not written, no agent is started, and `EXIT_LOCKED` goes out.
     """
@@ -2142,7 +2142,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
     if not paths.pending.exists():
         return None
     reason: str | None = None
-    for tmp in paths.pending.glob("*.json.tmp"):   # left by a crash before the rename
+    for tmp in paths.pending.glob("*.json.tmp"):   # left by a crash before the link, or before the tmp is unlinked
         if store.now() - tmp.stat().st_mtime > 86400:
             tmp.unlink(missing_ok=True)
     for path in sorted(paths.pending.glob("*.json")):

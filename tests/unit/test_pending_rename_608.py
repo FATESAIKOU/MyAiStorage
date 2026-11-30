@@ -358,24 +358,28 @@ def test_t21_record_already_under_the_targets_name_is_written_not_refused(env, c
 # ---- T-22 (J-23; review 中-3): _write_pending takes its name atomically -------------------
 
 def test_t22_a_record_appearing_before_the_take_is_refused_not_replaced(env, capsys, monkeypatch):
-    """The hook puts another record under the name right after the record is written and
-    fsynced - after the old check-then-rename's check, before its rename. The take must refuse:
+    """The hook puts another record under the name just before the take itself, whichever call
+    takes it (`os.link`, or `os.rename` on the no-hard-links path) - after any check a
+    check-then-rename could have made, at the step that names the record. The take must refuse:
     the other record stays byte for byte, and nothing of ours is left behind."""
-    import os as _os
     _, a, _ = _import(capsys)
     ulid_a = a.split(":")[1]
     path = paths().pending / f"{ulid_a}.json"
     other = json.dumps(_record(a, "ses_x") | {"title": "OTHER-RECORD"}, ensure_ascii=False).encode()
-    real_fsync = _os.fsync
+    real_link = os.link
+    real_rename = os.rename
     armed = [True]
 
-    def fsync_then_other(fd):
-        real_fsync(fd)
-        if armed[0]:
-            armed[0] = False
-            path.write_bytes(other)
+    def wrap(real):
+        def take(src, dst, *args, **kwargs):
+            if armed[0] and os.fspath(dst) == os.fspath(path):
+                armed[0] = False
+                path.write_bytes(other)
+            return real(src, dst, *args, **kwargs)
+        return take
 
-    monkeypatch.setattr(_os, "fsync", fsync_then_other)
+    monkeypatch.setattr(os, "link", wrap(real_link))
+    monkeypatch.setattr(os, "rename", wrap(real_rename))
     with pytest.raises(store.StoreError) as exc:
         cli._write_pending(paths(), _record(a))
 
