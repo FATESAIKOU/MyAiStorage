@@ -230,10 +230,16 @@ def test_t9_open_lists_nothing_in_this_process_with_background_uploads(env, caps
     assert code == 130, err
     assert Counter(_kind(argv) for argv in seen) == Counter({"directed": 1}), seen
 
-    # Positive control: the same counter does see whole listings when a finish really runs here.
+    # Positive control: the same counter sees a whole listing when one is made here, and a finish
+    # that really runs here shows up as directed looks. Since PR-2 (C-3) the finish's existence
+    # check is a directed look, so a finish no longer makes a whole listing; the control used to
+    # rely on that listing (it passed on the pre-PR-2 code). The open assertion above is unchanged.
+    seen.clear()
+    store.Drive(paths()).list_sessions()
+    assert Counter(_kind(argv) for argv in seen)["full"] >= 1, seen
     seen.clear()
     cli.recover_pending(paths())
-    assert Counter(_kind(argv) for argv in seen)["full"] >= 1, seen
+    assert Counter(_kind(argv) for argv in seen)["directed"] >= 1, seen
     _wait_spawned(clean_subprocesses, "t9 background uploads")
 
 
@@ -244,8 +250,8 @@ def test_t10_search_with_other_pending_records(env, capsys, calls_log):
     _five_others(env, capsys)
     counts = _measure(calls_log, lambda: run(capsys, "search", "session"))
     print("\n(t10 search)", dict(counts))
-    # S1 / C-7: search finishes all five. PR-3 does not change the finish itself: each record still
-    # lists the whole folder once (_lost_in_cloud, 4 per record incl. the upload's three), so
-    # 5 × 4 = 20 full and no directed look. PR-2 (C-3) is what turns the existence check into one
-    # directed look (design 9.7); this pin changes then, on purpose.
-    assert counts == Counter({"full": 20, "other": 10}), counts
+    # S1 / C-7: search finishes all five. PR-2 (C-3): each record's existence check (_lost_in_cloud)
+    # is one directed look, not the whole listing it used to be (design 9.7). Per record that is
+    # 3 full (the rest of the finish, unchanged) + 1 directed, so 5 × 3 = 15 full and 5 directed.
+    # Was 20 full / 0 directed before PR-2; this pin changes on purpose.
+    assert counts == Counter({"full": 15, "directed": 5, "other": 10}), counts

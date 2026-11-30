@@ -103,10 +103,11 @@ def test_b_target_has_its_own_pending_first_open(env, capsys, monkeypatch, calls
     _leave_pending(target)
     counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
     print("\n(b)", dict(counts))
-    # #608 wants full == 0 here. recover_pending finishes the target's own record; that finish
-    # asks Drive for the whole listing (_write_target → _lost_in_cloud), and saving it does more.
-    assert counts["full"] == 4, counts
-    assert counts["directed"] == 1, counts
+    # #608 wants full == 0 here. recover_pending finishes the target's own record. Since PR-2
+    # (C-3) _lost_in_cloud settles "is it there" with one directed look, so one listing became a
+    # look (4→3 full, 1→2 directed). The remaining 3 full listings are not from that check; not looked at here.
+    assert counts["full"] == 3, counts
+    assert counts["directed"] == 2, counts
 
 
 @pytest.mark.parametrize("n_other", [1, 5])
@@ -168,5 +169,7 @@ def test_f_fast_path_miss(env, capsys, monkeypatch, calls_log):
     (paths().mirror / target.split(":")[1] / "session.md").unlink()
     counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
     print("\n(f-miss)", dict(counts))
-    # Miss goes to the full sync (_sync_for). #608 is about the hit path; this is the reference.
-    assert counts == Counter({"full": 1}), counts
+    # Miss goes to the full sync (_sync_for). Since PR-2 (C-3) the final write's _lost_in_cloud
+    # (_write_target) answers with one directed look, so the one listing this path used to make
+    # is now a look. Design 7.1 predicted "unchanged" for this row; the call site is C-3's.
+    assert counts == Counter({"directed": 1}), counts
