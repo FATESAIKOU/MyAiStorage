@@ -232,6 +232,26 @@ def test_T6_C6_it_only_reads(remote, paths, capsys):
     assert state_snapshot() == before_state, "兩個函式只讀、不寫任何檔"
 
 
+def _tree(root):
+    """Every entry under `root`: relative path → (is_dir, mtime_ns, size); `.` is the root."""
+    out = {}
+    for p in [root, *sorted(root.rglob("*"))]:
+        st = p.stat()
+        out[p.relative_to(root).as_posix()] = (p.is_dir(), st.st_mtime_ns, st.st_size)
+    return out
+
+
+def test_T6_C6_the_warning_writes_no_state_file(remote, paths, capsys):
+    """C-6: printing the line writes nothing under <state> - no new file, no rewrite, no mtime change."""
+    _stamp(paths, 16 * 60)
+    before = _tree(paths.state)
+
+    cli._warn_stale_sync(paths)
+    assert LONG.format(n=16, m=15) in _lines(capsys.readouterr().err)
+    assert _tree(paths.state) == before, "告警只讀 <state>，不新增、不改寫任何狀態檔"
+    assert not (remote.parent / "calls.log").exists(), "告警路徑不叫 rclone"
+
+
 def test_T7_C7_the_pending_notice_and_the_warning_coexist(remote, paths, capsys):
     """C-7: both lines are there, in a fixed order; the --json shape does not change."""
     agora_id = _staged(paths)
