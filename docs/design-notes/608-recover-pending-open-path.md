@@ -517,7 +517,7 @@ PR-1 實作者發現的既有問題，在 C-4 依賴的路上；與 C-4、C-5 �
 
 **殘留與後續單**
 - **#619**：改回原名被別的記錄佔用後，C-4 看不到那筆記錄；佔用者消失後也不會自動搬回來源名（9.13 決定 8 第一條）。必經架構師。
-- **`store._really_gone` 提公開入口**：`cli.py`（`_lost_in_cloud`）與 `cache.py:242` 都在跨模組呼叫私有名；另開 d 單（編號待補），會動 `store.py`，所以不在 #608。
+- **`store._really_gone` 提公開入口**：`cli.py`（`_lost_in_cloud`）與 `cache.py:242` 都在跨模組呼叫私有名；另開 d 單 #624，會動 `store.py`，所以不在 #608。
 - **T-23 缺段頭註解**：`tests/unit/test_pending_rename_608.py` 的 `test_t23_…` 前少了與其他 T 一致的段頭註解；#619 或下一個實作 PR 順手補。
 - **總圖版本字樣**：`docs/architecture/overview.md` 的版本字樣隨設計版本更新（v2.15）。
 - 可選：`PendingNameTaken` 定義在使用它的 `_move_pending` 之後（9.13 決定 8）。
