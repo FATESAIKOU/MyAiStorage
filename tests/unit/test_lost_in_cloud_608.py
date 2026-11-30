@@ -179,3 +179,59 @@ def test_c17_edit_with_a_bad_look_timeout_is_a_setting_error_and_writes_nothing(
     monkeypatch.delenv("AGORA_LOOK_TIMEOUT_SECONDS")
     code, out, err = run(capsys, "edit", "session", sid, "--add-tag", "c17")
     assert code == 0, err   # control: the same command succeeds once the setting is good
+
+
+def _leave_record_for(a: str) -> Path:
+    """An interrupted run of A that never finished: its record, not held by anyone."""
+    pending = paths().pending / f"{a.split(':')[1]}.json"
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    pending.write_text(json.dumps(_record(a), ensure_ascii=False), encoding="utf-8")
+    return pending
+
+
+def test_c17_recover_pending_with_a_bad_look_timeout_keeps_the_record(sync_env, capsys, monkeypatch):
+    """C-17 in the finish of an interrupted record: its write-back asks "is it still in the cloud",
+    so a bad AGORA_LOOK_TIMEOUT_SECONDS fails that finish. The record stays where it was, byte for
+    byte, and nothing new is saved to Drive. It is not passed through as "still there"."""
+    _, a, _ = _import(capsys)
+    ulid = a.split(":")[1]
+    pending = _leave_record_for(a)
+    before = pending.read_bytes()
+    sessions = Path(os.environ["FAKE_REMOTE"]) / "agora" / "sessions"
+    folders = sorted(p.name for p in sessions.iterdir())
+    capsys.readouterr()   # drop the import's output
+
+    monkeypatch.setenv("AGORA_LOOK_TIMEOUT_SECONDS", "abc")
+    assert cli.recover_pending(paths()) is None
+    err = capsys.readouterr().err
+
+    assert f"[agora] 補存 {ulid} 失敗，下次再試：" in err, err
+    assert "AGORA_LOOK_TIMEOUT_SECONDS" in err, err
+    assert pending.read_bytes() == before
+    assert sorted(p.name for p in sessions.iterdir()) == folders, "no new session was saved"
+
+
+def test_c17_continue_with_a_bad_look_timeout_ends_with_the_setting_error_and_keeps_the_record(sync_env, capsys, monkeypatch):
+    """C-17 in `continue` (J-29): the look for A's Drive folder happens in `_refuse_if_gone`, before
+    `_refuse_unsaved`. A bad AGORA_LOOK_TIMEOUT_SECONDS ends it with exit 2 and the setting error as
+    the last line; no agent starts, and the unsaved record stays byte for byte."""
+    _, a, _ = _import(capsys)
+    pending = _leave_record_for(a)
+    before = pending.read_bytes()
+    launched = []
+
+    def stop_at_launch(paths_, state):
+        launched.append(state)
+        raise KeyboardInterrupt("launch boundary")
+    monkeypatch.setattr(cli, "_start_child", stop_at_launch)
+    capsys.readouterr()   # drop the import's output
+
+    monkeypatch.setenv("AGORA_LOOK_TIMEOUT_SECONDS", "abc")
+    code, _, err = run(capsys, "continue", "session", a, "--agent", "opencode", "--dir", "/tmp",
+                       "--sync-period", "0.005")
+    last = err.strip().splitlines()[-1]
+
+    assert code == cli.EXIT_ERROR, (code, err)
+    assert "AGORA_LOOK_TIMEOUT_SECONDS" in last and "不是整數" in last, err
+    assert launched == [], "no agent was started"
+    assert pending.read_bytes() == before, "the unsaved record is unchanged"
