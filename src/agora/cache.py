@@ -239,7 +239,7 @@ def _pull_agora(paths: store.Paths, drive: store.Drive, index: store.Index,
         # does next is irreversible, so the folder is asked about directly first (#159). Only
         # "not there" (or a folder with nothing but orphans) deletes; a folder that answers, an
         # empty one or a look that failed leaves the local copy.
-        if not store._really_gone(drive, ulid, _line):
+        if not store.really_gone(drive, ulid, _line):
             _line(f"{ulid} 確認不了雲端真的沒有它，本機的副本不動；下一次再試")
             return
         store.forget_local(paths, ulid)

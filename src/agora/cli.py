@@ -343,7 +343,7 @@ def _lost_in_cloud(paths: store.Paths, agora_id: str) -> bool:
         return False               # not up yet: ours, not another machine's delete
     drive = store.Drive(paths)
     try:
-        if not store._really_gone(drive, ulid, lambda _line: None):
+        if not store.really_gone(drive, ulid, lambda _line: None):
             return False           # there, empty, or the look failed: not a deletion
     except (ValueError, TypeError, KeyError, AttributeError):   # rclone said 0, output unreadable
         return False
