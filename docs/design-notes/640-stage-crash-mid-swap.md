@@ -1,16 +1,16 @@
-# #640：`stage` 中途被殺（`.old-`＋`.tmp-`）時，「還沒上傳」要看得到（設計 v4）
+# #640：`stage` 中途被殺（`.old-`＋`.tmp-`）時，「還沒上傳」要看得到（設計 v5）
 
 - 單：#640（d，架構師必經）。設計由架構師寫（**作者模式**）：架構師不審自己的設計，要由非作者照第 9 節的架構清單審過才算核准。
 - 依據的程式現況：main `041280e`。**行號以這個 commit 為準**；引用的程式原樣照抄，省略處用 `…`。
-- 版本：**v4**（2026-11-30）。狀態：設計提案（第 3 次退回後照 J-640-4 處置 M-1～M-3 與 L-1～L-3），等非作者審查。
-- 寫法：讀碼＋本席在副本的暫存原型（`/tmp/opencode/rev640-v4`，`agora.__file__` 指到副本；跑完不進 repo）＋既有測試在副本跑（第 6 節）。假 rclone；沒有連真的 Drive；沒有跑真的 `continue` agent；integration 的 `test_pull_push.py` 在此環境跳過；macOS 未驗。
+- 版本：**v5**（2026-11-30）。狀態：設計提案（第 4 次退回後照 J-640-5 做四件文字修正：中 1 (b)、低 1～低 3；範圍、契約編號與測試不動），等非作者審查（rev-42 只驗這四條）。
+- 寫法：讀碼＋本席在副本的暫存原型（`/tmp/opencode/rev640-v4`，`agora.__file__` 指到副本；跑完不進 repo）＋既有測試在副本跑（第 6 節）。v5 只改文字，沒有重跑探針與測試（第 1.3、6 節沿用 v4 的結果）。假 rclone；沒有連真的 Drive；沒有跑真的 `continue` agent；integration 的 `test_pull_push.py` 在此環境跳過；macOS 未驗。
 - 結論先講：
   1. **F1 成立**（1.1、1.2）：`stage` 在 `folder.rename(old)` 與 `tmp.rename(folder)` 之間被殺，`outbox/<ULID>` 不在、`.old-` 與 `.tmp-` 都在；`waiting_ulids` 看不到這個 id，`pull` 與 `sync` 會把 Drive 的舊版裝進 mirror／索引，下一次 `stage` 再刪掉 `.old-` 與 `.tmp-`。
   2. **範圍照 J-640-3 的 (1)～(4)**：讀者看得到 F1（不改名）、`stage` 第一步往前補完、`delete` 清 `.old-`／`.tmp-`、`background._waiting` 改用 `store.waiting_ulids`。其餘（v2 的鎖、上傳器修復、新狀態目錄、新公開名）整段拿掉，改列在第 8 節「已知限制與後續（另開 d）」。
   3. **plain `.old-` 的放回不動**：沒有 `.tmp-` 的 `.old-` 仍由既有的 `outbox_ulids` 放回；v2 的兩個既有測試改動因此撤回（5.2）。
-  4. **修復只有一個 writer**：同 ULID 的 `stage` 第一步；沒有鎖，沒有上傳器修復，沒有新的跨模組名。補完的完成判斷照 J-640-4 的 M-1：只有 `T` 已不存在且 `F` 在才算完成；`F` 在、`T` 還在 → `StoreError`（2.3、C-6／C-7、T-5b）。
+  4. **修復只有一個 writer**：同 ULID 的 `stage` 第一步；沒有鎖，沒有上傳器修復，沒有新的跨模組名。補完的完成判斷照 J-640-4 的 M-1：只有 `T` 已不存在且 `F` 是目錄才算完成；`F` 是目錄、`T` 還在 → `StoreError`（2.3、C-6／C-7、T-5b；這個保護只對那一次呼叫，見 C-7、L-2）。
   5. 範圍：`src/agora/store.py`、`src/agora/background.py`、`src/agora/cli.py` 的 `delete`，加新測試檔；一個實作 PR。
-  6. 已知限制（J-640-3 (5)、J-640-4 的 M-2／M-3）：沒有下一次寫回的 session 停在 waiting，最新版留在 `.tmp-`，上傳延後到下一次同 ULID 的 `stage` 或 `delete`；非節流的本機 `sync` 會把 `.tmp-` 索引起來，`search`／`continue` 看得到它；`restore_done` 把舊 `.done-` 放回 `F` 會遮住 F1（M-2）；`cloud_missing` 的 rescue 會刪掉 `O`／`T`（M-3）。都在第 8 節。
+  6. 已知限制（J-640-3 (5)、J-640-4 的 M-2／M-3、J-640-5）：沒有下一次寫回的 session 停在 waiting，最新版留在 `.tmp-`，上傳延後到下一次同 ULID 的 `stage` 或 `delete`；非節流的本機 `sync` 會把 `.tmp-` 索引起來，`search`／`continue` 看得到它；`restore_done` 把舊 `.done-` 放回 `F` 會遮住 F1（M-2）；`cloud_missing` 的 rescue 會刪掉 `O`／`T`（M-3）；M-1 的 `StoreError` 只保護那一次呼叫，`F` 被佔住時下一次 `stage` 會刪 `O`／`T`（後果與 M-2 同型）。都在第 8 節。
 
 ## 修訂紀錄
 
@@ -19,7 +19,8 @@
 | v1 | 初版：F1 的重現、呼叫端清單、修法選項 (a)(b)(c)、F2／F4 結論、C-1～C-11、測試清單、PR 切分、D-51 |
 | v2 | 回應 `REPORT-640-design-review.md`（H1、M1、M2、M3、L1～L6、S1～S3）與 J-640-1：讀者只回報（不 rename、不 probe）；修復移到 `stage` 第一步與上傳器（upload lock 下），用每 ULID 的鎖互斥；F1 往前補完、plain `.old-` 放回、`.old-`＋`outbox/<ULID>` 清掉舊版；契約、測試、風險全部重編；新增 spec 字樣三處（第 11 節）。 |
 | v3 | 回應 `REPORT-640-design-review2.md`（高 H-1、中 M-1～M-3、低 D-1／D-2、S-1～S-3）與 **J-640-3**：只留 (1)～(4)——讀者看得到 F1、`stage` 第一步往前補完、`delete` 清殘骸、`background._waiting` 改用 `store.waiting_ulids`；**拿掉** v2 的鎖、上傳器修復、新狀態目錄與新公開名，改列第 8 節。契約、測試、PR 切分重寫；plain `.old-` 的行為不動，v2 的兩個既有斷言改動撤回。 |
-| v4 | 回應 `REPORT-640-design-review3.md`（中 M-1～M-3、低 L-1～L-4）與 **J-640-4**：M-1 的完成判斷改成「只有 `T` 已不存在且 `F` 在才算完成；`F` 在、`T` 還在 → `StoreError`」，加 T-5b（L-3 一併關掉）；M-2 的 `restore_done` 遮蔽序列寫進 L-2；M-3 的 rescue `rmtree` 列進 1.4／2.4、C-9 旁註明「rescue 不保留 T」、加 T-9，後果列 L-8；L-1 補 7 個既有測試（含 integration 的跳過原因）；L-2 補 4 個呼叫端；L-4 已由 PM 還原，未列入。 |
+| v4 | 回應 `REPORT-640-design-review3.md`（中 M-1～M-3、低 L-1～L-4）與 **J-640-4**：M-1 的完成判斷改成「只有 `T` 已不存在且 `F` 是目錄才算完成；`F` 是目錄、`T` 還在 → `StoreError`」，加 T-5b（L-3 一併關掉）；M-2 的 `restore_done` 遮蔽序列寫進 L-2；M-3 的 rescue `rmtree` 列進 1.4／2.4、C-9 旁註明「rescue 不保留 T」、加 T-9，後果列 L-8；L-1 補 7 個既有測試（含 integration 的跳過原因）；L-2 補 4 個呼叫端；L-4 已由 PM 還原，未列入。 |
+| v5 | 回應 `REPORT-640-design-review4.md`（中 1、低 1～低 3）與 **J-640-5**：中 1 選 (b)——不改程式、不加新格；C-7 與 L-2 明寫「M-1 的 `StoreError` 只保護那一次呼叫；`F` 被別的版本佔住時，下一次 `stage` 會刪 `O`／`T`，後果與 M-2 同型（資料遺失），列入後續 d」，T-5b 註明只是第一次呼叫的保護。低 1：完成判斷全文（含 v4 列的同一句）與 D-51、總圖統一成「`F` 是目錄」。低 2：F2 的拒絕理由改成「要消除需要寫入者互斥，另案」。低 3：T-9 標明是「既有損失的釘子」。只改文字，範圍、契約編號與測試不動；第 1.3、6 節的探針與測試結果沿用 v4（未重跑）。 |
 
 ## 1. 現況與重現
 
@@ -115,7 +116,7 @@ def waiting_ulids(paths: Paths) -> set[str]:
 
 在副本 `/tmp/opencode/rev640-v4`（`agora.__file__` 指到副本；假 rclone；`tests/conftest.py` 的 `isolated_home`）跑：
 
-- **新行為探針**：`tests/unit/test_probe_640v4.py`（副本，12 個 pytest 測試，跑完不進 repo）——F1 的回報與唯讀、pull 拒絕、`--not-exist-delete` 拒絕、sync 跳過並索引 `.tmp-`、下一次 `stage` 把 `.tmp-` 當被替換的版本、補完後又失敗時保留補完版、補完失敗不動 `.old-`／`.tmp-`、`F` 在且 `T` 還在時補完丟錯（T-5b）、`delete` 後不復活、背景不把 F1 當完成、`seen_current` 不走快路徑、F1＋`cloud_missing` 的 rescue 不保留 `T`（T-9）。全部 12 passed。
+- **新行為探針**：`tests/unit/test_probe_640v4.py`（副本，12 個 pytest 測試，跑完不進 repo）——F1 的回報與唯讀、pull 拒絕、`--not-exist-delete` 拒絕、sync 跳過並索引 `.tmp-`、下一次 `stage` 把 `.tmp-` 當被替換的版本、補完後又失敗時保留補完版、補完失敗不動 `.old-`／`.tmp-`、`F` 是目錄且 `T` 還在時補完丟錯（T-5b）、`delete` 後不復活、背景不把 F1 當完成、`seen_current` 不走快路徑、F1＋`cloud_missing` 的 rescue 不保留 `T`（T-9）。全部 12 passed。
 - **既有測試**：第 6 節的 27 個單元檔 **1229 passed**，沒有改任何斷言（v2 的兩個改動撤回）；integration 的 `test_pull_push.py` 1 skipped（opencode 2.x 的整合指令）。
 
 ### 1.4 所有讀 `waiting_ulids`／`outbox_ulids`／`outbox_folders`／`_index_outbox` 的呼叫端，與其他會碰到 F1 的既有路徑
@@ -124,7 +125,7 @@ def waiting_ulids(paths: Paths) -> set[str]:
 
 **(A) 直接讀 `waiting_ulids`**
 
-| 呼叫端 | 它問什麼 | v4 下（F1） | 驗 |
+| 呼叫端 | 它問什麼 | v5 下（F1） | 驗 |
 |---|---|---|---|
 | `store.outbox_count`（`store.py:1136-1137`）→ `main` 的提醒（`cli.py:3383`）、`cmd_delete` 收尾要不要起上傳器（`cli.py:2973`） | 有幾筆未上傳 | 1：印 `outbox 有 1 筆未上傳`；`delete` 收尾可能起一個送不出去的上傳器（既有行為；後果見第 8 節 L-1） | 推論（`outbox_count` 是一行） |
 | `store.kick_uploader`（`store.py:3188`） | 要不要起背景 | 啟動；背景送不出去，會留下來（第 8 節 L-1） | 推論 |
@@ -140,7 +141,7 @@ def waiting_ulids(paths: Paths) -> set[str]:
 
 **(B) 經 `outbox_ulids`／`outbox_folders`／`_index_outbox`**
 
-| 呼叫端 | v4 下（F1） | 驗 |
+| 呼叫端 | v5 下（F1） | 驗 |
 |---|---|---|
 | `store.upload_batch`（`store.py:2290`） | `outbox_ulids` 不含，`.tmp-` 也不送；殘骸留在原地（L-1） | 原型（T-7） |
 | `store._index_outbox`（`:1351-1362`） | 改用 `outbox_folders`；F1 指到 `.tmp-`，`remember` 最新版 | 原型（T-3） |
@@ -153,7 +154,7 @@ def waiting_ulids(paths: Paths) -> set[str]:
 
 **(C) 不經這四個函式、但會讀或動 F1 的既有路徑**（J-640-4 的 L-2／M-3）
 
-| 呼叫端 | 它做什麼 | v4 下（F1） | 驗 |
+| 呼叫端 | 它做什麼 | v5 下（F1） | 驗 |
 |---|---|---|---|
 | `cli._save`（`cli.py:265`） | 寫回前問 `store.never_confirmed`，決定 `stage` 的 `update` | 讀 `O`（`F` 不在時的既有規則）；`O` 沒有 `.update` → `update=False`，有 → 照呼叫端；`T` 的 `.update` 不參與這一行 | 推論（讀碼） |
 | `cli.cmd_delete`（`cli.py:2943`） | 刪除前問 `never_confirmed`，決定垃圾桶佇列的 never_confirmed 標記 | 讀 `O`（`F` 不在時的既有規則）；只影響佇列標記（Drive 可能收過哪一版），不影響本設計的 waiting | 推論（讀碼） |
@@ -161,14 +162,14 @@ def waiting_ulids(paths: Paths) -> set[str]:
 | `background.process_trash_queue`（`background.py:69`） | `never_confirmed=store.queue_never_confirmed(...)` | 讀 delete 寫的佇列標記，不讀 outbox；F1 不影響 | 推論（讀碼） |
 | `cli` rescue 收尾（`cli.py:1721-1723`） | `is_new` 的 rescue 在 mint 後把 `("", ".old-", ".tmp-")` 都 `rmtree` | F1＋`cloud_missing` 的接續會刪掉 `O` 與 `T`（`T` 是最新完整版）；這是既有行為，T-9 釘住結果，後果與後續見 L-8 | 原型（T-9） |
 
-## 2. 修法：J-640-3 的範圍（v4）
+## 2. 修法：J-640-3 的範圍（v5）
 
 ### 2.1 J-640-3 逐項處置
 
 | J-640-3 | 處置 | 落在 |
 |---|---|---|
 | (1) 讀者只回報、不改名；`waiting_ulids` 在 F1 形狀算「還沒上傳」，pull／sync／TUI／提醒因此拒絕或跳過；既有 plain `.old-` 放回不動；不加鎖、不改上傳器 | **採用**。新增唯讀的 `_swap_remnants`（F1 → `.tmp-`）；`waiting_ulids` 與 `outbox_folders` 用它；`outbox_folders` 也讓 `seen_current` 走完整同步、`_index_outbox` 把最新版寫回；`outbox_ulids` 與 `_restorable_old` 的 plain `.old-` 放回照舊 | 2.3、2.4 #3～#7、C-1～C-5 |
-| (2) `stage` 第一步遇到 F1 往前補完（`tmp→folder`，輸的 `FileNotFoundError` 視為對方已完成），之後照常；補不起來丟 `StoreError`、不動 `.old-`／`.tmp-` | **採用**，完成判斷照 J-640-4 的 M-1 收緊：只有 `T` 已不存在且 `F` 在才算完成；`F` 在、`T` 還在 → `StoreError`。只在 `stage` 自己、在任何刪除之前；共用 `_swap_remnants` 的形狀判斷 | 2.3、2.4 #1～#2、#4、C-6～C-8、T-5b |
+| (2) `stage` 第一步遇到 F1 往前補完（`tmp→folder`，輸的 `FileNotFoundError` 視為對方已完成），之後照常；補不起來丟 `StoreError`、不動 `.old-`／`.tmp-` | **採用**，完成判斷照 J-640-4 的 M-1 收緊：只有 `T` 已不存在且 `F` 是目錄才算完成；`F` 是目錄、`T` 還在 → `StoreError`。只在 `stage` 自己、在任何刪除之前；共用 `_swap_remnants` 的形狀判斷 | 2.3、2.4 #1～#2、#4、C-6～C-8、T-5b |
 | (3) `delete` 一併清 `.old-`／`.tmp-`（高 H-1） | **採用**。`cmd_delete` 的 `rmtree` 加兩行 | 2.4 #10、C-9 |
 | (4) `background._waiting` 改用 `store.waiting_ulids`（中 M-1） | **採用**。一行；版本是 `(ulid, None)` 也表示「還沒完成」 | 2.4 #9、C-10 |
 | (5) 範圍外、另開 d：沒有下一次寫回的修復（上傳器端補完＋每 ULID 的鎖，含 v2 審查的 M-2／M-3） | **不做**，寫成第 8 節 L-1／L-2；第 3 輪審查 M-2 的遮蔽序列在 L-2，M-3 的 rescue 在 L-8；由 PM 在本單收尾時開 d | 第 8 節 |
@@ -179,11 +180,11 @@ def waiting_ulids(paths: Paths) -> set[str]:
 
 **選 J-640-3 的 (1)～(4) 為全部範圍；v2 的鎖與上傳器修復整段不採。** 理由：
 
-1. **v2 的修復把寫入者擴到 7 個以上、波及四個檔**（`restore_done`、`_put_back`、上傳器的 set-aside、`_claim_rescue_entry`、rescue 的 `rmtree`、`delete`、`stage`），每輪審查都長出新縫；PM 在 J-640-3 判斷設計成本已超過「兩個 rename 之間被殺」這個窄窗的價值。v4 只修「不再丟資料」的最小路徑。
+1. **v2 的修復把寫入者擴到 7 個以上、波及四個檔**（`restore_done`、`_put_back`、上傳器的 set-aside、`_claim_rescue_entry`、rescue 的 `rmtree`、`delete`、`stage`），每輪審查都長出新縫；PM 在 J-640-3 判斷設計成本已超過「兩個 rename 之間被殺」這個窄窗的價值。v5 只修「不再丟資料」的最小路徑。
 2. **讀者只回報、writer 只補完**：F1 的最新完整版是 `.tmp-`（1.1 的寫入順序：`session.md` 在 `:1091` 寫入、`:1094` fsync 之後才進 swap）；`stage` 第一步把它改名 `outbox/<ULID>`，之後照常換成這一輪的新版。這樣「被這一輪替換的版本」是 `.tmp-` 的內容，不是 `.old-` 的舊版；T-4 斷言 `folder→.old-` 時讀到的是補完版。
 3. **為什麼不做上傳器端的修復**：J-640-3 (1) 明示不改上傳器；沒有下一次寫回時，殘骸停在 waiting（L-1）。非節流的 `sync` 會把 `.tmp-` 寫進 mirror／索引（`_index_outbox` 改用 `outbox_folders`），所以下一次完整同步之後 `search` 看得到最新版；只有「送上 Drive」延後。
 4. **為什麼保留 `outbox_folders` 與 `_index_outbox` 的改動**：只改 `waiting_ulids` 時，sync 會跳過下載，但 mirror／索引停在崩潰前的版本；`search`／TUI 看到的是那一版，`seen_current` 也可能走快路徑。`outbox_folders` 指到 `.tmp-` 讓 `seen_current` 回 `None`、`_index_outbox` 在非節流的 sync 把最新版補進 mirror／索引（T-3 斷言 mirror／索引是 v3），讀者看到的是最新版。這兩個仍是讀者／索引，沒有鎖；它們不是「下一次寫回的內容從哪裡來」的保證——寫回的內容是 agent 的 export，不是 mirror 的 `session.md`。
-5. **不採 v1 的「讀者放回」**：H1 的執行者是「讀者記下 `.old-` 後再 rename」；v4 對 F1 不讓讀者 rename（T-1 斷言），放回只保留既有的 plain `.old-` 路徑（C-2）。
+5. **不採 v1 的「讀者放回」**：H1 的執行者是「讀者記下 `.old-` 後再 rename」；v5 對 F1 不讓讀者 rename（T-1 斷言），放回只保留既有的 plain `.old-` 路徑（C-2）。
 6. **不採「只計入、不補完」**：下一次 `stage` 的 `rmtree(tmp)`（`:1042`）會先刪掉 `.tmp-`；不在那之前把它改名，`T` 的內容就不會被當成這一輪替換的版本。T-4 斷言 `folder→.old-` 時讀到的是 `T`。
 
 ### 2.3 F1 的完整規則（定義）
@@ -250,7 +251,7 @@ def waiting_ulids(paths: Paths) -> set[str]:
 
 ## 3. F2、F4 的結論（不改；理由只在這裡）
 
-**F2 不改**：`_waiting` 回答之後、`mirror_one` 下載之前有競態。要消除得讓 pull 與寫回共用一把跨行程鎖（或下載到暫存檔、套用前再驗一次，仍有同樣的窗）。後果是暫時的：上傳確認後下一次 sync 把 mirror／索引補回。`_write_target` 讀舊 header 的影響是推論、未驗。要修的是「用舊列表判 raw／套用」的整個問題，不是 #640 的 waiting 定義，另開單。`pull` 的統計仍是 `(1, 0)`。
+**F2 不改**：`_waiting` 回答之後、`mirror_one` 下載之前有競態。要消除需要寫入者互斥，另案（或下載到暫存檔、套用前再驗一次，仍有同樣的窗）。後果是暫時的：上傳確認後下一次 sync 把 mirror／索引補回。`_write_target` 讀舊 header 的影響是推論、未驗。要修的是「用舊列表判 raw／套用」的整個問題，不是 #640 的 waiting 定義，另開單。`pull` 的統計仍是 `(1, 0)`。
 
 **F4 不改**：`outbox/.bad` 是「讀不懂、不能送」的隔離區，不是「還沒確認上傳的可送版本」。計入 `waiting_ulids` 會讓 sync 的 guard 一直跳過這個 id、Drive 之後有好的新版本也收不到；每個指令都說「1 筆未上傳」、每次 kick 一個不能處理它的上傳器。隔離版本仍在 `.bad/<ULID>`，`bad_count` 每個指令都提醒（`cli.py:3390`）。`pull` 會把 Drive 舊版裝進 mirror／索引；本機的壞版本仍在 `.bad`。L5 的「pull 印一行」由 J-640-2 裁定不做。
 
@@ -266,7 +267,7 @@ def waiting_ulids(paths: Paths) -> set[str]:
 | C-4 | **sync**：F1 存在、一次非節流的 `sync`（`throttle=False`）→ `guard` 含這個 id；這一輪不比對、不下載、不說「還沒寫完」、不把它當「雲端沒有」的候選；`_index_outbox` 用 `outbox_folders` 的 `T` `remember`；結束時 mirror 的 `session.md` 與索引列同版（T-3）。節流中的 sync 可能在 `_index_outbox` 之前返回（不改變 guard 的判斷）。若 F1 在 guard 之後才形成：`_local_ahead` 的當下 `waiting_ulids` 會含它；`_index_outbox` 在迴圈之後把最新版寫回（未單獨測）。**拒絕情境**：`remember` 讀不到 `T/session.md` → 既有 `_index_outbox` 的 `except` 跳過，mirror／索引可能停在 Drive 版。 |
 | C-5 | **唯讀清單與快路徑**：F1 存在時，`outbox_folders` 回這個 ULID 且指到 `T`，不 rename、不改任何檔名；`seen_current(paths, index, ULID)` 在 `local()` 因 `ulid in outbox_folders` 回 `None`（T-8）。`migrate.outbox_legacy` 讀 `T` 的 header（唯讀；推論，沒有 F1 的 migrate 測試）。**拒絕情境**：`T/session.md` 讀不到 → `migrate` 的既有 `except` 跳過這一筆。 |
 | C-6 | **`stage` 往前補完**：F1 存在時，同 ULID 的 `stage` 在寫任何新檔、刪任何舊檔之前，先把 `T` 改名成 `F`、清掉 `O`；它自己被替換的 entry 是 **T 的內容**（T-4 在 `folder→.old-` 的 rename 讀 `O/session.md`）；完成後 `F` 是新版、`O`／`T` 不在。**完成判斷**：rename 成功，或 rename 失敗但 `T` 已不存在且 `F` 是目錄（另一個 finisher 把 `T` 改名成 `F`）；只有這兩種算完成。`F` 是目錄、`T` 還在 → `StoreError`，`O`／`T` 不動（C-7、T-5b）。**拒絕情境**：其他任何 `OSError` 且不滿足完成條件 → `stage` 丟 `StoreError`，`O`／`T` 原樣留著（C-7）。 |
-| C-7 | **補完失敗不動檔**：F1 存在、`T→F` 的 rename 丟 `PermissionError`（`T` 仍在、`F` 不在），或 `F` 是目錄、`T` 還在（別的寫入者放回了 `F`，不是這份 `T`）→ `stage` 丟 `StoreError`；`F` 的內容、`O` 與 `T/session.md` 不變（T-5、T-5b）。 |
+| C-7 | **補完失敗不動檔**：F1 存在、`T→F` 的 rename 丟 `PermissionError`（`T` 仍在、`F` 不在），或 `F` 是目錄、`T` 還在（別的寫入者放回了 `F`，不是這份 `T`）→ `stage` 丟 `StoreError`；`F` 的內容、`O` 與 `T/session.md` 不變（T-5、T-5b）。**只保護那一次呼叫**：這個 `StoreError` 只保住這一次的 `O`／`T`；`F` 被別的版本佔住（不是這份 `T`）之後，下一次同 ULID 的 `stage` 不把它當 F1（`F` 在），會先 `rmtree` `T`（`store.py:1042`）再 `rmtree` `O`（`:1097`），後果與 M-2 同型（資料遺失：本機版本未送就丟、Drive 收到舊版），列入後續 d（L-2）。 |
 | C-8 | **補完後再失敗保留補完版**：F1 存在、`T→F` 成功之後，`stage` 在寫新 `T` 的途中失敗（例如 `session.md` 寫入 `OSError`）→ `F` 仍是補完的 `T` 內容、`O`／`T` 不在、`stage` 把原本的例外丟出（T-4b）。 |
 | C-9 | **`delete` 清殘骸**：F1 存在、`agora delete session <id> --yes` 成功 → `outbox/<ULID>`、`.done-`、`.old-`、`.tmp-` 都不在，`waiting_ulids` 不含這個 id；之後 `upload_batch` 沒有東西可送，Drive 的 `sessions/<ULID>` 不存在（T-6）。**拒絕情境**：`delete` 期間另一個 writer 重建了其中一個名字 → 不在本條（沒有刪除與 stage 的鎖；L-2）。**旁（既有，不在本條）**：`continue` 接續一個 `cloud_missing` 的 session 時，`cli.py:1721-1723` 的 rescue 收尾會 `rmtree` `O`／`T`，**rescue 不保留 `T`**（2.4 #11、T-9、L-8）。 |
 | C-10 | **背景的判斷一致**：F1 存在 → `background._waiting` 含這個 ULID（版本 `(ulid, None)`）；`background.run` 不會說「結束、剩下 0」；inline `background.start` 回 `FAILED`（T-7）。**拒絕情境**：F1 在 `run` 放掉 upload lock 之後才形成 → 這一輪看不到，下一個指令再處理（既有「放掉鎖之後再看一次」的設計）。 |
@@ -287,9 +288,9 @@ def waiting_ulids(paths: Paths) -> set[str]:
 | C-4 | **T-3（sync）**：承 T-1；`store.sync(throttle=False)`；斷言 mirror／索引的 `session.md` 是 **v3**（`_index_outbox` 用 `outbox_folders` 的 `T`）、Drive 的 `session.md` 沒變、`O`／`T` 仍在。**改壞驗證**：把 `_index_outbox` 改回 `outbox_ulids` → mirror 停在 v2，斷言紅。 |
 | C-5 | **T-8（`seen_current` 不走快路徑）**：承 T-1；`store.seen_current(paths, store.Index(paths), ULID)` 回 `None`。**改壞驗證**：把 `outbox_folders` 的 `_swap_remnants` 拿掉 → 快路徑可能命中，斷言紅或走 Drive（以 spy 斷言 Drive 沒被呼叫）。 |
 | C-6 | **T-4（下一次寫回先補完）**：承 T-1；直接呼叫 `store.stage` v4，在 `folder→.old-` 的 rename 時讀 `O/session.md`，斷言是 **v3**（不是 v2）；同時斷言 hook 至少觸發一次（`seen` 非空）；stage 成功後 `F` 是 v4、`O`／`T` 不在。**改壞驗證**：拿掉 `stage` 開頭的 `_finish_crashed_swap` → `folder.rename(old)` 讀到的是 v2，斷言紅。 |
-| C-7 | **T-5（補完失敗）**：monkeypatch `Path.rename`，讓 `T→F` 丟 `PermissionError`；`stage` 丟 `StoreError`；`F` 不在、`O`／`T` 原樣、`session.md` 內容不變。**T-5b（`F` 在、`T` 還在）**：承 T-1；monkeypatch `Path.rename`，在 `T→F` 之前把另一個目錄放到 `F`（`session.md` 寫上別的內容），再讓原 rename 丟 `ENOTEMPTY`；`stage` 丟 `StoreError`；`T/session.md` 仍是 v3、`O/session.md` 仍是 v2、`F/session.md` 是那個別的內容。**改壞驗證**：把 `_finish_crashed_swap` 的 `StoreError` 改成吞掉 → `stage` 會刪掉 `O`／`T`，斷言紅；把完成判斷改成「只要 `F` 在就完成」→ T-5b 會刪掉 `T`，斷言紅。 |
+| C-7 | **T-5（補完失敗）**：monkeypatch `Path.rename`，讓 `T→F` 丟 `PermissionError`；`stage` 丟 `StoreError`；`F` 不在、`O`／`T` 原樣、`session.md` 內容不變。**T-5b（`F` 是目錄、`T` 還在）**：承 T-1；monkeypatch `Path.rename`，在 `T→F` 之前把另一個目錄放到 `F`（`session.md` 寫上別的內容），再讓原 rename 丟 `ENOTEMPTY`；`stage` 丟 `StoreError`；`T/session.md` 仍是 v3、`O/session.md` 仍是 v2、`F/session.md` 是那個別的內容。**改壞驗證**：把 `_finish_crashed_swap` 的 `StoreError` 改成吞掉 → `stage` 會刪掉 `O`／`T`，斷言紅；把完成判斷改成「只要 `F` 在就完成」→ T-5b 會刪掉 `T`，斷言紅。**這只是第一次呼叫的保護**：`F` 被佔住後，下一次 `stage` 會刪 `O`／`T`，後果見 C-7、L-2（不在這條測試的保證內）。 |
 | C-8 | **T-4b（補完後再失敗）**：承 T-1；monkeypatch `_write_file` 讓新 `T/session.md` 寫入丟 `OSError`；`stage` 丟 `OSError`；`F` 是 v3、`O`／`T` 不在。**改壞驗證**：把補完移到 `rmtree(tmp)` 之後 → 補完版已被刪，斷言紅。 |
-| C-9 | **T-6（delete 後不復活）**：承 T-1；`agora delete session <id> --yes` → `O`／`T`／`F`／`D` 都不在、`waiting_ulids` 不含 ULID；再跑 `upload_batch` → Drive 的 `sessions/<ULID>` 不存在。**T-9（旁，既有 rescue）**：承 T-1；把索引標成 `cloud_missing`，用 `cli._write_one(..., check_drive=False)`（continue 的週期寫回）接續這個 id → 新 session 被 mint（`target != 原 id`）；`O`／`T` 都被 rescue 的 `rmtree` 刪掉、`outbox/<ULID>` 不在；這是既有行為，斷言釘住的是「rescue 不保留 `T`」（L-8）。**改壞驗證**：拿掉 `cmd_delete` 的兩行 `rmtree` → `O`／`T` 仍在、`waiting_ulids` 仍含 ULID（每個指令說未上傳；本版的上傳器不會送它，但殘骸留著，L-1／L-2），斷言紅。T-9 沒有改壞驗證：它釘住的是既有行為（L-8），不是本設計的改動。 |
+| C-9 | **T-6（delete 後不復活）**：承 T-1；`agora delete session <id> --yes` → `O`／`T`／`F`／`D` 都不在、`waiting_ulids` 不含 ULID；再跑 `upload_batch` → Drive 的 `sessions/<ULID>` 不存在。**T-9（旁，既有 rescue；既有損失的釘子）**：承 T-1；把索引標成 `cloud_missing`，用 `cli._write_one(..., check_drive=False)`（continue 的週期寫回）接續這個 id → 新 session 被 mint（`target != 原 id`）；`O`／`T` 都被 rescue 的 `rmtree` 刪掉、`outbox/<ULID>` 不在；這是既有行為，斷言釘住的是「rescue 不保留 `T`」（L-8）。**改壞驗證**：拿掉 `cmd_delete` 的兩行 `rmtree` → `O`／`T` 仍在、`waiting_ulids` 仍含 ULID（每個指令說未上傳；本版的上傳器不會送它，但殘骸留著，L-1／L-2），斷言紅。T-9 沒有改壞驗證：它是既有損失的釘子，不是本設計的保證（修 L-8 時這條會紅，照 J-640-5 保留）。 |
 | C-10 | **T-7（背景判斷一致）**：承 T-1；`background._waiting` 含 ULID；inline `background.start` 回 `FAILED`；Drive 的 `session.md` 不變、`O`／`T` 仍在。**改壞驗證**：把 `_waiting` 改回 `outbox_ulids` → `start` 回 `FINISHED`，斷言紅。 |
 | C-11 | 同 T-7 的第二段：`upload_batch` 回空清單、Drive 不變、`O`／`T` 仍在。 |
 | C-12 | `git diff --stat` 只有三個程式檔與新測試檔；`grep` 沒有第二個 waiting 判斷、沒有新的 `flock` 呼叫、沒有新的補完入口、沒有新狀態目錄、沒有新公開名；第 6 節的 27 個單元檔與 integration 的跳過原樣綠。 |
@@ -356,7 +357,7 @@ v2 說 `test_pull_done_window_613.py::test_pull_counts_a_crashed_stage_old_entry
 | # | 限制 | 後果 | 後續 |
 |---|---|---|---|
 | L-1 | **沒有下一次寫回的修復**：F1 的 `.tmp-` 只由同 ULID 的下一次 `stage`（或 `delete`）處理；上傳器、`push`、`recover_swaps` 都不補完 | 最新版留在 `.tmp-`、前一版留在 `.old-`；`waiting_ulids` 一直回報，每個指令說「outbox 有 1 筆未上傳」，detached 上傳器跑一輪送不出去；`continue` 可能在 `_wait_target_settled` 等最多 15 秒（`cli.py:2120`）。非節流的 sync 會把 `.tmp-` 寫進 mirror／索引（T-3），所以下一次完整同步之後 `search` 看得到最新版；節流中的 sync 不跑 `_index_outbox`。只有「送上 Drive」延後 | 另開 d：上傳器端補完＋每 ULID 的 swap lock（v2 的 2.4 #1、#7～#9、#13～#16 與 C-6／C-11；含 v2 審查 M-3 的等待訊息／逾時） |
-| L-2 | **沒有 writer 鎖**：其他會動 F／O／T 的寫入者不在同一把鎖下（`restore_done`、`_put_back`、上傳器的 `folder.rename(done)`、`_claim_rescue_entry`、rescue 的 `rmtree`、`delete`）；兩個同 ULID 的 `stage` 仍共用 `.tmp-`。**兩個交錯**：(a) `stage` 的 `tmp.rename(folder)` 撞到剛放回的 `F`，`except` 刪掉自己的 `T`，那一輪的版本由 `stage` 報錯（v2 審查的 P2 在副本重現過；v3／v4 沒有改這個窗口）。(b) **審查 M-2 的遮蔽序列（推論，未重現）**：上傳者 U1 把 `F=v1` 改名 `D=v1` 後死掉 → stage A 寫 v2（`F` 不在，走 `T→F`，`F=v2`）→ stage B 寫 v3、`F.rename(O)` 後在 `T→F` 前死掉（`F` 不在、`O=v2`、`T=v3`、`D=v1`）→ 下一個 `background.run` 的 `restore_done`／`_put_back` 把 `D→F`（`F=v1`）；此後 `F` 在、`O`／`T` 也在，不是 F1，讀者看 `F=v1`，上傳器把 v1 送上 Drive；下一次 stage 的 `rmtree(O)`／`rmtree(T)` 刪掉 v2／v3 | **後果**：本機 v2 沒送過就丟、Drive 收到 v1（M-2）；同一 ULID 的並行 `stage` 沒有保證（v2 R-2） | 另開 d（與 L-1 同一張）：所有 F／O／T 的寫入者進 swap lock、blocking 的等待訊息／逾時（v2 審查的 M-2／M-3） |
+| L-2 | **沒有 writer 鎖**：其他會動 F／O／T 的寫入者不在同一把鎖下（`restore_done`、`_put_back`、上傳器的 `folder.rename(done)`、`_claim_rescue_entry`、rescue 的 `rmtree`、`delete`）；兩個同 ULID 的 `stage` 仍共用 `.tmp-`。**三個交錯**：(a) `stage` 的 `tmp.rename(folder)` 撞到剛放回的 `F`，`except` 刪掉自己的 `T`，那一輪的版本由 `stage` 報錯（v2 審查的 P2 在副本重現過；v3／v4 沒有改這個窗口）。(b) **審查 M-2 的遮蔽序列（推論，未重現）**：上傳者 U1 把 `F=v1` 改名 `D=v1` 後死掉 → stage A 寫 v2（`F` 不在，走 `T→F`，`F=v2`）→ stage B 寫 v3、`F.rename(O)` 後在 `T→F` 前死掉（`F` 不在、`O=v2`、`T=v3`、`D=v1`）→ 下一個 `background.run` 的 `restore_done`／`_put_back` 把 `D→F`（`F=v1`）；此後 `F` 在、`O`／`T` 也在，不是 F1，讀者看 `F=v1`，上傳器把 v1 送上 Drive；下一次 stage 的 `rmtree(O)`／`rmtree(T)` 刪掉 v2／v3。(c) **M-1 的 `StoreError` 只保護那一次呼叫**：`F` 被別的版本佔住（`F` 是目錄、`T` 還在，不是這份 `T`；例如 (b) 的 `restore_done` 把舊版放回）時，`stage` 這一次丟 `StoreError`；下一次同 ULID 的 `stage` 不把它當 F1（`F` 在），先 `rmtree` `T`（`store.py:1042`）再 `rmtree` `O`（`:1097`），後果與 (b) 的 M-2 同型（資料遺失：本機版本未送就丟、Drive 收到舊版）。 | **後果**：本機 v2 沒送過就丟、Drive 收到 v1（M-2）；同一 ULID 的並行 `stage` 沒有保證（v2 R-2）；M-1 的單次保護不改變這個後果 | 另開 d（與 L-1 同一張）：所有 F／O／T 的寫入者進 swap lock、blocking 的等待訊息／逾時（v2 審查的 M-2／M-3）；M-1 的單次保護與 M-2 同型，列入後續 d、一併評估 |
 | L-3 | **plain `.old-` 的既有復活路徑**：`F`＋`O` 同時在（swap 後、`rmtree(old)` 前被殺），之後 `F` 被上傳器搬成 `.done-`、確認、刪掉，`.old-` 就變成「沒有 `F` 的 `.old-`」，下一次被 `outbox_ulids` 放回；`.done-`＋`.old-` 同時在時，`_restorable_old` 也可能先放回 `O` | 舊版可能被再送一次（今天就有；不是本設計新增） | 另開 d（v2 的 C-12／C-13：`F` 或 `D` 在時清 `O`）；`delete` 現在會清 `O`／`T`，已刪的不會復活（C-9） |
 | L-4 | **T-only 與 partial `.tmp-`**：第一次 stage 在 swap 前被殺（沒有 `.old-`），或 `.tmp-` 寫到一半（有 `.old-` 但沒有 `session.md`） | 不是 entry：不計 waiting、不放回；今天的 `tests/unit/test_cli_sync.py:909` 的 known sliver 與 `_restorable_old` 的 `.tmp-` 判斷都是既有行為 | 另開 d（「把完整的 `.tmp-` 當新 entry」需要另一條規則與測試；`session.md` 不是原子寫入，不能只憑存在判斷完整） |
 | L-5 | **`_staged_as` 不認 F1**：`cli._staged_as` 只看 `outbox/<ULID>`／`.done-`，`waiting_ulids` 含 F1 也讀不到 `.tmp-` | rescue 的 adoption 與今天相同（F1 的 rescue 不會被下一輪採用；T-only 也不會） | 另開 d 或隨 L-1 一起評估 |
@@ -376,14 +377,14 @@ v2 說 `test_pull_done_window_613.py::test_pull_counts_a_crashed_stage_old_entry
 6. **契約**：C-1～C-12 逐條對到第 5 節；沒有消除的窗寫在第 3 節與第 8 節。
 7. **不重做 #610／#613**：`sync` 的 `guard`／`_local_ahead` 與 pull 的 `_waiting` 都不改一行；本設計只讓它們共用的 `waiting_ulids` 認得 F1，並把 `_index_outbox` 的 folder 來源改成 `outbox_folders`（同一份 `_swap_remnants`）。
 8. **範圍**：一個實作 PR（7）；主 spec 不改（v2 的三處撤回，7）；F2／F4 不改（3）；L-1～L-8 是另開 d。
-9. **落點**：D-51 與總圖（`docs/architecture/overview.md` 的 #613 節與 #640 節）隨本設計在同一個 commit 更新；`:269` 與 `:271` 的「現在式」改成與 v4 一致（未實作／設計處理中）。
+9. **落點**：D-51 與總圖（`docs/architecture/overview.md` 的 #613 節與 #640 節）隨本設計在同一個 commit 更新；`:269` 與 `:271` 的「現在式」改成與 v5 一致（未實作／設計處理中）。
 
-## 10. 決策 D-51（提案，v4）
+## 10. 決策 D-51（提案，v5）
 
 完整的一列在 `docs/architecture/decisions.md` 的 D-51（與本文件同一個 PR）。摘要：
 
 - 讀者（`waiting_ulids`／`outbox_folders`／`_index_outbox`）看得到 F1：最新版是 `.tmp-`；`outbox_ulids` 只回 `outbox/<ULID>`；plain `.old-` 的放回照舊（既有行為）。
-- writer 只有 `stage` 的第一步：F1 → `.tmp-` 改名 `outbox/<ULID>`、清 `.old-`，之後照常；完成判斷是「只有 `T` 不在且 `F` 在」，`F` 在、`T` 還在 → `StoreError`，不動 `.old-`／`.tmp-`（J-640-4 的 M-1）。
+- writer 只有 `stage` 的第一步：F1 → `.tmp-` 改名 `outbox/<ULID>`、清 `.old-`，之後照常；完成判斷是「只有 `T` 不在且 `F` 是目錄」，`F` 是目錄、`T` 還在 → `StoreError`，不動 `.old-`／`.tmp-`（J-640-4 的 M-1；只保護那一次呼叫，見 C-7、L-2）。
 - `delete` 清 `.old-`／`.tmp-`；`background._waiting` 用 `store.waiting_ulids`。
 - 沒有鎖、上傳器修復、新狀態目錄、新公開名（J-640-3 的範圍）。
 - 已知限制：沒有下一次寫回時，F1 停在 waiting；上傳器／`push` 不送它；其他 F／O／T 寫入者不在鎖下，含 `restore_done` 遮住 F1 的 M-2（第 8 節 L-2）；`cloud_missing` 的 rescue 不保留 `T`（L-8、M-3）。
@@ -395,7 +396,7 @@ v2 說 `test_pull_done_window_613.py::test_pull_counts_a_crashed_stage_old_entry
 
 v2 的三處改動（`openspec/specs/session-sync/spec.md:357`、`:364`、`:463`）**撤回**：
 
-1. `:357`（搬遷盤點只讀 metadata）與 `:364`（`outbox_legacy`）說「下次指令會放回的 `.old-<ULID>`」——v4 的 plain `.old-` 仍由 `outbox_ulids` 放回，這兩句仍然成立；`outbox_folders` 現在也會列 F1 的 `.tmp-`，是列舉的補充（C-5／T-8 斷言 `outbox_folders` 的實際回報）。
+1. `:357`（搬遷盤點只讀 metadata）與 `:364`（`outbox_legacy`）說「下次指令會放回的 `.old-<ULID>`」——v5 的 plain `.old-` 仍由 `outbox_ulids` 放回，這兩句仍然成立；`outbox_folders` 現在也會列 F1 的 `.tmp-`，是列舉的補充（C-5／T-8 斷言 `outbox_folders` 的實際回報）。
 2. `:463`（同步不得丟掉或覆蓋本機尚未確認上傳的版本，第一類）的列舉是「`.old-`／`.done-`」；F1 的 `.tmp-` 由條文第一句「本機還沒確認上傳的版本」涵蓋。要不要在列舉補 `.tmp-` 是文字補充，由 PM 決定。
 
 不改的：`:78` 的 pull 條文說「在 outbox」，D-49 已經把它定義成 `waiting_ulids`；本設計只是讓 `waiting_ulids` 多認 F1，不新增第二個定義。`:32`（push 先送 outbox）不受影響；`.old-`／`.tmp-` 是 dot 名，既有「以 `.` 開頭的檔不上傳」已涵蓋（`session-sync:32`）。
