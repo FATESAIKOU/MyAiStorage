@@ -326,30 +326,32 @@ def _header_for(index: store.Index, agora_id: str) -> dict:
 
 
 def _lost_in_cloud(paths: store.Paths, agora_id: str) -> bool:
-    """Whether a full listing of Drive says this session is gone (review M1).
+    """Whether Drive says this session is gone (review M1, #608 C-3).
 
     The marker cannot answer alone: it moves on a sync, a throttled one can be five
-    minutes old, and a session being continued is never marked at all (Q2). This
-    asks Drive again, and the whole listing rather than one folder, because "not
-    found" about a single folder is not to be trusted (S1-4b). Three things are not
-    a deletion: being offline (F2), having no sessions/ to list (N12), and still
-    sitting in our own outbox (F3, Q2). Each of those answers False: unknown is not
-    deleted.
+    minutes old, and a session being continued is never marked at all (Q2). So one
+    directed look at the session's own folder goes first (#608): a folder that answers is
+    there, and no listing is needed. Only a look that says "not there" (or only orphans)
+    is checked against the whole listing, because "not found" about a single folder is not
+    to be trusted on its own (S1-4b). Three things are not a deletion: being offline (F2),
+    having no sessions/ to list (N12), and still sitting in our own outbox (F3, Q2). Each
+    of those answers False: unknown is not deleted. A look whose answer we cannot read
+    is unknown too (C-17); a bad look-timeout setting is an error and is raised.
     """
     ulid = _ulid_of(agora_id)
     if ulid in store.waiting_ulids(paths) and store.never_confirmed(paths, ulid):
         return False               # not up yet: ours, not another machine's delete
     drive = store.Drive(paths)
     try:
+        if not store._really_gone(drive, ulid, lambda _line: None):
+            return False           # there, empty, or the look failed: not a deletion
+    except (ValueError, TypeError, KeyError, AttributeError):   # rclone said 0, output unreadable
+        return False
+    try:
         remote = drive.list_sessions()
     except store.StoreError:
         return False
-    if remote is None or ulid in remote:
-        return False
-    # The listing misses it - which a bad Drive day does to live folders too (#152). One directed
-    # look settles it (#159): only "not there" is a deletion; a folder that answers or a look that
-    # fails is "unknown", i.e. False, like being offline.
-    return store._really_gone(drive, ulid, lambda _line: None)
+    return remote is not None and ulid not in remote
 
 
 def _cloud_lost(agora_id: str, index: "store.Index | None" = None) -> str:

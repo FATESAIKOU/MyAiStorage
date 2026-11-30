@@ -205,6 +205,21 @@ stderr 最後一行 MUST 是單獨一行、足以說明：`[agora] session agora
 - **WHEN** 同上留著 5 筆，再跑 `agora import …` 或 `agora search …`
 - **THEN** 5 筆都被補存（pending 目錄沒有這 5 筆）；沒有 N 那一行
 
+### Requirement: 確認雲端還在不在時設定錯誤要報錯，不靜默放行（#608）
+需要確認 Session 是否還在雲端的指令（`edit`，以及 `continue` 與開啟路徑補存的寫回檢查，它們都呼叫同一個判斷 `_lost_in_cloud`）讀 `AGORA_LOOK_TIMEOUT_SECONDS` 時，值不是正整數 MUST 以設定錯誤報錯（`[agora]` 一行，指出變數名與值），MUST NOT 把它當成「查不到」或「還在」而放行。`edit` MUST 以 `EXIT_ERROR`（exit 2）結束，而且在這之前 MUST NOT 寫入 Session 的任何內容。`continue` 本來就先讀這個設定，行為不變：它 MUST 以設定錯誤結束（exit 2，最後一行是設定錯誤本身）、MUST NOT 啟動 agent、MUST NOT 改動未補存的記錄。判斷「還在不在」時，回應讀不懂（rclone 回 0 但輸出不是預期的形狀）MUST 當成「不知道」（不是刪除），`edit` 照常往下。
+
+#### Scenario: edit 遇到壞的 timeout 設定
+- **WHEN** `AGORA_LOOK_TIMEOUT_SECONDS=abc`，再 `agora edit session <id> --add-tag x`
+- **THEN** exit 2；stderr 指出 `AGORA_LOOK_TIMEOUT_SECONDS` 與 `不是整數`；Session 的表頭沒有改變；把設定改成正整數後同一個指令 exit 0
+
+#### Scenario: 補存失敗時（壞的 timeout 設定）
+- **WHEN** `AGORA_LOOK_TIMEOUT_SECONDS=abc`，A 留著一筆未補存的接續，執行補存（`recover_pending`）
+- **THEN** stderr 有 `[agora] 補存 <ULID> 失敗，下次再試：` 那一行，內含 `AGORA_LOOK_TIMEOUT_SECONDS`；`pending/<ULID>.json` 的位元組不變；沒有存出新的 Session
+
+#### Scenario: continue 遇到壞的 timeout 設定
+- **WHEN** `AGORA_LOOK_TIMEOUT_SECONDS=abc`，A 留著一筆未補存的接續，再 `agora continue session A --agent opencode`
+- **THEN** exit 2；最後一行是設定錯誤本身（含 `AGORA_LOOK_TIMEOUT_SECONDS` 與 `不是整數`），不是「有中斷的接續還沒補存」那一句；沒有啟動 agent；`pending/<ULID>.json` 的位元組與指令前相同
+
 ### Requirement: agent 死掉要傳出來
 agent 子行程以 `returncode != 0` 結束（排除 130／143、-2／-15，以及轉送過 SIGTERM 之後的結束（不論 agent 回什麼碼）；-9／-11 都算失敗）時，`agora continue` MUST 照做寫回（死前的內容 MUST NOT 丟），stderr MUST 印固定一行 `agora-agent-failed rc=<原碼>`（#54 的風格，負值照印如 `rc=-9`）；寫回成功時 MUST 回固定的 5（`EXIT_AGENT_FAILED`），寫回失敗時 MUST 維持寫回自己的失敗碼（3，同樣印那一行）。舊行為是只看寫回結果，agent 死掉又沒有新內容時回 0；第一版回 agent 原碼，但原碼會與 agora 自己的 1／2／3／4 撞碼，故改固定 5。新行為下正常結束（0）、使用者離開、headless 被 SIGTERM 溫和停下（exit 0）MUST 不變。
 
