@@ -447,6 +447,31 @@ def _refuse_cross_agent_header(header: dict | None, target_agent: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _warn_stale_sync(paths: store.Paths) -> None:
+    """Say on stderr when the local index `--no-sync` is about to read is old (#611 PR-3).
+
+    C-1/C-2/C-3: one of three lines, all under the `[agora] 本機索引` prefix callers match
+    on; the age is in minutes rounded up. C-5: a bad threshold falls back to the default
+    15 with one line of its own, and never fails the recall. C-6: this reads
+    `<state>/last-sync` and the environment only - it never talks to Drive or writes.
+    """
+    minutes, rejected = store.stale_sync_minutes()
+    if rejected is not None:
+        print(f"[agora] AGORA_STALE_SYNC_MINUTES={rejected!r} 不是正整數，"
+              f"改用預設 {store.STALE_SYNC_MINUTES_DEFAULT}", file=sys.stderr)
+    age = store.sync_age(paths)
+    if age is None:
+        print("[agora] 本機索引從未同步，結果可能不是最新；請確認有定期同步的更新者",
+              file=sys.stderr)
+    elif age < 0:      # C-3: a stamp in the future must not be silent (sync_due stays as is)
+        print("[agora] 本機索引的同步時戳在未來（時鐘不對？），結果可能不是最新；"
+              "請確認有定期同步的更新者", file=sys.stderr)
+    elif age > minutes * 60:
+        print(f"[agora] 本機索引上次同步在 {math.ceil(age / 60)} 分鐘前"
+              f"（超過 {minutes} 分鐘），結果可能落後；請確認有定期同步的更新者",
+              file=sys.stderr)
+
+
 def cmd_search(args, paths: store.Paths) -> int:
     if args.ids:
         raise InputError("search 不接 session id；用 --filter，例如 --filter text~=表格")
@@ -458,6 +483,8 @@ def cmd_search(args, paths: store.Paths) -> int:
         index = store.sync(paths, throttle=False, strict=True, strict_missing=True)
     else:
         index = store.Index(paths) if args.no_sync else store.sync(paths, throttle=True)
+    if args.no_sync:    # #611 PR-3 / C-4: only this path; other commands never read the threshold
+        _warn_stale_sync(paths)
     pending = store.pending_index_count(paths)
     if pending:     # #610: a write-back the index has not taken: these results may miss it (exit 0, J-1)
         print(f"[agora] 索引未齊：{pending} 筆寫回還沒進索引，這次的結果可能缺列", file=sys.stderr)
