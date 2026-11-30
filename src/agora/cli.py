@@ -1030,21 +1030,39 @@ def _write_pending(paths: store.Paths, record: dict):
         lock.close()
         tmp.unlink(missing_ok=True)  # ours, and nobody has looked at that name yet
         raise _locked(paths, record["agora_id"])
-    if path.exists():
-        # #608 C-5: an unlocked record of this Session is still unsaved. `cmd_continue`
-        # refuses before it gets here (C-4); this is the guard for the rename below, which
-        # would otherwise replace that record and lose what it holds.
-        lock.close()
-        tmp.unlink(missing_ok=True)
-        raise store.StoreError(f"session {record['agora_id']} 已有一筆還沒補存的接續記錄，不覆寫：{path}")
     lock.seek(0)
     lock.truncate()
     lock.write(json.dumps(record, ensure_ascii=False, indent=2))
     lock.flush()
     os.fsync(lock.fileno())      # the record is the only thing a crash leaves behind (design P17)
-    os.rename(tmp, path)                         # appears already locked
+    # #608 C-5 (J-23): an unlocked record of this Session is still unsaved. `cmd_continue`
+    # refuses before it gets here (C-4); this take is the guard. `link` never replaces a name,
+    # so the check and the take are one step - a record that appears in between is refused,
+    # not replaced.
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        lock.close()
+        tmp.unlink(missing_ok=True)
+        raise _pending_taken(record, path) from None
+    except OSError:              # a filesystem without hard links: check, then rename (as before)
+        if path.exists():
+            lock.close()
+            tmp.unlink(missing_ok=True)
+            raise _pending_taken(record, path) from None
+        os.rename(tmp, path)
+    else:
+        try:
+            tmp.unlink(missing_ok=True)      # the record is under its name; the lock is on the inode
+        except OSError:
+            pass                             # a leftover *.json.tmp is cleaned up after a day (recover_pending)
     _fsync_dir(paths.pending)                    # and the name pointing at it
     return path, lock
+
+
+def _pending_taken(record: dict, path: Path) -> "store.StoreError":
+    """The C-5 refusal: this Session already has an unsaved record of its own (#608)."""
+    return store.StoreError(f"session {record['agora_id']} 已有一筆還沒補存的接續記錄，不覆寫：{path}")
 
 
 def _move_pending(path: Path, lock, record: dict, new_id: str) -> Path:
@@ -2641,7 +2659,9 @@ def cmd_continue(args, paths: store.Paths) -> int:
         if run.pending_kept:
             _restore_pending_name(run)    # #608 C-21: still ours, before the lock goes
         else:
-            run.pending.unlink()          # the current path: a rescue may have renamed it
+            # the current path: a rescue may have renamed it. Gone already (a name that could
+            # not be followed, #608 C-20): the answer is still the save, not an error.
+            run.pending.unlink(missing_ok=True)
         lock.close()
         if run.first_note is not None and final_note is None:
             # The move happened mid-run; its explanation went to the log, so say it again

@@ -7,6 +7,7 @@ when the finish did not save), C-22 `_follow` moves first, C-23 a collision is k
 collision after the save is not an error. T-14 is the test kept from the first report.
 """
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -280,35 +281,163 @@ def test_t17_no_collision_renames_as_before(env, capsys):
         lock.close()
 
 
-# ---- T-18 (M1): ordering - a rescue of A never replaces B's record, whichever name sorts first
+# ---- T-18 (M1; J-21): the collision happens whichever name sorts first -------------------
 
 @pytest.mark.parametrize("own_first", [True, False], ids=["target-first", "source-first"])
-def test_t18_order_of_names_never_replaces_a_record(env, capsys, own_first):
+def test_t18_order_of_names_never_replaces_a_record(env, capsys, monkeypatch, own_first):
+    """B is in the local index (so A's save resolves to B), and B's own record cannot finish
+    here ("ses_x" is not in the fake agent), so it stays. Whichever name sorts first, A's move
+    to B meets B's record: the collision is kept, both records stay as they were, nothing is
+    replaced. Once B's record is gone (finished by hand), the next round finishes A."""
     _, a, _ = _import(capsys)
     ulid_a = a.split(":")[1]
-    # The target is an indexed rescue of A (so A's save resolves to it), with its own record.
     ulid_b = h.new_ulid(1_000) if own_first else h.new_ulid(int(store.now() * 1000) + 10**9)
-    assert (ulid_b < ulid_a) == own_first
+    assert (ulid_b < ulid_a) == own_first, "the name sorts before A's" if own_first else "after"
     ulid_b = _stage_rescue(a, new_id=ulid_b)
     store.upload_batch(store.Drive(paths()), paths())
-    own_b = _unsaved(f"agora:{ulid_b}", "ses_a", title="B-OWN")
+    store.sync(paths(), kick=False)                      # B is in the local index now
+    assert store.Index(paths()).header(ulid_b) is not None
+    own_b = _unsaved(f"agora:{ulid_b}", "ses_x", title="B-OWN")
     own_b_before = own_b.read_bytes()
     path_a = _unsaved(a)
     path_a_before = path_a.read_bytes()
+    collided: list = []
+    real_collided = cli._collided
+
+    def spy(run_, target_id):
+        collided.append(target_id)
+        return real_collided(run_, target_id)
+
+    monkeypatch.setattr(cli, "_collided", spy)
     capsys.readouterr()
 
     cli.recover_pending(paths())
-    capsys.readouterr()
+    err = capsys.readouterr().err
 
-    # Whichever is first, B's own record is never replaced: it is finished (gone) or unchanged.
-    if own_b.exists():
-        assert own_b.read_bytes() == own_b_before
-    # A's record is either still under its own name, unchanged, or has been saved.
-    if path_a.exists():
-        assert path_a.read_bytes() == path_a_before
-    # Second round: whatever is left gets finished.
+    assert collided == [f"agora:{ulid_b}"], "A's move to B met B's record"
+    assert own_b.exists() and own_b.read_bytes() == own_b_before, "B's own record is not replaced"
+    assert path_a.exists() and path_a.read_bytes() == path_a_before, "A's record stays under its name"
+    assert f"[agora] 目標 agora:{ulid_b} 那邊另有一筆還沒補存的記錄" in err, err
+
+    # B's record is finished (removed by hand here - as its own run would), then A finishes.
+    own_b.unlink()
     cli.recover_pending(paths())
     assert not list(paths().pending.glob("*.json")), list(paths().pending.iterdir())
+
+
+# ---- T-21 (J-22; review 中-2): the name is the target's own: the move is a no-op ----------
+
+def test_t21_record_already_under_the_targets_name_is_written_not_refused(env, capsys):
+    """The state a failed restore leaves: A's record sits under B's name (agora_id is still A),
+    and B is in the local index. Writing it must succeed. Without the `new_path == path` guard the
+    move would `link` the file onto itself, see the name as taken, and keep the work forever."""
+    _, a, _ = _import(capsys)
+    ulid_b = _stage_rescue(a)
+    store.upload_batch(store.Drive(paths()), paths())
+    store.sync(paths(), kick=False)
+    assert store.Index(paths()).header(ulid_b) is not None
+    record = _record(a, "ses_a")
+    path_b = paths().pending / f"{ulid_b}.json"
+    path_b.parent.mkdir(parents=True, exist_ok=True)
+    path_b.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    lock = open(path_b)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    run_ = cli._Run(paths(), record, pending=path_b, lock=lock)
+    agent = cli.load_agent("opencode")
+    agent.sessions["ses_a"].append("ZZ 改名後寫")
+    exported = agent.export("ses_a")
+    try:
+        saved, target, note = cli._write_one(paths(), run_, exported, agent, check_drive=False)
+    finally:
+        lock.close()
+    assert run_.pending_kept is False, "not kept: the name is already ours"
+    assert saved is not None, "the write went through"
+    assert run_.pending == path_b, "the record stays under B's name"
+
+
+# ---- T-22 (J-23; review 中-3): _write_pending takes its name atomically -------------------
+
+def test_t22_a_record_appearing_before_the_take_is_refused_not_replaced(env, capsys, monkeypatch):
+    """The hook puts another record under the name right after the record is written and
+    fsynced - after the old check-then-rename's check, before its rename. The take must refuse:
+    the other record stays byte for byte, and nothing of ours is left behind."""
+    import os as _os
+    _, a, _ = _import(capsys)
+    ulid_a = a.split(":")[1]
+    path = paths().pending / f"{ulid_a}.json"
+    other = json.dumps(_record(a, "ses_x") | {"title": "OTHER-RECORD"}, ensure_ascii=False).encode()
+    real_fsync = _os.fsync
+    armed = [True]
+
+    def fsync_then_other(fd):
+        real_fsync(fd)
+        if armed[0]:
+            armed[0] = False
+            path.write_bytes(other)
+
+    monkeypatch.setattr(_os, "fsync", fsync_then_other)
+    with pytest.raises(store.StoreError) as exc:
+        cli._write_pending(paths(), _record(a))
+
+    assert str(exc.value) == f"session {a} 已有一筆還沒補存的接續記錄，不覆寫：{path}"
+    assert path.read_bytes() == other, "the record that appeared is not replaced"
+    assert not list(paths().pending.glob("*.json.tmp")), "our tmp is cleaned up"
+
+
+def test_t23_without_hard_links_the_record_is_still_written(env, capsys, monkeypatch):
+    """A filesystem with no hard links keeps the old behaviour: the record is written and locked,
+    and a record that is already there is still refused (check, then rename)."""
+    import errno
+    import os as _os
+    _, a, _ = _import(capsys)
+    path = paths().pending / f"{a.split(':')[1]}.json"
+
+    def no_links(*args, **kwargs):
+        raise OSError(errno.EPERM, "模擬不支援硬連結")
+
+    monkeypatch.setattr(_os, "link", no_links)
+    p, lock = cli._write_pending(paths(), _record(a))
+    try:
+        assert p == path and path.exists()
+        assert json.loads(path.read_text(encoding="utf-8"))["agora_id"] == a
+        assert not list(paths().pending.glob("*.json.tmp"))
+    finally:
+        lock.close()
+    with pytest.raises(store.StoreError):
+        cli._write_pending(paths(), _record(a))
+
+
+# ---- T-24 (J-24 low-2; review 低-2): the source record vanished mid-run; the save still answers ----
+
+def test_t24_source_record_gone_mid_run_still_answers_with_the_saved_id(env, capsys, monkeypatch):
+    """The record's name is taken away while the run goes on, and the write-back lands on a new
+    session (the target is resolved to a fresh id). The move cannot follow a name that is gone, so
+    it stays; the save still happens, the new id is printed, exit 0 - not a stray unlink error."""
+    _, a, _ = _import(capsys)
+    ulid_a = a.split(":")[1]
+    env.sleep = 0.01
+    env.speak_rounds = 1
+    real_write_target = cli._write_target
+    real_final = cli._final_write
+
+    def target_is_new(paths_, run_, *, check_drive):
+        if check_drive:
+            return f"agora:{h.new_ulid()}", {}, True      # the final write mints a new session
+        return real_write_target(paths_, run_, check_drive=check_drive)
+
+    def gone_then_final(run_, agent_):
+        run_.pending.unlink()                             # taken away while the run goes on
+        return real_final(run_, agent_)
+
+    monkeypatch.setattr(cli, "_write_target", target_is_new)
+    monkeypatch.setattr(cli, "_final_write", gone_then_final)
+    code, out, err = _continue(capsys, a)
+
+    assert code == 0, err
+    saved_ulid = out.split(":")[-1]
+    assert out.startswith("agora:") and (paths().mirror / saved_ulid / "session.md").exists(), (out, err)
+    assert "非預期的錯誤" not in err, err
+    assert not list(paths().pending.glob("*.json"))
 
 
 # ---- T-19 (C-24; N2): a collision after the save is not an error ---------------------------

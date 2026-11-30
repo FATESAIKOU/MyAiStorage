@@ -163,7 +163,7 @@ import、continue（含 fork）與 edit 在套用 header overlay 後，若本次
 ### Requirement: 自己有未補存的接續時不開 agent（#608）
 Session A 留著一筆中斷的接續（`pending/<ULID>.json` 在、沒有人持鎖）時，`continue A`（含 `--fork`）MUST 先試補存這一筆；補存沒有成功，或帶了 `--no-sync` 沒有補，MUST NOT 啟動 agent、MUST NOT 覆蓋或改動那筆記錄，回 exit 2（`EXIT_ERROR`）。拒絕 MUST 發生在拿到鎖、啟動 agent 之前的檢查（`store.continuing` 為真時仍是 exit 4，不變）。
 
-stderr 最後一行 MUST 是單獨一行、足以說明：`[agora] session agora:<ULID> 有中斷的接續還沒補存，先不開啟（原因：<原因>）。排除原因後重跑 continue，或開新對話（不接續這個 session）。記錄在 <記錄檔完整路徑>，不要刪`。`--no-sync` 時原因 MUST 是 `帶了 --no-sync，這次沒有補存`，後半改為請不帶 `--no-sync` 重跑。原因是補存丟出的例外（換行換成空白）；補存沒有例外但記錄留著時是 `目標的狀態這次確認不了`；沒有試補存時是 `這次沒有試補存`。
+stderr 最後一行 MUST 是單獨一行、足以說明：`[agora] session agora:<ULID> 有中斷的接續還沒補存，先不開啟（原因：<原因>）。排除原因後重跑 continue，或開新對話（不接續這個 session）。記錄在 <記錄檔完整路徑>，不要刪`。`--no-sync` 時原因 MUST 是 `帶了 --no-sync，這次沒有補存`，後半改為請不帶 `--no-sync` 重跑。原因是補存丟出的例外（換行換成空白）；補存沒有例外但記錄留著時，一般是 `目標的狀態這次確認不了`；改名碰撞（目標名下另有一筆未補存的記錄）時是「目標那邊另有一筆還沒補存的記錄（<目標 id>）；請先讓它補存完（對它執行 continue，或執行任何不是 continue 的指令），再重跑 continue」那一句；沒有試補存時是 `這次沒有試補存`。
 
 寫入記錄時，已有同名的未上鎖記錄 MUST NOT 被覆蓋：丟 `StoreError`（`session agora:<ULID> 已有一筆還沒補存的接續記錄，不覆寫：<路徑>`），不啟動 agent。（正常流程在 C-4 就已拒絕；這是防禦。）
 
