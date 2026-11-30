@@ -26,6 +26,9 @@
 | v2.13 | 補記二（PR-3 已合，#621；main `899d9f3`）：`main` 傳 `only` 的條件加「且有 `--agent`」；T-11 的無 id（`continue session --agent …`）與無 `--agent` 兩種寫清楚；T-10 pin 住 `search` 的現況數字、PR-2 同步改 T-10 與 (b)；PR 表標示 PR-3 已合、PR-2 實作中 |
 | v2.14 | 補記二照審查：§3 `main` 那條的「兩者的目標 ulid」改成分開寫（`report` 是目標 ulid；`only` 是目標 ulid 且 `--agent` 有值，否則 `None`）；§3 的行號改成現況（PR-3 合後）；T-10 註明 20＝5 筆 × 每筆 4 次 |
 | v2.15 | 收尾補記（三個 PR 都已合，#608 已關）：7.1 的 (f-miss) 改 `directed 1`、(b)／T-10 記為預測成立；9.11 的 PR-2 動了主 spec（C-17）、三個 PR 都標已合；#602 的 C-14 基線 `edit` 一格有意更新；新增 9.14（殘留、後續、未驗） |
+| v2.16 | PMO 對 #619 的裁示（以 not planned 關閉）：9.4 的 C-8b 旁與 9.14 的殘留條目補說明文字（零行為變更）：改回原名失敗後 C-4 看不到那筆記錄，使用者的出口是開新對話並由人處理 `pending/` 裡那筆記錄 |
+| v2.17 | 出口句的範圍改對：會補存停靠記錄的是**不帶 `--no-sync` 的指令**的 `recover_pending`；`search --no-sync`（#611 一般召回的形式）只印提示、不補（`notice_only`）；9.4、9.14、C-7 與 N1 (b) 的寬鬆說法一併標出例外 |
+| v2.18 | C-7 正文補「帶 `--no-sync` 時只印提示、不補」的例外（與 2.4 一致）；出口句改成「不是 `continue`、也不帶 `--no-sync` 的指令」（`continue <來源>` 的 `only` 會把它限制在來源自己的記錄，改不到目標名下那筆） |
 | v2.1 | PM 第二輪裁定 J-7…J-11：C-4 對 fork 也擋（只擋鎖是空的記錄）；`--no-sync` 的文字 C-8c；C-15、C-16；主 spec 跟著 PR-1／PR-3；設計先單獨合（9.4、9.8、9.9、9.11） |
 
 ## 1. 現況
@@ -108,7 +111,7 @@ src/agora/cli.py:3146
 
 ### 2.4 別人的 pending 怎麼補、使用者看得到什麼（N-3）
 
-- **誰補**：任何不是 `continue` 的指令（它們仍照 `main` 的規則補全部 pending，C-7），以及 `continue` 那個 session 本身。
+- **誰補**：任何不是 `continue` 的指令（它們仍照 `main` 的規則補全部 pending，C-7；**例外：帶 `--no-sync` 的指令（含 `search --no-sync`）只印提示、不補**，`notice_only`），以及 `continue` 那個 session 本身。
 - **什麼時候**：下一次非開啟指令執行時，在它自己的動作之前。
 - **使用者看得到**：開啟路徑略過別人的 pending 時，stderr 印一行數字（C-8a）。非開啟指令補了什麼，照現行的「補存了中斷的接續：…」。
 - **不得丟資料**：略過的記錄不被讀寫、不被改名（C-10）。
@@ -156,7 +159,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 - **C-4** T 自己的 pending：補存在 agent 啟動前完成。若補存拋例外或 `pending_kept`，`cmd_continue` 不開 agent、不覆寫該記錄、回 `EXIT_ERROR`（2），stderr 見 C-8b。`store.continuing`（鎖）為真時仍回 `EXIT_LOCKED`（4），現況不變。
 - **C-5** `_write_pending` 不覆寫既有記錄：path 存在 → `StoreError`（防禦；C-4 之後正常流程不應遇到）。
 - **C-6** T 被判為不在了（gone）時，仍用 `store.sync`（完整列表）找 rescue；只發生在目標不在的情況，不在命中路徑。
-- **C-7** 非 `continue` 指令：補全部 pending（`only=None`），行為同現況，存在判斷照 C-3。
+- **C-7** 非 `continue` 指令：補全部 pending（`only=None`），行為同現況，存在判斷照 C-3；**例外：帶 `--no-sync` 時只印提示、不補（`notice_only`，同 2.4）**。
 - **C-8** stderr 新增的文字（N-6）：C-8a、C-8b、C-8c 與 C-5 的一行，確切文字見 9.4。其餘文字不變（既有的「補存了中斷的接續：…」「補存 … 失敗，下次再試：…」）。
 - **C-9** 對外 CLI 參數與結束碼不變（N-6）：沒有新參數、沒有新結束碼；C-4 用既有的 `EXIT_ERROR`。
 - **C-10** 不丟資料：pending 檔只在補存成功時刪除（現況）；略過的不碰；C-4 拒絕時原記錄原樣。
@@ -323,6 +326,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
   - C-8a（`recover_pending` 自己印）：`[agora] 有 <N> 筆中斷的接續待補存（不是這個 session 的；下一個不開啟 session 的指令會補存）`；N 只數鎖是空的記錄（J-9）。
   - C-8b（不帶 `--no-sync`）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟（原因：<原因>）。排除原因後重跑 continue，或開新對話（不接續這個 session）。記錄在 <路徑>，不要刪`
   - C-8c（帶 `--no-sync`）：`[agora] session <id> 有中斷的接續還沒補存，先不開啟（原因：帶了 --no-sync，這次沒有補存）。請不帶 --no-sync 重跑 continue，或開新對話（不接續這個 session）。記錄在 <路徑>，不要刪`
+  - **已知例外（說明文字，零行為變更；#619 以 not planned 關閉）**：C-8b／C-8c 的前提是「`pending/<來源 ULID>.json` 在」。**改回原名失敗**（改回時原名被別的記錄佔用，**之後佔用者消失、而補存仍失敗**——雙重失敗）時，記錄會留在**目標的名字**底下，C-4 只看來源的名字，**看不到它**，所以 `continue <來源>` 可能照常開起 agent，接續的對話缺少那一段。資料不丟（記錄還在、補存成功時會補進目標）；可達性是推論，沒有在真機重現（見 #619）。**使用者的出口**：開新對話（不接續該 session），並由人處理 `pending/` 裡那筆記錄（它的內容仍是原 session 的；**記錄不要刪**）。**具體做法**：跑**不是 `continue`、也不帶 `--no-sync` 的指令**（例如 `agora list`、`agora import`、`agora search session --strict --limit 1`；`continue <來源>` 的 `only` 會把補存限制在來源自己的記錄，改不到目標名下那筆）——它們的 `recover_pending` 會處理停在別人名字下的記錄（9.13 決定 6 的 N1 (b)），補成就消掉；補不成就留著由人看。**`search --no-sync` 只印「有中斷的接續待補存」的提示、不補**（`notice_only`，C-7 的例外；那正是 #611 一般召回的形式），所以不能拿它當出口。9.13 決定 8 與 9.14 有同一條。
   - 兩行都是單獨一行就完整（J-14）：哪個 session（`<id>` 是 `agora:<ULID>`）、原因、記錄檔的位置、出口。只用 agora 自己的說法，不寫任何呼叫端的參數名。
   - C-5（防禦，正常流程不應出現）：`[agora] session <id> 已有一筆還沒補存的接續記錄，不覆寫：<路徑>`
 - **失敗原因怎麼帶（J-12、J-14）**：原因字串直接寫在 C-8b 那一行，來源是 `recover_pending` 的回傳值（9.3）。既有的 `[agora] 補存 <ULID> 失敗，下次再試：<原因>` 那一行照舊在前面印（文字不改，它對其他指令仍然成立），所以原因會出現兩次；呼叫端只帶回最後一行也看得懂。離線與壞掉不分兩句，原因字串帶出來即可。
@@ -458,7 +462,7 @@ PR-1 實作者發現的既有問題，在 C-4 依賴的路上；與 C-4、C-5 �
    補存或最後寫回成功就照舊刪掉現在的名字。保證（**改回成功時**）：沒補成的最後寫回與補存，結束後 `pending/<來源 ULID>.json` 在、bytes 不變（C-4、C-18 成立）。改回失敗（原名已被別的記錄佔用）時：原名底下的是**別人的記錄**，C-4 以它擋住 `continue <來源>`；我們的記錄留在目標名下，由補存之後處理，不丟內容。
 6. **N1 (b) 被殺、(c) 並行：接受為殘留風險，理由如下**（我讀了 `cmd_continue` 的順序：`_refuse_cross_agent_source` → `seen_current` →（沒命中才）`_sync_for`＋`_refuse_if_gone` → `store.continuing` → C-4，`cli.py:2285–2303`）：
    - **只在「記錄被改到目標名下」時才有**，而改名只發生在目標 ≠ 來源：來源已不在雲端（被刪）而救援／鑄新，或這個 run 先前已把工作另存成別的 session（`saved_as`）。來源不在雲端時，`continue A` 在 `seen_current` 沒命中（單查說不在）→ `_sync_for` → `_refuse_if_gone` 多半先擋下，到不了 C-4（**例外**：`_lost_in_cloud` 拿不到列表時回 `False`（`cli.py:343–346`），標記說還在、Drive 這一刻說不知道時會放行，這也列為殘留，結論不變）。真正漏的只有「來源仍在雲端、而記錄已改到目標名下」的組合，例如 `saved_as` 之後 A 又在雲端出現；我沒有重現，也不認為常見。
-   - (b) 被殺在 `link`／`unlink` 之後、存檔之前：記錄留在 `B.json`，沒有鎖，內容沒丟；任何不是 `continue` 的指令的 `recover_pending` 會處理它。這是現況就有的行為，不是 #608 引入，也不是 C-4 引入的新缺口（沒有 C-4 時它更糟：根本沒人擋）。
+   - (b) 被殺在 `link`／`unlink` 之後、存檔之前：記錄留在 `B.json`，沒有鎖，內容沒丟；任何不是 `continue` 的指令的 `recover_pending` 會處理它（**帶 `--no-sync` 的指令除外**：只印提示、不補）。這是現況就有的行為，不是 #608 引入，也不是 C-4 引入的新缺口（沒有 C-4 時它更糟：根本沒人擋）。
    - (c) 並行：**窗口不是一次存檔，而是「第一次改名到這個 run 結束」**。持鎖的週期寫（`check_drive=False`）與最後一次寫回也會改名（事實 1、決定 3），改名之後 `pending/A.json` 不在、鎖在 `B.json` 上，直到結尾 `unlink` 之前，`continuing(A)` 與 C-4 的名字判斷整段都看不到 A（補存只是其中最短的一種）。另一個 `continue A` 只要通過 `seen_current` 與 `_refuse_if_gone`（A 仍在雲端、而這個 run 的 `saved_as` 已指到 B；A 已不在雲端時會被擋），就會開第二個 run，兩個 run 都寫 B，後寫的蓋掉先寫的（P3）。**這段殘留我（PM 在 J-20 同意）接受**：main 現況同樣（改名時機相同、也沒有 C-4），#608 沒有讓它更差，不是新的丟資料路徑；可達性要 A 仍在雲端且 `saved_as` 指到 B，是推論、沒重現。
    - 要完全封住得讓 C-4 去讀別人記錄的內容（動 C-1），或改名後在原名留指向新名的連結（改變 `glob("*.json")` 的語意）；兩者的代價都比殘留風險大，不採。
 7. **不改**：`_write_pending` 的對外介面（建立時不覆寫是 **PR-1 的 C-5**，v2.11：取名改用 `link`，見 9.4）、`_save_continue`、`_write_target`、`store.continuing`、命令列參數（沒有新增）。
@@ -516,9 +520,9 @@ PR-1 實作者發現的既有問題，在 C-4 依賴的路上；與 C-4、C-5 �
 ### 9.14 收尾：殘留、後續與沒驗到的（v2.15；三個 PR 都已合，#608 已關）
 
 **殘留與後續單**
-- **#619**：改回原名被別的記錄佔用後，C-4 看不到那筆記錄；佔用者消失後也不會自動搬回來源名（9.13 決定 8 第一條）。必經架構師。
+- **#619（以 not planned 關閉；PMO 裁示「關閉＋補說明文字」，零行為變更）**：改回原名被別的記錄佔用後，記錄留在目標的名字底下；佔用者消失後也不會自動搬回來源名（9.13 決定 8 第一條）。此時 **C-4 看不到那筆記錄**（雙重失敗：改回時原名被佔用，加上之後佔用者消失而補存仍失敗；資料不丟；可達性是推論，沒有在真機重現）。遇到時 `continue <來源>` 可能照常開起 agent 但缺那一段；**使用者的出口是開新對話（不接續該 session），並由人處理 `pending/` 裡那筆記錄（記錄不要刪）**。**具體做法**：跑**不是 `continue`、也不帶 `--no-sync` 的指令**（例如 `agora list`、`agora import`、`agora search session --strict --limit 1`；`continue <來源>` 的 `only` 限制在來源自己的記錄，改不到目標名下那筆；它們的 `recover_pending` 會處理停在別人名字下的記錄，9.13 決定 6 的 N1 (b)），補成就消掉，補不成就留著由人處理；`search --no-sync` 只印提示、不補，不是出口。同一段文字也在 9.4 的 C-8b 旁。#619 的設計分支（`arch/619-design`，v1…v3）與報告保留作為紀錄、不實作。
 - **`store._really_gone` 提公開入口**：`cli.py`（`_lost_in_cloud`）與 `cache.py:242` 都在跨模組呼叫私有名；另開 d 單 #624，會動 `store.py`，所以不在 #608。
-- **T-23 缺段頭註解**：`tests/unit/test_pending_rename_608.py` 的 `test_t23_…` 前少了與其他 T 一致的段頭註解；#619 或下一個實作 PR 順手補。
+- **T-23 缺段頭註解**：`tests/unit/test_pending_rename_608.py` 的 `test_t23_…` 前少了與其他 T 一致的段頭註解；下一個動到那個檔的實作 PR 順手補（#619 已關）。
 - **總圖版本字樣**：`docs/architecture/overview.md` 的版本字樣隨設計版本更新（v2.15）。
 - 可選：`PendingNameTaken` 定義在使用它的 `_move_pending` 之後（9.13 決定 8）。
 - 不在範圍、另開：明確放棄一段（J-12）。
