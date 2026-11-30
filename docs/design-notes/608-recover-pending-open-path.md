@@ -24,6 +24,7 @@
 | v2.11 | 補記（PR-1 已合，#618；main `b737862`）：實作與設計的 4 個偏離（9.13 決定 8）、C-5 改用 `link` 原子取名與退回路徑殘留（9.4）、T-18 的預期、T-21…T-25（J-22…J-26）、同 inode 兩個名字的殘留、PR 表標示 PR-1 已合 |
 | v2.12 | 照補記審查（J-27）：「改回失敗後每輪再試」的說法刪掉，改寫成明確殘留（改回失敗後 C-4 看不到這筆記錄、佔用者消失後也不會自動搬回；實作缺口另開 #619）；決定 8 第三條改成回傳碰撞前的目標 id |
 | v2.13 | 補記二（PR-3 已合，#621；main `899d9f3`）：`main` 傳 `only` 的條件加「且有 `--agent`」；T-11 的無 id（`continue session --agent …`）與無 `--agent` 兩種寫清楚；T-10 pin 住 `search` 的現況數字、PR-2 同步改 T-10 與 (b)；PR 表標示 PR-3 已合、PR-2 實作中 |
+| v2.14 | 補記二照審查：§3 `main` 那條的「兩者的目標 ulid」改成分開寫（`report` 是目標 ulid；`only` 是目標 ulid 且 `--agent` 有值，否則 `None`）；§3 的行號改成現況（PR-3 合後）；T-10 註明 20＝5 筆 × 每筆 4 次 |
 | v2.1 | PM 第二輪裁定 J-7…J-11：C-4 對 fork 也擋（只擋鎖是空的記錄）；`--no-sync` 的文字 C-8c；C-15、C-16；主 spec 跟著 PR-1／PR-3；設計先單獨合（9.4、9.8、9.9、9.11） |
 
 ## 1. 現況
@@ -141,9 +142,9 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 
 （v2.2：本節已就地改成第 9 節的定案；細節與理由在 9.1、9.3、9.4。）
 
-- `main`（`cli.py:3146`）：`args.action == "continue"` 而且 `args.ids` 恰好一個時 `report` 是目標 ulid；**`only` 還要 `args.agent` 有值**（v2.13，實作 PR-3 與主 spec 如此：沒有 `--agent` 的 `continue` 本來就會被拒絕，所以保留補全部）；兩者的目標 ulid 都是 `_ulid_of(args.ids[0].rstrip(","))`，否則都是 `None`；不呼叫 `_the_id`（9.3）。`notice_only` 時不補，只印現有的提示（`cli.py:2037–2040`），不印 C-8a。
+- `main`（`cli.py:3287` 起；PR-3 合後的現況）：`args.action == "continue"` 而且 `args.ids` 恰好一個時，`report` 是目標 ulid（`_ulid_of(args.ids[0].rstrip(","))`）；`only` 是同一個目標 ulid **且 `args.agent` 有值**，否則 `None`（v2.13，實作 PR-3 與主 spec 如此：沒有 `--agent` 的 `continue` 本來就會被拒絕，所以保留補全部）；id 不是恰好一個時兩者都是 `None`；不呼叫 `_the_id`（9.3）。`notice_only` 時不補，只印現有的提示（`recover_pending` 內，`cli.py:2187`），不印 C-8a。
 - `_lost_in_cloud(paths, agora_id)`（`cli.py:328`）：保留 `waiting_ulids` 與 `never_confirmed` 的前段；之後先單查（`store._really_gone`），說不在才用 `drive.list_sessions()` 確認（9.1）。
-- `cmd_continue`（`cli.py:2242`）：緊接在 `store.continuing` 檢查（`cli.py:2302–2308`）之後，若沒人持鎖而 `paths.pending / f"{ulid}.json"` 存在 → 拒絕（C-4；fork 也一樣，9.4）。
+- `cmd_continue`（`cli.py:2424` 起；`store.continuing` 在 2484）：緊接在 `store.continuing` 檢查之後，若沒人持鎖而 `paths.pending / f"{ulid}.json"` 存在 → 拒絕（C-4；fork 也一樣，9.4）。
 - `_write_pending`（`cli.py:1004`）：`os.rename` 之前，若 `path` 已存在 → 收拾後丟 `store.StoreError`，不覆寫（C-5，9.4）。
 
 ## 4. 契約（每條可測）
@@ -226,7 +227,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 - **T-14…T-20**：見 9.13。
 - **T-13 C-19**：直接呼叫 `recover_pending`，兩筆記錄 T、U：`report=T` 而 T 的補存失敗 → 回傳原因字串、U 照樣被補存；T 補成 → `None`；不帶 `report` 的同一情境 stderr 與留下的檔相同。
 - **T-12 C-18**：一般、`--fork`、`--no-sync` 三種被擋的情況，指令前後記錄檔仍在、bytes 相同；stderr 的最後一行是 C-8b（或 C-8c）的整行，含原因、`agora:<ULID>`、記錄檔路徑與「開新對話」。補存失敗的替身要在碰記錄之前就失敗（例如 `_collect_new` 丟例外），見 9.12 的「沒驗到」。
-- **T-10 search 的成本（S1）**：c5 下 `search` 的完整列表 = 節流同步（0 或 1）+ 5 × 上傳的 3 次；單查 = 5（inline）。（推論，實作後驗。）**v2.13**：PR-3 的測試把 `search` 的**現況**數字 pin 住（`{'full': 20, 'other': 10}`，每筆 4 次完整列表）；PR-2（`_lost_in_cloud` 先單查）一合這些數字會變。PR-2 與 PR-3 誰後合，由後合的那個 PR 同步改 T-10 與 7.1 (b) 的預期。
+- **T-10 search 的成本（S1）**：c5 下 `search` 的完整列表 = 節流同步（0 或 1）+ 5 × 上傳的 3 次；單查 = 5（inline）。（推論，實作後驗。）**v2.13**：PR-3 的測試把 `search` 的**現況**數字 pin 住（`{'full': 20, 'other': 10}`；20＝5 筆 × 每筆 4 次完整列表）；PR-2（`_lost_in_cloud` 先單查）一合這些數字會變。PR-2 與 PR-3 誰後合，由後合的那個 PR 同步改 T-10 與 7.1 (b) 的預期。
 
 ### 7.3 不改的既有測試
 
