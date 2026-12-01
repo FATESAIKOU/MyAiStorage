@@ -111,7 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_check = sub.add_parser("check", help="派工前的本機預檢：逐項印 OK／FAIL（有 FAIL 回 1）")
     sp_check.add_argument("team", help="team 的 key（<專案>-<team 代號>）")
 
-    sp_send = sub.add_parser("send", help="把工單與指示送到 team 的 channel，並寫 team 狀態")
+    sp_send = sub.add_parser(
+        "send",
+        help="把工單與指示送到 team 的 channel，寫 team 狀態，再叫醒 team PM"
+        "（worker team 由 MyPMO 叫醒）",
+    )
     sp_send.add_argument("team", help="team 的 key（<專案>-<team 代號>）")
     sp_send.add_argument("ticket", help="工單，寫成 ‹owner/repo›#‹n›")
     sp_send.add_argument("--no-ack", action="store_true", help="通知，不要求收到")
@@ -444,13 +448,15 @@ def _body_from(ctx: Ctx, value: Optional[str]) -> str:
 
 
 def cmd_send(ctx: Ctx, args: argparse.Namespace) -> int:
-    """`pmo send ‹team› ‹repo#n› --body -`（design §2.1、§3.2）。
+    """`pmo send ‹team› ‹repo#n› --body -`（design §2.1、§3.2；#660 C-1…C-6）。
 
     結束碼照表：工單讀不到（GitHub 埠失敗）是 1；Angareion 送不出去是 2；
     身分不符由 `assert_pmo_identity` 擋成 2（送信前的守門，送之前就拒）。
     已送出但後端時刻讀不回或 team 狀態寫不進去時是 `SentButNotRecorded`
-    （exit 2），字樣明說「不要直接重送」。`[wake-hint]` 只是提示，不改任何
-    東西（D-7）。
+    （exit 2），字樣明說「不要直接重送」，另外印一行說明本次未叫醒（J-660-6）。
+    送出且狀態記成之後才叫醒：本機 team 由 `ops.wake_after_send` 打一次
+    `ops.poke`，worker team 只印一行說明、由 MyPMO 叫醒（J-660-4）；叫醒的結果
+    不改變結束碼。`[wake-hint]` 只是提示，不改任何東西（D-7）。
     """
     assert_pmo_identity(ctx.config)
     team = ctx.config.team(args.team)
@@ -495,12 +501,20 @@ def cmd_send(ctx: Ctx, args: argparse.Namespace) -> int:
     except PortError as error:
         ctx.log(f"[warn] 指示信送不出去：{inbox.one_line_for_event(error)}")
         return 2
+    except SentButNotRecorded as error:
+        # 信出去了、team 狀態沒記成（J-660-6）：不叫醒——看門狗看不到這次派工，
+        # PM 會被叫來開一份沒有狀態的工。人工修復的訊息照舊由 `main` 印。
+        where = f" id={error.message_id}" if error.message_id else ""
+        ctx.log(f"[info] 訊息已送出{where}；狀態沒記錄，本次未叫醒")
+        raise
 
     ctx.emit(f"[send] 指示信已送出 id={result.message_id} 後端時刻={result.received_at}")
     if args.no_ack:
         ctx.emit("[send] 這是通知，不要求回覆收到。")
     elif result.wake_hint is not None:
         ctx.emit(f"[wake-hint] 看門狗 10m 後到期，目前叫醒 {result.wake_hint}")
+    # C-2：送到這裡代表信已送出、team 狀態也記成了；叫醒不改變 stdout 與結束碼。
+    ops.wake_after_send(ctx, team=team, message_id=result.message_id)
     return 0
 
 

@@ -87,10 +87,12 @@ __all__ = [
     "has_fixed_sentence",
     "is_auto_job",
     "is_own_job",
+    "SEND_WAKE_TEXT",
     "poke",
     "reply",
     "status",
     "team_or_usage",
+    "wake_after_send",
 ]
 
 #: The sentence the Close SOP's interrupt poke carries (environment Close SOP:
@@ -266,6 +268,80 @@ def poke(ctx: Ctx, *, team: Team, text: str, interrupt: bool = False) -> int:
     """
     _local_team(team)
     return _sidecar(ctx, team.sidecar).poke(team.pm, text=text, interrupt=interrupt)
+
+
+#: The sentence `pmo send` pokes the team PM with once the letter and the team
+#: state are on disk (#660 design C-3): aicomm's existing actionable sentence,
+#: without the letter's body or the ticket.
+SEND_WAKE_TEXT = "有新訊息：請執行 aicomm inbox。"
+
+
+def wake_after_send(ctx: Ctx, *, team: Team, message_id: str) -> None:
+    """Wake the team PM after a send that also recorded the state (#660 C-3/C-4).
+
+    Called only after `dispatch.send` returned: the letter went out *and* the
+    team state was written, so a wake never opens a seat on a dispatch the
+    watchdog cannot see (J-660-6). The wake is one poke at the team's own
+    sidecar (`team.sidecar`／`team.pm`) and it is not inside the team lock
+    (`dispatch._record_dispatch` released it already).
+
+    Every outcome is one line and none of them changes the exit code (C-6): the
+    letter is already sent, so a wake that did not happen is never turned into
+    「送不出去」and never re-sent. A worker team is not woken here at all
+    (C-4): its sidecar is on another machine and MyPMO's `dispatch.py` does the
+    poke (J-660-4) — this tool only says so.
+
+    A 404／409 is split by the sidecar's `error.code` (J-660-7): a 409
+    `agent_awaiting_answer` means the PM is alive, waiting for an answer, and
+    the letter is already in its inbox — sending it to `open` would be wrong;
+    `agent_not_running` (and any 404) is the expected send-before-open order,
+    so it keeps the「請依派工流程 open」line. Any other 409 is a refusal like
+    any other non-2xx.
+    """
+    if team.sidecar == "worker":
+        ctx.log(
+            f"[info] 訊息已送出 id={message_id}；"
+            f"worker team 的叫醒由 MyPMO dispatch.py 負責"
+        )
+        return
+    try:
+        poke(ctx, team=team, text=SEND_WAKE_TEXT, interrupt=False)
+    except SidecarError as error:
+        if error.status == 409 and error.code == "agent_awaiting_answer":
+            # The PM is up but busy answering a question; the poke is refused,
+            # the letter is already delivered. Do not send it to `open`.
+            ctx.log(
+                f"[info] 訊息已送出 id={message_id}，"
+                f"PM 正在等回答，這次沒有叫醒；訊息已在信箱"
+            )
+        elif error.status == 404 or (
+            error.status == 409 and error.code == "agent_not_running"
+        ):
+            # Sending before `pmo open` is the expected order (C-3): the seat is
+            # not up yet, or it already ended. Inform, do not warn, do not say
+            # 「勿重送」.
+            ctx.log(
+                f"[info] 訊息已送出 id={message_id}，"
+                f"PM 尚未開啟或已結束；請依派工流程 open"
+            )
+        elif error.status is None:
+            # Connection failure, timeout, or an answer with no usable HTTP
+            # status: nothing is known about the wake.
+            ctx.log(f"[warn] 訊息已送出 id={message_id}，叫醒結果未知")
+        else:
+            ctx.log(
+                f"[warn] 訊息已送出 id={message_id}，"
+                f"叫醒遭側車拒絕（HTTP {error.status}）"
+            )
+    except Exception as error:  # noqa: BLE001（C-6：信已送出，叫醒的任何例外都不能變成「送不出去」）
+        # 埠契約以外的錯（adapter 的實作壞掉、回應解不開…）也是「不知道叫醒有沒有
+        # 發生」：照 C-3 的未知結果處理，不讓一個已送出的信以 traceback 收場，
+        # 也不給呼叫端重送的藉口。括號裡只放例外型別名（J-660-7 低-1），不印訊息
+        # 內容（D-12），讓實作 bug 還找得到。
+        ctx.log(
+            f"[warn] 訊息已送出 id={message_id}，"
+            f"叫醒結果未知（{type(error).__name__}）"
+        )
 
 
 # --------------------------------------------------------------------------- #
