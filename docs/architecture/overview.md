@@ -306,3 +306,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 ### #652 pmo 看門狗（設計提案 v3，待非作者審查）
 
 `teammsg` 區分正式 ack 與綁定 ticket 的 PM 活動；`due` 統一決定 poke／升級時間，`tick` 在 team lock 內重驗 claim，`teamstate` 驗證共享欄位。J-652-1～12 已裁：本 repo `dispatch`、`open`、`cli`、同單比較模組與 skill 納入，活動下界為 `received_at`；MyPMO 後續 PR（m1-86）須補清活動欄位並先部署，本 repo PR 不得在它合併部署之前合併（#615 已合併但不含清除）；PMO 待確認跨 repo 欄位契約及部署安排。完整契約見 `docs/design-notes/652-watchdog-pm-activity.md`。
+
+## aicomm 同機送信（#653，設計提案 v5）
+
+單一 `--to` 且沒有任何 `--mention` 時，目標在本機 sidecar 為 idle／running、ready 版本及身份相容且同 uid 存取檢查成立，走本機 spool；其餘走 Angareion。PR A 的非 wait inbox 每次讀兩來源；wait 以子行程執行 `angareion wait` 等遠端、父行程每秒輪詢本機，本機先到即終止子行程並輸出；發布後 poke 失敗或發布結果未知 exit 0、不重送。共用檔案契約（先建 `messages/`、後寫 ready；只有 ready 無 `messages/` 無效）、留痕及部署限制見 `docs/design-notes/653-local-delivery.md`、D-55；PMO 的讀取與帳本是後續 PR B，尚未實作。
