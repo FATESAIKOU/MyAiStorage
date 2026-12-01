@@ -144,12 +144,27 @@ def test_t4_missing_sessions_folder_still_answers_none(env, tmp_path, monkeypatc
     assert drive.list_sessions_with_ids() is None
 
 
-def test_t4b_a_run_that_cannot_be_decoded_is_not_this_tickets_error(env, monkeypatch):
-    def broken(self, *a, **k):
-        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-    monkeypatch.setattr(store.Drive, "_run", broken)
-    with pytest.raises(UnicodeDecodeError):
+def test_t4b_a_run_that_cannot_be_decoded_is_not_this_tickets_error(env, tmp_path, monkeypatch):
+    """#634 C-1 / C-4: output `_run` cannot decode is one StoreError from the boundary
+    (`returncode=None`, the #634 message), not a `UnicodeDecodeError` that runs past every
+    caller - and not this ticket's unreadable-listing error either (the reply never reaches
+    the listing reader)."""
+    body = tmp_path / "undecodable.reply"
+    body.write_bytes(b"\xff")
+    wrapper = tmp_path / "rclone-undecodable"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        f'  *"{RECURSIVE}"*) cat "{body}"; exit 0;;\n'
+        "esac\n"
+        f'exec {sys.executable} {FAKE} "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
+    with pytest.raises(store.StoreError) as got:
         store.Drive(store.Paths.from_env()).list_sessions()
+    assert got.value.returncode is None
+    assert str(got.value) == "rclone 的輸出不是可解碼的 UTF-8 文字（讀不懂，沒有定論）"   # written out (#634 C-1)
 
 
 # --- T-5 / T-6: sync -----------------------------------------------------------------------------

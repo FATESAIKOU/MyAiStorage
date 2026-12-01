@@ -49,9 +49,9 @@ UNREADABLE = [
 ]
 
 
-# rclone's stdout is not UTF-8: `_run` raises UnicodeDecodeError, which list_one does not
-# turn into StoreError (#607 J-1 withdrawn, C-2 note). Only the caller's `except` sees it.
-NON_UTF8 = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+# rclone's stdout is not UTF-8: `Drive._run` turns that into a StoreError itself (#634 C-1),
+# so `list_one` never sees a raw `UnicodeDecodeError` any more - the #607 C-2 case below is
+# only the cases where the bytes decode but are not a file list.
 
 
 def _drive_with_output(monkeypatch, output):
