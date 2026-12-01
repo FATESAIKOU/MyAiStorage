@@ -22,9 +22,10 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 
 - `--channel` 一定要給（channel 名不能從 AI 名推出來；派工信會寫）。`--body` 一定要給，`-` 從 stdin 讀（多行內文）。
 - `--to` 是收件人的 AI 名（`<專案>-<角色>-<team>[-<序號>]`）；不給＝廣播，**廣播不叫醒任何人**。`--mention` 可重複，被點名的人和收件人一樣會被叫醒。
+- 同機、收件端宣告收得到時會走**同機直送**（訊息直接進它的本機信箱，不經過 GitHub；見「同機直送」）。跨機器與廣播照舊走 Angareion。
 - `--ticket MyAiStorage#212` 只是附上一個 `ticket` 參照，不改內文、不去讀工單；不帶也能送。
 - `--ref <name>=<locator>`（可重複，例 `--ref pr=https://github.com/...` 附 PR 連結）是任意參照；值裡沒有 `=` 就 exit 1、不送。**`aicomm send --ref` 仍然會叫醒**收件人（照 `--to`／`--mention`），與 `angareion send --ref` 本身不叫醒不同。
-- `inbox` 固定讀「寄給我的」，沒有 `--channel`。`--mentioned` 只看寄給我或點名我的（廣播不算）；`--json` 原樣印 Angareion 的輸出。
+- `inbox` 固定讀「寄給我的」，沒有 `--channel`。它讀**兩個來源**：本機直送信箱（`~/.local/state/aicomm/spool/<身份>/`，或 `AICOMM_SPOOL_DIR`）與 Angareion；合併去重、依 `(at, id)` 排序，兩個來源的信都印出來。`--mentioned` 只看寄給我或點名我的（廣播不算）；`--json` 是一個陣列（本機信的 `received_at` 是 `null`）。
 - **新身分第一次 `inbox`**（游標檔裡還沒有任何一筆「寄給我的」游標）：寄給自己的照舊從頭讀（派工是先送再開，讀得到），**開機前就有的舊廣播不讀**，只讀「現在」之後的；要看舊廣播用 `angareion read --since <時刻>` 或 `aicomm log`（aicomm 沒為它加旗標）。`--wait` 的 `wait` 不受這條影響，所以第一次 `--wait` 可能因為舊廣播結束等待、接著的 read 卻是空的（stderr 有「沒有新信」提示）——那不是漏信。
 - 只限沒有人會 poke 的 agent：閒著沒事時用 `aicomm inbox --wait 600` 當唯一的讀者（見下節），阻塞等，不花模型額度；不要在迴圈裡反覆問模型「有沒有新訊息」。被 sidecar 管的，閒著就結束這一輪、等 poke。
 
@@ -55,13 +56,31 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 
 - **預設（不中斷）**：收件人在本機 sidecar 上是 `idle` 或 `running` 才戳，戳的 `interrupt` 是 false，不打斷對方現在的動作。不在本機時讀本機的 sidecar-link 埠清單，對清單上每一台（跳過本機自己的埠）直接查、直接戳，能戳的那幾台也照同一個條件。`starting`、`waiting-quota`、`exited`，或清單上查不到，都不戳。
 - **`--interrupt`（立刻看）**：收件人是 `running` 時打斷它現在的動作；收件人是 `idle` 時沒有差別。與 `--no-wake` 不能同時給。
-- **`--no-wake`（只寫不戳）**：訊息照寫，不碰 sidecar；適用於「收到」類回覆。
+- **`--no-wake`（只寫不戳）**：訊息照寫，不戳任何人、不印 `wake:` 行；適用於「收到」類回覆。本機直送的候選成立時仍會做一次選路用的 `GET /agents/<id>`，其他情況完全不碰 sidecar。
 
 用的時候照上面的三條軟規則節制（見下文「叫醒的節制」）。預設送法的問題是發信方不知道對方何時才讀到，由發信方判斷：太久沒回就再發一次 `--interrupt`（只用這一次，不是一直重送；訊息已送達後才升級，不是重送同一則）。隊員不為這件事對 PM、PMO 用 `--interrupt`，改請 PMO 轉達。
 
+## 同機直送（#653）
+
+同一台機器上、收件端宣告自己收得到時，訊息不經過 GitHub：直接寫進它的本機信箱，再戳它一下（省額度）。跨機器與廣播完全照舊。任何一項條件不成立就退回 Angareion 一次，**不會丟信**：
+
+- 剛好一個 `--to`、沒有 `--mention`；
+- 參數合法、自己的 `ANGAREION_IDENTITY` 是合法的 AI 名；
+- 收件端有 `ready` 標記（它的 `aicomm` 支援本機收信；沒跑過升級後 `inbox` 的收件端就沒有，永遠走遠端）；
+- 本機 sidecar 說收件人 `idle` 或 `running`。
+
+選路只看這些通訊事實，**不看職位、不看 agent 種類**。`--no-wake` 也會為了選路做那一次 `GET`（但不戳、不印 `wake:` 行）。
+
+- **`send`**：本機直送成功時 stdout 第一行仍是訊息 id（本機產生的 ULID），只戳本機 sidecar 一次；poke 失敗（含 409）只是沒叫醒，訊息已在本機，**exit 0，不要重送**，`--require-wake` 也一樣（本機信重送只會多一份）。
+- **`inbox`**：本機與 Angareion 兩邊都讀、每次都讀遠端；同一個 id 只印一次，合併後依 `(at, id)` 排序；一般與 `--mentioned` 共用同一份本機已讀。本機信看不到時先看 stderr（壞檔會保留並告警）。
+- **`--wait`**：遠端仍是今天那一條 `angareion wait`；本機每至多一秒看一次，本機先有信就停止等遠端、只印本機信。逾時照舊 exit 3。
+- **耐久性**：本機信只在收件端的 HOME 活著期間有效——容器重建清掉 HOME 時，**未讀的本機信也一起消失**，寄件端不會知道。部署要撐過重建得把 `AICOMM_SPOOL_DIR` 指到能存活的位置。
+- **看不到的地方**：直送信不寫頻道，`aicomm log`（Angareion）看不到；留痕是信箱檔與 sidecar 的 poke 紀錄。channel 名在本機只驗格式，拼錯的 channel 可能送達。
+- **破管**：`inbox` 的 stdout 破管時，遠端游標可能已前進、那一則可能漏交（本機信的已讀也只在輸出成功後才記）。
+
 ## 送達與叫醒
 
-- **送達＝訊息寫進 Angareion**。寫入成功，`send` 就是 exit 0，不管叫醒成不成功；叫醒結果只寫在 stderr，不改變結束碼（`--require-wake` 除外）。**exit 0 只代表已送達。** stdout 第一行永遠是訊息 id，不要因為叫醒失敗就重送。
+- **送達＝訊息放進收件端**：同機直送是本機信箱（成功的寫入就是送達點），其餘是寫進 Angareion。寫入成功，`send` 就是 exit 0，不管叫醒成不成功；叫醒結果只寫在 stderr，不改變結束碼（`--require-wake` 除外，遠端路徑才是 4）。**exit 0 只代表已送達。** stdout 第一行永遠是訊息 id，不要因為叫醒失敗就重送。
 - 叫醒的結果每個收件人剛好一行，本機與跨機共用同一個格式；每一行之後沒有其他文字。看 stderr 的 `wake:` 行才知道對方有沒有被叫醒：
 
   ```
@@ -96,8 +115,8 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 
 ## 結束碼
 
-- `send`：exit 0 訊息已寫進 Angareion——**exit 0 只代表已送達**，叫醒的結果看 stderr 的 `wake:` 行，叫醒失敗不改變結束碼；`woken … queued` 算叫醒（`--require-wake` 下也是 0）；exit 4 只在使用 `--require-wake` 且有人沒叫醒（`not-woken`／`unknown`）時出現，訊息已送達，**不要重送**；exit 1 用法錯（沒有送出，含 `--require-wake` 與 `--no-wake` 同時給）；exit 2 Angareion 後端或設定錯；其他非 0 是 Angareion 的原結束碼（沒有叫醒任何人）。
-- `inbox`：exit 0 讀完（可能是空的，空的時候 stderr 有一行提示）；`--wait` 逾時 exit 3（沒有讀、游標不動）；exit 2 後端或設定錯，**不是「沒有新訊息」**，稍等再試；exit 1 用法錯。
+- `send`：exit 0 訊息已送達（本機信箱或 Angareion）——**exit 0 只代表已送達**，叫醒的結果看 stderr 的 `wake:` 行，叫醒失敗不改變結束碼；`woken … queued` 算叫醒（`--require-wake` 下也是 0）；exit 4 只在使用 `--require-wake`、走遠端路徑、且有人沒叫醒（`not-woken`／`unknown`）時出現，訊息已送達，**不要重送**；本機直送已寫入後一律 0（即使 poke 失敗或帶 `--require-wake`）；exit 1 用法錯（沒有送出，含 `--require-wake` 與 `--no-wake` 同時給）；exit 2 Angareion 後端或設定錯；其他非 0 是 Angareion 的原結束碼（沒有叫醒任何人）。
+- `inbox`：讀兩個來源（本機信箱與 Angareion），exit 0 讀完（可能是空的，空的時候 stderr 有一行提示）；`--wait` 逾時 exit 3（沒有讀、游標不動）；exit 2 後端或設定錯，**不是「沒有新訊息」**，稍等再試；exit 1 用法錯。本機檔案壞掉或已讀狀態壞掉只影響本機那一邊並在 stderr 告警。
 - `log`：照 `angareion log` 的結束碼（0 成功含空結果、1 用法錯、2 後端或設定錯）；aicomm 不叫醒任何人。
 
 ## 叫醒的節制：三條軟規則

@@ -1,12 +1,12 @@
 # comm-skill Specification
 
 ## Purpose
-AI 之間溝通的指令 `aicomm`：`send` 寫進 Angareion，收件人若是 pool 裡（本機 sidecar，查不到時讀 sidecar-link 的埠清單、直連那些埠找別台）閒置或執行中的 agent 就順便戳一下，結果寫成 stderr 的 `wake:` 行；`inbox` 讀寄給自己的信。叫醒的判斷只放在這一層，Angareion、sidecar 與 sidecar-link 的檔案各自只守自己的介面；`wake:` 行附 sidecar 紀錄 id，便於對照（設計見 `openspec/changes/archive/2026-10-25-comm-skill/` 與 `openspec/changes/archive/2026-11-04-aicomm-cross-machine-wake/`，MyAiStorage#212、#368）。
+AI 之間溝通的指令 `aicomm`：`send` 把訊息送到收件端——同機、收件端宣告能收（ready）時寫進本機 spool，其餘寫進 Angareion——收件人若是 pool 裡（本機 sidecar，查不到時讀 sidecar-link 的埠清單、直連那些埠找別台）閒置或執行中的 agent 就順便戳一下，結果寫成 stderr 的 `wake:` 行；`inbox` 讀寄給自己的信（本機 spool 與 Angareion 兩個來源）。叫醒的判斷只放在這一層，Angareion、sidecar 與 sidecar-link 的檔案各自只守自己的介面；`wake:` 行附 sidecar 紀錄 id，便於對照（設計見 `openspec/changes/archive/2026-10-25-comm-skill/` 與 `openspec/changes/archive/2026-11-04-aicomm-cross-machine-wake/`，MyAiStorage#212、#368；同機直送見 `docs/design-notes/653-local-delivery.md`，MyAiStorage#653）。
 
 ## Requirements
 
-### Requirement: send 先寫進 Angareion，成功才算送達
-`send` MUST 以 Angareion 的 `send` 指令寫入訊息，並把 Angareion 印出的訊息 id 原樣印在 stdout 的第一行。Angareion 寫入失敗時 `send` MUST 以該失敗的結束碼結束，且 MUST NOT 嘗試叫醒任何人、MUST NOT 對任何 sidecar（本機或其他機器的）發出請求。Angareion 寫入成功後，叫醒失敗 MUST NOT 改變結束碼（仍為 0）；帶 `--require-wake` 時最多回 4，也仍代表訊息已送達（見「`send` 的結束碼與 `--require-wake`」）。叫醒的結果 MUST 以固定格式的 `wake:` 行呈現在 stderr（見「`wake:` 行的文法」）。
+### Requirement: send 先送到收件端（Angareion 或本機 spool），成功才算送達
+`send` MUST 先依「本機直送的選路條件」判斷走哪一條：條件全部成立時把訊息發布進本機 spool（見「本機直送」與「本機 spool 的共用檔案契約」），否則以 Angareion 的 `send` 指令寫入訊息。兩條路徑都 MUST 把訊息 id 原樣印在 stdout 的第一行（本機路徑是本機產生、也是檔名的那個 ULID）。送達失敗時 `send` MUST 以該失敗的結束碼結束，且 MUST NOT 嘗試叫醒任何人、MUST NOT 對任何 sidecar（本機或其他機器的）發出請求。送達成功後，叫醒失敗 MUST NOT 改變結束碼（仍為 0）；遠端路徑帶 `--require-wake` 時最多回 4，也仍代表訊息已送達（見「`send` 的結束碼與 `--require-wake`」）；本機路徑已發布後一律 0。叫醒的結果 MUST 以固定格式的 `wake:` 行呈現在 stderr（見「`wake:` 行的文法」）。
 
 #### Scenario: 寫入成功、叫醒失敗
 - **WHEN** Angareion 寫入成功，但本機 sidecar 連不上、sidecar-link 的心跳或埠清單也不可用
@@ -16,8 +16,12 @@ AI 之間溝通的指令 `aicomm`：`send` 寫進 Angareion，收件人若是 po
 - **WHEN** Angareion 回 exit 1（例如 channel 不存在）
 - **THEN** `send` 以 exit 1 結束，沒有任何對 sidecar 的請求（本機與其他機器的都沒有）
 
+#### Scenario: 本機直送的選路條件成立
+- **WHEN** 單一 `--to`、沒有 `--mention`，收件端的 ready 標記有效、本機 sidecar 說它是 `idle`，且本機 spool 可寫
+- **THEN** 訊息寫進本機 spool（MUST NOT 執行 `angareion send`），stdout 第一行是本機產生的 ULID，只對本機 sidecar 戳一次，exit 0
+
 ### Requirement: 工單號選填
-`send` MUST 能不帶工單號送出一般訊息。給了 `--ticket <repo>#<n>`（格式 `^[A-Za-z0-9._-]+#[0-9]+$`，不符 exit 1）時，skill MUST 以 `--ref ticket=<repo>#<n>` 交給 Angareion，MUST NOT 改動訊息內文，MUST NOT 去讀工單。
+`send` MUST 能不帶工單號送出一般訊息。給了 `--ticket <repo>#<n>`（格式 `^[A-Za-z0-9._-]+#[0-9]+$`，不符 exit 1）時，skill MUST 以 `--ref ticket=<repo>#<n>` 交給 Angareion，MUST NOT 改動訊息內文，MUST NOT 去讀工單。走本機直送時 MUST 在 spool 信封的第一個附件產生同一個 ticket 參照（`name` 是 `ticket`、`ref` 是 `<repo>#<n>`）。
 
 #### Scenario: 不帶工單號
 - **WHEN** `aicomm send --channel c --to a --body 'hi'`
@@ -28,7 +32,7 @@ AI 之間溝通的指令 `aicomm`：`send` 寫進 Angareion，收件人若是 po
 - **THEN** 訊息帶一個名為 `ticket`、值為 `MyAiStorage#212` 的 ref 附件
 
 ### Requirement: 其他參照 `--ref` 原樣轉給 Angareion
-`send` MUST 提供可重複的 `--ref <name>=<locator>`，每個值 MUST 原樣轉成一個 `--ref=<name>=<locator>` token 交給 Angareion，MUST NOT 改動訊息內文，MUST NOT 去讀被指到的東西。每個值都是一個 `--ref=...` token，值以 `-` 開頭 MUST NOT 被當成旗標。值裡沒有 `=` 時 MUST 以 exit 1 結束，且 MUST 在寫進 Angareion 之前就拒絕：MUST NOT 送出訊息、MUST NOT 對 sidecar 發任何請求。與 `--ticket` 並用時 MUST 都送：`ticket` 的 ref 在前，其餘 `--ref` 照給的順序。叫醒 MUST 仍只看 `--to`、`--mention`、`--no-wake` 與 `--interrupt`——`aicomm send --ref` 照樣叫醒收件人，與 `angareion send --ref` 不叫醒不同（Angareion 那一層不碰 sidecar）。
+`send` MUST 提供可重複的 `--ref <name>=<locator>`，每個值 MUST 原樣轉成一個 `--ref=<name>=<locator>` token 交給 Angareion，MUST NOT 改動訊息內文，MUST NOT 去讀被指到的東西。每個值都是一個 `--ref=...` token，值以 `-` 開頭 MUST NOT 被當成旗標。值裡沒有 `=` 時 MUST 以 exit 1 結束，且 MUST 在寫進 Angareion 之前就拒絕：MUST NOT 送出訊息、MUST NOT 對 sidecar 發任何請求。與 `--ticket` 並用時 MUST 都送：`ticket` 的 ref 在前，其餘 `--ref` 照給的順序。走本機直送時 MUST 產生同樣順序、同樣 `name`／`ref`（`name` 與 `ref` 各自去掉頭尾空白）的附件，且 `name` 或 `ref` 是空白的值 MUST 走遠端（由 Angareion 拒絕）。叫醒 MUST 仍只看 `--to`、`--mention`、`--no-wake` 與 `--interrupt`——`aicomm send --ref` 照樣叫醒收件人，與 `angareion send --ref` 不叫醒不同（Angareion 那一層不碰 sidecar）。
 
 #### Scenario: 送出帶 ref 且照樣叫醒
 - **WHEN** `aicomm send --channel c --to a --ref pr=https://github.com/x/y/pull/1 --body 'hi'`，且 `a` 在本機 sidecar 上 `idle`
@@ -48,6 +52,8 @@ AI 之間溝通的指令 `aicomm`：`send` 寫進 Angareion，收件人若是 po
 對每個名字，MUST **先問本機 sidecar**（`GET /agents/<id>`）：回 200（agent 在這台）且 `state` 是 `idle` 或 `running` 才戳；回 200 但 `state` 是其他值（`starting`、`waiting-quota`、`exited` 等）MUST NOT 戳，也 MUST NOT 再查別台；回 200 但回應看不懂（body 不是 JSON 物件、`state` 不是字串），或 HTTP 層讀不懂，MUST 是 `not-woken bad-answer`，MUST NOT 戳，也 MUST NOT 再查別台；回其他 HTTP 碼（非 200、非 404）MUST NOT 戳，也 MUST NOT 再查別台。只有本機回 404、本機 sidecar 連不上（`OSError`／`URLError`）或 GET 逾時，才 MAY 依「跨機叫醒直連本機的 sidecar-link 埠」改查別台——這時還沒戳任何人，不會重複。本機戳之後，不論結果（含逾時與連線錯誤）MUST NOT 改查別台（可能已經戳到）。
 
 判斷 MUST NOT 依賴 agent 是 tui 或 headless，MUST NOT 讀 `attach` 欄位。`starting`、`waiting-quota`、`exited` MUST NOT 戳。對 `running` 的收件人，預設的不中斷戳照送。不同次 `send` 之間 MUST NOT 去重（連送兩則＝兩次戳）。名字以 `-` 開頭時 MUST NOT 用埠清單查別台：直接是 `not-woken bad-name`（行為與舊版相同；這條原本是為了 `pool-peer` 的 argv，改成直連後技術上不再需要，改它會動 `wake:` 行的行為，另案處理）。
+
+走本機直送時（見「本機直送的選路條件」），叫醒只有那一個 `--to` 收件人：選路時已對本機 sidecar 做過一次 `GET /agents/<id>`，發布成功後 MUST 只對**本機** sidecar 發一次 `POST /agents/<id>/poke`；MUST NOT 呼叫跨機後援、MUST NOT 讀 sidecar-link 的 `heartbeat`／`ports`、MUST NOT 向任何 peer 嘗試（即使 GET 之後目標消失、回 404 或逾時）。`--interrupt` 的規則不變（只有 `running` 才帶 true）。poke 的任何失敗（404、409、HTTP 層讀不懂、逾時、連線錯誤）MUST 只在 stderr 寫一行 `wake:` 並 MUST NOT 重送、MUST NOT 改變結束碼（仍為 0）；`--require-wake` 也一樣（J-653-13）。`--no-wake` 在本機候選路徑上 MUST 只做那一次 GET（為了選路），MUST NOT POST、MUST NOT 產生 `wake:` 行。
 
 #### Scenario: 閒置的同台 agent
 - **WHEN** 收件人在本機 sidecar、`state` 為 `idle`（不論 tui 或 headless）
@@ -170,14 +176,14 @@ AI 之間溝通的指令 `aicomm`：`send` 寫進 Angareion，收件人若是 po
 
 #### Scenario: 不叫醒時不帶出 ref
 - **WHEN** 給了 `--no-wake`、沒有收件人，或收件人只有自己
-- **THEN** 對任何 sidecar（本機與其他機器的）都沒有任何請求（也就沒有任何 `via`／`ref`）
+- **THEN** 沒有 POST、沒有任何戳（也就沒有任何 `via`／`ref`），也沒有 `wake:` 行；本機候選路徑可能有一次為了選路的 `GET /agents/<id>`（見「本機直送」），其他情況對任何 sidecar（本機與其他機器的）都沒有任何請求
 
 #### Scenario: 寫入失敗時不叫醒也不算 ref
 - **WHEN** angareion 的 `send` 失敗（exit 不為 0）
 - **THEN** 不叫醒，不對任何 sidecar 發任何請求；`send` 的結束碼與現行相同
 
 ### Requirement: sidecar 位址固定為預設 loopback 位址
-skill MUST 使用 sidecar 文件的預設位址（loopback）；MUST NOT 讀任何設定檔，MUST NOT 提供使用者可設定的位址。測試用覆寫（環境變數 `AICOMM_SIDECAR`，作者提議 P5，可被拒絕）若存在，MUST 只收單一位址、MUST 為 loopback；需要叫醒時覆寫值不是 loopback MUST 以 exit 1 拒絕，且 MUST 在寫進 Angareion 之前拒絕。「需要叫醒」＝沒有 `--no-wake`，且（`--to` 加 `--mention`）排除自己後的候選不是空的。不需要叫醒時 MUST NOT 對 sidecar 發任何請求。這個檢查 MUST NOT 被宣稱為防止跨機叫醒（轉發埠本身是 loopback）。
+skill MUST 使用 sidecar 文件的預設位址（loopback）；MUST NOT 讀任何設定檔，MUST NOT 提供使用者可設定的位址。測試用覆寫（環境變數 `AICOMM_SIDECAR`，作者提議 P5，可被拒絕）若存在，MUST 只收單一位址、MUST 為 loopback；需要叫醒時覆寫值不是 loopback MUST 以 exit 1 拒絕，且 MUST 在寫進 Angareion 之前拒絕。「需要叫醒」＝沒有 `--no-wake`，且（`--to` 加 `--mention`）排除自己後的候選不是空的。不需要叫醒時 MUST NOT 對 sidecar 發任何請求（`--no-wake` 在本機候選路徑上的那一次 GET 除外，見「叫醒是盡力而為，可關閉」）。**例外（本機直送候選）**：單一 `--to`、沒有 `--mention`、收件端 ready 有效時，覆寫值不合格 MUST 改走 Angareion 一次且不叫醒（MUST NOT 以用法錯誤 exit 1 結束、MUST NOT 對任何 sidecar 發請求、MUST NOT 重送）；這是本機路徑的選路鉤子壞掉時「不丟信」的處理。這個檢查 MUST NOT 被宣稱為防止跨機叫醒（轉發埠本身是 loopback）。
 
 跨機叫醒要讀的心跳與埠清單，目錄另由環境變數 `AICOMM_SIDECAR_LINK` 指定（只給測試與手動用；安全界線是 loopback＋兩條路由，不依賴誰拿得到這個變數）；沒設 MUST 用 `~/.mylinuxpool/sidecar-link`（見「讀 sidecar-link 的心跳」與「讀 sidecar-link 的埠清單」）。設了但是空字串或不是絕對路徑 MUST 當成沒有目錄（結果是「查不了」，即 `not-woken peer-unavailable`；MUST NOT 當成用法錯誤：它在訊息送達之後才讀，MUST NOT 因此改變結束碼）。這個變數只決定讀哪一個目錄，MUST NOT 被當成 sidecar 位址，也 MUST NOT 被當成使用者可設定的叫醒位址（跨機能打哪些埠由清單決定）。skill MUST NOT 為此讀任何其他設定檔，MUST NOT 從這個目錄讀心跳與埠清單以外的檔。
 
@@ -217,26 +223,34 @@ skill MUST NOT 實作名單、角色或權限類的叫醒限制。`skills/aicomm
 - **THEN** 寫的是「pool 內任何 agent（含別台機器上的）都能叫醒 PMO」，沒有「同台」的說法
 
 ### Requirement: 叫醒是盡力而為，可關閉
-`send` MUST 提供 `--no-wake`，給了就完全不碰 sidecar，也 MUST NOT 讀 sidecar-link 的心跳與埠清單、MUST NOT 對任何一台別的 sidecar 發請求。sidecar 不在、回應看不懂或任何非預期錯誤，MUST 只影響叫醒結果，MUST NOT 影響訊息已送達這件事（`--require-wake` 時最多是 exit 4，仍代表已送達）。預期外的例外 MUST NOT 讓 `send` 失敗：叫醒的兜底是 `wake: <agent> unknown internal-error`。
+`send` MUST 提供 `--no-wake`，給了就 MUST NOT 戳任何人：MUST NOT 對任何 sidecar 發 POST、MUST NOT 讀 sidecar-link 的心跳與埠清單、MUST NOT 對任何一台 peer sidecar 發請求。唯一允許的請求是「本機直送的選路條件」成立時那一次本機 `GET /agents/<id>`（J-653-3；沒有這個候選就不發）。sidecar 不在、回應看不懂或任何非預期錯誤，MUST 只影響叫醒結果，MUST NOT 影響訊息已送達這件事（遠端路徑帶 `--require-wake` 時最多是 exit 4，仍代表已送達；本機路徑已發布後一律 0）。預期外的例外 MUST NOT 讓 `send` 失敗：叫醒的兜底是 `wake: <agent> unknown internal-error`。
 
 #### Scenario: 關閉叫醒
-- **WHEN** `--no-wake`
+- **WHEN** `--no-wake`，且收件端是本機直送的候選（ready 有效）
+- **THEN** 只有一次本機 `GET /agents/<id>`（選路用），沒有 POST、沒有戳、沒有 `wake:` 行；不讀 sidecar-link 的心跳與埠清單、不對任何 peer 發請求
+
+#### Scenario: 關閉叫醒且沒有本機候選
+- **WHEN** `--no-wake`，但沒有 `--to`、收件人只有自己，或收件端沒有有效的 ready
 - **THEN** 不對任何 sidecar 發任何請求（本機與其他機器的都沒有），也不讀 sidecar-link 的心跳與埠清單
 
 #### Scenario: 預期外的例外
 - **WHEN** 叫醒的過程丟出一個沒有對應原因的例外
 - **THEN** stderr 是 `wake: <agent> unknown internal-error`；訊息已送達，exit 0（沒帶 `--require-wake`）
 
-### Requirement: inbox 固定讀寄給自己的信
-`inbox` MUST 以 Angareion 的 `read`（不帶 `--channel`）讀信；MUST NOT 提供 `--channel` 選項。`--wait <秒>` MUST 先以 Angareion 的 `wait` 阻塞：`wait` exit 0 才 `read`；exit 3 MUST 以 3 結束且不讀；exit 2 MUST 以 2 原樣結束且不讀（不是「沒有新訊息」）。`--mentioned` MUST 同時轉給 `wait` 與 `read`。`--json` MUST 原樣轉出 Angareion 的輸出。
+### Requirement: inbox 固定讀寄給自己的信（本機 spool 與 Angareion 兩個來源）
+`inbox` MUST 以 Angareion 的 `read`（不帶 `--channel`）讀信；MUST NOT 提供 `--channel` 選項。除了 `--wait` 的時序另有規定外，每次 `inbox` MUST 讀本機 spool 與 Angareion 兩邊：遠端那一次 `read` MUST 每次執行（行為與沒有本機 spool 時相同）；本機這邊只在身份是合法、非空的 AI 名時讀（見「本機 spool 的共用檔案契約」與「身份來源」）。`--mentioned` MUST 同時轉給 `wait` 與 `read`；一般與 `--mentioned` 兩種模式 MUST 都收到 `to` 等於自己的本機直送信，並 MUST 共用同一份本機已讀狀態。兩來源的訊息 MUST 去重（同一個 id 只交付一次）並依 `(at, id)` 排序，`at` MUST 先解析成 UTC 時刻再比較（不同精度的字串不得直接比大小）。遠端錯誤（非 0 結束碼）MUST 原樣回報並傳遞該結束碼，已經交付的本機信 MUST NOT 再送一次。兩來源都空時才顯示「沒有新信」提示。
+
+`--json` 時 MUST 輸出一個 JSON 陣列，每一項是「本機 spool 共用檔案契約」的 message 欄位加上 `received_at`（本機信是 `null`）；text 時 MUST 沿用 Angareion `_format_message` 的版面。要合併或排序時 MUST 緩衝 Angareion 的輸出（遠端用 `--json` 讀），因此破管（stdout 寫不出去）時遠端游標可能已經前進、那一則可能漏交——這是雙來源合併的明確限制，Angareion 自己的 `read` 承諾不變。
+
+`--wait <秒>` MUST 無論本機路徑可不可用都啟動一個子行程執行今天同一條 `angareion wait --timeout <秒>`（保留 `--mentioned`，不加 `--json`），見「`inbox --wait` 的本機與遠端時序」。
 
 #### Scenario: 等信逾時
 - **WHEN** `aicomm inbox --wait 5` 且 5 秒內沒有新訊息
-- **THEN** exit 3，游標不動
+- **THEN** exit 3，游標不動，沒有呼叫 `read`
 
 #### Scenario: 等信遇到後端錯誤
-- **WHEN** Angareion 的 `wait` 回 exit 2
-- **THEN** `inbox` 以 exit 2 結束，沒有呼叫 `read`
+- **WHEN** Angareion 的 `wait` 回 exit 2（或任何非 0、非 3 的結束碼）
+- **THEN** `inbox` 以同一個結束碼結束，沒有呼叫 `read`，子行程的 stderr 原樣轉送
 
 #### Scenario: 有信
 - **WHEN** 有寄給自己的新訊息
@@ -245,6 +259,212 @@ skill MUST NOT 實作名單、角色或權限類的叫醒限制。`skills/aicomm
 #### Scenario: mentioned 同時給 wait 與 read
 - **WHEN** `aicomm inbox --wait 5 --mentioned`
 - **THEN** 對 Angareion 的 `wait` 與 `read` 兩次呼叫都帶 `--mentioned`
+
+#### Scenario: 只有本機信、沒有遠端信
+- **WHEN** 本機 spool 有一則寄給自己的直送信，Angareion 沒有新信
+- **THEN** 印出那一則（text 或 JSON），記為本機已讀，exit 0，不顯示「沒有新信」提示
+
+#### Scenario: 兩個來源的信合併排序
+- **WHEN** 本機有一則 10:00:00.1 的信、遠端有一則 10:00:00.5 的信
+- **THEN** 兩則都印出，本機那則在前；同一個 id 在兩邊都出現時只印一次
+
+#### Scenario: 每次 inbox 都讀遠端
+- **WHEN** 本機 spool 有未讀信，遠端也有新信
+- **THEN** `read` 照樣被呼叫一次（`--json` 用來合併），遠端游標照常前進
+
+#### Scenario: 本機檔案壞掉
+- **WHEN** 本機 spool 有一個壞掉的信件檔
+- **THEN** 那一則不交付、不標已讀、不刪除，stderr 說明檔名；同一次的其他本機信與遠端信照常交付
+
+#### Scenario: 本機已讀狀態壞掉
+- **WHEN** `read.json` 讀不懂或版本不支援
+- **THEN** 本機讀取 MUST 停止（MUST NOT 當成空的覆蓋），stderr 告警；遠端照常讀
+
+#### Scenario: 身份不合法時只讀遠端
+- **WHEN** `ANGAREION_IDENTITY` 沒設或不是合法的 AI 名
+- **THEN** MUST NOT 建立本機目錄或 ready，MUST NOT 讀本機 spool，只讀 Angareion
+
+#### Scenario: 遠端讀取失敗但本機有信
+- **WHEN** `read` 回 exit 2，本機 spool 有未讀信
+- **THEN** 本機信照常印出並記已讀，exit 2（遠端錯誤碼），下次不重送本機信
+
+### Requirement: 本機直送的選路條件
+`send` MUST 只有在下列條件**全部**成立時才走本機 spool；任何一項不成立 MUST 走 Angareion 一次（保守：不丟信），MUST NOT 兩條路都送：
+
+- 剛好一個 `--to`，而且沒有任何 `--mention`（有任何額外收件語意就走 Angareion，見 J-653-2）；
+- 參數在發布與查詢之前就已驗過（channel 名、內文長度、urgency 0–9、收件者與自己的地址、`--in-reply-to` 的 ULID、`--ticket`／`--ref` 的形狀與互斥選項），驗不過的值 MUST 交給 Angareion 拒絕（MUST NOT 自己回一個不同的結束碼）；
+- `ANGAREION_IDENTITY` 是合法、非空的 AI 名（見「身份來源」）；
+- 收件端的 ready 標記有效（見「ready 與 messages/ 的建立順序與有效性」）；
+- 本機 sidecar 的 `GET /agents/<id>` 回 200 且 `state` 是 `idle` 或 `running`；404、逾時、回應讀不懂、狀態不是這兩個、或 ready／權限不合格都 MUST 走 Angareion；
+- 本機 spool 可寫（見「本機 spool 的共用檔案契約」）。
+
+選路 MUST 只看這些通訊事實，MUST NOT 依賴寄件者或收件者的職位、MUST NOT 依賴 agent 種類（tui／headless）；MUST NOT import 職位或種類的解析表。單一 `--to` 但 `AICOMM_SIDECAR` 不合格時 MUST 改走 Angareion 且不叫醒（見「sidecar 位址固定為預設 loopback 位址」的例外）。本機路徑 MUST NOT 讀 sidecar-link，MUST NOT 向 peer 查證同一個 id。
+
+#### Scenario: 條件都成立
+- **WHEN** 單一 `--to`、沒有 `--mention`、ready 有效、本機 sidecar 回 `idle`、spool 可寫
+- **THEN** 發布進本機 spool，只戳本機 sidecar，exit 0
+
+#### Scenario: 有 `--mention`
+- **WHEN** `--to A --mention B`
+- **THEN** 兩人都走遠端叫醒路徑，不寫本機 spool
+
+#### Scenario: 沒有 ready
+- **WHEN** 收件端目錄沒有 `ready.json`（舊版收件端）
+- **THEN** 走 Angareion；MUST NOT 讀 sidecar、MUST NOT 發布（舊版收件端永遠收不到本機信）
+
+#### Scenario: 有 ready 但只有 ready
+- **WHEN** `ready.json` 存在，但 `messages/` 不存在或 mode／owner 不合格
+- **THEN** ready 無效，走 Angareion
+
+#### Scenario: 本機 sidecar 不認得收件人
+- **WHEN** `GET /agents/<id>` 回 404
+- **THEN** 走 Angareion（遠端叫醒規則照舊），不寫本機 spool
+
+#### Scenario: 職位與種類不影響選路
+- **WHEN** 同一個通訊事實下把收件者換成不同角色（`pm`、`impl`、`arch`、`rev`、`secretary`）的合法名字
+- **THEN** 選路結果都相同
+
+### Requirement: 本機 spool 的共用檔案契約（v1）
+本機直送的檔案契約 MUST 是設計文件 `docs/design-notes/653-local-delivery.md` §2 的 v1，PR A 凍結它、PR B（`pmo tick`）照同一份實作、MUST NOT import `aicomm`（D-16）。MUST 級摘要：
+
+- **路徑**：預設 `~/.local/state/aicomm/spool`（從 HOME 展開，與 Angareion 預設狀態目錄同層；不依賴 XDG、不依賴 sidecar 傳的變數）。`AICOMM_SPOOL_DIR` 只是覆寫，有設定時 MUST 是非空絕對路徑；無效時本機路徑不可用（MUST NOT 是用法錯誤）。
+- **權限**：根、各身份目錄與 `messages/` 都是 0700、檔都是 0600，owner MUST 是 `os.geteuid()`；逐層拒絕 symlink；不同 uid MUST 視為不可直送。sender MUST 只寫 `messages/`，MUST NOT 建立任何目錄。
+- **身分目錄**：用合法的 ASCII 地址本身當單一目錄名；斜線、`.`、`..` 與不合法地址 MUST 拒絕。
+- **信件**：`messages/<ULID>.json` 是不可變的 UTF-8 JSON：`{"version": 1, "message": {...}, "received_at": null}`；`message` 恰有 `id, at, from, to, channel, urgency, content, attachments, mentions, in_reply_to, datatype`，型別與值同 `angareion.messages.message_to_dict`（`attachments` 的順序與 `--ticket`／`--ref` 相同、`mentions` 是空陣列）。`at` MUST 是 `datetime.now(timezone.utc).isoformat()`（與 `now_iso()` 逐字相同，UTC、`+00:00`）；檔名 MUST 等於 `message.id`，`to` MUST 等於目錄的身份。
+- **發布**：sender MUST 在 `messages/` 寫 0600 暫存檔、fsync，再用**不覆蓋**的原子 `link(2)` 發布；成功的 link 就是送達點，之後 MUST NOT 重送。
+- **已讀**：`read.lock` 是固定 inode 的 0600 檔、POSIX `flock` 排他；MUST NOT 被 rename 或刪除。`read.json` 是 `{"version": 1, "read": {"<ULID>": "<RFC3339 UTC>"}}`，在鎖下以同目錄暫存檔、fsync、原子替換更新；不存在視為空，損壞或版本不支援 MUST 停止本機讀取並告警（MUST NOT 當成空覆蓋）。鎖 MUST 只包本機掃描、交付、已讀記錄與清理，MUST NOT 包任何網路呼叫。
+- **清理**：每次拿到鎖後 MUST 刪除已讀至少 7 天的正文，保留 `read.json` 的墓碑；未讀、壞檔 MUST NOT 刪除；清理失敗 MUST 告警。
+- **壞檔**：版本、結構或內容壞掉的檔 MUST 保留並告警，MUST NOT 標已讀或刪除。
+
+#### Scenario: 覆寫不是絕對路徑
+- **WHEN** `AICOMM_SPOOL_DIR` 是空字串或相對路徑
+- **THEN** 本機路徑不可用；`send` 走 Angareion，`inbox` 只讀遠端（stderr 告警）；不是用法錯誤
+
+#### Scenario: 不同 uid 的 spool
+- **WHEN** spool 的目錄或檔案 owner 不是 `os.geteuid()`
+- **THEN** 本機路徑不可用，走 Angareion
+
+#### Scenario: 七天後的正文
+- **WHEN** 一則信的已讀時間是 8 天前
+- **THEN** 下一次 `inbox` 刪除那個正文檔，`read.json` 的墓碑保留
+
+#### Scenario: 未讀不刪
+- **WHEN** 一則信沒有已讀記錄
+- **THEN** 清理 MUST NOT 刪除它，不論它多舊
+
+#### Scenario: 鎖不包網路
+- **WHEN** 本機有信、`inbox` 同時要讀遠端
+- **THEN** 對 Angareion 的 `read` 在 spool 鎖之外執行
+
+### Requirement: ready 與 messages/ 的建立順序與有效性
+收件端（`aicomm inbox`，包括 `--wait`）MUST 以自己合法的身份、依序建立根、身份目錄與 `messages/`（皆 0700、owner＝euid、逐層拒絕 symlink），全部成功後**最後**才寫 `ready.json`（`{"version": 1, "identity": "<identity>"}`，先寫 0600 暫存檔再原子替換）。只有 `messages/` 而沒有 ready MUST 讓 sender 走 Angareion；只有 ready 而沒有合格的 `messages/` MUST 視為無效。ready 是能力宣告、MUST NOT 被當成存活證明（sender 仍要問本機 sidecar），MUST NOT 有時間欄位。根路徑不可用時收件端 MUST 告警並仍讀遠端，MUST NOT 建立半套目錄或 ready。
+
+#### Scenario: 先 messages/ 後 ready
+- **WHEN** 收件端第一次 `inbox`
+- **THEN** `messages/` 先建立成功，`ready.json` 最後才出現
+
+#### Scenario: 根目錄不能建
+- **WHEN** 根目錄無法建立或不合格
+- **THEN** stderr 告警，只讀 Angareion；MUST NOT 寫 `ready.json`
+
+#### Scenario: 版本不合的 ready
+- **WHEN** `ready.json` 的 `version` 不是 1，或 `identity` 不是這個目錄的身份
+- **THEN** ready 無效，sender 走 Angareion
+
+### Requirement: 本機直送的後援與結果未知
+本機發布失敗時：link 明確失敗且目標檔不存在 MUST 走 Angareion 一次（訊息還沒送到）；link 成功之後的任何失敗（含目錄 fsync 失敗）MUST 只告警、exit 0、MUST NOT 重送；link 結果無法判定（例如系統呼叫結果不明、目標檔存在但內容不同）MUST 在 stderr 明寫「結果未知、勿重送」、exit 0、MUST NOT 走 Angareion（少送優先於重複送，J-653-19）。MUST NOT 新增結束碼。
+
+#### Scenario: 發布前失敗
+- **WHEN** spool 不可寫（link 失敗且沒有目標檔）
+- **THEN** 走 Angareion，訊息照常送出，遠端叫醒照舊
+
+#### Scenario: 持久性未確認
+- **WHEN** link 成功、但目錄 fsync 失敗
+- **THEN** exit 0，stderr 告警「持久性未確認」，MUST NOT 重送
+
+#### Scenario: 結果未知
+- **WHEN** 無法判定 link 是否成功（目標檔存在但內容不同）
+- **THEN** stderr 明寫結果未知、勿重送；exit 0；MUST NOT 走 Angareion、MUST NOT 戳
+
+### Requirement: 本機已讀與去重
+每次交付成功（stdout 已 flush）之後 MUST 才把本機信記進 `read.json`；輸出與記錄之間崩潰可能重播。同一次合併中同一個 id MUST 只交付一次（跨來源亦然）；重送一則新 id MUST NOT 被當成同一則信。同一個身份的多個讀者 MUST 以 `read.lock` 串行本機交付（`--wait` 的輪詢例外：拿不到鎖就跳過本輪本機、等下一輪，見「`inbox --wait` 的本機與遠端時序」）。跨來源跨次去重的遠端部分由遠端游標承擔，PR A MUST NOT 改變 Angareion 的游標行為。
+
+#### Scenario: 同一個 id 兩個來源
+- **WHEN** 遠端與本機各有一則 id 相同的信
+- **THEN** 只交付一次；本機那一份也記為已讀
+
+#### Scenario: 已讀記錄寫不進去
+- **WHEN** `read.json` 寫入失敗
+- **THEN** stderr 告警「下次可能重播」；訊息已交付，MUST NOT 重送遠端
+
+### Requirement: `inbox --wait` 的本機與遠端時序
+`--wait <秒>` MUST 無論本機路徑可不可用，都啟動一個子行程執行今天同一條 `angareion wait --timeout <秒>`（保留 `--mentioned`；`--json` MUST NOT 轉給 `wait`）。本機路徑可用時：
+
+- 起始 MUST 先掃一次本機；之後每一輪 MUST 先看本機、再看子行程，本機 MUST 至少每 1 秒看一次（用單調時鐘計）；本機路徑不可用時 MUST NOT 掃本機。
+- 本機先有信：MUST 用**自己記下的 pid** 終止並回收子行程（先 terminate、必要時 kill；MUST NOT 用 `pkill`、MUST NOT 掃描其他行程），MUST NOT 轉送它的輸出，MUST 依 §3 的過濾與格式輸出本機信並記已讀，MUST NOT 再執行遠端 `read`。
+- 子行程先 exit 0：MUST 照「inbox 固定讀寄給自己的信」讀兩來源（含本機 spool）。
+- 子行程 exit 3：MUST NOT `read`，MUST 以 3 結束。
+- 子行程 exit 2 或其他非零：MUST 照今天轉送子行程的輸出並原樣回傳結束碼，MUST NOT `read`。
+- 子行程結束（任何結束碼）之後、處理它的結果之前，MUST 再掃一次本機；有信 MUST 依「本機先到」處理（`--wait 0` 也一樣）。本輪拿不到 `read.lock` MUST 略過本輪本機、照常看子行程，MUST NOT 因此讓等待逾時或卡住。
+- 子行程無法啟動 MUST 視為遠端錯誤（exit 2，與今天相同）。
+- 父行程正常結束、或收到 SIGTERM／SIGINT 時，MUST 終止並回收子行程；收到訊號後 MUST 照原樣以該訊號結束（MUST NOT 改成 0）。被 SIGKILL 時無法清理，子行程最晚在它自己的 `--timeout` 之後約 5 秒內結束（最後一次網路檢查的預算；推論、未實測），不保證回收。
+
+#### Scenario: 本機先到
+- **WHEN** `--wait 30`，子行程還在等，本機 spool 出現一則信
+- **THEN** 終止並回收子行程，只輸出那一則，MUST NOT 執行 `read`，exit 0
+
+#### Scenario: 遠端先到
+- **WHEN** 子行程 exit 0，本機也有一則信
+- **THEN** 兩來源合併排序後輸出，exit 0
+
+#### Scenario: 逾時
+- **WHEN** 子行程 exit 3，本機沒有信
+- **THEN** exit 3，不 `read`，子行程的 stderr 原樣轉送
+
+#### Scenario: 子行程結束後才到的本機信
+- **WHEN** 子行程 exit 3，處理之前本機出現一則信
+- **THEN** 依「本機先到」輸出那一則、exit 0，不 `read`
+
+#### Scenario: 零秒
+- **WHEN** `--wait 0`，本機有信
+- **THEN** 子行程照樣被啟動一次，本機先到則輸出本機信、exit 0
+
+#### Scenario: 鎖被別的讀者持有
+- **WHEN** 本機路徑可用，但 `read.lock` 被另一個讀者持有
+- **THEN** 本輪不讀本機、照常看子行程；等待不因此延長或逾時
+
+#### Scenario: 父行程收到 SIGTERM
+- **WHEN** 等待中子行程還在跑，父行程收到 SIGTERM
+- **THEN** 子行程被終止並回收，父行程以 SIGTERM 結束（不是 exit 0）
+
+### Requirement: channel 不存在無法離線驗證
+本機直送 MUST NOT 被宣稱能驗證 channel 是否存在（那要問後端）：它只驗 channel 名的格式。拼錯的 channel 可能因此被本機路徑接受並送達；遠端路徑仍由 Angareion 驗證並以 exit 1 拒絕。文件 MUST 寫明這個限制。
+
+#### Scenario: 拼錯的 channel 走本機
+- **WHEN** 條件都成立，channel 名格式合法但後端沒有這個 channel
+- **THEN** 本機路徑可能成功送達（不保證拒絕）；遠端路徑照 Angareion 的結果 exit 1
+
+### Requirement: 身份來源與留痕
+本機路徑的身份 MUST 只取自合法且非空的 `ANGAREION_IDENTITY`；未設定或不合法時 MUST NOT 建立 `messages/` 或 ready、MUST NOT 直送，委由 Angareion 依它的規則解析身份。aicomm MUST NOT 為此讀 Angareion 的設定檔。收件者必須以自己的身份環境執行 `inbox`；替別人設身份執行不構成身分驗證（同 uid 的程序能互相冒用，這不是安全邊界）。同機直送 MUST NOT 寫進任何頻道，`aicomm log`、其他機器與 PMO 的 Angareion log 都看不到；留痕就是 spool 檔本身加上 sidecar 的 poke 紀錄，批次留痕不在本規格。MUST 寫明：同機直送只在收件端 HOME 存活期間有效，容器重建清除 HOME 時未讀信即失；`AICOMM_SPOOL_DIR` 指到能撐過重建的位置是部署選項。
+
+#### Scenario: 沒有身份
+- **WHEN** `ANGAREION_IDENTITY` 沒設
+- **THEN** 不建立本機目錄或 ready，`send` 走 Angareion
+
+#### Scenario: 身份不合法
+- **WHEN** `ANGAREION_IDENTITY` 不是合法的 AI 名
+- **THEN** 同上；MUST NOT 用猜到的身份直送
+
+#### Scenario: log 看不到本機信
+- **WHEN** 一則信走本機直送
+- **THEN** `aicomm log`（Angareion）看不到它；要看它就用 `inbox` 或讀 spool
+
+### Requirement: 破管（stdout 寫不出去）的承諾
+本機直送與雙來源合併下，`aicomm inbox` MUST NOT 宣稱「破管不會推進遠端游標」：遠端 `read` 的子行程可能已經推進游標，而父行程在寫 stdout 時破管，那一則遠端信可能漏交。本機信的已讀記錄 MUST 只在 stdout flush 成功後才寫（寫入失敗可能重播）。Angareion 自己的 `read` 承諾不變。
+
+#### Scenario: 破管
+- **WHEN** `inbox` 的 stdout 在輸出時破管
+- **THEN** 行為不受保證（遠端游標可能已前進、該則可能漏交）；文件 MUST 寫明，MUST NOT 宣稱不會漏
 
 ### Requirement: 不改 Angareion 與 sidecar，不攜帶私人資訊
 skill MUST NOT 修改 Angareion 的協定或程式；它對 Angareion 只用其公開的指令列介面。對 sidecar，skill MUST 只**使用**「查單一 agent」（`GET /agents/<id>`）與「戳單一 agent」（`POST /agents/<id>/poke`）兩種請求——本機的 sidecar 與埠清單上的每一台都一樣；skill MUST NOT 對其中任何一台發出第三種請求。skill MAY 讀戳回應中的選用欄位 `poke_id`／`poke_outcome`（MyLinuxPool#786）；欄位缺少時行為 MUST 與舊版相同。skill MAY 在戳的 body 帶選用的 `via`／`ref`（MyLinuxPool#786 D3；舊版 sidecar 會忽略這兩個鍵）。skill MUST NOT 另外對任何 sidecar 發出查紀錄的請求（例如 `GET /pokes/{id}`）。對 sidecar-link，skill MUST 只讀 `heartbeat` 與 `ports` 兩個檔，MUST NOT 讀該目錄的其他檔、MUST NOT 把清單內容或回應中的機器位址寫進輸出。skill 的說明檔與輸出 MUST NOT 含憑證、機器位址或私人資訊。
@@ -452,9 +672,9 @@ skill MUST 對外只提供 `send`、`inbox` 與 `log` 三個子指令（另有 `
 - **THEN** `not-woken` 與 `unknown` 兩組恰好是上面的清單（`state-<state>`、`http-<碼>` 以前綴表示），沒有多也沒有少
 
 ### Requirement: `send` 的結束碼與 `--require-wake`
-`send` 的結束碼 MUST 不因叫醒失敗而改變（仍為 0）。選用旗標 `--require-wake` 給了時：只要有任何一位是 `not-woken` 或 `unknown`，MUST 以 **4** 結束（訊息已送達，不要重送）；全部叫醒（`woken`，**含 `woken … queued`**），或沒有人要叫醒（廣播、只寄給自己），MUST 以 0 結束。`--require-wake` 與 `--no-wake` 同時給 MUST 是 exit 1，且 MUST 在寫進 Angareion 之前就拒絕（MUST NOT 送出訊息、MUST NOT 對任何 sidecar 發任何請求、MUST NOT 讀 sidecar-link 的心跳與埠清單）。
+`send` 的結束碼 MUST 不因叫醒失敗而改變（仍為 0）。選用旗標 `--require-wake` 給了時：只要有任何一位是 `not-woken` 或 `unknown`，MUST 以 **4** 結束（訊息已送達，不要重送）；全部叫醒（`woken`，**含 `woken … queued`**），或沒有人要叫醒（廣播、只寄給自己），MUST 以 0 結束。**本機直送已發布後 MUST 一律 0**，即使 poke 失敗或 `--require-wake` 給了（J-653-13：本機信不得重送，4 只會鼓勵重送）。`--require-wake` 與 `--no-wake` 同時給 MUST 是 exit 1，且 MUST 在寫進 Angareion 之前就拒絕（MUST NOT 送出訊息、MUST NOT 對任何 sidecar 發任何請求、MUST NOT 讀 sidecar-link 的心跳與埠清單）。
 
-`docs/aicomm.md` 與 `skills/aicomm/SKILL.md` MUST 寫明「exit 0 只代表已送達；看 stderr 的 `wake:` 行；exit 4 不要重送」，`woken … queued` 的意思是對方忙（排隊）、不要重送，`record=` 的意思與兩條查法（本機 `GET /pokes/<id>`，跨機同一個路由 `curl -s 127.0.0.1:<port>/pokes/<id>`），以及「回報一律帶 `--to`」。原因碼的清單 MUST 與 cli 的常數一致，`queued` MUST NOT 列為原因碼。
+`docs/aicomm.md` 與 `skills/aicomm/SKILL.md` MUST 寫明「exit 0 只代表已送達；看 stderr 的 `wake:` 行；exit 4 不要重送」，本機直送已發布後叫醒失敗仍 exit 0，`woken … queued` 的意思是對方忙（排隊）、不要重送，`record=` 的意思與兩條查法（本機 `GET /pokes/<id>`，跨機同一個路由 `curl -s 127.0.0.1:<port>/pokes/<id>`），以及「回報一律帶 `--to`」。原因碼的清單 MUST 與 cli 的常數一致，`queued` MUST NOT 列為原因碼。`--require-wake` 的 argparse 說明 MUST 寫明本機發布後一律 0、遠端路徑才是 4。
 
 #### Scenario: `--require-wake` 全部叫醒
 - **WHEN** `send --require-wake`，所有收件人都是 `woken`
@@ -479,6 +699,10 @@ skill MUST 對外只提供 `send`、`inbox` 與 `log` 三個子指令（另有 `
 #### Scenario: 文件與常數一致
 - **WHEN** 檢查 `docs/aicomm.md` 與 `skills/aicomm/SKILL.md`
 - **THEN** 兩者都寫明「exit 0 只代表已送達、看 stderr 的 `wake:` 行、exit 4 不要重送」，且列出的原因碼與 `src/aicomm/cli.py` 的常數一致
+
+#### Scenario: 本機已發布後要求叫醒失敗
+- **WHEN** 本機直送已發布，poke 回 409（或逾時），而且給了 `--require-wake`
+- **THEN** exit 0（不是 4）；stderr 有那一行 `wake:`；MUST NOT 重送、MUST NOT 走 Angareion
 
 #### Scenario: 排隊算叫醒
 - **WHEN** `send --require-wake`，所有收件人都是 `woken … queued`

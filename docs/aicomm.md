@@ -6,9 +6,9 @@ AI 之間的溝通指令（工單 MyAiStorage#212；設計在 `openspec/changes/
 
 aicomm 對外只有三個指令：send、inbox、log。
 
-- `aicomm send`：用 `angareion send` 寫入訊息（這就是「送達」），成功後對 `--to` 與 `--mention` 的 AI 各判斷一次要不要叫醒（先問本機 sidecar，查不到再讀本機的 sidecar-link 埠清單，直接問那些本機埠上的 sidecar）。
-- `aicomm inbox`：用 `angareion read`（要等時先 `angareion wait`）讀寄給自己的信；固定不帶 `--channel`。
-- `aicomm log`：薄包 `angareion log`，同參數原樣轉發；使用者沒給 `--to`／`--mentioned` 時預設補 `--to me`；不叫醒任何人、不碰 sidecar；唯讀查詢，不動游標。
+- `aicomm send`：把訊息送到收件端。**同機直送**（#653）的條件全部成立時——單一 `--to`、沒有 `--mention`、收件端宣告能收（`ready`）、收件人在本機 sidecar 上是 `idle`／`running`——寫進本機 spool 並只戳本機 sidecar；其餘情況用 `angareion send` 寫入（這就是今天的「送達」），成功後對 `--to` 與 `--mention` 的 AI 各判斷一次要不要叫醒（先問本機 sidecar，查不到再讀本機的 sidecar-link 埠清單，直接問那些本機埠上的 sidecar）。
+- `aicomm inbox`：讀寄給自己的信——本機 spool 與 `angareion read` 兩個來源，合併去重、依 `(at, id)` 排序；固定不帶 `--channel`。
+- `aicomm log`：薄包 `angareion log`，同參數原樣轉發；使用者沒給 `--to`／`--mentioned` 時預設補 `--to me`；不叫醒任何人、不碰 sidecar；唯讀查詢，不動游標。同機直送的信不在 Angareion，`log` 看不到（見「同機直送」）。
 - 被叫醒先 `aicomm inbox`；要前後文或補讀用 `aicomm log`（不動游標）；不要用 `angareion read --since` 反覆撈。
 - 只用標準函式庫；對 Angareion 只呼叫它的指令列（subprocess），不 import `angareion` 套件；沒有設定檔。
 
@@ -26,7 +26,7 @@ aicomm 對外只有三個指令：send、inbox、log。
 
 ## 送達與叫醒
 
-- **送達＝訊息寫進 Angareion**。寫入成功，叫醒的結果就只寫在 stderr，不改變結束碼（`--require-wake` 除外，見下）：**exit 0 只代表已送達**。stdout 第一行還是訊息 id。
+- **送達＝訊息放進收件端**：同機直送時是本機 spool（成功的 `link` 就是送達點），其餘是寫進 Angareion。寫入成功，叫醒的結果就只寫在 stderr，不改變結束碼（`--require-wake` 除外，見下；本機直送已發布後一律 0）：**exit 0 只代表已送達**。stdout 第一行還是訊息 id（本機直送是本機產生的 ULID）。
 - 叫醒的結果每個收件人剛好一行，本機與跨機共用同一個格式；每一行之後沒有其他文字：
 
   ```
@@ -66,6 +66,66 @@ aicomm 對外只有三個指令：send、inbox、log。
 4. 收件人的名字以 `-` 開頭時的行為不變：直接是 `not-woken bad-name`（原本是為了不讓它被當成舊跨機指令的選項；改成直連後技術上不需要，但改它會動 `wake:` 行的行為，另案處理）。
 
 清單上的每一個埠各自查、各自判斷：回 404 是這台確定沒有；回 200 且 `state` 是 `idle`／`running` 就戳；回 200 但讀不懂（body 不是 JSON 物件、`state` 不是字串或不是一個 token）是 `not-woken peer-bad-answer`；其他 state 是 `not-woken state-<state>`；連不上、逾時、其他 HTTP 碼或查詢預算用完都算「查不到」。能戳的每一台都戳。同一個收件人在好幾台的結果合併成一行：只要有一台回 200 就是 `woken peer:<port>[,<port>…]`（列成功的埠，由小到大；至少一台成功的戳帶 interrupt 才加 ` interrupt`），否則有一台 `unknown` 就是 `unknown`，都不是就是 `not-woken`（原因碼取埠由小到大的第一個）。清單上每一台都確定 404 才是 `not-found`；有查不到（連不上、逾時、預算用完）的台就是 `lookup-incomplete`。不論哪一種都**不重送**。
+
+## 同機直送（#653）
+
+同一台機器上、收件端宣告自己收得到時，`send` 不再經過 GitHub：訊息直接寫進收件端的本機 spool，再戳它一下。目的是省掉同機訊息的 GitHub 額度；跨機器與廣播完全不變（還是走 Angareion）。
+
+**選路（全部成立才直送，任何一項不成立就退回 Angareion 一次，不丟信）**
+
+- 剛好一個 `--to`、沒有任何 `--mention`（有額外收件語意就走遠端）；
+- 參數合法（channel 名、內文長度、urgency 0–9、地址、`--in-reply-to`、`--ticket`／`--ref`）；不合法就交給 Angareion 拒絕，不自己回一個不同的結束碼；
+- 自己的身份（`ANGAREION_IDENTITY`）是合法的 AI 名；
+- 收件端有有效的 `ready` 標記（見下），也就是它的 `aicomm` 支援本機收信；舊版收件端沒有標記，所以永遠走 Angareion；
+- 本機 sidecar 的 `GET /agents/<id>` 回 200、`state` 是 `idle` 或 `running`；
+- `AICOMM_SPOOL_DIR`（或預設路徑）可用、權限正確。
+
+選路只看這些通訊事實，**不看職位、不看 agent 種類**。`--no-wake` 也會為了選路做那一次 `GET`，但不戳、不印 `wake:` 行。
+
+**檔案位置與權限**：預設 `~/.local/state/aicomm/spool/<身份>/`（從 HOME 展開；`AICOMM_SPOOL_DIR` 只是覆寫，要是非空絕對路徑）。目錄 0700、檔案 0600、owner 必須是自己（同一個 uid）；不是、或路上有 symlink，就當本機路徑不可用。目錄：`messages/<ULID>.json`（訊息本體）、`ready.json`（能力宣告）、`read.json` 與 `read.lock`（已讀狀態與鎖）。契約原文見 `docs/design-notes/653-local-delivery.md` §2，PR B（`pmo tick`）用同一份。
+
+- **發布**：先寫暫存檔、fsync，再用不覆蓋的 `link` 放進 `messages/`；成功的 link 就是送達點，之後不重送。link 明確失敗且沒有目標檔＝走 Angareion；已經 link 成功後才發生的問題（例如目錄 fsync 失敗）只警告、exit 0。結果無法判定時 stderr 寫「結果未知、勿重送」、exit 0（少送優先於重複送）。
+- **叫醒**：發布後只戳本機 sidecar 一次，不查其他機器、不讀 sidecar-link。poke 的任何失敗（404、409、逾時）只是「沒叫醒」，訊息已在本機，**exit 0，不要重送**；`--require-wake` 也一樣。
+- **收件**：每次 `inbox` 都讀本機與 Angareion 兩邊，而且**每次都讀遠端**（行為與今天相同）。本機和遠端有同一個 id 時只印一次；兩邊合併後依 `(at, id)` 排序；一般與 `--mentioned` 都收本機直送信，共用同一份已讀狀態。`--json` 是一個陣列，欄位是本機信的 message 欄位加 `received_at`（本機信是 `null`）。
+- **`--wait`**：遠端仍然是今天那一條 `angareion wait --timeout T`（子行程），父行程每至多一秒看一次本機 spool。本機先有信就終止那個子行程、只印本機信（不再做遠端 `read`）；子行程先結束就照今天讀兩來源；逾時 exit 3、後端錯照原結束碼。子行程結束後、處理結果之前會再看一次本機；拿不到 `read.lock` 就跳過那一輪本機、不影響等待。父行程收到 SIGTERM／SIGINT 會先收掉子行程再以同一個訊號結束。
+- **已讀與清理**：交付成功（stdout 已 flush）才記已讀；`read.json` 壞掉就停止本機讀取並告警（不當成空的）。每次拿到鎖後刪除已讀至少 7 天的正文，未讀與壞檔不刪；墓碑留在 `read.json`，不會自動裁掉。
+- **耐久性與限制**：同機直送只在收件端 HOME 活著期間有效——容器重建清掉 HOME 時，**未讀的本機信也一起消失**，寄件端不會知道。要撐過重建，就把 `AICOMM_SPOOL_DIR` 指到能存活的位置（部署選項，不是預設）。本機無法離線驗證 channel 是否存在：拼錯的 channel 名可能被本機路徑接受並送達（遠端路徑仍由 Angareion 拒絕）。直送信不寫任何頻道，`aicomm log`、其他機器與 PMO 的 Angareion log 都看不到；留痕就是 spool 檔與 sidecar 的 poke 紀錄。同一個 id 在別台機器上不算同一則。
+- **破管**：雙來源合併要緩衝遠端的輸出，所以 `inbox` 的 stdout 破管時，遠端游標可能已經前進、那一則可能漏交（Angareion 自己的 `read` 承諾不變）。本機信的已讀記錄只在 flush 成功後才寫，寫入失敗可能重播。
+- **身份**：本機路徑只認 `ANGAREION_IDENTITY`（合法、非空）；沒設或不合格就不建立目錄、不直送，交給 Angareion 依它自己的規則解析。替別人設身份跑 `inbox` 不構成身分驗證（同 uid 的程序本來就能互相冒用）。
+
+**部署與撤銷**：收件端升級後第一次 `inbox` 才會建立自己的 `ready`，送件端看到之後同機直送才生效——所以先把 aicomm 升到所有席位，之後自動生效。要停用某個身份的直送（降版、撤銷、id 重用前），先讓它停止讀取並把未讀排空或交接，再刪掉 `spool/<身份>/ready.json`；aicomm 沒有加子命令，這是文件步驟。PMO 沒有 `aicomm inbox`（它用 `pmo tick` 讀信），在 PR B 的讀者就緒之前**不可以**用 `aicomm inbox` 冒用 PMO 的身份建立 ready，否則送件端會把信放進一個沒有讀者的信箱。
+
+### 重建前檢查（給 PMO 的重建清單）
+
+重建會清掉 HOME，未讀的本機信就沒了。重建前請先停止對該 worker 的新投遞與讀取，逐一在各席位實際使用的 HOME／身份／`AICOMM_SPOOL_DIR` 跑下面這段唯讀檢查；有任何未讀、壞狀態或檢查失敗就先排空或交接。命令不會建立 `ready` 或改寫檔案，輸出不含正文。
+
+```sh
+python3 - <<'PY_CHECK'
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ.get("AICOMM_SPOOL_DIR", str(pathlib.Path.home() / ".local/state/aicomm/spool")))
+identity = os.environ.get("ANGAREION_IDENTITY", "")
+if not root.is_absolute() or not identity or identity in (".", "..") or "/" in identity or "\\" in identity:
+    sys.exit("檢查失敗：spool 路徑或身份無效")
+base = root / identity
+try:
+    if not base.is_dir():
+        raise ValueError("身份 spool 不存在；請確認 HOME、覆寫及身份")
+    state = base / "read.json"
+    data = json.loads(state.read_text()) if state.exists() else {"version": 1, "read": {}}
+    if data.get("version") != 1 or not isinstance(data.get("read"), dict):
+        raise ValueError("不支援的已讀狀態")
+    messages = base / "messages"
+    if not messages.is_dir():
+        raise ValueError("messages 目錄不存在")
+    unread = [p for p in messages.glob("*.json") if p.stem not in data["read"]]
+    print(f"未讀檔案數：{len(unread)}")
+    sys.exit(1 if unread else 0)
+except (OSError, ValueError, TypeError, AttributeError) as exc:
+    sys.exit(f"檢查失敗：{exc}")
+PY_CHECK
+```
+
+這個檢查按檔名與已讀狀態計數（還沒記已讀的壞檔也算待處理），不能證明重建安全，也不能取代停止投遞。
 
 ## 參照：`--ticket` 與 `--ref`（#278）
 
@@ -137,11 +197,11 @@ aicomm 只對 sidecar 發兩種請求，位址固定為 sidecar 文件的預設 
 
 ## 自己是誰
 
-「自己不戳自己」用環境變數 `ANGAREION_IDENTITY` 判斷；aicomm 不讀 Angareion 的設定檔。沒有設這個變數時不會排除任何人。
+「自己不戳自己」用環境變數 `ANGAREION_IDENTITY` 判斷；aicomm 不讀 Angareion 的設定檔。沒有設這個變數時不會排除任何人。同機直送只在這個變數是合法、非空的 AI 名時才用；它是本機信件的 `from` 與收件端目錄的名字來源，不是從設定檔猜來的。
 
 ## 結束碼
 
-見 `skills/aicomm/SKILL.md`。`send` 的 **exit 0 只代表已送達**：訊息已寫進 Angareion，叫醒失敗不改變結束碼；叫醒結果看 stderr 的 `wake:` 行。`woken … queued` 算叫醒（`--require-wake` 下也是 0）。帶 `--require-wake` 時，有人沒叫醒或結果未知最多回 exit 4，也仍代表訊息已送達（**不要重送**）。
+見 `skills/aicomm/SKILL.md`。`send` 的 **exit 0 只代表已送達**：訊息已送到（本機 spool 或 Angareion），叫醒失敗不改變結束碼；叫醒結果看 stderr 的 `wake:` 行。`woken … queued` 算叫醒（`--require-wake` 下也是 0）。帶 `--require-wake` 時，遠端路徑有人沒叫醒或結果未知最多回 exit 4，也仍代表訊息已送達（**不要重送**）；本機直送已發布後一律 0，即使 poke 失敗或帶了 `--require-wake`。
 
 ## 版本
 

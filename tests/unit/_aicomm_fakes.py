@@ -51,9 +51,30 @@ if cmd == "send":
         print(out)
     sys.exit(int(os.environ.get("FAKE_ANG_SEND_EXIT", "0")))
 if cmd == "wait":
+    pidfile = os.environ.get("FAKE_ANG_WAIT_PIDFILE")
+    if pidfile:
+        with open(pidfile, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    sleep = os.environ.get("FAKE_ANG_WAIT_SLEEP")
+    if sleep:
+        import time
+        time.sleep(float(sleep))
+    copy = os.environ.get("FAKE_ANG_WAIT_COPY")
+    if copy:
+        import shutil
+        src, dst = copy.split("::", 1)
+        shutil.copy(src, dst)  # copies the 0600 mode too, like a sender would
+    err = os.environ.get("FAKE_ANG_WAIT_ERR")
+    if err:
+        sys.stderr.write(err)
     sys.exit(int(os.environ.get("FAKE_ANG_WAIT_EXIT", "0")))
 if cmd == "read":
-    sys.stdout.write(os.environ.get("FAKE_ANG_READ_OUT", ""))
+    raw_hex = os.environ.get("FAKE_ANG_READ_RAW_HEX")
+    if raw_hex is not None:
+        sys.stdout.buffer.write(bytes.fromhex(raw_hex))  # arbitrary bytes, UTF-8 or not
+        sys.stdout.buffer.flush()
+    else:
+        sys.stdout.write(os.environ.get("FAKE_ANG_READ_OUT", ""))
     sys.exit(int(os.environ.get("FAKE_ANG_READ_EXIT", "0")))
 if cmd == "log":
     if "--bogus" in sys.argv[1:]:
@@ -299,6 +320,68 @@ class Result:
         self.code, self.out, self.err = code, out, err
 
 
+def make_ready(root: Path, identity: str) -> Path:
+    """Create an identity's inbox the way a recipient does: `messages/` first, ready last."""
+    from aicomm import spool
+
+    return Path(spool.ensure_identity(str(root), identity))
+
+
+def make_message(*, identity: str = SENDER, to: str = "demo-pm-t1",
+                 channel: str = "team-demo", content: str = "本機直送",
+                 urgency: int = 5, attachments: list[dict] | None = None,
+                 in_reply_to: str | None = None, message_id: str | None = None,
+                 at: str | None = None) -> dict:
+    """One validated message dict with a controllable id and time (no clock in a test)."""
+    from aicomm import protocol
+
+    message = {
+        "id": message_id or protocol.new_ulid(),
+        "at": at or protocol.now_iso(),
+        "from": identity,
+        "to": to,
+        "channel": channel,
+        "urgency": urgency,
+        "content": content,
+        "attachments": list(attachments or []),
+        "mentions": [],
+        "in_reply_to": in_reply_to,
+        "datatype": "message",
+    }
+    protocol.validate_message(message)
+    return message
+
+
+def put_local(root: Path, identity: str, message: dict, *, mode: int = 0o600) -> Path:
+    """Write one message file into a recipient's inbox the way a sender would (0600)."""
+    import json as _json
+
+    from aicomm import protocol, spool
+
+    spool.ensure_identity(str(root), identity)  # the recipient's own 0700 layers + marker
+    base = Path(root) / identity / "messages"
+    path = base / (message["id"] + ".json")
+    path.write_text(_json.dumps(protocol.envelope(message), ensure_ascii=False), encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def put_ready(root: Path, identity: str, *, version: object = 1,
+              name: object = None, mode: int = 0o600) -> Path:
+    """Write only a ready marker (for the "ready without messages/" boundary cases)."""
+    import json as _json
+
+    base = Path(root) / identity
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
+    path = base / "ready.json"
+    path.write_text(_json.dumps({"version": version,
+                                 "identity": identity if name is None else name}),
+                    encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
 def _link_is_test_only() -> bool:
     """True when the sidecar-link directory aicomm could read is one a test owns.
 
@@ -356,6 +439,9 @@ def aicomm_world(tmp_path, monkeypatch):
     for name in list(os.environ):
         if name.startswith(("FAKE_ANG_", "AICOMM_")):
             monkeypatch.delenv(name)
+    # The local spool lives in this test's tmp dir, never in the person's HOME (#653).
+    spool_root = tmp_path / "spool"
+    monkeypatch.setenv("AICOMM_SPOOL_DIR", str(spool_root))
     bin_dir = tmp_path / "bin"
     install_fake_angareion(bin_dir)
     log = tmp_path / "angareion-calls.jsonl"
@@ -385,6 +471,7 @@ def aicomm_world(tmp_path, monkeypatch):
             link=link,
             calls=lambda: angareion_calls(log),
             sender=SENDER,
+            spool_root=spool_root,
             setenv=monkeypatch.setenv,
             delenv=monkeypatch.delenv,
             add_peer=add_peer,
