@@ -1,61 +1,80 @@
-# #652 看門狗與 PM 活躍：設計提案 v1
+# #652 看門狗與 PM 活躍：設計提案 v2
 
-狀態：作者模式草案，待 PM 對 §1 的範圍及跨 repo 契約裁定、非作者審查；尚未核准實作。來源：MyAiStorage #652 與 MyPMO#570 的留言 7313150443。以下標「提議」的是架構師的介面提案，不是已核准的需求。
+狀態：作者模式，J-652-1～9 已裁；待 PMO 確認跨 repo 欄位契約、非作者審查，尚未核准實作。來源：MyAiStorage #652、MyPMO #570 留言 7313150443、MyPMO PR #615（head `124292a46fe2ae3d35eb608d80a79da709e0f582`）、`RULINGS-652.md`。PM 決定行為與驗收；本文件定介面與測試層次。
 
-## 1. 判斷點與範圍
+## 1. 判斷點、範圍與部署
 
-提議一個實作 PR：`src/pmo/teammsg.py`、`tick.py`、`due.py`、`teamstate.py`、`dispatch.py` 與測試。最後一個檔是相對派工預期四個模組的範圍擴張，**須 PM 裁定**：本 repo `dispatch._record_dispatch` 也會寫共享 state，鎖內重設三個 ack 欄位、保留未知欄位（`src/pmo/dispatch.py:395-445`）。若不改它，同單重派會丟 ack，換單後舊的 `pm_active_at`、`ack_required: false` 會沿用；只靠 tick 無從可靠辨別舊欄位歸哪張單。可選方案是另外增加帶 ticket 的綁定欄位並仍解決 ack 的重派，但仍需寫入者合作。建議納入本 repo 寫入者的狀態重設，不在此 PR 加 no-ack CLI 或正文偵測；MyPMO `dispatch.py` 的修改與固定頭文字由 PMO 隊員另做。PM 請確認兩側負責人和部署順序。
+一個實作 PR：`src/pmo/teammsg.py`、`tick.py`、`due.py`、`teamstate.py`、`dispatch.py`、`open.py`、`skills/pmo/SKILL.md` 與測試。`dispatch` 寫共享 state，納入同單重派及 `pmo send --no-ack`；`open.py` 兩段 `OPEN_INPUT` 依 state 選提示。skill 同步首次 poke、活動抑制升級、no-ack 不 poke 與 wake 的說明。本 repo 不偵測正文的 no-ack 字樣；MyPMO #615 的 `--no-ack` 或正文五種明示字樣均可觸發，兩邊入口不同。MyPMO 的 dispatch 與提示由 PMO 隊員維護。
 
-#407（commit `8d07acd`）放寬正式 ack：接受 repo 短名及一個標籤，仍要求「收到」後緊接工單。#652 另記活動，不把 `收到 #1945` 變成正式 ack；原判定與 `[ack]` 保留。
+建議部署順序：MyPMO #615 寫入者先部署，再部署本 repo 的讀寫端；兩者獨立上線，PMO 確認實際時程及寫入者。舊本 repo 派工者同單仍清 ack、換單可能保留活動及 false；舊 MyPMO 寫入者可能遺留活動或 false，丟棄未知欄位的寫入者可能丟失活動或 no-ack。新讀端以 ticket 綁定避免別張單殘留的活動生效，但不能恢復已丟資料，也不能辨識舊寫入者遺留的 false。#615 不清活動欄位，綁定使跨單殘留失效；同名不同 owner 的撞 key 仍是 §3 的取捨。MyPMO 自己的 `_watchdog` 不讀活動欄位，若啟用該看門狗，活動行為與本 repo 不同；需由 PMO 另行安排同步，不能假設兩者相同。
 
-## 2. 模組、介面與唯一讀寫表
+#407 放寬正式 ack；#652 另記活動，不把 `收到 #1945` 變成正式 ack。
 
-共享 state 是每 team 的 JSON；下表是完整的本設計讀寫責任。欄位變更走 `teamstate` 的 schema 與同一把 team lock。新欄位沒有版本號；缺席與 null 的語意見契約。
+## 2. 模組、依賴與唯一完整讀寫表
+
+共享 state 是每 team 的 JSON；欄位變更由 `teamstate` 驗型別，讀改寫使用 team lock。以下是本設計的完整讀寫責任。
 
 | 欄位／介面 | 寫入者 | 讀取者與責任 |
 |---|---|---|
-| `ticket`, `dispatched_at`, `received_at` | 兩側派工寫入者；後者是後端時間，前者是既有 since 時間 | `teammsg` 判活動時間；`due` 算起點；`tick` 派動作 |
-| `ack_at`（字串或 null） | `teammsg` 正式收到；兩側派工寫入者重設／同單沿用 | `due` 結束看門狗；不改正式收到定義 |
-| `pm_active_at`（UTC 時間字串或 null） | `teammsg` 寫合格訊息的 `received_at`；兩側派工寫入者同單沿用、新單清除 | `due` 在 poke 後停升級；`teamstate` 驗型別 |
-| `ack_required`（boolean，缺席視為 true） | MyPMO 派工端在明示 no-ack 時寫 false；每次派工決定並重設；本 repo 派工預設清除或設 true | `due` 讀 false 停止所有看門狗；`teamstate` 驗型別 |
-| `ack_poke_at`, `ack_escalated_at`（字串或 null） | `tick` claim；兩側派工寫入者決定重設／同單沿用 | `due`、`tick` 判階段；同單沿用防重複 |
-| `watchdog_deadline(st, now) -> datetime | None` | `due` 提供純計算 | `tick._watchdog_for`、`due.earliest_due`（供 tick 與 wake show）；無新增 CLI |
-| `process_team_messages(ctx, messages, seen, *, lock_timeout, lock_skipped) -> list[str]` | `teammsg` 提供 | tick／inbox 呼叫；事件與 state 更新，鎖內重讀 |
+| `ticket`, `dispatched_at`, `received_at` | 兩側派工者；`received_at` 是後端時間，`dispatched_at` 是 since 時間 | `teammsg` 判活動下界；`due` 算起點；`tick` 派動作 |
+| `ack_at` | `teammsg` 正式收到；兩側派工者依 C-6 重設或沿用 | `due` 結束看門狗 |
+| `pm_active_at`, `pm_active_ticket` | `teammsg` 在鎖內成對寫訊息時間與當前 state ticket；本 repo 派工者依 C-6 重設或沿用；#615 不清這兩欄 | `due` 只在同單且時間有效時採用；`teamstate` 驗型別 |
+| `ack_required` | 兩側派工者每次決定：要求 ack 則 pop，不要求則寫 false | `due` 的 false 停止看門狗；`open` 決定提示；`teamstate` 驗型別 |
+| `ack_poke_at`, `ack_escalated_at` | `tick` claim；兩側派工者依 C-6 重設或沿用 | `due`、`tick` 判階段 |
+| `watchdog_deadline(st, now) -> datetime 或 None` | `due` 提供純計算 | `tick._watchdog_for`、`due.earliest_due`（tick 與 wake show） |
+| `process_team_messages(ctx, messages, seen, *, lock_timeout, lock_skipped) -> list[str]` | `teammsg` | tick／inbox 呼叫；鎖內重讀並更新 state |
 
-依賴方向：`teammsg → teamstate/timeutil`，`tick → teammsg/teamstate/due`，`wake → due`，`due → timeutil`；`dispatch → teamstate`。不引入反向依賴。`teamstate` 不決定訊息語意，`due` 不做 I/O，`tick` 管動作。現行 `dispatched_at = received_at - 60 秒`（`dispatch.py:63,376-389`），所以它不是派送的精確時刻；本提案為排除派工前發言，使用 `received_at` 作嚴格下界，缺少或無法解析時拒絕記活動。這比提案文字的 `dispatched_at` 更嚴格，須 PM 確認；重派沿用已記活動不再與新的 received_at 比較。
+依賴方向：`teammsg → teamstate/timeutil`，`tick → teammsg/teamstate/due`，`wake → due`，`dispatch`／`open → teamstate`；同單比較可放不依賴 I/O 的共用模組，供 `due` 與 `dispatch` 使用，不形成環。`teamstate` 不判訊息語意，`due` 不做 I/O，`tick` 管動作。
 
-## 3. 可驗收契約（提議）
+## 3. 可驗收契約
 
-- C-1：開啟且有 ticket 的 team，訊息 `from` 精確等於 `team.pm`、`channel` 精確等於 `team.channel`，訊息 `received_at` 可解析且嚴格晚於當前派工 `received_at`，在 team lock 內重讀確認後記 `pm_active_at` 為該訊息時間；多則取最晚時間。沒有內文限制；不以讀取處理時間充當訊息時間。
-- C-2：秘書已認領的 dispatch 訊息、PMO 自己送的訊息、已 seen 訊息、其他寄件者／頻道、派工前或同時刻、缺失／無效時間、closed／無 ticket 的訊息均不寫活動。保留既有 `[msg]`／去重流程。時鐘與後端資料不可靠可能漏記，交測試與營運評估。
-- C-3：正式 ack 仍由既有 `is_ticket_ack` 判斷並寫 `ack_at` 與印 `[ack]`；不以活動代替 ack。不可因已有 `pm_active_at` 提前跳過 ack 比對；既有 ack 比對範圍與活動的頻道／時間門檻各自獨立。
-- C-4：`ack_required` 缺席或 true 時，未 ack、未 poke 的 deadline 仍為 `received_at`（否則 `dispatched_at`）加 10 分鐘，即使有活動；已 poke 時，若有 `pm_active_at` 則 deadline 為 None，否則為 poke 時間加 10 分鐘；已有 ack、已升級、closed 或無有效起點依既有規則。`ack_required: false` 在任何階段都回 None。這是「只放寬升級，poke 不動」：不能將活動一律放在 deadline 開頭回 None，否則連第一次 poke 也停；poke 成功與否既有錯誤輸出另見 C-9。
-- C-5：`tick` claim 前在同一 team lock 內重讀並重算 deadline、ticket 與階段；條件已變或 ticket 已換則不 claim、不動作。因外部 poke 在鎖外，測試活動／換單與 claim 交錯；claim 後才發生的新訊息與送出動作之間仍有窗口，不能承諾撤銷已 claim 的動作。
-- C-6：兩側派工者在鎖內比較原 ticket 與新 ticket 的完整字串：同單保留 `ack_at`、`pm_active_at`、`ack_poke_at`、`ack_escalated_at`；不同單清除四者。每次派工獨立決定 `ack_required`，一般派工為 true／缺席，明示 no-ack 為 false。這是兩側共同契約，MyPMO 實作不在本 PR；本 repo 寫入者也須遵守。
-- C-7：舊寫入者若保留未知欄位，可能在換單後保留舊活動或 false；若丟棄未知欄位，可能失去活動或 no-ack。新讀端缺欄位時使用 C-4 預設，不能自行恢復丟失的資料。兩邊可獨立部署而能讀取欄位，但完整行為須兩邊寫入者遵守 C-6；部署期間的風險須 PMO 管理，不能宣稱先後部署皆有完整保證。
-- C-8：`teamstate` 接受缺席／null／字串的 `pm_active_at`、缺席／布林的 `ack_required`；其他型別拒絕為 schema 錯誤，不把損壞值解作 false。無法解析的活動時間不視為有效活動；未知欄位照既有保存。
-- C-9：no-ack 只抑制看門狗的 poke 與升級；活動只抑制升級。既有 `_poke` 送不到會直接印 `[要本人處理]`（`tick.py:530-539`），這不是 10 分鐘後升級：六筆重放須用成功的假 poke 或 worker handoff，另測送不到仍報錯；不能據此承諾所有情況都沒有該標籤。
+- C-1：開啟且有 ticket 的 team，訊息 `from` 精確等於 `team.pm`、`channel` 精確等於 `team.channel`，訊息 `received_at` 可解析且嚴格晚於當前派工 `received_at`，在 team lock 內重讀確認後成對寫 `pm_active_at` 為訊息時間及 `pm_active_ticket` 為當前 state ticket；同單多則取最晚時間。沒有內文限制；不用處理時間代替訊息時間。缺失或無法解析派工時間不記活動。已記活動同單重派沿用，不重新比較下界；首派發言若在重派之後才讀到，且不晚於新的 `received_at`，會被拒絕，可能仍誤報（J-652-2 的取捨）。
+- C-2：秘書已認領的 dispatch、PMO 自己送的、已 seen、其他寄件者／頻道、派工前或同時刻、缺失／無效時間、closed／無 ticket 的訊息不寫活動；保留既有 `[msg]`／去重流程。
+- C-3：正式 ack 仍由既有 `is_ticket_ack` 判斷，寫 `ack_at` 並印 `[ack]`；活動不取代 ack，已有活動不可跳過 ack 比對，兩者頻道／時間門檻各自獨立。
+- C-4：`ack_required` 缺席、null 或 true 時，未 ack、未 poke 的 deadline 為 `received_at`（否則 `dispatched_at`）加 10 分鐘，即使有有效活動仍排首次 poke；已 poke 且活動時間可解析、`same_ticket(pm_active_ticket, ticket)` 為真時 deadline 為 None，否則為 poke 時間加 10 分鐘。已有 ack、已升級、closed 或無有效起點依既有規則；`ack_required` 恰為 false 在任何階段回 None。保留首次 poke 是已裁政策：即使 PM 已發言，首次提醒仍要發；不是說無活動的控制組會受此選擇影響。
+- C-5：`tick` claim 前在同一 team lock 內重讀並重算 deadline、ticket 與階段；條件已變或 ticket 已換則不 claim、不動作。外部 poke 在鎖外，claim 後的新訊息與送出動作之間仍有競態；測試兩側交錯，不承諾撤銷已 claim 的動作。
+- C-6：本 repo 派工者鎖內採 #615 的 `same_ticket(old, new) and not state.get("closed", True)` 判同一輪；同一輪保留 `ack_at`、`ack_poke_at`、`ack_escalated_at`、`pm_active_at`、`pm_active_ticket`，否則清除這五欄。每次派工要求 ack 則 pop `ack_required`，`--no-ack` 才寫 false。#615 同一輪保留三個 ack 記號、否則清除；它不清活動欄位，依 C-4 自保。`same_ticket` 精確照 #615：任一參數為假則 false；否則先 `str(value or "").strip()`，以最後的 `#` 分割，有 `#` 則只取其前最後一個 `/` 後部分加上原數字部分，無 `#` 則用整個字串，最後小寫比較；不將數字轉整數。同名不同 owner 會撞 key，是已知取捨。`closed` 缺席預設 true，null 為假值，依 #615 原有真值語意。
+- C-7：部署與舊寫入者後果依 §1；跨 repo 寫入錯型別時依 C-8 拒絕，`pmo tick` 預檢 exit 2、整輪停止，由執行 tick 者看到 `[要本人處理] SchemaError`，需由負責人修正 state 檔。`send` 可能已送信但記錄失敗，應先核對狀態，不能盲目重送；`close` 可能已關但未記 closed。
+- C-8：`teamstate` 接受 `pm_active_at`、`pm_active_ticket` 缺席／null／字串，`ack_required` 缺席／null／布林；其他型別拒絕 schema 錯誤，不把壞值靜默當 false。缺任一活動欄、時間不可解析或 ticket 不符均不算活動；未知欄位照既有保存。壞型別後果與處置依 C-7。
+- C-9：`pmo send --no-ack` 寫 false；一般派工 pop。`open.py` 兩段第一則輸入讀 state：false 時不含「收到」，否則要求正式 ack；與 #615 的 `cmd_open` 判斷一致，但 #615 的 no-ack 提示文字本身含「不用回收到」，本 repo 按 J-652-7 採不含該詞的提示。no-ack 只抑制看門狗 poke 與升級；活動只抑制升級。既有 `_poke` 送不到會立即印 `[要本人處理]`；成功假 poke 或 worker handoff 的重放不涵蓋此錯誤，另測之。
+
+共用測試向量（保留／清除指 C-6 的同一輪判定；`缺席` 是不存在的 `closed` key）。以 #615 head 實際抽出 `same_ticket` 執行並套用其 `not fst.get("closed", True)`，10 筆均符合下表；#615 對應測試 `test_resend_same_ticket_keeps_the_watchdog_marks`、`test_resend_same_ticket_with_owner_prefix_keeps_the_marks`、`test_resend_new_ticket_clears_the_watchdog_marks`、`test_resend_same_ticket_after_close_starts_a_new_round`。本 repo 測試逐筆跑此表。
+
+| old_ticket | old_closed | new_ticket | 結果 |
+|---|---|---|---|
+| `FATESAIKOU/MyLinuxPool#1945` | false | `MyLinuxPool#1945` | 保留 |
+| `MyLinuxPool#1945` | false | `mylinuxpool#1945` | 保留 |
+| `orgA/api#3` | false | `orgB/api#3` | 保留（撞 key） |
+| `repo#3` | true | `repo#3` | 清除 |
+| `repo#3` | null | `repo#3` | 保留 |
+| `repo#3` | 缺席 | `repo#3` | 清除 |
+| `repo#3` | false | `repo#4` | 清除 |
+| 空字串 | false | `repo#3` | 清除 |
+| `  OWNER/Repo#03  ` | false | `repo#3` | 清除 |
+| `ABC` | false | `abc` | 保留 |
 
 ## 4. 測試策略
 
-在 `tests/` 使用隔離 fixture、假訊息／假時鐘／假 sidecar，不接真服務。以 C-1～C-9 對照單元測試，並在 tick 整合測試驅動訊息、deadline、claim 與輸出；測試名稱由實作者在報告逐條列出。重放時間 UTC，日期依表；收到時間即派工後端 `received_at`：
+在 `tests/` 使用隔離 fixture、假訊息／假時鐘／假 sidecar，不接真服務。以 C-1～C-9 對照單元測試，tick 整合測試驅動訊息、deadline、claim 與輸出；實作者報告逐條列測試名。重放以 UTC 固定下表時間；MCC 的延遲 poke 由真實升級時刻回推，其他未知 poke 採合成到期時刻，並固定 fixture 的 tick 節奏。
 
-| 案例 | 派工 | 合格 PM 發言 | 預期 |
-|---|---|---|---|
-| 11-28 MAS #565 | 14:39:02 | 14:41:06 | 不升級 |
-| 11-28 MCQ #565 | 16:13:32 | 16:20:18 | 不升級 |
-| 11-28 MCC #292 | 16:42:24 | 17:07:52 | 不升級；先 poke |
-| 11-28 LGW #565 | 首派 13:44:07；同單重派 14:02:35 | 13:45:40 | 同單沿用，不升級 |
-| 11-28 w3 #297 | 13:57:14 | 無 | 已由派工端寫 false，不 poke、不升級 |
-| 12-01 w2 #1945 | 06:18:04 | 06:20:25，收到 #1945 設計小修 r3.10 | 活動而非正式 ack，不升級 |
-| 控制 MyAiEntry #604 | 11-28 16:42:17 | 無 | 一次 poke，10 分鐘後升級一次 |
+| 案例 | 派工 received_at | 合格 PM 發言 | poke 時刻 | 預期 |
+|---|---|---|---|---|
+| 11-28 MAS #565 | 14:39:02 | 14:41:06 | 14:49:02（合成到期） | 一次 poke，不升級 |
+| 11-28 MCQ #565 | 16:13:32 | 16:20:18 | 16:23:32（合成到期） | 一次 poke，不升級 |
+| 11-28 MCC #292 | 16:42:24 | 17:07:52 | 約 17:42:34（回推） | 一次 poke，不升級 |
+| 11-28 LGW #565 | 首派 13:44:07；同單重派 14:02:35 | 13:45:40 | 13:54:07（合成到期） | 一次 poke，同單沿用，不升級 |
+| 11-28 w3 #297 | 13:57:14 | 無 | 無（no-ack） | 不 poke、不升級 |
+| 12-01 w2 #1945 | 06:18:04 | 06:20:25，收到 #1945 設計小修 r3.10 | 06:28:04（合成到期） | 一次 poke，活動而非正式 ack，不升級 |
+| 控制 MyAiEntry #604 | 11-28 16:42:17 | 無 | 約 17:42:34（回推） | 一次 poke，10 分鐘後升級一次 |
 
-六筆測試要求成功 poke／worker handoff 下 `[要本人處理]` 不出現；LGW 先處理首派發言再模擬同單重派；w3 以 state 記號模擬 MyPMO 新寫入端，不能只從正文推斷。邊界：06:17:40 的派工前發言不算；別隊頻道／非 PM／同時刻／無效時間；真正收到寫 ack 並印事件；活動在 poke 前後、已 claim 與未 claim 的交錯、換單與同單、no-ack 到一般派工、舊寫入者保留／丟棄欄位、schema 壞值與 wake 的 next due。`tests/unit/test_pmo_tick_due.py` 的 poke、升級、併發與鎖測試不得改弱；`test_pmo_teammsg.py` 的 ack 與 lookalike、`test_pmo_teamstate.py` schema／未知欄位、`test_pmo_dispatch.py::test_send_keeps_unknown_state_fields_and_clears_the_old_watchdog` 均須檢查並針對新舊單明確更新；其中 lookalike 仍不是 ack，但若合格 PM 發言可抑制升級。
+MCC 當時 tick 停擺，真實升級 17:52:34，poke 約從其前 10 分鐘回推；若 tick 準時，16:52:24 poke、17:02:24 升級，早於 17:07:52 首次發言；靜默超過 20 分鐘的升級符合規則。其餘五筆不受此相位影響。依上述時間重放六筆在成功 poke／worker handoff 下不印 `[要本人處理]`；LGW 先處理首派發言再重派，反序另測 C-1 的漏記。w3 用 state false，不能從正文推斷。
+
+另測：向量表；同單與換單、closed、舊寫入者保留／丟失欄位及跨單殘留活動；活動欄缺一、壞時間、同時刻／派工前、非 PM／頻道、真正 ack；活動在 poke 前後、claim 前後換單或活動；no-ack 轉一般派工、兩種 open 提示均不含「收到」、壞型別 tick exit 2 且不靜默當 false、失敗 poke 仍報錯、poke 後活動使 wake show 無 next-due。檢查既有 `test_pmo_tick_due.py`、`test_pmo_teammsg.py`、`test_pmo_teamstate.py`、`test_pmo_dispatch.py`、`test_pmo_wake_show.py`、`test_pmo_tick.py`；不得改弱既有 poke、升級、併發、ack 與 schema 斷言，並加新欄位變體。
 
 ## 5. SOLID、替代方案與風險
 
-S：訊息、狀態、純到期、動作分屬各模組；O：新增狀態不改訊息匹配器；L：舊 state 缺欄位依 C-7 讀取；I：沿用小介面；D：due 不依賴 I/O，tick 依賴既有埠。逐條以 C-1～C-9 和 §4 驗證；相容是讀取相容，不代表舊寫入者提供新行為。
+S：訊息、狀態、純到期、動作分屬各模組；O：新增狀態不改正式 ack 匹配器；L：舊 state 缺欄位依 C-8 保守讀取；I：沿用小介面；D：due 不依賴 I/O，tick 依賴既有埠。C-1～C-9 與 §4 驗證；讀取相容不代表舊寫入者提供新行為。
 
-捨棄將活動寫進 ack（污染正式收到）、活動一律關閉 deadline（會停 poke）、tick 掃正文猜 no-ack（來源不可靠且不在派工寫入邊界）、不改本 repo dispatch（舊狀態跨單污染）。
+捨棄把活動寫進 ack（污染正式收到）、活動一律關閉 deadline（已發言時會停首次 poke）、tick 掃正文猜 no-ack（不是本 repo 派工入口）、只靠寫入者清活動（舊寫入者可能遺留）。
 
-待 PM 決定：§1 是否擴入本 repo dispatch、使用 received_at 作下界、驗收與跨 repo 上線安排；PMO 決定 MyPMO 的記號與寫入者實作。來源只提供重放時刻，未提供所有訊息正文與完整 state；測試是根據表的合成重建。排程／訊息並行在 C-5 有剩餘窗口；交錯測試需明示其邊界。設計須非作者照本清單審查，作者不自審。未跑實作測試。
+PMO 待確認跨 repo 欄位契約與部署安排；PM 負責向 PMO 說明 MCC 驗收的時間相位。來源未提供所有正文與完整 state；重放是合成重建，poke 回推或合成，非實測。設計待非作者審查，作者不自審；尚未跑實作測試。
