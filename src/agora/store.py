@@ -329,6 +329,9 @@ def _md5(entry: dict) -> str:
     return (entry.get("Hashes") or {}).get("md5", "")
 
 
+#: #634: rclone's reply is not decodable text - no answer, never "not there".
+_UNREADABLE_REPLY = "rclone 的輸出不是可解碼的 UTF-8 文字（讀不懂，沒有定論）"
+
 #: #633: a whole `sessions/` listing whose reply is not the shape the reader reads.
 _UNREADABLE_LISTING = "rclone lsjson 的回應讀不懂（sessions 列表不是預期的 JSON 形狀）"
 
@@ -603,16 +606,28 @@ class Drive:
             # owns the terminal, and rclone waiting for a password to be typed would
             # fight the agent for the keyboard - or hang until the write-back's own
             # timeout, holding the session back (design「不弄亂 agent 的畫面」, P9/P15).
-            proc = subprocess.run(cmd + list(args), capture_output=True, text=True,
+            proc = subprocess.run(cmd + list(args), capture_output=True,
                                   stdin=subprocess.DEVNULL, timeout=timeout)
         except subprocess.TimeoutExpired:   # a look that took too long says nothing either way (#600)
             raise StoreError(f"rclone {args[0]} 超過 {timeout} 秒沒有回應") from None
         except OSError as e:   # rclone missing or not executable: a Drive problem, not a bad file (R1)
             raise StoreError(f"叫不起 rclone（{self.rclone}）：{e}") from None
+        try:
+            # The answer, always read strictly: output we cannot read is no answer at all
+            # (#634 C-1), whether rclone says it succeeded or not.
+            out = proc.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise StoreError(_UNREADABLE_REPLY) from None
         if proc.returncode != 0:
-            raise StoreError(f"rclone {args[0]} 失敗（rc={proc.returncode}）：{proc.stderr.strip()[-300:]}",
+            try:
+                err = proc.stderr.decode("utf-8")   # a failed run must be readable too (#634 C-3)
+            except UnicodeDecodeError:
+                raise StoreError(_UNREADABLE_REPLY) from None
+            raise StoreError(f"rclone {args[0]} 失敗（rc={proc.returncode}）：{err.strip()[-300:]}",
                              returncode=proc.returncode)
-        return proc.stdout
+        # rc=0: stderr is not read at all - a bad byte there must not fail a working run
+        # (#634 C-18). Show it one day with "replace", for diagnosis only.
+        return out
 
     def folder_id(self) -> str:
         """The root folder's ID, created on first use and kept in config.json.
@@ -1745,7 +1760,9 @@ def _directed_look(drive: Drive, ulid: str) -> _Look:
     rclone says a folder is not there with rc=3 (and, in builds that do not set the
     status, with "directory not found"). Everything else that goes wrong is a look
     that failed, never a deletion: not seeing is not seeing it gone (V6). That includes
-    rclone exiting 0 with output `list_one` cannot read: a failed look (#607 C-4).
+    rclone exiting 0 with output `list_one` cannot read (#607 C-4), and output that is
+    not decodable text: `Drive._run` answers a StoreError for it, so this is a failed
+    look too (#634 C-1, C-8).
     """
     timeout = look_timeout()  # a bad value is a setting error: raise, never "not seen"
     try:
@@ -1781,9 +1798,9 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
     """Return the verified local header when one directed look confirms it.
 
     A look that gives no answer (failed, timed out, or output `list_one` cannot read,
-    #607 C-13) warns once and returns None: the caller does the full sync. The `except`
-    below still catches a non-UTF-8 output (`UnicodeDecodeError`, a `ValueError`) from
-    `_run`, which `list_one` does not turn into StoreError (#607 J-11).
+    #607 C-13) warns once and returns None: the caller does the full sync. Output that
+    is not decodable text is one of those too: `Drive._run` turns it into a StoreError,
+    so `_directed_look` answers a failed look (#634 C-1, C-7).
     """
     def local():
         if (ulid in queued_for_trash(paths) or ulid in outbox_folders(paths)
@@ -1812,11 +1829,7 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
             return None
     if drive.known_root() is None:
         return None
-    try:
-        look = _directed_look(drive, ulid)
-    except (ValueError, TypeError, KeyError, AttributeError):   # non-UTF-8 output (#607 C-13, J-11: kept; a JSON misread is already a StoreError)
-        warn(f"直接查 {ulid} 沒有定論（回應讀不懂），改走完整同步")
-        return None
+    look = _directed_look(drive, ulid)
     reason = {"failed": "查詢失敗或逾時", "gone": "不存在", "empty": "空資料夾", "orphans": "只剩孤兒檔"}.get(_folder_state(look))
     if reason is None and look.files.get("session.md") != before[0]:
         reason = "內容與本機不同"
@@ -1859,13 +1872,14 @@ def really_gone(drive: Drive, ulid: str, say) -> bool:
 
     Raises:
       StoreError        `AGORA_LOOK_TIMEOUT_SECONDS` is not a positive integer (read by
-                        `look_timeout()` here). Other rclone failures, and rclone exiting
-                        0 with output that is not the file list `list_one` reads (#607
-                        C-2), are a failed look and answer `False`.
+                        `look_timeout()` here). Other rclone failures - including output
+                        that is not decodable text, which `Drive._run` turns into a
+                        StoreError (#634 C-1) - are a failed look and answer `False`.
       ValueError, TypeError, KeyError, AttributeError
-                        when the root folder ID is not set yet (`folder_id()` then reads
-                        the root listing itself: the bootstrap, #607 C-5, J-6), or when
-                        the output is not decodable text (#607 J-11); neither is changed.
+                        only when the root folder ID is not set yet (`folder_id()` then
+                        reads the root listing itself: the bootstrap, #607 C-5, J-6).
+                        Output that is not decodable text no longer gets here: `_run`
+                        answers the StoreError above (#634 C-8).
     """
     look = _directed_look(drive, ulid)
     state = _folder_state(look)

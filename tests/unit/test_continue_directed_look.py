@@ -4,7 +4,7 @@ from pathlib import Path
 
 from agora import cli, store
 from test_cli_sync import env, _import, _continue, paths
-from test_list_one_607 import NON_UTF8, UNREADABLE
+from test_list_one_607 import UNREADABLE
 
 
 def test_c13_written_session_reopens_without_full_listing(env, capsys, monkeypatch, tmp_path):
@@ -227,28 +227,24 @@ def test_c8_c10_local_error(ready, monkeypatch, condition):
     assert not drive.calls
 
 
-@pytest.mark.parametrize('output', UNREADABLE + [NON_UTF8], ids=[repr(o)[:40] for o in UNREADABLE + [NON_UTF8]])
+@pytest.mark.parametrize('output', UNREADABLE, ids=[repr(o)[:40] for o in UNREADABLE])
 def test_c7_unreadable_response(ready, monkeypatch, output):
-    """#607 C-13: rclone's output for the one look is not a file list (or not UTF-8) on the real
-    Drive -> None, exactly one warning, exactly one rclone look. The JSON cases are now a failed
-    look ("沒有定論（查詢失敗或逾時）"); the non-UTF-8 one still falls into the kept `except`
-    and says "回應讀不懂" (J-11)."""
+    """#607 C-13: rclone's output for the one look is not a file list on the real Drive -> None,
+    exactly one warning, exactly one rclone look. Every one of them is now a failed look
+    ("沒有定論（查詢失敗或逾時）"): output that is not decodable text no longer reaches this
+    `except`, `_run` answers a StoreError and `_directed_look` a failed look (#634 C-1, C-7),
+    so that case is tested with real bytes in `test_undecodable_reply_634.py` (T-7)."""
     p, index, ulid, _ = ready
     looks = []
     def run(self, *args, **kw):
         looks.append(args)
-        if isinstance(output, Exception):
-            raise output
         return output
     monkeypatch.setattr(store.Drive, '_run', run)
     warnings = []
     assert store.seen_current(p, index, ulid, store.Drive(p), warn=warnings.append) is None
     assert len(warnings) == 1, warnings
     assert len(looks) == 1
-    if output is NON_UTF8:
-        assert '回應讀不懂' in warnings[0]
-    else:
-        assert f'直接查 {ulid} 沒有定論（查詢失敗或逾時），改走完整同步' == warnings[0]
+    assert f'直接查 {ulid} 沒有定論（查詢失敗或逾時），改走完整同步' == warnings[0]
 
 
 def test_c7_real_drive_not_json(ready, monkeypatch, tmp_path):
