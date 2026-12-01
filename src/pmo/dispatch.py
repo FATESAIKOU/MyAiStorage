@@ -38,6 +38,7 @@ from .ports import (
 )
 from .runtime import Ctx, one_line, sidecar_port
 from .timeutil import iso_utc
+from .ticketkey import same_ticket
 
 __all__ = [
     "CheckItem",
@@ -393,7 +394,7 @@ def _dispatched_at(received_at: str, message_id: str) -> str:
 
 
 def _record_dispatch(
-    ctx: Ctx, team: Team, *, ticket: str, message_id: str, received_at: str
+    ctx: Ctx, team: Team, *, ticket: str, message_id: str, received_at: str, no_ack: bool = False
 ) -> None:
     """Write the dispatch into the team state (design §2.1、§3.4).
 
@@ -401,9 +402,9 @@ def _record_dispatch(
     names as the authority: `agent`、`team`、`ticket`、`message_id`、
     `received_at`、`dispatched_at`（`received_at` 往前 60 秒）、`updated_at`、
     `closed: false`. `closed` must be `false` because `pmo.teammsg` treats a
-    missing one as closed and would never write `ack_at`; a new dispatch clears
-    the previous watchdog marks (`ack_at`／`ack_poke_at`／`ack_escalated_at`,
-    #352's names) so the watchdog starts over. Unknown fields are kept (Q-9).
+    missing one as closed. Same-ticket redispatch preserves the marks while the
+    previous round is open; a different or closed round clears them. Unknown
+    fields are kept (Q-9).
 
     The load and the save happen inside the team's lock, and the state is
     re-read there, so this write cannot overwrite the「收到」`pmo inbox read` is
@@ -420,6 +421,15 @@ def _record_dispatch(
                 message_id=message_id,
             ) from error
 
+        if not (same_ticket(state.get("ticket"), ticket) and not state.get("closed", True)):
+            for field in ("ack_at", "ack_poke_at", "ack_escalated_at", "pm_active_at", "pm_active_ticket"):
+                state.pop(field, None)
+            for field in ("ack_at", "ack_poke_at", "ack_escalated_at"):
+                state[field] = None
+        if no_ack:
+            state["ack_required"] = False
+        else:
+            state.pop("ack_required", None)
         state.update(
             {
                 "agent": team.pm,
@@ -430,9 +440,6 @@ def _record_dispatch(
                 "dispatched_at": dispatched_at,
                 "updated_at": iso_utc(ctx.deps.now()),
                 "closed": False,
-                "ack_at": None,
-                "ack_poke_at": None,
-                "ack_escalated_at": None,
             }
         )
         try:
@@ -453,6 +460,7 @@ def send(
     number: int,
     issue: IssueData,
     instructions: str,
+    no_ack: bool = False,
 ) -> SendResult:
     """Send one指示信 to `team` and record it (design §2.1, §3.2).
 
@@ -484,7 +492,7 @@ def send(
     )
     received_at = _backend_time(ctx, team, message_id, sent_at)
     _record_dispatch(
-        ctx, team, ticket=ticket, message_id=message_id, received_at=received_at
+        ctx, team, ticket=ticket, message_id=message_id, received_at=received_at, no_ack=no_ack
     )
     every, unknown = _wake_every(ctx)
     return SendResult(

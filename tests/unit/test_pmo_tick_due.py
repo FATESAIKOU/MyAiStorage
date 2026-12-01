@@ -494,12 +494,12 @@ def block_claim_with_a_busy_lock(
     real_claim = tick_module._claim
     calls: list[tuple[str, str]] = []
 
-    def claim(run, team, field_name: str) -> bool:
+    def claim(run, team, field_name: str, ticket: str, expected_deadline) -> bool:
         calls.append((team.key, field_name))
         if team.key != key:
-            return real_claim(run, team, field_name)
+            return real_claim(run, team, field_name, ticket, expected_deadline)
         with lock_held_elsewhere(env, key):
-            return real_claim(run, team, field_name)
+            return real_claim(run, team, field_name, ticket, expected_deadline)
 
     monkeypatch.setattr(tick_module, "_claim", claim)
     return calls

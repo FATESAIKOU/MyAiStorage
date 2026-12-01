@@ -114,6 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_send = sub.add_parser("send", help="把工單與指示送到 team 的 channel，並寫 team 狀態")
     sp_send.add_argument("team", help="team 的 key（<專案>-<team 代號>）")
     sp_send.add_argument("ticket", help="工單，寫成 ‹owner/repo›#‹n›")
+    sp_send.add_argument("--no-ack", action="store_true", help="通知，不要求收到")
     sp_send.add_argument("--body", default=None, help="指示內文（'-' 代表由 stdin 讀入）")
 
     sp_open = sub.add_parser("open", help="在 team 的 sidecar 上開 team PM（第一則輸入帶派工的 --since）")
@@ -489,13 +490,16 @@ def cmd_send(ctx: Ctx, args: argparse.Namespace) -> int:
             number=number,
             issue=issue,
             instructions=body,
+            no_ack=args.no_ack,
         )
     except PortError as error:
         ctx.log(f"[warn] 指示信送不出去：{inbox.one_line_for_event(error)}")
         return 2
 
     ctx.emit(f"[send] 指示信已送出 id={result.message_id} 後端時刻={result.received_at}")
-    if result.wake_hint is not None:
+    if args.no_ack:
+        ctx.emit("[send] 這是通知，不要求回覆收到。")
+    elif result.wake_hint is not None:
         ctx.emit(f"[wake-hint] 看門狗 10m 後到期，目前叫醒 {result.wake_hint}")
     return 0
 

@@ -487,7 +487,7 @@ def _compare_agent(run: TickRun, team: Team) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
-def _claim(run: TickRun, team: Team, field_name: str) -> bool:
+def _claim(run: TickRun, team: Team, field_name: str, ticket: str, expected_deadline: datetime) -> bool:
     """Claim one watchdog mark before acting (ruling 9: 先佔再 poke).
 
     The read-modify-write is inside the team's lock, and the field is written
@@ -499,7 +499,11 @@ def _claim(run: TickRun, team: Team, field_name: str) -> bool:
         run.ctx.state_dir, team.key, timeout=TEAM_LOCK_TIMEOUT_SECONDS
     ):
         st = teamstate.load_state(run.ctx.state_dir, team.key)
-        if st.get(field_name) is not None:
+        deadline = watchdog_deadline(st, run.now)
+        stage = "ack_poke_at" if parse_ts(st.get("ack_poke_at")) is None else "ack_escalated_at"
+        if (str(st.get("ticket") or "").strip() != ticket or stage != field_name
+                or st.get(field_name) is not None or deadline != expected_deadline
+                or deadline is None or run.now < deadline):
             return False
         st[field_name] = iso_utc(run.now)
         st["updated_at"] = iso_utc(run.now)
@@ -597,14 +601,11 @@ def _watchdog_for(run: TickRun, team: Team) -> None:
         base = parse_ts(st.get("received_at") or st.get("dispatched_at"))
         if base is None:  # watchdog_deadline already refused this state
             return
-        if _claim(run, team, "ack_poke_at"):
+        if _claim(run, team, "ack_poke_at", ticket, deadline):
             _poke(run, team, st, ticket, base)
-        # Whether this round won the claim or lost it to a parallel tick,
-        # the escalation is 10 minutes after that poke.
-        if st.get("ack_escalated_at") is None:
             run.due.append(run.now + timedelta(seconds=WATCHDOG_SECONDS))
         return
-    if _claim(run, team, "ack_escalated_at"):
+    if _claim(run, team, "ack_escalated_at", ticket, deadline):
         _escalate(run, team, ticket)
 
 

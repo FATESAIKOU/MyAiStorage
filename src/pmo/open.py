@@ -119,13 +119,15 @@ class OpenResult:
     state_error: str | None = None
 
 
-def input_for(team: Team, since: str, ticket: str, pmo: str) -> str:
+def input_for(team: Team, since: str, ticket: str, pmo: str, *, no_ack: bool = False) -> str:
     """The first input, with the team, the dispatch and the PMO filled in.
 
     Interactive teams get the one-line form and non-interactive ones the
     multi-line form (#373 結構審 §A-1); `{report_hint}` follows `team.life`.
     """
     template = OPEN_INPUT_TUI if team.tui else OPEN_INPUT
+    if no_ack:
+        template = template.replace("讀到後先回一則「收到 {ticket}」。", "這是通知，讀到後不用回「收到 {ticket}」；有實質問題再回報。")
     return template.format(
         pm=team.pm,
         channel=team.channel,
@@ -175,7 +177,7 @@ def _provider_and_model(
     return provider, model
 
 
-def _dispatch_of(ctx: Ctx, team: Team) -> tuple[str, str]:
+def _dispatch_of(ctx: Ctx, team: Team) -> tuple[str, str, bool]:
     """The dispatch's `--since` and `ticket` from the team state (§2.1、§3.2).
 
     A team state without `ticket` means `pmo send` has not run: exit 1 and no
@@ -200,7 +202,7 @@ def _dispatch_of(ctx: Ctx, team: Team) -> tuple[str, str]:
             f"狀態不足：team {team.key} 的狀態沒有 dispatched_at（pmo send 會寫）；"
             f"先重跑 pmo send，或修好 team 狀態"
         )
-    return since, ticket
+    return since, ticket, state.get("ack_required") is False
 
 
 def _write_state(ctx: Ctx, team: Team, record: AgentRecord) -> None:
@@ -274,8 +276,8 @@ def open_agent(
 
     workdir = _workdir_of(team)
     chosen_provider, chosen_model = _provider_and_model(team, provider, model)
-    since, ticket = _dispatch_of(ctx, team)
-    first_input = input_for(team, since, ticket, ctx.config.pmo_identity)
+    since, ticket, no_ack = _dispatch_of(ctx, team)
+    first_input = input_for(team, since, ticket, ctx.config.pmo_identity, no_ack=no_ack)
 
     port = sidecar_port(ctx.deps, team.sidecar)
     if port is None:

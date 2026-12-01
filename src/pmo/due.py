@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Iterable
 
 from .timeutil import parse_ts
+from .ticketkey import same_ticket
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .tickstate import TickState
@@ -65,7 +66,7 @@ def watchdog_deadline(st: dict, now: datetime) -> datetime | None:
     instead of hiding it. `now` is the caller's clock (both callers pass the
     one they act on); the arithmetic here does not need it.
     """
-    if not should_be_running(st) or st.get("ack_at"):
+    if not should_be_running(st) or st.get("ack_at") or st.get("ack_required") is False:
         return None
     base = _base(st)
     if base is None:
@@ -74,6 +75,8 @@ def watchdog_deadline(st: dict, now: datetime) -> datetime | None:
     if poke_at is None:
         return base + timedelta(seconds=WATCHDOG_SECONDS)
     if st.get("ack_escalated_at") is not None:
+        return None
+    if parse_ts(st.get("pm_active_at")) is not None and same_ticket(st.get("pm_active_ticket"), st.get("ticket")):
         return None
     return poke_at + timedelta(seconds=WATCHDOG_SECONDS)
 

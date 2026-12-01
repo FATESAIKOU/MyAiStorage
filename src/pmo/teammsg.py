@@ -18,7 +18,8 @@ from typing import Iterable, Mapping
 from . import inbox, teamstate
 from ._lock import LockTimeout
 from .runtime import Ctx
-from .timeutil import iso_utc
+from .timeutil import iso_utc, parse_ts
+from .ticketkey import same_ticket
 
 __all__ = [
     "format_msg_event",
@@ -168,13 +169,26 @@ def process_team_messages(
                 with teamstate.state_lock(ctx.state_dir, key, timeout=lock_timeout):
                     st = teamstate.load_state(ctx.state_dir, key)
                     ticket = str(st.get("ticket") or "")
-                    if st.get("closed", True) or not ticket or st.get("ack_at"):
+                    if st.get("closed", True) or not ticket:
                         continue
-                    if is_ticket_ack(content, ticket):
+                    changed = False
+                    received = parse_ts(msg.get("received_at"))
+                    dispatched = parse_ts(st.get("received_at"))
+                    previous = parse_ts(st.get("pm_active_at"))
+                    if (channel == team.channel and received is not None
+                            and dispatched is not None and received > dispatched
+                            and (not same_ticket(st.get("pm_active_ticket"), ticket)
+                                 or previous is None or received > previous)):
+                        st["pm_active_at"] = msg["received_at"]
+                        st["pm_active_ticket"] = ticket
+                        changed = True
+                    if not st.get("ack_at") and is_ticket_ack(content, ticket):
                         st["ack_at"] = iso_utc(ctx.deps.now())
-                        st["updated_at"] = st["ack_at"]
-                        teamstate.save_state(ctx.state_dir, key, st)
+                        changed = True
                         events.append(f"[ack] {team.pm} 回了「收到 {ticket}」")
+                    if changed:
+                        st["updated_at"] = iso_utc(ctx.deps.now())
+                        teamstate.save_state(ctx.state_dir, key, st)
             except LockTimeout:
                 # tick 這一輪跳過它，其他 team 照做（#358 T5-3）；同一輪之後
                 # 來自同一個 team 的信也不再等鎖。
