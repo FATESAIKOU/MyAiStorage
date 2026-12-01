@@ -40,6 +40,8 @@ __all__ = [
     "is_secretary",
     "is_dispatch_channel",
     "item_channel",
+    "DISPATCH_INTENT_KEYWORDS",
+    "is_suspected_dispatch",
     "is_call",
     "is_group_request",
     "decision_submit_payload",
@@ -233,6 +235,72 @@ def is_call(msg: Mapping, config: Any) -> bool:
     if not (identity in _names(d.get("to")) or identity in _names(d.get("mentions"))):
         return False
     return not (is_dispatch_channel(d, config) and _looks_like_work(d))
+
+
+#: #662（MyPMO#523／PR #620，e23357a）：派工頻道內秘書一般訊息明確要求派工的
+#: 祈使片語表。**順序照來源**，跨 repo 同步見設計 C-5；改這裡要同時提 MyPMO
+#: 的同步 PR（兩邊各跑同一份字面向量）。
+DISPATCH_INTENT_KEYWORDS: tuple[str, ...] = (
+    "請派給",
+    "請幫我開單",
+    "幫我開單",
+    "幫我建單",
+    "請幫我建單",
+    "請分派",
+    "幫我做",
+    "請派",
+)
+
+_DISPATCH_QUESTION_MARKERS: tuple[str, ...] = (
+    "嗎",
+    "呢",
+    "如何",
+    "怎麼",
+    "為什麼",
+    "誰",
+    "要不要",
+    "需不需要",
+)
+
+_DISPATCH_COMPLETED_MARKERS: tuple[str, ...] = (
+    "已開單",
+    "已經開單",
+    "已建單",
+    "已經建單",
+    "不開單",
+    "不建單",
+    "不用開單",
+    "不用建單",
+)
+
+
+def is_suspected_dispatch(msg: Mapping, config: Any) -> bool:
+    """疑似派工（#662／MyPMO#523）：派工頻道內、秘書身分寄件、內文明確要求派工。
+
+    這是**純判定**（設計 C-1），與 `is_call` 一樣只做分類；事件與 ack 在
+    `process_messages`（C-3）。判定範圍只比設定（`is_secretary`／
+    `is_dispatch_channel`），其他頻道由 config 排除；其餘是與 MyPMO PR #620
+    逐字相同的字串篩選（`DISPATCH_INTENT_KEYWORDS`）：樣板、空內容、問句
+    （以 `？`／`?` 結尾或含問句標記）、完成／否定陳述都不算。
+
+    **不自動建單**：符合時只讓 `[secretary] 疑似派工，PMO 判讀 …` 取代叫人
+    事件，交 PMO 判讀。非秘書身分（包括自稱本人）與其他頻道一律不算。
+    """
+    d = as_dict(msg)
+    if not (is_dispatch_channel(d, config) and is_secretary(d, config)):
+        return False
+    if _looks_like_work(d):
+        return False
+    content = str(d.get("content") or "").strip()
+    if not content:
+        return False
+    if content.endswith(("？", "?")) or any(
+        marker in content for marker in _DISPATCH_QUESTION_MARKERS
+    ):
+        return False
+    if any(marker in content for marker in _DISPATCH_COMPLETED_MARKERS):
+        return False
+    return any(keyword in content for keyword in DISPATCH_INTENT_KEYWORDS)
 
 
 def should_poke(msg: Mapping, config: Any) -> bool:
@@ -641,9 +709,18 @@ def process_messages(
                     if was_notified(inbox_state, "call", msg_id):
                         events.append(f"[secretary] 叫人 id={msg_id} 已 ack 過，略過重複 ack")
                     else:
-                        events.append(
-                            f"[secretary] 叫人 id={msg.get('id')} channel={msg.get('channel')}"
-                        )
+                        # 疑似派工（#662／MyPMO#523）：同一則信仍走叫人 ack，只是事件
+                        # 字樣換成「疑似派工，PMO 判讀」（設計 C-3）；不建 items、
+                        # 不自動派工。順序與 MyPMO PR #620 相同：先判疑似再印。
+                        if is_suspected_dispatch(msg, ctx.config):
+                            events.append(
+                                f"[secretary] 疑似派工，PMO 判讀 "
+                                f"id={msg.get('id')} channel={msg.get('channel')}"
+                            )
+                        else:
+                            events.append(
+                                f"[secretary] 叫人 id={msg.get('id')} channel={msg.get('channel')}"
+                            )
                         try:
                             send_call_ack(ctx, msg)
                         except (UsageError, SchemaError, PortError) as e:
