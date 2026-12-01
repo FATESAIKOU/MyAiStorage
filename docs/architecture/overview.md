@@ -310,3 +310,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 ## aicomm 同機送信（#653，PR A 已實作；PR B 見 #661）
 
 單一 `--to` 且沒有任何 `--mention` 時，目標在本機 sidecar 為 idle／running、ready 版本及身份相容且同 uid 存取檢查成立，走本機 spool；其餘走 Angareion。PR A 的非 wait inbox 每次讀兩來源；wait 以子行程執行 `angareion wait` 等遠端、父行程每秒輪詢本機，本機先到即終止子行程並輸出；發布後 poke 失敗或發布結果未知 exit 0、不重送。共用檔案契約（先建 `messages/`、後寫 ready；只有 ready 無 `messages/` 無效）、留痕及部署限制見 `docs/design-notes/653-local-delivery.md`、D-55；PMO 的讀取與帳本是後續 PR B，尚未實作。
+
+## PMO 疑似派工事件（#662；設計提案 v2）
+
+`inbox` 依設定的頻道與秘書身分及字串規則分類，既有前置分流與 `is_call` 後輸出疑似派工事件交 PMO 判讀；`ledger` 持有去重與帳本，不自動建單。PR 1 增加事件與 skill 說明，PR 2 更新 harness；PR 1 部署後才能合併 PR 2。跨 repo 無執行期依賴，同步責任與限制見 D-57 及 `docs/design-notes/662-suspected-dispatch.md`。

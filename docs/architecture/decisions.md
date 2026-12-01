@@ -65,6 +65,8 @@
 
 | D-54 | **設計提案 v3，待非作者審查及 PMO 確認跨 repo 契約**：#652 將活動與正式 ack 分開，首次 poke 保留；活動以 ticket 綁定後抑制升級，no-ack 由派工者明示。J-652-1～12 已裁，納入本 repo dispatch、open、cli、同單比較模組與 skill，活動下界為 received_at。 | 讀端檢查綁定避免不同 key 的舊活動生效，同名 repo 撞 key 的取捨見設計；純 due 供 tick 與 wake 共用。同單關單後新一輪須由寫端清活動；MyPMO 後續 PR（m1-86；#615 已合併但不含清除）補清並部署先於本 repo 讀端，合併限制與舊寫入者風險見設計。 | PM 已裁行為；PMO 確認跨 repo 契約 | #652；`docs/design-notes/652-watchdog-pm-activity.md` |
 
+| D-57 | **設計提案 v2，待非作者審查**：#662 疑似派工只比設定的頻道與身分，再以字串篩選；事件交 PMO 判讀，不自動建單。PR 1 先部署，PR 2 才可合併，harness 的其他衝突交 PMO／本人決定。既有 ack 文本限制見 C-4。跨 repo 詞表同步由變更作者提同步 PR、兩邊 PM 協調、PMO 追蹤。 | 保持分類及帳本分工，避免跨 repo 執行期依賴；字串篩選有漏判與排除限制。 | PM J-662-1；架構師 | #662；`docs/design-notes/662-suspected-dispatch.md` |
+
 ## 待決
 
 | # | 問題 | 誰決定 | 出處 |
