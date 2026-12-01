@@ -305,4 +305,4 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ### #652 pmo 看門狗（設計提案 v3，待非作者審查）
 
-`teammsg` 區分正式 ack 與綁定 ticket 的 PM 活動；`due` 統一決定 poke／升級時間，`tick` 在 team lock 內重驗 claim，`teamstate` 驗證共享欄位。J-652-1～12 已裁：本 repo `dispatch`、`open`、`cli`、同單比較模組與 skill 納入，活動下界為 `received_at`；#615 須補清活動欄位並先部署，本 repo PR 不得在 #615 含 pop 之前合併；PMO 待確認跨 repo 欄位契約及部署安排。完整契約見 `docs/design-notes/652-watchdog-pm-activity.md`。
+`teammsg` 區分正式 ack 與綁定 ticket 的 PM 活動；`due` 統一決定 poke／升級時間，`tick` 在 team lock 內重驗 claim，`teamstate` 驗證共享欄位。J-652-1～12 已裁：本 repo `dispatch`、`open`、`cli`、同單比較模組與 skill 納入，活動下界為 `received_at`；MyPMO 後續 PR（m1-86）須補清活動欄位並先部署，本 repo PR 不得在它合併部署之前合併（#615 已合併但不含清除）；PMO 待確認跨 repo 欄位契約及部署安排。完整契約見 `docs/design-notes/652-watchdog-pm-activity.md`。
