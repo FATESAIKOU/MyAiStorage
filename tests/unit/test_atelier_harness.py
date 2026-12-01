@@ -560,6 +560,17 @@ PMO_V10_NEW_SENTENCES = (
 )
 PMO_V10_KEY_SENTENCES = tuple(s for s in PMO_V9_KEY_SENTENCES if s != T9_OLD_FRAGMENT) \
     + PMO_V10_NEW_SENTENCES
+PMO_V11_NEW_SENTENCES = (
+    "在**派工 channel**內、寄件者是秘書身分，且符合**固定樣板**或內文明確要求派工的一般訊息",
+    "（系統標為「疑似派工，PMO 判讀」）",
+    "固定樣板直接建收件項目；疑似派工由 PMO 判讀後建單／派工",
+    "其他 channel 一律不建單。",
+    "派工 channel 以外的訊息一律是叫人；",
+    "派工 channel 內第一行不是樣板開頭、且無明確派工意圖的提問（例如「進度如何？」）",
+    "才是叫人；有明確派工意圖的一般訊息屬疑似派工",
+    "樣板開頭有了卻壞掉的，才是不合規的派工。",
+)
+
 #: The v6:101 line the v7 rewrite must not keep whole (design §6): its「停太久」
 #: and「必要時」are replaced by the O-1／O-2 threshold and action. Compared after the
 #: bold markers are stripped, like the `pm` v5 guard.
@@ -699,6 +710,7 @@ PMO_V7_REL = "atelier/pmo/pm/v7.md"
 PMO_V8_REL = "atelier/pmo/pm/v8.md"
 PMO_V9_REL = "atelier/pmo/pm/v9.md"
 PMO_V10_REL = "atelier/pmo/pm/v10.md"
+PMO_V11_REL = "atelier/pmo/pm/v11.md"
 ARCH_REL = "atelier/worker-team/arch/v1.md"
 ARCH_V2_REL = "atelier/worker-team/arch/v2.md"
 ARCH_V3_REL = "atelier/worker-team/arch/v3.md"
@@ -951,6 +963,8 @@ def findings_for(path: str, text: str) -> Findings:
     # `pmo` v10 replaces the T-9 hygiene line (item 7) with the 439 A.3 order.
     pmo_version_10_or_later = team == "pmo" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 10
+    pmo_version_11_or_later = team == "pmo" and role == "pm" \
+        and version_match is not None and int(version_match.group(1)) >= 11
     # `arch` is version-bound per file (#403): v1 keeps the「長期常駐」sentence,
     # v2 replaces it with「按需開」, so each list applies only to its own version.
     # `comm` (#236, #432): worker-team pm v4+, impl v2+, rev v2+, arch v3+
@@ -997,6 +1011,7 @@ def findings_for(path: str, text: str) -> Findings:
             (pmo_version_9_or_later, PMO_V9_NEW_SENTENCES_KEPT_IN_V10, "v9 起的 pmo pm"),
             (pmo_version_9_only, (T9_OLD_FRAGMENT,), "v9 的 pmo pm"),
             (pmo_version_10_or_later, PMO_V10_NEW_SENTENCES, "v10 起的 pmo pm"),
+            (pmo_version_11_or_later, PMO_V11_NEW_SENTENCES, "v11 起的 pmo pm"),
             (role == "impl" and is_v1_or_later, IMPL_KEY_SENTENCES, "v1 起的 impl"),
             (comm_required, (COMM_SENTENCE,), "宣告 comm 的版本（pm v4／impl v2／rev v2／arch v3／pmo v7 起）"),
             (role == "rev" and is_v1_or_later, REV_KEY_SENTENCES, "v1 起的 rev"),
@@ -1303,6 +1318,7 @@ KEY_SENTENCE_CASES: list[tuple[str, str, str]] = (
     + [(PM_V10_REL, sentence, "關鍵句") for sentence in PM_V10_KEY_SENTENCES]
     + [(PM_V11_REL, sentence, "關鍵句") for sentence in PM_V11_KEY_SENTENCES]
     + [(PMO_V10_REL, sentence, "關鍵句") for sentence in PMO_V10_KEY_SENTENCES]
+    + [(PMO_V11_REL, sentence, "關鍵句") for sentence in PMO_V11_NEW_SENTENCES]
     + [(PMO_V8_REL, sentence, "關鍵句") for sentence in PMO_V8_KEY_SENTENCES]
     + [(IMPL_V2_REL, sentence, "關鍵句") for sentence in IMPL_V2_KEY_SENTENCES]
     + [(REV_V2_REL, sentence, "關鍵句") for sentence in REV_V2_KEY_SENTENCES]
@@ -2019,14 +2035,29 @@ def test_pmo_v9_without_a_v8_sentence_is_flagged(sentence):
     assert findings_for(PMO_V9_REL, text.replace(sentence, "")).errors
 
 
-def test_pmo_v10_is_latest_and_has_matching_version_flags():
+def test_pmo_v11_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "pmo/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v10.md"
-    text = (REPO / PMO_V10_REL).read_text(encoding="utf-8")
-    assert "id: atelier:pmo-pm@v10\n" in text
-    assert "version: v10\n" in text
-    assert "# PMO（v10）\n" in text
-    assert not findings_for(PMO_V10_REL, text).errors
+    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v11.md"
+    text = (REPO / PMO_V11_REL).read_text(encoding="utf-8")
+    assert "id: atelier:pmo-pm@v11\n" in text
+    assert "version: v11\n" in text
+    assert "# PMO（v11）\n" in text
+    assert not findings_for(PMO_V11_REL, text).errors
+
+
+def test_pmo_v11_drops_the_two_v10_lines():
+    old = (REPO / PMO_V10_REL).read_text(encoding="utf-8")
+    new = (REPO / PMO_V11_REL).read_text(encoding="utf-8")
+    for line in REPLACED_SENTENCES[("pmo/pm", 10, 11)]:
+        assert line in old
+        assert line not in new
+
+
+@pytest.mark.parametrize("version", range(1, 11))
+def test_pmo_older_versions_are_not_bound_by_v11_sentences(version):
+    rel = f"atelier/pmo/pm/v{version}.md"
+    text = (REPO / rel).read_text(encoding="utf-8")
+    assert not findings_for(rel, text).errors
 
 
 @pytest.mark.parametrize("sentence", PMO_V10_NEW_SENTENCES)
@@ -2410,6 +2441,10 @@ REPLACED_SENTENCES: dict[tuple[str, int, int], dict[str, str]] = {
         T9_V9_SENTENCE:
             "PMO 2026-11-27 轉達本人決定的 T-9 衛生順序（依 439 附錄 A.3）取代 v9 的這一行（pmo 版的角色 id 寫法見 v10）",
     },
+    ("pmo/pm", 10, 11): {
+        '- **派工**：只有同時符合三件事才算——訊息在**派工 channel**、寄件者是秘書身分、內文是**固定樣板**。算派工的才建收件項目、機械 ack、之後排工單；其他 channel 的樣板一律不建單。': "#662：依 MyPMO PR #620 改寫叫人與派工的句子",
+        '- **叫人**：收件人或提及點到 PMO 的訊息才算叫人（廣播不算）。派工 channel 以外的訊息一律是叫人；派工 channel 內第一行不是樣板開頭的提問（例如「進度如何？」）也是叫人。樣板開頭有了卻壞掉的，才是不合規的派工。': "#662：依 MyPMO PR #620 改寫叫人與派工的句子",
+    },
 }
 
 #: The version gate per `<team>/<role>`: a pair (vN, vN+1) is checked only when
@@ -2522,7 +2557,7 @@ def test_an_ungated_real_pair_is_not_checked(older, newer):
     assert pair_violations(newer, old, new) is None
 
 
-@pytest.mark.parametrize("rel", [IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL, PM_V10_REL, PMO_V10_REL])
+@pytest.mark.parametrize("rel", [IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL, PM_V10_REL, PMO_V10_REL, PMO_V11_REL])
 def test_a_listed_replacement_needs_its_own_pair(rel):
     """白名單精準到版本組：拿掉白名單，那一對版本就紅（替換句確實被用到）。"""
     old = (REPO / _older(rel)).read_text(encoding="utf-8")
