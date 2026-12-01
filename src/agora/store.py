@@ -329,6 +329,28 @@ def _md5(entry: dict) -> str:
     return (entry.get("Hashes") or {}).get("md5", "")
 
 
+#: #633: a whole `sessions/` listing whose reply is not the shape the reader reads.
+_UNREADABLE_LISTING = "rclone lsjson 的回應讀不懂（sessions 列表不是預期的 JSON 形狀）"
+
+
+@contextlib.contextmanager
+def _reading_listing(out: str):
+    """One whole `sessions/` reply, read: rc=0 but not a JSON list is unreadable (#633).
+
+    `_run` is the caller's, outside this conversion: its StoreError keeps its returncode
+    and text, and a non-UTF-8 reply is not this ticket's (#634, C-5). An empty reply is
+    not an empty listing (H-1): `[]` is. The caller's field reads stay inside the with,
+    so one entry of the wrong shape is one StoreError, never a partial list.
+    """
+    try:
+        entries = json.loads(out)
+        if not isinstance(entries, list):
+            raise ValueError("not a list")
+        yield entries
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise StoreError(_UNREADABLE_LISTING) from None
+
+
 # --- the raw's layout on Drive (design A, C.3, E; #168) ----------------------------------
 
 RAW_LAYOUT = "chunks/1"
@@ -640,10 +662,11 @@ class Drive:
                 return None
             raise
         found: dict[str, dict[str, str]] = {}
-        for entry in json.loads(out or "[]"):
-            parts = entry["Path"].split("/")
-            if len(parts) == 2:
-                found.setdefault(parts[0], {})[parts[1]] = _md5(entry)
+        with _reading_listing(out) as entries:
+            for entry in entries:
+                parts = entry["Path"].split("/")
+                if len(parts) == 2:
+                    found.setdefault(parts[0], {})[parts[1]] = _md5(entry)
         return found
 
     def list_sessions_with_ids(self) -> "_Listing | None":
@@ -660,22 +683,24 @@ class Drive:
                 return None
             raise
         found = _Listing()
-        for entry in json.loads(out or "[]"):
-            parts = entry["Path"].split("/")
-            if entry.get("IsDir"):
-                if len(parts) == 1 and entry.get("ID"):
-                    found.ids[parts[0]] = entry["ID"]
-            elif len(parts) == 2:
-                found.setdefault(parts[0], {})[parts[1]] = _md5(entry)
-                if entry.get("ModTime"):
-                    found.mtimes.setdefault(parts[0], {})[parts[1]] = entry["ModTime"]
+        with _reading_listing(out) as entries:
+            for entry in entries:
+                parts = entry["Path"].split("/")
+                if entry.get("IsDir"):
+                    if len(parts) == 1 and entry.get("ID"):
+                        found.ids[parts[0]] = entry["ID"]
+                elif len(parts) == 2:
+                    found.setdefault(parts[0], {})[parts[1]] = _md5(entry)
+                    if entry.get("ModTime"):
+                        found.mtimes.setdefault(parts[0], {})[parts[1]] = entry["ModTime"]
         return found
 
     def folder_ids(self) -> dict[str, str]:
         """{ULID: folder ID} from `lsjson gdrive:sessions --dirs-only` (the shape
         `folder_id()` uses): the fallback when a listing carried no directory IDs."""
         out = self._run("lsjson", "gdrive:sessions", "--dirs-only")
-        return {e["Name"]: e["ID"] for e in json.loads(out or "[]") if e.get("ID")}
+        with _reading_listing(out) as entries:
+            return {e["Name"]: e["ID"] for e in entries if e.get("ID")}
 
     def list_one(self, ulid: str, *, timeout: float | None = None) -> dict[str, str]:
         """{file name: md5} of `sessions/<ulid>`, one session folder's file list, as read from rclone.
@@ -2571,6 +2596,9 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
 
     remote = _listing_with_md5(drive)
     listed = isinstance(remote, dict)
+    # C-14 (#633): a listing that could not be read is not "Drive has no sessions/"; the
+    # two are said differently below. Either way nothing leaves the outbox.
+    listing_error = remote if isinstance(remote, StoreError) else None
     ids_after = None             # {ulid: folder ID} now; read once, only if an update needs it
     if not listed:
         remote = {}           # nothing confirmed, so nothing leaves the outbox
@@ -2581,9 +2609,12 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
         if files.get("session.md") != sent_md5:
             left.append(ulid)     # not confirmed, or changed underneath us: it stays
             if not listed:
-                # Nothing could be confirmed (no `sessions/` listing at all): it stays, and
-                # the reason is said (review N3).
-                say(f"Drive 上沒有 sessions/ 可以確認，{ulid} 留在 outbox")
+                if listing_error is not None:
+                    say(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試：{listing_error}")
+                else:
+                    # Nothing could be confirmed (no `sessions/` listing at all): it stays, and
+                    # the reason is said (review N3).
+                    say(f"Drive 上沒有 sessions/ 可以確認，{ulid} 留在 outbox")
             else:
                 now_md5 = _outbox_session_md5(folder)
                 if now_md5 is not None and now_md5 != sent_md5:
