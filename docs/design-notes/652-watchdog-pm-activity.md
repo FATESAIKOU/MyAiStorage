@@ -18,7 +18,7 @@
 |---|---|---|
 | `ticket`, `dispatched_at`, `received_at` | 兩側派工者；`received_at` 是後端時間，`dispatched_at` 是 since 時間 | `teammsg` 判活動下界；`due` 算起點；`tick` 派動作 |
 | `ack_at` | `teammsg` 正式收到；兩側派工者依 C-6 重設或沿用 | `due` 結束看門狗 |
-| `pm_active_at`, `pm_active_ticket` | `teammsg` 在鎖內成對寫訊息時間與當前 state ticket；本 repo 派工者依 C-6 重設或沿用；#615 須依 C-6 重設或沿用 | `due` 只在同單且時間有效時採用；`teamstate` 驗型別 |
+| `pm_active_at`, `pm_active_ticket` | `teammsg` 在鎖內成對寫訊息時間與當前 state ticket；本 repo 派工者依 C-6 重設或沿用；MyPMO 寫入者（含後續 PR m1-86）須依 C-6 重設或沿用 | `due` 只在同單且時間有效時採用；`teamstate` 驗型別 |
 | `ack_required` | 兩側派工者每次決定：要求 ack 則 pop，不要求則寫 false | `due` 的 false 停止看門狗；`open` 決定提示；`teamstate` 驗型別 |
 | `ack_poke_at`, `ack_escalated_at` | `tick` claim；兩側派工者依 C-6 重設或沿用 | `due`、`tick` 判階段 |
 | `watchdog_deadline(st, now) -> datetime 或 None` | `due` 提供純計算 | `tick._watchdog_for`、`due.earliest_due`（tick 與 wake show） |
@@ -84,7 +84,7 @@
 
 MCC 當時 tick 停擺，真實升級 17:52:34，poke 約從其前 10 分鐘回推；若 tick 準時，16:52:24 poke、17:02:24 升級，早於 17:07:52 首次發言；靜默超過 20 分鐘的升級符合規則。其餘五筆不受此相位影響。依上述時間重放六筆在成功 poke／worker handoff 下不印 `[要本人處理]`；LGW 先處理首派發言再重派，反序另測 C-1 的漏記。w3 用 state false，不能從正文推斷。
 
-另測：向量表；同單與換單、closed、舊寫入者保留／丟失欄位及跨單殘留活動；活動欄缺一、壞時間、同時刻／派工前、非 PM／頻道、真正 ack；活動在 poke 前後、claim 前後換單或活動；no-ack 轉一般派工；逐字比對兩種 no-ack open 模板、不含要求句 `讀到後先回一則「收到` 且含「不用回」，兩種 ack 模板維持現行逐字；no-ack send 不印 `[wake-hint]` 並給不含看門狗的說明；#615 補清活動欄位後，同單關單重派的新一輪無活動時先 poke 再升級；壞型別 tick exit 2 且不靜默當 false、失敗 poke 仍報錯、poke 後活動使 wake show 無 next-due。檢查既有 `test_pmo_tick_due.py`、`test_pmo_teammsg.py`、`test_pmo_teamstate.py`、`test_pmo_dispatch.py`、`test_pmo_wake_show.py`、`test_pmo_tick.py`、`tests/unit/test_pmo_open.py`（兩種 no-ack 模板及原 ack 版逐字）、`tests/unit/test_pmo_skill_consistency.py`（`--no-ack` 與 parser 一致的變體）；不得改弱既有 poke、升級、併發、ack 與 schema 斷言，並加新欄位變體。
+另測：向量表；同單與換單、closed、舊寫入者保留／丟失欄位及跨單殘留活動；活動欄缺一、壞時間、同時刻／派工前、非 PM／頻道、真正 ack；活動在 poke 前後、claim 前後換單或活動；no-ack 轉一般派工；逐字比對兩種 no-ack open 模板、不含要求句 `讀到後先回一則「收到` 且含「不用回」，兩種 ack 模板維持現行逐字；no-ack send 不印 `[wake-hint]` 並給不含看門狗的說明；MyPMO 後續 PR（m1-86）補清活動欄位後，同單關單重派的新一輪無活動時先 poke 再升級；壞型別 tick exit 2 且不靜默當 false、失敗 poke 仍報錯、poke 後活動使 wake show 無 next-due。檢查既有 `test_pmo_tick_due.py`、`test_pmo_teammsg.py`、`test_pmo_teamstate.py`、`test_pmo_dispatch.py`、`test_pmo_wake_show.py`、`test_pmo_tick.py`、`tests/unit/test_pmo_open.py`（兩種 no-ack 模板及原 ack 版逐字）、`tests/unit/test_pmo_skill_consistency.py`（`--no-ack` 與 parser 一致的變體）；不得改弱既有 poke、升級、併發、ack 與 schema 斷言，並加新欄位變體。
 
 ## 5. SOLID、替代方案與風險
 
