@@ -303,6 +303,6 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **範圍外**：其他 `text=True` 的子行程（`tui.py:2281`／`tui_sync.py:84` 已用 `encoding="utf-8", errors="replace"`；`agents/claude.py`、`orphan_guard.py` 不是 rclone）、**`tui.py:754-755` 的 `rclone config create`**（是 rclone 但不經 `_run`，依 J-634-3 不納入、不開單）、設定檔本身的解碼（不經 `_run`）、主 spec（J-634-1 不改：`local-first-writes:65` 的「輸出讀不懂」與「退出碼非 0」已涵蓋）。
 - **測試**：設計上的新測試檔 `tests/unit/test_undecodable_reply_634.py`（真的非法位元組，不靠 locale）＋三處既有測試換接縫（`test_t4b`、`test_c7_unreadable_response` 的 `NON_UTF8` 格與它的 import、`test_list_one_607.py` 的常數）＋完整 `tests/unit`。真 Drive、macOS 未驗。
 
-### #652 pmo 看門狗（設計提案 v2，待非作者審查）
+### #652 pmo 看門狗（設計提案 v3，待非作者審查）
 
-`teammsg` 區分正式 ack 與綁定 ticket 的 PM 活動；`due` 統一決定 poke／升級時間，`tick` 在 team lock 內重驗 claim，`teamstate` 驗證共享欄位。J-652-1／2／4～9 已裁：本 repo `dispatch`、`open` 與 skill 納入，活動下界為 `received_at`；PMO 待確認跨 repo 欄位契約及部署安排。完整契約見 `docs/design-notes/652-watchdog-pm-activity.md`。
+`teammsg` 區分正式 ack 與綁定 ticket 的 PM 活動；`due` 統一決定 poke／升級時間，`tick` 在 team lock 內重驗 claim，`teamstate` 驗證共享欄位。J-652-1～12 已裁：本 repo `dispatch`、`open`、`cli`、同單比較模組與 skill 納入，活動下界為 `received_at`；#615 須補清活動欄位並先部署，本 repo PR 不得在 #615 含 pop 之前合併；PMO 待確認跨 repo 欄位契約及部署安排。完整契約見 `docs/design-notes/652-watchdog-pm-activity.md`。
