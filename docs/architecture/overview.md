@@ -314,3 +314,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 ## PMO 疑似派工事件（#662；設計提案 v2）
 
 `inbox` 依設定的頻道與秘書身分及字串規則分類，既有前置分流與 `is_call` 後輸出疑似派工事件交 PMO 判讀；`ledger` 持有去重與帳本，不自動建單。PR 1 增加事件與 skill 說明，PR 2 更新 harness；PR 1 部署後才能合併 PR 2。跨 repo 無執行期依賴，同步責任與限制見 D-57 及 `docs/design-notes/662-suspected-dispatch.md`。
+
+## #660 PMO 送信後叫醒（設計提案 v3，待非作者審查）
+
+`pmo send` 送出成功後，Mac team 用既有 `pmo.ops.poke` 叫醒，worker team 印一行交由 MyPMO 叫醒的說明；不建立 PMO ready。 send 的 log 與 team state 記錄成功後才處理叫醒；`pmo reply` 及各埠不改。404／409 印預期資訊，連線等結果未知印警告；不重送，`--no-ack` 不取消叫醒。PMO spool 讀取與共用游標移至 #661；已知送信逾時限制及部署前提見 `docs/design-notes/660-pmo-local-delivery.md`。
