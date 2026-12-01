@@ -14,7 +14,7 @@
 
 | 能力 | 由什麼提供 | 怎麼用 |
 |---|---|---|
-| `channel` | `angareion`（訊息）、`aicomm`（寫入＋叫醒） | 對外送信與叫醒由 `pmo` 包好（`pmo reply`／`pmo send`／`pmo inbox report`…）；要看前後文用唯讀的 `angareion log`。**PMO 身分的讀信只走 `pmo tick`**。 |
+| `channel` | `angareion`（訊息）、`aicomm`（寫入＋叫醒） | 對外送信與叫醒由 `pmo` 包好（`pmo reply`／`pmo send`／`pmo inbox report`…）；要看前後文用唯讀的 `angareion log`。**PMO 身分的讀信只走 `pmo tick`**。`pmo send` 在信送出且 team 狀態記成之後會叫醒那個 team PM；worker team 不從這裡叫醒，由 MyPMO 的 `dispatch.py` 負責（指令印一行說明，不算失敗）。 |
 | `team` | sidecar 的 HTTP 介面（每個 team 的 `sidecar` 位址由設定給） | 一律經 `pmo open`／`pmo close`／`pmo reply`／`pmo poke`／`pmo status`；不要自己打 sidecar 的端點，也不要用 `kill`／`pkill` 動 sidecar 起的行程。 |
 | `monitor` | `pmo tick`（一輪）＋ `pmo wake set\|off\|show`（自己的定時叫醒） | 被叫醒就前景跑 `pmo tick`；看到 `[idle]` 就結束這一輪。叫醒頻率由你決定。 |
 | `github` | `gh`（唯讀） | `pmo send` 會用 `gh issue view` 讀工單；要查工單／PR 也可以直接用 `gh`，但**不要代 PM 或隊員改工單狀態**。 |

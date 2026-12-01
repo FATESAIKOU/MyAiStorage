@@ -51,6 +51,7 @@ EVENT_TAGS = (
     "group-sweep-due",
     "idle",
     "inbox",
+    "info",
     "msg",
     "no-candidate",
     "open",

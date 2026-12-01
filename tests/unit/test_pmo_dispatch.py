@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from pmo import dispatch
+from pmo import dispatch, ops
 from pmo.adapters import GitHub, Sidecar
 from pmo.fakes import FakeGithub, FakeSidecar, FakeSidecars
 from pmo.ports import Message, PortError, SidecarError
@@ -153,8 +153,30 @@ def write_tick(env: PmoEnv, every: str | None = "10m") -> None:
     )
 
 
+def wired_deps(ang, github, *, sidecar: FakeSidecar | None = None):
+    """假 angareion＋假 GitHub＋假 sidecar（上面有 team PM）與固定時鐘。
+
+    #660：`pmo send` 在送出且狀態記成之後會叫醒 team PM，所以成功的送信測試
+    也要接上 sidecar 且上面要有那個 id，否則叫醒會落成
+    `[warn] … 叫醒結果未知`（那是真的行為，不是這裡要驗的）。
+    """
+    sidecar = sidecar if sidecar is not None else FakeSidecar()
+    sidecar.add_agent(TEAM_PM)
+    return Deps(
+        angareion=ang,
+        github=github,
+        sidecar_for=FakeSidecars(default=sidecar),
+        now=lambda: NOW,
+    )
+
+
 def dispatch_deps(
-    env: PmoEnv, *, every: str | None = "10m", tick: bool = True, issue: bool = True
+    env: PmoEnv,
+    *,
+    every: str | None = "10m",
+    tick: bool = True,
+    issue: bool = True,
+    sidecar: FakeSidecar | None = None,
 ):
     """假 angareion＋假 GitHub＋固定的時鐘；回 `(ang, github, deps)`。"""
     ang = DispatchAngareion()
@@ -163,7 +185,7 @@ def dispatch_deps(
         github.add_issue(REPO, NUMBER, title=ISSUE_TITLE, body=ISSUE_BODY)
     if tick:
         write_tick(env, every)
-    deps = Deps(angareion=ang, github=github, now=lambda: NOW)
+    deps = wired_deps(ang, github, sidecar=sidecar)
     return ang, github, deps
 
 
@@ -198,10 +220,14 @@ def rewrite_team_config(env: PmoEnv, **overrides) -> None:
 
 
 def test_send_writes_the_letter_and_the_team_state(pmo_env):
-    ang, github, deps = dispatch_deps(pmo_env)
+    port = FakeSidecar()
+    ang, github, deps = dispatch_deps(pmo_env, sidecar=port)
     rc, out, err = run_send(pmo_env, deps, body="-", stdin_text=INSTRUCTIONS)
 
     assert (rc, err) == (0, "")
+    # #660 C-3：送出且狀態記成之後叫醒 team PM 恰好一次；句子固定、不帶正文或
+    # 工單、不中斷。成功不多印一行（stdout 照舊只有 [send]）。
+    assert port.pokes == [(TEAM_PM, ops.SEND_WAKE_TEXT, False)]
     (sent,) = ang.sent
     assert (sent.channel, sent.to, sent.urgency) == (TEAM_CHANNEL, TEAM_PM, 5)
     # 固定頭照 MyPMO `build_instruction`（#355 裁定 2）：工單號、標題、範圍、
@@ -262,7 +288,7 @@ def test_backend_time_is_picked_by_id_not_by_position(pmo_env):
     ang = DecoyFirstAngareion()
     github = FakeGithub()
     github.add_issue(REPO, NUMBER, title=ISSUE_TITLE, body=ISSUE_BODY)
-    deps = Deps(angareion=ang, github=github, now=lambda: NOW)
+    deps = wired_deps(ang, github)
 
     rc, out, err = run_send(pmo_env, deps)
 
@@ -550,7 +576,7 @@ def test_backend_time_is_read_with_log_on_the_team_channel(pmo_env):
     ang = AddressedAngareion()
     github = FakeGithub()
     github.add_issue(REPO, NUMBER, title=ISSUE_TITLE, body=ISSUE_BODY)
-    deps = Deps(angareion=ang, github=github, now=lambda: NOW)
+    deps = wired_deps(ang, github)
 
     rc, out, err = run_send(pmo_env, deps)
 
