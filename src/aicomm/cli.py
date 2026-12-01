@@ -14,12 +14,14 @@ agent), nothing else.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import ipaddress
 import json
 import math
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -29,7 +31,7 @@ import urllib.parse
 import urllib.request
 from typing import NamedTuple, Sequence
 
-from aicomm import __version__, sidecar_link
+from aicomm import __version__, protocol, sidecar_link, spool
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -144,6 +146,21 @@ TICKET_RE = re.compile(r"^[A-Za-z0-9._-]+#[0-9]+$")
 STATE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
 WAKEABLE_STATES = ("idle", "running")
 
+# The local spool (#653). A message is published to the spool only when every one of the
+# route conditions holds (one `--to`, no `--mention`, a legal message and identity, a
+# valid ready marker, and the local sidecar saying the recipient can take it); anything
+# else goes to Angareion exactly once, so no message is ever dropped.
+PUBLISH_UNKNOWN_LINE = "aicomm: 本機 spool 的發布結果未知，勿重送（訊息可能已寫入）。"
+SPOOL_WARN = "aicomm: 本機 spool 不可用（{reason}）；只讀 Angareion。"
+SPOOL_READ_STOPPED = "aicomm: {reason}；本機 spool 停止讀取（不當成空的）。"
+SPOOL_BAD_FILE = "aicomm: 本機 spool 的信件壞掉、保留不動：{name}"
+SPOOL_REMOTE_UNREADABLE = "aicomm: 讀不懂 angareion read 的 JSON，遠端輸出無法合併、已原樣轉出。"
+# `--json`: stdout must stay one JSON document, so the unmergeable remote text goes to
+# stderr instead, after this line (J-653-24).
+SPOOL_REMOTE_RAW = "aicomm: 以下是讀不懂的遠端輸出原文："
+# `--wait`: the parent looks at the local spool at most this often (design §3; J-653-20).
+WAIT_POLL_INTERVAL = 1.0
+
 
 class UsageError(Exception):
     """A wrong command line; reported on stderr, exit 1."""
@@ -201,7 +218,8 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Attach a reference or link (repeatable).")
     p_send.add_argument("--body", required=True, metavar="TEXT", help="Message text; '-' reads it on stdin.")
     group = p_send.add_mutually_exclusive_group()
-    group.add_argument("--no-wake", action="store_true", help="Do not poke anybody.")
+    group.add_argument("--no-wake", action="store_true",
+                       help="Do not poke anybody (one lookup may still happen to choose the local route).")
     group.add_argument("--interrupt", action="store_true",
                        help="Interrupt a running recipient instead of queueing the poke after its turn.")
     p_send.add_argument("--require-wake", action="store_true",
@@ -217,7 +235,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_inbox.add_argument("--wait", type=float, metavar="SECONDS",
-                         help="Block in `angareion wait` first; exit 3 on timeout, 2 on a backend error.")
+                         help="Wait in `angareion wait` and watch the local spool; exit 3 on timeout, 2 on a backend error.")
     p_inbox.add_argument("--mentioned", action="store_true", help="Only messages addressed to or mentioning me.")
     p_inbox.add_argument("--json", action="store_true", help="Print angareion's JSON as it is.")
 
@@ -228,16 +246,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _angareion(args: list[str], input_text: str | None = None) -> tuple[int, str, str]:
-    """Run `angareion <args>`; returns (exit code, stdout, stderr)."""
+    """Run `angareion <args>`; returns (exit code, stdout, stderr).
+
+    The remote output is human-readable message text, and `angareion read` has already
+    moved its cursor by the time we decode it: a byte that is not UTF-8 must not raise
+    (and take the whole inbox down) or lose the remote mail, so it is replaced instead
+    (J-653-24). The input we hand Angareion is encoded as before.
+    """
     try:
         proc = subprocess.run(
             ["angareion", *args],
-            input=input_text if input_text is not None else "",
-            capture_output=True, text=True, encoding="utf-8",
+            input=(input_text if input_text is not None else "").encode("utf-8"),
+            capture_output=True,
         )
     except OSError as e:
         return EXIT_BACKEND, "", f"aicomm: 無法執行 angareion：{e}\n"
-    return proc.returncode, proc.stdout, proc.stderr
+    return (proc.returncode, proc.stdout.decode("utf-8", "replace"),
+            proc.stderr.decode("utf-8", "replace"))
 
 
 def _relay(out: str, err: str) -> None:
@@ -626,10 +651,19 @@ def _cmd_send(args: argparse.Namespace) -> int:
             candidates.append(name)
     wake = bool(candidates) and not args.no_wake
 
+    # stdin is read once and reused by whichever route takes the message (design §3).
+    stdin_text = sys.stdin.read() if args.body == "-" else None
+
+    # The local path, when every one of its conditions holds. It never touches the peer
+    # list and never calls Angareion; anything short of that falls through to Angareion.
+    local = _try_local_send(args, me, stdin_text)
+    if local.handled:
+        return local.code
+
     # Refuse a bad address before anything is written: once the message is in, the caller
     # must not be told "failed" about something that was delivered.
     base = None
-    if wake:
+    if wake and not local.skip_wake:
         try:
             base = sidecar_base(os.environ.get(SIDECAR_ENV))
         except ValueError as e:
@@ -650,12 +684,19 @@ def _cmd_send(args: argparse.Namespace) -> int:
     for ref in args.ref:  # the ticket's ref first, then the given ones in order
         command.append(f"--ref={ref}")
     command.append(f"--body={args.body}")
-    stdin_text = sys.stdin.read() if args.body == "-" else None
 
     code, out, err = _angareion(command, stdin_text)
     _relay(out, err)
     if code != 0:
         return code
+    if local.skip_wake:
+        # The local route was available but its sidecar hook is invalid: deliver through
+        # Angareion and wake nobody (design §3; the hook is a test/manual knob only). With
+        # `--require-wake` a recipient that is knowingly not woken is exit 4, exactly as on
+        # the remote path (J-653-22); without it the message is delivered, so 0.
+        for name in candidates if wake else []:
+            sys.stderr.write(_not_woken(name, REASON_PEER_UNAVAILABLE).line + "\n")
+        return EXIT_NOT_WOKEN if (args.require_wake and wake) else EXIT_OK
 
     missed = False
     # One id for every poke of this send (every recipient, every machine).
@@ -665,6 +706,114 @@ def _cmd_send(args: argparse.Namespace) -> int:
         sys.stderr.write(result.line + "\n")
         missed = missed or not result.woken
     return EXIT_NOT_WOKEN if (args.require_wake and missed) else EXIT_OK
+
+
+class _LocalSend(NamedTuple):
+    """What the local path did: delivered (with its exit code), or fall back to Angareion."""
+
+    handled: bool
+    code: int = EXIT_OK
+    skip_wake: bool = False
+
+
+def _local_message(args: argparse.Namespace, identity: str, stdin_text: str | None) -> dict:
+    """The message the local path would publish; `protocol.MessageError` when it would not."""
+    attachments = protocol.build_attachments(args.ticket, args.ref)
+    return protocol.build_message(
+        identity=identity,
+        to=args.to,
+        channel=args.channel,
+        content=stdin_text if stdin_text is not None else args.body,
+        urgency=protocol.DEFAULT_URGENCY if args.urgency is None else args.urgency,
+        attachments=attachments,
+        in_reply_to=args.in_reply_to,
+    )
+
+
+def _try_local_send(args: argparse.Namespace, me: str | None,
+                    stdin_text: str | None) -> _LocalSend:
+    """Publish locally when every route condition holds; never raises.
+
+    The conditions (design §3): one `--to` and no `--mention`; a legal identity and
+    message; a valid ready marker for the recipient; the local sidecar answering that
+    the recipient is `idle`/`running`; and a spool that takes the message. The `ready`
+    marker is checked before the lookup, so a recipient that never opted in costs no
+    request at all.
+    """
+    if args.to is None or args.mention:
+        return _LocalSend(False)
+    if not protocol.is_valid_address(me) or not protocol.is_valid_address(args.to):
+        return _LocalSend(False)
+    try:
+        message = _local_message(args, me, stdin_text)
+    except protocol.MessageError:
+        return _LocalSend(False)  # Angareion refuses it, with its own message and exit code
+    root = spool.spool_root()
+    if root is None or not spool.ready_is_valid(root, args.to):
+        return _LocalSend(False)
+
+    try:
+        base = sidecar_base(os.environ.get(SIDECAR_ENV))
+    except ValueError as e:
+        # The local route is available and the hook is broken: deliver through Angareion
+        # and poke nobody, instead of refusing a message the local path could have carried.
+        sys.stderr.write(f"aicomm: {e}；改走 Angareion，本次不叫醒\n")
+        return _LocalSend(False, skip_wake=True)
+
+    quoted = urllib.parse.quote(args.to, safe="")
+    try:
+        status, body = _request("GET", f"{base}/agents/{quoted}", None, GET_TIMEOUT)
+    except (http.client.HTTPException, OSError, urllib.error.URLError):
+        return _LocalSend(False)
+    if status != 200:
+        return _LocalSend(False)
+    state = _agent_state(body)
+    if state not in WAKEABLE_STATES:
+        return _LocalSend(False)
+
+    try:
+        published = spool.publish(root, args.to, message)
+    except (spool.SpoolError, OSError):
+        return _LocalSend(False)  # nothing was delivered; Angareion takes the message
+    if published.kind == spool.PUBLISH_FAILED:
+        return _LocalSend(False)
+    for warning in published.warnings:
+        sys.stderr.write(f"aicomm: {warning}\n")
+
+    sys.stdout.write(message["id"] + "\n")
+    sys.stdout.flush()
+    if published.kind == spool.PUBLISH_UNKNOWN:
+        sys.stderr.write(PUBLISH_UNKNOWN_LINE + "\n")
+        return _LocalSend(True, EXIT_OK)
+    if args.no_wake or args.to == me:
+        return _LocalSend(True, EXIT_OK)
+    try:
+        result = _poke_local(base, args.to, state, args.interrupt, message["id"])
+    except Exception:  # noqa: BLE001 - the message is already delivered; only waking may fail
+        result = _unknown(args.to, REASON_INTERNAL_ERROR)
+    sys.stderr.write(result.line + "\n")
+    # The message is in the spool: waking cannot fail the send, and `--require-wake` does
+    # not turn this into exit 4 (J-653-13) - a local message is never resent either way.
+    return _LocalSend(True, EXIT_OK)
+
+
+def _poke_local(base: str, name: str, state: str, interrupt: bool,
+                message_id: str) -> _Wake:
+    """Poke the local sidecar only: the local path never looks at another machine."""
+    quoted = urllib.parse.quote(name, safe="")
+    payload = _poke_body(bool(interrupt and state == "running"), POKE_VIA_LOCAL, message_id)
+    try:
+        status, body = _request("POST", f"{base}/agents/{quoted}/poke", payload, POKE_TIMEOUT)
+    except http.client.HTTPException:  # the request may have reached the sidecar
+        return _unknown(name, REASON_POKE_ERROR)
+    except (OSError, urllib.error.URLError) as e:
+        return _unknown(name, REASON_POKE_TIMEOUT if _is_timeout(e) else REASON_POKE_ERROR)
+    answer = _poke_answer(status, body)
+    records = (f"local/{answer.poke_id}",) if answer.poke_id else ()
+    if answer.kind == WAKE_WOKEN:
+        return _woken(name, payload["interrupt"], answer.code,
+                      queued=answer.queued, records=records)
+    return _Wake(answer.kind, answer.code, name, records=records)
 
 
 EMPTY_INBOX_HINT = (
@@ -685,21 +834,366 @@ def _is_empty_read(out: str, as_json: bool) -> bool:
     return False
 
 
-def _cmd_inbox(args: argparse.Namespace) -> int:
-    if args.wait is not None:
-        if not math.isfinite(args.wait) or args.wait < 0:
-            raise UsageError("--wait 要是 0 或正數")
-        wait = ["wait"] + (["--mentioned"] if args.mentioned else []) + ["--timeout", f"{args.wait:g}"]
-        code, out, err = _angareion(wait)
-        _relay(out, err)
-        if code != 0:  # 3 = timeout, 2 = backend error: neither is "there is mail"
-            return code
+class _Batch(NamedTuple):
+    """One held lock: the local messages waiting, and the read state they go into."""
+
+    reader: spool.Reader
+    read: dict[str, str]
+    messages: list[dict]
+
+
+def _local_identity() -> str | None:
+    """The identity, only when it is a legal non-empty address (design §1)."""
+    value = os.environ.get("ANGAREION_IDENTITY")
+    return value if value and protocol.is_valid_address(value) else None
+
+
+def _local_reader() -> spool.Reader | None:
+    """This identity's local inbox, creating `messages/` and the ready marker last.
+
+    None means "no local path this run": no identity, an unusable override, or a root we
+    cannot make or verify. The caller then reads Angareion only.
+    """
+    identity = _local_identity()
+    if identity is None:
+        return None
+    root = spool.spool_root()
+    if root is None:
+        if os.environ.get(spool.SPOOL_ENV) is not None:
+            sys.stderr.write(SPOOL_WARN.format(reason=f"{spool.SPOOL_ENV} 不是絕對路徑") + "\n")
+        return None
+    try:
+        return spool.ensure_reader(root, identity)
+    except (spool.SpoolError, OSError) as e:
+        sys.stderr.write(SPOOL_WARN.format(reason=e) + "\n")
+        return None
+
+
+@contextlib.contextmanager
+def _local_session(reader: spool.Reader | None, *, blocking: bool):
+    """The reader's lock around one local scan/delivery, yielding a `_Batch` or None.
+
+    `blocking=False` is the `--wait` poll: a reader that already holds the lock simply
+    costs this round's local look, never the wait's deadline (J-653-20, brief ⑤-2).
+    """
+    if reader is None:
+        yield None
+        return
+    try:
+        lock = reader.open_lock(blocking=blocking)
+        lock.__enter__()
+    except spool.LockBusy:
+        yield None
+        return
+    except (spool.SpoolError, OSError) as e:
+        sys.stderr.write(SPOOL_READ_STOPPED.format(reason=e) + "\n")
+        yield None
+        return
+    try:
+        try:
+            state = reader.load_state()
+        except spool.SpoolError as e:
+            sys.stderr.write(SPOOL_READ_STOPPED.format(reason=e) + "\n")
+            yield None
+            return
+        messages, bad = reader.scan(state)
+        for name in bad:
+            sys.stderr.write(SPOOL_BAD_FILE.format(name=name) + "\n")
+        for warning in reader.cleanup(state):
+            sys.stderr.write(f"aicomm: {warning}\n")
+        yield _Batch(reader, state, messages)
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def _json_items(messages: list[dict]) -> list[dict]:
+    """The frozen message shape plus `received_at`, in Angareion's JSON layout."""
+    return [{**{key: message.get(key) for key in protocol.MESSAGE_KEYS},
+             "received_at": message.get("received_at")} for message in messages]
+
+
+def _emit(messages: list[dict], as_json: bool) -> None:
+    """Write the messages in Angareion's two layouts; the caller marks read after this."""
+    if as_json:
+        body = json.dumps(_json_items(messages), indent=2, ensure_ascii=False) + "\n"
+    else:
+        body = "".join(protocol.format_message(message) for message in messages)
+    sys.stdout.write(body)
+    sys.stdout.flush()
+
+
+def _merge_sources(remote: list[dict], local: list[dict]) -> list[dict]:
+    """Both sources as one list: deduplicated by id (the remote copy wins), `(at, id)` order."""
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for message in [*remote, *local]:
+        message_id = message.get("id")
+        if isinstance(message_id, str) and message_id in seen:
+            continue
+        if isinstance(message_id, str):
+            seen.add(message_id)
+        merged.append(message)
+    merged.sort(key=protocol.sort_key)
+    return merged
+
+
+def _parse_read_json(text: str) -> list[dict] | None:
+    """`angareion read --json`'s array, or None when the output is not one.
+
+    A list holding anything but message objects is not that array either: the caller
+    passes the raw output through instead of quietly dropping the odd items (J-653-23).
+    """
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, list):
+        return None
+    if not all(isinstance(item, dict) for item in data):
+        return None
+    return data
+
+
+def _read_remote(args: argparse.Namespace) -> int:
+    """Read Angareion exactly as before (no local messages are waiting)."""
     read = ["read"] + (["--mentioned"] if args.mentioned else []) + (["--json"] if args.json else [])
     code, out, err = _angareion(read)
     _relay(out, err)
     if code == EXIT_OK and _is_empty_read(out, args.json):
         sys.stderr.write(EMPTY_INBOX_HINT + "\n")
     return code
+
+
+def _deliver_with_remote(args: argparse.Namespace, reader: spool.Reader | None) -> int:
+    """Deliver the local messages together with one Angareion read, merged and ordered.
+
+    The network read happens **outside** the spool lock (design §2: the lock never covers
+    a network call); the local set is read again under the lock afterwards, so a message
+    another reader delivered meanwhile is not delivered twice.
+    """
+    code, out, err = _angareion(
+        ["read"] + (["--mentioned"] if args.mentioned else []) + ["--json"])
+    remote = _parse_read_json(out) if code == EXIT_OK else None
+    with _local_session(reader, blocking=True) as batch:
+        local = batch.messages if batch is not None else []
+        if code != EXIT_OK:
+            # The remote read failed, but the local messages are ours: show them and keep
+            # the remote error's exit code (design §3).
+            if local:
+                _emit_locals(batch, args)
+            _relay("", err)
+            return code
+        if err:
+            # A successful read can still carry a warning from Angareion; show it too.
+            sys.stderr.write(err)
+        if remote is None:
+            # `angareion read` already moved its cursor, so whatever it printed is the only
+            # copy of the remote mail left: it goes out verbatim after the local mail (to
+            # stderr under `--json`), even when it cannot be merged. Silent loss is not an
+            # option (J-653-23, J-653-24).
+            sys.stderr.write(SPOOL_REMOTE_UNREADABLE + "\n")
+            if args.json:
+                # `--json` promises one JSON document: the local array stays on stdout
+                # (empty when there is no local mail) and the raw remote text moves to
+                # stderr, so neither the contract nor the mail is dropped (J-653-24).
+                if local:
+                    _emit_locals(batch, args)
+                else:
+                    _emit([], True)
+                if out:
+                    sys.stderr.write(SPOOL_REMOTE_RAW + "\n")
+                    sys.stderr.write(out if out.endswith("\n") else out + "\n")
+                return EXIT_OK
+            if local:
+                _emit_locals(batch, args)
+            if out:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+            return EXIT_OK
+        merged = _merge_sources(remote, local)
+        _emit(merged, args.json)
+        if local:
+            _mark(batch)
+        if not merged:
+            sys.stderr.write(EMPTY_INBOX_HINT + "\n")
+        return EXIT_OK
+
+
+def _emit_locals(batch: _Batch, args: argparse.Namespace) -> None:
+    _emit(batch.messages, args.json)
+    _mark(batch)
+
+
+def _mark(batch: _Batch) -> None:
+    """Record the local ids just flushed; a failed record only means a possible replay."""
+    try:
+        batch.reader.mark_delivered(batch.read, [message["id"] for message in batch.messages])
+    except (spool.SpoolError, OSError) as e:
+        sys.stderr.write(f"aicomm: 本機已讀狀態沒寫成（下次可能重播）：{e}\n")
+
+
+def _local_peek(reader: spool.Reader | None) -> bool:
+    """Whether the local spool has undelivered mail right now (one locked scan)."""
+    with _local_session(reader, blocking=True) as batch:
+        return bool(batch is not None and batch.messages)
+
+
+def _cmd_inbox(args: argparse.Namespace) -> int:
+    if args.wait is None:
+        reader = _local_reader()
+        if _local_peek(reader):
+            return _deliver_with_remote(args, reader)
+        return _read_remote(args)
+    if not math.isfinite(args.wait) or args.wait < 0:
+        raise UsageError("--wait 要是 0 或正數")
+    return _inbox_wait(args, _local_reader())
+
+
+def _wait_command(args: argparse.Namespace) -> list[str]:
+    """Today's `angareion wait` invocation, unchanged (`--json` never goes to `wait`)."""
+    return (["wait"] + (["--mentioned"] if args.mentioned else [])
+            + ["--timeout", f"{args.wait:g}"])
+
+
+def _spawn_wait(args: argparse.Namespace) -> subprocess.Popen | None:
+    try:
+        return subprocess.Popen(["angareion", *_wait_command(args)],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8")
+    except OSError as e:
+        sys.stderr.write(f"aicomm: 無法執行 angareion：{e}\n")
+        return None
+
+
+class _WaitInterrupted(Exception):
+    """A SIGTERM/SIGINT that arrived while the wait child was running."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"signal {signum}")
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def _signal_guard(child: subprocess.Popen):
+    """Reap the child on SIGTERM/SIGINT, then die by the same signal (not exit 0).
+
+    The parent may be killed with SIGKILL, which cannot be caught: the child then ends on
+    its own `--timeout`, about five seconds later at the latest (its last network check's
+    budget) - an inference, not measured (design §3; brief N3/N4).
+    """
+    previous: dict[int, object] = {}
+
+    def handler(signum: int, frame) -> None:
+        raise _WaitInterrupted(signum)
+
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                previous[sig] = signal.getsignal(sig)
+                signal.signal(sig, handler)
+            except (ValueError, OSError, TypeError):
+                previous.pop(sig, None)
+        yield
+    except _WaitInterrupted as interrupted:
+        _terminate(child)
+        for sig in previous:
+            try:
+                signal.signal(sig, signal.SIG_DFL)
+            except (ValueError, OSError, TypeError):
+                pass
+        os.kill(os.getpid(), interrupted.signum)
+        raise
+    finally:
+        for sig, old in previous.items():
+            try:
+                signal.signal(sig, old)
+            except (ValueError, OSError, TypeError):
+                pass
+
+
+def _terminate(child: subprocess.Popen) -> None:
+    """Stop and reap the wait child: our own pid handle, never a name lookup."""
+    if child.poll() is None:
+        try:
+            child.terminate()
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                child.kill()
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    try:
+        child.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        pass
+
+
+def _deliver_local_if_any(args: argparse.Namespace, reader: spool.Reader) -> bool:
+    """One non-blocking local look inside the wait loop; True when it delivered something."""
+    with _local_session(reader, blocking=False) as batch:
+        if batch is None or not batch.messages:
+            return False
+        _emit_locals(batch, args)
+        return True
+
+
+def _inbox_wait(args: argparse.Namespace, reader: spool.Reader | None) -> int:
+    """Wait for either source: today's `angareion wait` child, plus the local spool."""
+    child = _spawn_wait(args)
+    if child is None:
+        return EXIT_BACKEND
+    if reader is None:
+        with _signal_guard(child):
+            try:
+                out, err = child.communicate()
+            finally:
+                _terminate(child)  # a write failure or any other error still reaps our child
+        _relay(out, err)
+        if child.returncode != EXIT_OK:
+            return child.returncode
+        return _inbox_read_after_wait(args, None)
+
+    with _signal_guard(child):
+        try:
+            # Every round looks at the local spool first and at the child second; the first
+            # round is the initial look the design asks for (design §3).
+            while True:
+                if _deliver_local_if_any(args, reader):  # local first ...
+                    return EXIT_OK
+                try:  # ... then the child, waiting at most one poll interval for it
+                    child.wait(timeout=WAIT_POLL_INTERVAL)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            # The child ended with any code: one last local look comes first (brief ⑤-1).
+            if _deliver_local_if_any(args, reader):
+                return EXIT_OK
+            out, err = child.communicate()
+        finally:
+            # Whatever leaves the loop - a delivered local message, a BrokenPipeError from
+            # printing it, any other exception - our own child is stopped and reaped here
+            # (J-653-22; only the pid we spawned, never a name lookup).
+            _terminate(child)
+    _relay(out, err)
+    if child.returncode != EXIT_OK:  # 3 = timeout, 2 or other = the child's own answer
+        return child.returncode
+    return _inbox_read_after_wait(args, reader)
+
+
+def _inbox_read_after_wait(args: argparse.Namespace, reader: spool.Reader | None) -> int:
+    """The read half of `inbox --wait`: both sources, exactly as a plain `inbox`."""
+    if _local_peek(reader):
+        return _deliver_with_remote(args, reader)
+    return _read_remote(args)
+
 
 
 def _user_specified_recipient(extras: list[str]) -> bool:

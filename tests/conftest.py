@@ -145,6 +145,10 @@ def isolated_home(tmp_path, monkeypatch, request):
     # test at the person's real files. A test that needs them sets them again.
     monkeypatch.delenv("PMO_SKILL_CONFIG", raising=False)
     monkeypatch.delenv("PMO_SKILL_STATE_DIR", raising=False)
+    # #653: aicomm's local spool. Its default is under HOME (already temporary), but an
+    # outer AICOMM_SPOOL_DIR would point every test at the person's real spool; drop it
+    # and name this test's own directory instead. A test that wants another path sets it.
+    monkeypatch.setenv("AICOMM_SPOOL_DIR", str(tmp_path / "aicomm-spool"))
     # #242: the child process inherits os.environ (and --harness-file merges into
     # the inherited value), so an outer OPENCODE_CONFIG_CONTENT would leak into
     # every test; drop it here the same way. A test that needs it sets it again with monkeypatch.setenv.
