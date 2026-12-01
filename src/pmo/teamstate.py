@@ -63,6 +63,9 @@ _KNOWN = (
     "dispatched_at",
     "received_at",
     "ack_at",
+    "pm_active_at",
+    "pm_active_ticket",
+    "ack_required",
     "ack_poke_at",
     "ack_escalated_at",
     "reopen_at",
@@ -82,6 +85,9 @@ class TeamState:
     dispatched_at: str | None = None
     received_at: str | None = None
     ack_at: str | None = None
+    pm_active_at: str | None = None
+    pm_active_ticket: str | None = None
+    ack_required: bool | None = None
     ack_poke_at: str | None = None
     ack_escalated_at: str | None = None
     reopen_at: str | None = None
@@ -102,6 +108,9 @@ class TeamState:
             ("dispatched_at", self.dispatched_at),
             ("received_at", self.received_at),
             ("ack_at", self.ack_at),
+            ("pm_active_at", self.pm_active_at),
+            ("pm_active_ticket", self.pm_active_ticket),
+            ("ack_required", self.ack_required),
             ("ack_poke_at", self.ack_poke_at),
             ("ack_escalated_at", self.ack_escalated_at),
             ("reopen_at", self.reopen_at),
@@ -118,6 +127,9 @@ def parse(data: object) -> TeamState:
     assert isinstance(data, dict)
 
     raw_exit = _jsonutil.optional_dict_or_none(data, "exit", WHERE)
+    ack_required = data.get("ack_required")
+    if ack_required is not None and not isinstance(ack_required, bool):
+        _jsonutil.fail(WHERE, "the field ack_required must be a boolean or null")
     return TeamState(
         version=_jsonutil.check_version_if_present(data, WHERE),
         agent=_jsonutil.optional_str(data, "agent", WHERE),
@@ -129,6 +141,9 @@ def parse(data: object) -> TeamState:
         dispatched_at=_jsonutil.optional_str(data, "dispatched_at", WHERE),
         received_at=_jsonutil.optional_str(data, "received_at", WHERE),
         ack_at=_jsonutil.optional_str_or_none(data, "ack_at", WHERE),
+        pm_active_at=_jsonutil.optional_str_or_none(data, "pm_active_at", WHERE),
+        pm_active_ticket=_jsonutil.optional_str_or_none(data, "pm_active_ticket", WHERE),
+        ack_required=ack_required,
         ack_poke_at=_jsonutil.optional_str_or_none(data, "ack_poke_at", WHERE),
         ack_escalated_at=_jsonutil.optional_str_or_none(data, "ack_escalated_at", WHERE),
         reopen_at=_jsonutil.optional_str_or_none(data, "reopen_at", WHERE),

@@ -29,7 +29,7 @@ pmo inbox decision-send --body -|'<JSON>'                       # 送決定題�
 pmo inbox rebuild [--since <後端時刻>] [--dry-run]              # 由 angareion log 重建收件帳本
 pmo inbox handoff-close <id>                                    # 結案一筆交接出去的群請求
 pmo check <team>                                                # 派工前預檢（逐項 OK／FAIL）
-pmo send <team> <owner/repo#n> --body -|'<文字>'                # 送指示信，寫 team 狀態
+pmo send <team> <owner/repo#n> [--no-ack] --body -|'<文字>'                # 送指示信，寫 team 狀態
 pmo open <team> [--session agora:…] [--fresh] [--provider P [--model M]] [--issue owner/repo#N]
 pmo reply <team> [--urgency 0-9] --body -                       # 經 aicomm：寫入＋叫醒
 pmo poke <team> [--interrupt] --body -                          # sidecar 的 poke
@@ -96,16 +96,16 @@ PMO 身分讀信**只有一個讀者**：`pmo tick`。`angareion read`／`aicomm
 | `[idle] [next-due=…]` | 這一輪什麼都沒有（附最早的到期時刻） | **直接結束這一輪**；可拿 `next-due` 決定叫醒間隔 |
 | `[warn] …`（stderr） | 部分失敗 | 看原因；下一輪會再試，不要重跑同一輪（只有 stderr 的 `[warn]` 不影響 `[idle]`，見上面「`pmo tick`」） |
 
-`[wake-hint]` **不是 tick 印的**：那是 `pmo send` 在「叫醒間隔比看門狗（10 分鐘）長、或沒開」時多印的一行提示（見下面的派工流程），指令不會因此改任何東西。
+`[wake-hint]` **不是 tick 印的**：那是 `pmo send` 在「叫醒間隔比看門狗（10 分鐘）長、或沒開」時多印的一行提示（見下面的派工流程），指令不會因此改任何東西；`--no-ack` 不印此提示。
 
 ## 派工流程
 
 一次派工是「`check` → `send` → `open` → 看 tick 的「收到」→ 做完之後 `close`」：
 
 1. **`pmo check <team>`**：逐項 `OK`／`FAIL`（team 存在且未退役、PM 名合法且角色是 pm、team 狀態與 `tick.json` 讀得起來、channel 讀得到、本機 sidecar 有回應）。worker team 多一行 `--  worker team：…`（資訊列，不算 FAIL）。有 FAIL 就是 **exit 1**，先修再派。
-2. **`pmo send <team> <owner/repo#n> --body -`**：讀工單（唯讀 `gh issue view`）、送指示信、寫 team 狀態（工單、訊息 id、後端時刻、`--since`）。成功印 `[send] 指示信已送出 id=… 後端時刻=…`。叫醒間隔比看門狗（10 分鐘）長、或是沒開時，多印一行 `[wake-hint]`；它只是提示，指令不改任何東西——由 PMO 決定要不要 `pmo wake set 10m`。
+2. **`pmo send <team> <owner/repo#n> [--no-ack] --body -`**：讀工單（唯讀 `gh issue view`）、送指示信、寫 team 狀態（工單、訊息 id、後端時刻、`--since`）。成功印 `[send] 指示信已送出 id=… 後端時刻=…`。叫醒間隔比看門狗（10 分鐘）長、或是沒開時，多印一行 `[wake-hint]`；它只是提示，指令不改任何東西——由 PMO 決定要不要 `pmo wake set 10m`。
 3. **`pmo open <team>`**：在該 team 的 sidecar 上開 team PM，第一則輸入帶派工的 `--since`。`--session` 接回既有 session、`--fresh` 只配互動版（tui）、`--provider`／`--model` 優先於設定。成功印 `[open] team=… id=… state=… attach=…`；互動版把 `attach.local` 原樣貼上執行。
-4. **等 `[ack]`**：team PM 回「收到 ‹工單›」時，tick 寫 `ack_at` 並印 `[ack]`。沒回時看門狗會在 10 分鐘後 poke 一次，再 10 分鐘升級成 `[要本人處理]`——那時才由 PMO 處理。
+4. **等 `[ack]`**：team PM 回「收到 ‹工單›」時，tick 寫 `ack_at` 並印 `[ack]`。沒回時看門狗會在 10 分鐘後 poke 一次；PM 在 team channel 的合格活動會抑制後續升級，否則再 10 分鐘升級成 `[要本人處理]`。`--no-ack` 的通知不要求收到，也不 poke 或升級。
 5. **做完 `pmo close <team>`**：照 Close SOP 關掉 team PM。先刪 sidecar 替它排的**自動重開 job**（`auto: true`；不刪的話 close 之後它到點會把 agent 開回來），再 poke「停下來，等指示」、`POST /agents/<id>/close`。瞄準它的其他 poke job **只列不動**（那是別人排的）。已經 `exited` 的照樣送 close（sidecar 的 close 是 idempotent）。**close 回 409 `close_in_progress` 時不要重送 close**，用 `pmo status <team>` 輪詢到 `exited`；等不到（`--timeout` 預設 60 秒）是 exit 2，但 close 已在背景進行，看 `status` 確認。
 
 ## 回報與收件
