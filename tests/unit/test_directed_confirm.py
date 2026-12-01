@@ -61,6 +61,40 @@ def test_delete_keeps_the_local_copy_and_the_outbox_when_the_listing_only_missed
     assert _alive_in_drive(env, x)
 
 
+def test_delete_reports_purge_and_listing_failures_and_keeps_data(world, monkeypatch, tmp_path):
+    paths, x, _, env = world
+    paths.trash_queue.mkdir(parents=True, exist_ok=True)
+    queued = paths.trash_queue / x
+    queued.write_text("queued")
+    mirror = paths.mirror / x / "session.md"
+    outbox = paths.outbox / x / "session.md"
+    mirror_before, outbox_before = mirror.read_bytes(), outbox.read_bytes()
+    header_before = store.Index(paths).header(x)
+    wrapper = tmp_path / "rclone-list-fails"
+    wrapper.write_text(f'#!/bin/sh\n'
+                       f'case "$*" in\n'
+                       f' *"lsjson gdrive:sessions -R"*) echo "listing failure test" >&2; exit 7;;\n'
+                       f'esac\n'
+                       f'exec {sys.executable} {FAKE} "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "purge")
+
+    with pytest.raises(store.StoreError) as caught:
+        store.delete_session(paths, store.Drive(paths), x)
+
+    assert "injected failure" in str(caught.value)
+    assert "listing failure test" in str(caught.value)
+    assert "不能確定它是否還在" in str(caught.value) and "留在佇列之後再試" in str(caught.value)
+    assert caught.value.returncode == 7
+    assert isinstance(caught.value.__cause__, store.StoreError)
+    assert caught.value.__cause__.returncode == 7
+    assert queued.read_text() == "queued"
+    assert mirror.read_bytes() == mirror_before and outbox.read_bytes() == outbox_before
+    assert store.Index(paths).header(x) == header_before
+    assert _alive_in_drive(env, x)
+
+
 @pytest.mark.parametrize("never_confirmed,message", [(False, "找不到 sessions/"), (True, "直接查還找得到它")])
 def test_delete_with_no_sessions_listing_keeps_everything_when_the_folder_answers(world, monkeypatch,
                                                                                   never_confirmed, message):

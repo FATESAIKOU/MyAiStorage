@@ -3651,7 +3651,8 @@ def delete_session(paths: Paths, drive: Drive, ulid: str, *, never_confirmed: bo
     Drive looks like - but that case needs `never_confirmed`, see below) and one
     directed look at the folder that says rclone could not find it (#159). A listing that fails or still has the ULID, and a look that finds
     the folder, finds it empty, finds only orphans or fails, all leave the local copy
-    and the outbox alone and the purge failure stands (the trash queue tries again).
+    and the outbox alone (the trash queue tries again). If the listing fails, the
+    error reports both the purge and listing failures.
 
     With no `sessions/` in the listing the look alone is not enough (a wrong root id answers "not
     there" for every folder): `never_confirmed` - a session Drive never confirmed, taken from the
@@ -3663,8 +3664,10 @@ def delete_session(paths: Paths, drive: Drive, ulid: str, *, never_confirmed: bo
     except StoreError as purge_error:
         try:
             remote = drive.list_sessions()
-        except StoreError:
-            raise          # cannot tell what happened: the purge failure stands
+        except StoreError as list_error:
+            raise StoreError(f"{ulid}：purge 失敗（{purge_error}）；列表也失敗（{list_error}），"
+                             f"不能確定它是否還在，留在佇列之後再試",
+                             returncode=list_error.returncode) from list_error
         if remote is not None and ulid in remote:
             raise          # it is still there, so the purge failed for another reason
         if remote is None and not never_confirmed:
