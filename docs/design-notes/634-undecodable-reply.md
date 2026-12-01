@@ -1,25 +1,25 @@
-# #634：rclone 的輸出不是可解碼的文字時，`Drive._run` 丟 `StoreError`（設計 v2）
+# #634：rclone 的輸出不是可解碼的文字時，`Drive._run` 丟 `StoreError`（設計 v3）
 
 - 單：#634（d，架構師必經）。設計由架構師寫（**作者模式**）：架構師不審自己的設計，要由另一位模型照第 7 節的架構清單審過才算核准。
 - 依據的程式現況：main **`249bfad`**（#633 的實作已合）。**行號以這個 commit 為準**；引用的程式原樣照抄，省略處用 `…`。
-- 版本：**v2**（2026-12-01）。狀態：設計提案，等非作者**限縮確認**（只驗已修＋diff；RULINGS-634 末條）。
-- 寫法：讀碼（`grep src/agora`，`_run` 的 15 個呼叫點與 `StoreError` 的接手處全部列出）＋**副本原型**（`/tmp/opencode/rev634-v2`；第 3.1 節的 `_run` 與 1.2 第 2 點的刪除都套進副本，13 個探針 passed；既有測試的結果見 6.3）。沒有連真的 Drive，沒有 macOS，沒有跑完整 `tests/unit`（第 11 節）。
+- 版本：**v3**（2026-12-01）。狀態：設計提案，等非作者**限縮確認**（只驗已修＋diff；RULINGS-634 的 J-634-5）。
+- 寫法：讀碼（`grep src/agora`，`_run` 的 15 個呼叫點與 `StoreError` 的接手處全部列出）＋**副本原型**（`/tmp/opencode/rev634-v2`；第 3.1 節的 `_run` 與 1.2 第 2 點的刪除都套進副本，13 個探針 passed；既有測試的結果見 6.3）。沒有連真的 Drive，沒有 macOS，沒有跑完整 `tests/unit`（第 11 節）。**v3 只改文字**（J-634-5 的七條），沒有重跑原型；6.3 的結果是 v2 的程式形狀，v3 沒有動任何程式段落。
 - 結論先講：
   1. **轉**。邊界在 `Drive._run`（`store.py:597`）：它是唯一的 rclone 轉接層，已經把逾時、叫不起 rclone、rc≠0 轉成 `StoreError`；「輸出解不出文字」是同一類。→ `StoreError`（`returncode=None`、固定訊息、不含輸出）。這是 #607 撤掉的 C-3（J-10）接回來，並補完當時缺的呼叫端表（v2 補了 M-1 漏的三處：16 個接手處）。
   2. **兩個流嚴格度不同（J-634-4）**：**stdout 一律嚴格**（不可解碼＝`StoreError(None)`，rc 是 0 或不是 0 都一樣）；**rc=0 時 stderr 不嚴格**（不讀它，所以成功的讀取與 copy 不會因為 stderr 一行壞字被當失敗）；**rc≠0 時 stderr 也要嚴格**（解不開＝`StoreError(None)`，不是 `gone`）。理由：stdout 是「答案」的通道，stderr 是「原因」的通道；rc 只說「rclone 不是回 0」，沒說原因，把讀不懂的回應當成「不在」是對讀不懂的答案下不可逆的結論（V6）。
   3. **這個非對稱規則需要 bytes 模式**：`subprocess.run(..., capture_output=True)` 不帶 `text`，兩個流各自 `decode("utf-8")`。`text=True` 只有一組 `encoding`／`errors`，兩個流只能同一個嚴格度，做不到 J-634-4 的規則。v1 排除 bytes 模式的三個理由，在 J-634-4 把「先解碼 stdout、再看 rc、rc≠0 才嚴格解碼 stderr」定下來之後都不再成立（3.2 逐條重評）。順序也因此固定：**先解碼 stdout，再看 rc，rc≠0 才解碼 stderr**。
   4. **解碼明示 UTF-8**（`.decode("utf-8")`）：不依行程的 locale（#607 第五輪審查的低-4 已指出 `text=True` 不寫 `encoding` 時用 locale、測試不能靠 `LC_ALL` 固定）；rclone 的 `lsjson` 是 UTF-8 JSON，`tui.py:2281`／`tui_sync.py:84` 已有同樣寫法。
   5. **不採** `text=True, encoding="utf-8"`（v1 的做法：兩個流同一個嚴格度，做不到第 2 點）、**不採** `errors="replace"`（垃圾會變文字：`lsjson` 從「讀不懂」變成「JSON 壞掉」，rc=3＋壞 stderr 會變成 gone——就是 C-3 縫）、**不採** 每個呼叫端自己接（下一個又漏）。
-  6. **死碼**：`seen_current` 的 `except (ValueError, TypeError, KeyError, AttributeError)` 在 #634 之後是死碼（`known_root()` 回非 `None` 時 bootstrap 不會走（`:1813-1814`）；`_directed_look`／`list_one`／`_run` 的解碼都已是 `StoreError`）→ **刪**（#607 J-11 明寫刪死碼留給這張單），docstring（`:1783-1786`）同步。`cli._lost_in_cloud` 與 `cache._fresh_drive` 的 `except ValueError` **保留**（它們還接 `folder_id()` bootstrap 的 JSON 讀不懂與根目錄列表的 JSON 讀不懂，#607 C-5／J-6）；那兩處的「解碼」來源消失，docstring／註解要改。
+  6. **死碼**：`seen_current` 的 `except (ValueError, TypeError, KeyError, AttributeError)` 在 #634 之後是死碼（`known_root()` 回非 `None` 時 bootstrap 不會走（`:1813-1814`）；`_directed_look`／`list_one`／`_run` 的解碼都已是 `StoreError`）→ **刪**（#607 J-11 明寫刪死碼留給這張單），docstring（`:1783-1786`）同步。`cli._lost_in_cloud` 與 `cache._fresh_drive` 的 `except ValueError` **保留**（它們還接 `folder_id()` bootstrap 的 JSON 讀不懂與根目錄列表的 JSON 讀不懂，#607 C-5／J-6）；`cli._lost_in_cloud` 的 docstring／註解要拿掉「非 UTF-8 輸出」這個來源；`cache._fresh_drive` 那一段沒有這樣的註解（只剩程式），`cache.py` 本單不動（第 9 節）。
   7. **所有呼叫端都不改程式**：轉成 `StoreError` 之後，每一個 `_run` 呼叫點後面的既有 `except StoreError` 分支都正好是「沒有定論」的語意（#607／#633 已定）；15 個呼叫點與它們背後的 16 個接手處在第 2 節各有結論。
   8. **主 spec 不必改**：`local-first-writes:65` 已寫「退出碼 0 但輸出讀不懂…MUST 當成不確定」與「listing 的退出碼是 0 但輸出讀不懂…整批不做刪除判定」，rc≠0 本來就是「不確定」；解碼失敗兩者都涵蓋（J-634-1 已裁：主 spec 不改，10.2）。
-  9. **一個實作 PR**：`store.py`（`_run`、`seen_current`、三處 docstring）、`cli.py`（只有 docstring／註解）、新測試檔、兩個既有測試換接縫（第 9 節）。
+  9. **一個實作 PR**：`store.py`（`_run`、`seen_current`、三處 docstring）、`cli.py`（只有 docstring／註解）、新測試檔、三處既有測試換接縫（第 9 節）。
 
 ## 0. v2 改了什麼（相對 v1；給限縮確認用）
 
 | 來源 | 處置 | 在哪裡 |
 |---|---|---|
-| **J-634-4（M-2）** | 改成 J-634-4 的非對稱規則：stdout 一律嚴格、rc=0 的 stderr 不讀、rc≠0 的 stderr 嚴格。做法是 **bytes 模式**（3.2 重寫取捨，v1 排除 bytes 的理由逐條重評）。新增 **C-18**、改寫 **C-1／C-3**、翻轉 **T-2**、新增 **T-16／T-17／T-12b**；**R-2 重寫**成「可重現的壞位元組會不會永久停滯」的分析（分成 rc=0 的 stderr／rc=0 的 stdout／rc≠0 三種）；新增 **R-7**（bytes 模式帶來的兩個可觀察差異） | 1.2、2.4、3.1、3.2、3.4、5（C-1～C-3、C-18）、6.1（T-2、T-9、T-12b、T-16、T-17）、7、8（R-2、R-7）、9、10、11 |
+| **J-634-4（M-2）** | 改成 J-634-4 的非對稱規則：stdout 一律嚴格、rc=0 的 stderr 不讀、rc≠0 的 stderr 嚴格。做法是 **bytes 模式**（3.2 重寫取捨，v1 排除 bytes 的理由逐條重評）。新增 **C-18**、改寫 **C-1／C-3**、翻轉 **T-2**、新增 **T-16／T-17／T-12b**；**R-2 重寫**成「可重現的壞位元組會不會永久停滯」的分析（分成 rc=0 的 stderr／rc=0 的 stdout／rc≠0 三種）；新增 **R-7**（bytes 模式帶來的兩個可觀察差異；v3 補到三個，見 0.1） | 1.2、2.4、3.1、3.2、3.4、5（C-1～C-3、C-18）、6.1（T-2、T-9、T-12b、T-16、T-17）、7、8（R-2、R-7）、9、10、11 |
 | **M-1（呼叫端表漏列）** | §2.2 第 8 列點名 `ensure_raw_file` 的呼叫端；§2.3 新增 **(O)**（`store.py:1586` `mirror_one` → pull 的 per-id「拉不到」）與 **(P)**（`store.py:3807` `fetch_raw` → `ensure_raw_file` 的六個呼叫端，含 `cli.py:730` 的 fail-open）；**(N)** 補 `_push_session_md_only`（`store.py:1493`）的傳後驗證。接手處由 14 個變 **16 個**（A～P） | 2.2、2.3、4、5（C-12）、7、9、10 |
 | **M-3（J-634-3）** | `tui.py:754-755` 的 `rclone config create` 明列進 R-4 與 2.5：不經 `_run`、不是 Drive 轉接層、解碼失敗會穿出 TUI 授權的 `for` 迴圈；**不納入本單、不開單**（互動授權流程，失敗後使用者重試即可；J-634-3 未見資料風險） | 2.5、7、8（R-4） |
 | **L-1** | §6.2 第 2、3 條明列 `tests/unit/test_continue_directed_look.py:7` 的 `from test_list_one_607 import NON_UTF8, UNREADABLE` 要同時改（否則整個檔案 ImportError） | 6.2 |
@@ -28,6 +28,19 @@
 | **L-4** | T-9 的 fake 規格寫進 6.1：包裝腳本用 argv 子字串分派（`purge` 回壞位元組、`lsjson` 照常給 fake 的答案），新檔自帶寫 bytes 的 helper | 6.1、6.2 |
 
 **沒有改的**（v1 已成立，限縮確認不必重審）：§2.1 的 `_run` 原樣引用與行號、§2.2 的 15 個呼叫點、§2.3 的 (A)～(M) 與 (N) 的 `_push_chunked` 部分、§3.3 的死碼判斷、§5 的 C-4～C-17（C-12 只加 `_push_session_md_only` 與 (c)）、§6.1 的 T-1／T-3～T-8／T-10／T-11／T-13～T-15、§8 的 R-1／R-3／R-5／R-6（R-4 只加 `tui.py:754-755`）。
+
+### 0.1 v3 改了什麼（相對 v2；依 RULINGS-634 的 J-634-5，只有文字）
+
+| 編號 | 處置 | 在哪裡 |
+|---|---|---|
+| **N-1** | 拿掉「`cache._fresh_drive` 的註解要拿掉『非 UTF-8 的輸出』」這一句：`cache.py` 那一段沒有這樣的註解（只剩程式），§9「不改 `cache.py`」維持；`cli._lost_in_cloud` 的 docstring／註解照舊要改（它真的有那一句）。J-634-5 點名四處（§3.3、C-17、D-53、overview），同一句另在 1.1 第 6 點與第 7 節第 8 點，一併改 | 1.1、3.3、5（C-17）、7、`decisions.md` D-53、`overview.md` |
+| **L-a** | 四處行號更正（都先讀 `src` 確認）：`cache.py:392`→`:394`（`except store.StoreError`；`:392` 是 `raise`；2.2 第 14 列與 C-15 兩處）；`store.py:3510`→`:3511`（`sync` 的 per-id `except`，兩處）；`tests/unit/test_unreadable_listing_633.py:33-56`→`:27-48`（`_reply` 本體）；2.3 (N) 補 `_push_chunked` 前置檢查的 `list_one`（`store.py:1516`） | 2.2 第 8、14 列；2.3 (M)、(N)；5（C-15）；6.1 |
+| **L-b** | R-2(b) 的「T-9 的再確認路徑」改成「由 `delete_session` 的列表＋定向查詢路徑（§2.3 (H)）收斂，未單獨測」（T-9 是 rc=3＋壞 stderr，沒有測 rc=0＋壞 stdout 的 purge 收斂） | 8（R-2） |
+| **L-c** | R-7 補第三個可觀察差異：解碼不再依行程 locale（`text=True` 不寫 `encoding` 時用行程 locale，改後固定 UTF-8；非 UTF-8 locale 下原本不丟例外、可能解成亂碼，改後是正確解碼或 `StoreError`）；§3.2 的「兩個可觀察差異」同步改成「三個」 | 3.2、8（R-7） |
+| **L-d** | 2.3 表後補一行，點名 `really_gone` 的五個呼叫端（`store.py:1929`、`:2416`、`:2469`、`cache.py:254`、`cli.py:347`）與它們各自的既有結論 | 2.3 |
+| **L-e** | 「兩個既有測試換接縫」改成「三處」（`test_t4b`、`test_c7`＋`test_continue_directed_look.py:7` 的 import、`test_list_one_607.py:52-54` 的常數）；J-634-5 點名 D-53 一處，同一句另在開頭第 9 點、10.1、overview，一併改 | 開頭、10.1、`decisions.md` D-53、`overview.md` |
+
+範圍、契約編號（C-1～C-18）、測試策略（T-1～T-17）都沒有動。
 
 ## 1. 問題與範圍
 
@@ -96,13 +109,13 @@
 | 5 | `store.py:701` `folder_ids` | `out = self._run("lsjson", "gdrive:sessions", "--dirs-only")` | 穿過 `_ids_of`（`:1680`）的 `except StoreError` → `upload_batch` | (I) |
 | 6 | `store.py:715` `list_one` | `out = self._run("lsjson", f"gdrive:sessions/{ulid}", "--hash", "--files-only", timeout=timeout)` | 穿過 `_directed_look`（`:1753`）的 `except StoreError` 與 `_segments_gone`（`:3764`）→ 呼叫端 | (A)～(E)、(H)、(M)、(N) |
 | 7 | `store.py:741` `upload` | `self._run("copyto", str(local), f"gdrive:sessions/{ulid}/{name}")` | 穿出 `push_mirror`／`_push_session_md_only`／`_push_chunked`（都沒有 handler） | (L)、(N) |
-| 8 | `store.py:746` `download` | `self._run("copyto", f"gdrive:sessions/{ulid}/{name}", str(local))` | `sync` 的 per-id `except (StoreError, HeaderError, UnicodeDecodeError)`（`:3510`）接；`_fresh_raw`（`:3772`）那條在 `_ensure_segmented` 內沒有 handler，往 `ensure_raw_file` 的呼叫端（`cache.py:278`、`cli.py:730`／`910`／`2344`／`3040`／`3072`）去 | (M)、(O)、(P) |
+| 8 | `store.py:746` `download` | `self._run("copyto", f"gdrive:sessions/{ulid}/{name}", str(local))` | `sync` 的 per-id `except (StoreError, HeaderError, UnicodeDecodeError)`（`:3511`）接；`_fresh_raw`（`:3772`）那條在 `_ensure_segmented` 內沒有 handler，往 `ensure_raw_file` 的呼叫端（`cache.py:278`、`cli.py:730`／`910`／`2344`／`3040`／`3072`）去 | (M)、(O)、(P) |
 | 9 | `store.py:780` `download_many` 的批次 `copy` | `self._run("copy", "gdrive:sessions", str(self.paths.staging), …)` | 穿過 `:3500` 的 `except StoreError` → 穿出 `sync` | (M) |
 | 10 | `store.py:2049` `_with_files_from`（`copy`／`delete --files-from`） | `drive._run(*args, "--files-from", str(listing))` | 4 個呼叫點各自：`download_many` 的少檔路徑（`:774`，無 handler）、`download_segments`（`:799`，由 `_ensure_segmented` 的 `except StoreError` 接）、`_copy_batch`（`upload_batch` 的 `:2574`／`:2586` 各接、`_push_chunked` 的 `:1542`／`:1544` 不接）、`_delete_batch`（`:2070` 接） | 同左欄的既有分支（(I)、(M)、(N)、(P)） |
 | 11 | `store.py:2520` `upload_batch` 跨輪的 `purge` | `drive._run("purge", f"gdrive:sessions/{ulid}")` | 穿過 `:2521` 的 `except StoreError` → 穿出 `upload_batch` | (I) 的 purge 分支：「清掉剛寫回去的資料夾失敗…留在 outbox 下一輪再判斷」 |
 | 12 | `store.py:2655` 確認時的 `purge` | 同上 | 穿過 `:2656` 的 `except StoreError` → 穿出 `upload_batch` | (I) 的確認分支：「清掉剛寫回去的資料夾失敗，不另存…」 |
 | 13 | `store.py:3648` `delete_session` 的 `purge` | 同上 | 穿過 `:3649` 的 `except StoreError` → 穿出 `delete_session`；`process_trash_queue` 只接 `StoreError` → `for` 中斷 | (H)：當成 purge 失敗，列表＋定向查詢再確認 |
-| 14 | `cache.py:389` `_fresh_drive` 的根目錄列表 | `mine = json.loads(drive._run("lsjson", "gdrive:", "--dirs-only", root=False) or "[]")` | `:396` 的 `except ValueError` 接（`UnicodeDecodeError` 是子類）→ 拒絕，句子「Drive 的回應讀不懂：…」 | `:392` 的 `except store.StoreError` 接 → 拒絕，句子「這次查不出來（rclone 的輸出不是…）」 |
+| 14 | `cache.py:389` `_fresh_drive` 的根目錄列表 | `mine = json.loads(drive._run("lsjson", "gdrive:", "--dirs-only", root=False) or "[]")` | `:396` 的 `except ValueError` 接（`UnicodeDecodeError` 是子類）→ 拒絕，句子「Drive 的回應讀不懂：…」 | `:394` 的 `except store.StoreError` 接 → 拒絕，句子「這次查不出來（rclone 的輸出不是…）」 |
 | 15 | `cache.py:393` 根目錄的 `--dirs-only` | `children = json.loads(drive._run("lsjson", "gdrive:", "--dirs-only") or "[]")` | 同上 | 同上 |
 
 ### 2.3 這 15 個點後面的接手處（每一處都有結論）
@@ -123,10 +136,12 @@
 | (J) | `store.py:3620` `delete_session` 的列表（`:3651`） | 3 | 既有 nested `except StoreError: raise`（purge 的錯誤照舊成立）（C-9） |
 | (K) | `migrate.py:476` | 3 | `MigrateError("列不出 Drive 的檔案：…")`（C-14） |
 | (L) | `cache.py:354`／`:446` `_push_mirrored` 的 per-id `except Exception` | 7、10 | 「{id} 傳不上去：…」；其他 id 照走（C-12） |
-| (M) | `store.py:3500`／`:3510` `sync` 的下載；`store.py:3727` `_ensure_segmented` | 6（`_segments_gone`）、8、9、10 | 批次：「批次下載失敗，改成逐一下載」；per-id：「{ulid} 讀不到，先跳過」；段：`failure` 傳給 `_segments_gone`，自己的下載錯誤照舊（C-12） |
-| (N) | `store.py:1542`／`1544` `_push_chunked`；`store.py:1493` `_push_session_md_only` | 6、7、10 | `_push_chunked`：前置檢查解碼失敗 → **一個 copy 都不做**，`StoreError` 往上；傳後驗證（`:1548`）解碼失敗 → `StoreError`（不是 md5 不符、不是成功）。`_push_session_md_only`：`upload` 或傳後驗證（`:1493` 的 `list_one`）解碼失敗 → `StoreError`（不是 md5 不符、不是成功）→ (L) 的 per-id「傳不上去」（C-12） |
+| (M) | `store.py:3500`／`:3511` `sync` 的下載；`store.py:3727` `_ensure_segmented` | 6（`_segments_gone`）、8、9、10 | 批次：「批次下載失敗，改成逐一下載」；per-id：「{ulid} 讀不到，先跳過」；段：`failure` 傳給 `_segments_gone`，自己的下載錯誤照舊（C-12） |
+| (N) | `store.py:1542`／`1544` `_push_chunked`；`store.py:1493` `_push_session_md_only` | 6、7、10 | `_push_chunked`：前置檢查 `list_one`（`store.py:1516`）解碼失敗 → **一個 copy 都不做**，`StoreError` 往上；傳後驗證（`:1548`）解碼失敗 → `StoreError`（不是 md5 不符、不是成功）。`_push_session_md_only`：`upload` 或傳後驗證（`:1493` 的 `list_one`）解碼失敗 → `StoreError`（不是 md5 不符、不是成功）→ (L) 的 per-id「傳不上去」（C-12） |
 | (O) | `store.py:1586` `mirror_one` 的 `drive.download` → `cache.py:270` `_pull_agora` | 8 | pull 的 per-id `except Exception`（`cache.py:187`）→「{id} 拉不到：…」、`failed` +1；`index.put` 沒走到，索引列與本機副本不動。`mirror_one` 唯一的呼叫端是 `_pull_agora`（`sync` 走自己的下載迴圈） |
 | (P) | `store.py:3807` `fetch_raw` → `store.py:3809` `ensure_raw_file`（經 `_ensure_segmented` 的段下載 `:3726` 與 `_fresh_raw` `:3744`） | 8、10 | 段下載解碼失敗先走 `_ensure_segmented` 既有的 `failure` 路徑（`_segments_gone` 再確認、可能換新版 manifest；最後是 `StoreError`「raw 段下載失敗」）；`_fresh_raw` 的解碼失敗直接是 C-1 的 `StoreError`。呼叫端各走既有 handler：`cache.py:278`（pull）算該 id「拉不到」；`cli.py:730`（重新匯入）印「舊 raw 讀不到，沒做「變少不覆蓋」比對就更新」後 fail-open；`cli.py:910`（merge 的來源 sections）、`cli.py:2344`（`_load_for_launch`：`continue` 要載入的 raw）、`cli.py:3040`（`edit` 重寫回）、`cli.py:3072`（`show --raw`）到 `main` 的 `except (HeaderError, StoreError, AgentError)`（`cli.py:3406`）→ 印 C-1 的訊息、EXIT_ERROR（2） |
+
+**`really_gone` 的呼叫端（一行點名；解碼失敗一律回 `False`，C-8）**：`store.py:1929`（`_confirm_missing`，經 (B)；見 2.4 的缺失確認列）、`store.py:2416`／`:2469`（`upload_batch`，兩處都在 (I)）、`cache.py:254`（`_pull_agora` 的 `--not-exist-delete`，(D)）、`cli.py:347`（`_lost_in_cloud`，(C)）。五處都走「不知道不等於刪除」：不標記、不刪本機、不清佇列，下一輪再問。
 
 ### 2.4 今天接不住的後果（改前／改後；對到的契約與測試見第 5、6 節）
 
@@ -197,10 +212,11 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 2. **「stderr 用不用 `errors="replace"`，用了就回到 rc=3 縫」**：非對稱規則讓它不出現：rc≠0 時 stderr **不用** replace（解不開就是沒有答案，C-3）；rc=0 時不讀 stderr（C-18），所以「replace 的 stderr 被拿來判斷」這個組合不會發生。J-634-4 說的「用 `errors="replace"` 解碼 stderr 只供診斷」在本設計是更嚴的版本：**rc=0 時連解碼都不做**（沒有讀者）；日後若要顯示，才用 replace，且不得改變成功／失敗的判斷（C-18）。
 3. **「兩處 decode、兩個錯誤出口」**：是兩處，但都收在同一個函式、同一個常數／同一個 `returncode=None` 的 `StoreError`；出口對呼叫端仍只有一種型別（C-16）。v1 的 `text=True, encoding="utf-8"` 只有一處 decode，代價是做不到第 1、2 點——J-634-4 的規則優先。
 
-**bytes 模式帶來的兩個可觀察差異**（不是「行為不變」，是已知、可驗的）：
+**bytes 模式帶來的三個可觀察差異**（不是「行為不變」，是已知、可驗的）：
 
 - **換行不轉換**：`text=True` 會做 universal newlines（`\r\n`→`\n`）；`.decode("utf-8")` 不會。stdout 的讀者只有 `json.loads`（`\r` 是 JSON 的空白字元）與丟棄輸出的指令（2.2 的 1、7～13），所以判斷不受影響；唯一會到使用者眼前的是失敗訊息裡的 stderr 尾 300 字元——若 rclone 寫 `\r\n`，今天會是 `\n`、改後保留 `\r`（訊息外觀，不是判斷）。探針 P10 釘住這個差異。
 - **解碼移到子行程結束之後**：今天解碼發生在讀管的當下；一個先吐壞位元組、之後卡住的子行程，今天丟 `UnicodeDecodeError`、改後丟逾時的 `StoreError`（「rclone … 超過 N 秒沒有回應」）。兩者都是「沒有答案」（`returncode=None`），差別只在訊息；探針 P9 釘住。
+- **不再依行程 locale**：`text=True` 不寫 `encoding` 時用**行程 locale**，改後固定 `.decode("utf-8")`（開頭第 4 點）。在非 UTF-8 的 locale 下，原本不丟例外、可能把 UTF-8 的名稱解成亂碼；改後是正確解碼或 `StoreError`。方向是改善，但它是可觀察的差異；沒有在非 UTF-8 locale 下實測（第 11 節）。
 
 **不採 `text=True, encoding="utf-8"`**（v1 的寫法）：兩個流只能同一個嚴格度；rc=0＋壞 stderr 會把成功的讀取與 copy 當失敗（這正是 M-2 指出的後果）。
 
@@ -212,7 +228,7 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 
 `seen_current`（`:1780-1837`）在單查前先 `if drive.known_root() is None: return None`（`:1813-1814`），所以 `folder_id()` 的 bootstrap 那個「JSON 讀不懂」來源到不了這個 `except`（`known_root()` 回非 `None` 時 `folder_id()` 直接回設定值，見 `:1813-1814` 與 `:630-631`）；剩下的唯一來源是 `_run` 的解碼，而它現在是 `StoreError`（`_directed_look` 自己接住、回 `failed`）。`_directed_look` 的其他例外只有 `look_timeout()` 的 `StoreError`（不在 tuple 裡，照舊往上）。所以那個 `except` 是死碼 → **刪**（#607 J-11 明寫「刪死碼留給編碼那張 d 單」），`:1783-1786` 的 docstring 一起改（它現在寫「The `except` below still catches a non-UTF-8 output…」，刪掉 `except` 後那句會變錯）。刪掉後壞 timeout 的 `StoreError` 照舊往上：`test_really_gone_public_624.py::test_t2_a_bad_look_timeout_is_a_StoreError` 與 `test_lost_in_cloud_608.py` 的 `_bad_timeout` 釘住它，副本的 377 passed 涵蓋 `continue` 走到的六個檔。
 
-`cli._lost_in_cloud`（`cli.py:328-358`）與 `cache._fresh_drive`（`cache.py:394-397`）的 `except ValueError` **不刪**：`_lost_in_cloud` 沒有 `known_root()` 的前置檢查，`folder_id()` 的 bootstrap **JSON** 讀不懂仍會是 `ValueError`／`KeyError`／`TypeError`（#607 C-5、J-6；`test_lost_in_cloud_608.py:138` 釘住它）；`_fresh_drive` 的 `json.loads(... or "[]")` 也還是 `ValueError`。那兩處只把「非 UTF-8 輸出」這個來源從註解拿掉。
+`cli._lost_in_cloud`（`cli.py:328-358`）與 `cache._fresh_drive`（`cache.py:394-397`）的 `except ValueError` **不刪**：`_lost_in_cloud` 沒有 `known_root()` 的前置檢查，`folder_id()` 的 bootstrap **JSON** 讀不懂仍會是 `ValueError`／`KeyError`／`TypeError`（#607 C-5、J-6；`test_lost_in_cloud_608.py:138` 釘住它）；`_fresh_drive` 的 `json.loads(... or "[]")` 也還是 `ValueError`。`cli._lost_in_cloud` 的 docstring 與 `cli.py:349-353` 的註解只把「非 UTF-8 輸出」這個來源拿掉；`cache._fresh_drive` 沒有對應的註解（只剩程式），`cache.py` 本單不動（第 9 節）。
 
 ### 3.4 被捨棄的方案
 
@@ -268,9 +284,9 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 - **C-12（推送與下載）** (a) `_push_chunked` 的前置檢查解碼失敗 → `StoreError`、**一個 copy 都不做**；`_push_chunked`（`:1548`）與 `_push_session_md_only`（`:1493`）的傳後驗證解碼失敗 → `StoreError`（不是 md5 不符、不是成功）；`push`／`_push_mirrored` 把該 id 算失敗、其他 id 繼續。(b) `download_many` 解碼失敗 → 「批次下載失敗，改成逐一下載」後逐一下載；`download_segments` 解碼失敗 → `failure` 傳給 `_segments_gone`，自己的下載錯誤照舊；sync 的 per-id `download` 解碼失敗 → 「{ulid} 讀不到，先跳過」。(c) `fetch_raw`／`ensure_raw_file` 的解碼失敗走既有的 `StoreError` 語意：段下載是 `_ensure_segmented` 的 `failure` 路徑（最後是「raw 段下載失敗」）、`_fresh_raw` 是 C-1；呼叫端 `cache.py:278` 算該 id「拉不到」、`cli.py:730` 印「舊 raw 讀不到…」後 fail-open、`cli.py:910`／`2344`／`3040`／`3072` 到 `main` 的 `except (HeaderError, StoreError, AgentError)` → EXIT_ERROR（2）。
 - **C-13（`pull`／`push`）** 批次列表（`_listing_with_md5`）解碼失敗 → 對該批次**每一個** agora id 都是 `StoreError`「連不上 Drive：<C-1>」；`pull` 不呼叫 `_absent`／`really_gone`／`forget_local`；`push` 不送任何東西；`_push_back`／`_fresh_drive` 的單查解碼失敗 → 兩個既有的拒絕句（E 列）；`mirror_one` 的 `session.md` 下載解碼失敗 → pull 的 per-id「拉不到」（(O)）。
 - **C-14（`migrate`）** 列表解碼失敗 → `MigrateError`，訊息含「列不出 Drive 的檔案」。
-- **C-15（`_fresh_drive`／`push --not-exist-upload`）** 根目錄列表解碼失敗 → `StoreError`（C-1）走 `:392` 的 `except store.StoreError` → 既有的拒絕句「…這次查不出來（…），分不出是新的 Drive 還是 root／token 設定有問題，所以不傳」；沒有任何寫入。
+- **C-15（`_fresh_drive`／`push --not-exist-upload`）** 根目錄列表解碼失敗 → `StoreError`（C-1）走 `:394` 的 `except store.StoreError` → 既有的拒絕句「…這次查不出來（…），分不出是新的 Drive 還是 root／token 設定有問題，所以不傳」；沒有任何寫入。
 - **C-16（不變的介面）** `_run` 的簽名與 `root`／`timeout` 參數、`StoreError` 的型別與 `returncode` 語意、`Drive` 的公開方法簽名都不變；沒有新公開名；`store.py` 之外的 `text=True` 子行程、設定檔讀取、`json` 讀不懂的路線都不改。
-- **C-17（死碼與文件）** `seen_current` 的上述 `except` 刪除（C-7）與 docstring；`cli._lost_in_cloud` 與 `cache._fresh_drive` 的 `except ValueError` 保留，但 docstring／註解不再說它接「非 UTF-8 的輸出」；`really_gone`／`_directed_look` 的 docstring 同步（C-4、C-8）。
+- **C-17（死碼與文件）** `seen_current` 的上述 `except` 刪除（C-7）與 docstring；`cli._lost_in_cloud` 的 `except ValueError` 保留，但它的 docstring 與 `cli.py:349-353` 的註解不再說它接「非 UTF-8 的輸出」（只剩 bootstrap 的 JSON 讀不懂）；`cache._fresh_drive` 的 `except ValueError` 保留、該處沒有對應的註解，`cache.py` 不動（第 9 節）；`really_gone`／`_directed_look` 的 docstring 同步（C-4、C-8）。
 
 ## 6. 測試
 
@@ -278,7 +294,7 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 
 **接縫**：把非法位元組寫進檔案，包裝腳本用 `cat "<body>"` 原樣輸出（`body.write_bytes(b"\xff\xfe\x00")`）——**真的經過 `_run` 的解碼**，不靠 locale、不替換 `_run` 丟例外（那是 #634 之後不存在的路；#607 的教訓）。替換 `subprocess.run` 可以當第二層，但正式測試走上面這條。
 
-**分派（L-4）**：`_run` 一次只跑一個子指令，但一個測試裡會有好幾個呼叫（T-9 的 `purge` 與確認用的 `lsjson`、T-13 的列表與單查）。包裝腳本用 **argv 的子字串**分派：`case "$*" in *"purge "*` 回壞位元組、`*"gdrive:sessions -R "*)` 交給真 fake；新檔自己帶一個 `_reply_bytes(body: bytes, *, match: str, err: bytes = b"", rc: int = 0, nth=None)`——與 `tests/unit/test_unreadable_listing_633.py:33-56` 的 `_reply` 同一個形狀，差別只在 `write_bytes` 與 stderr 也吃 bytes。`nth` 給「只有第 2 次這個呼叫壞」用（T-9 的第二段、T-11 的第二份列表）。
+**分派（L-4）**：`_run` 一次只跑一個子指令，但一個測試裡會有好幾個呼叫（T-9 的 `purge` 與確認用的 `lsjson`、T-13 的列表與單查）。包裝腳本用 **argv 的子字串**分派：`case "$*" in *"purge "*` 回壞位元組、`*"gdrive:sessions -R "*)` 交給真 fake；新檔自己帶一個 `_reply_bytes(body: bytes, *, match: str, err: bytes = b"", rc: int = 0, nth=None)`——與 `tests/unit/test_unreadable_listing_633.py:27-48` 的 `_reply` 同一個形狀，差別只在 `write_bytes` 與 stderr 也吃 bytes。`nth` 給「只有第 2 次這個呼叫壞」用（T-9 的第二段、T-11 的第二份列表）。
 
 「重現」欄寫今天（`249bfad`）會不會失敗：是＝修好後才綠；否＝釘住既有行為，防止有人把它改壞。
 
@@ -335,7 +351,7 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 5. **順序與 C-3 縫**：先解碼 stdout、再看 rc、rc≠0 才嚴格解碼 stderr（3.1）；C-1／C-3 把「解不開＝沒有答案」寫成契約，訊息不含輸出與 `directory not found`；一般 rc≠0 的 `returncode` 不動（C-2）。三格測試：T-1～T-4。
 6. **非對稱嚴格度**：stdout 一律嚴格、rc=0 的 stderr 不讀、rc≠0 的 stderr 嚴格（C-1、C-3、C-18）；這是 J-634-4 的形狀，7 種 stdout／stderr／rc 的組合在 §5 的表都有結論。
 7. **編碼**：`.decode("utf-8")` 明示（3.2）；測試用真的位元組，不靠 locale（6.1 的接縫）。
-8. **死碼**：`seen_current` 的 `except` 與 docstring 刪（3.3、C-7、C-17；#607 J-11 的兌現）；`cli._lost_in_cloud`／`cache._fresh_drive` 的 `except ValueError` 留（bootstrap 的 JSON，C-4／C-10）；兩處註解不再提解碼（C-17）。
+8. **死碼**：`seen_current` 的 `except` 與 docstring 刪（3.3、C-7、C-17；#607 J-11 的兌現）；`cli._lost_in_cloud`／`cache._fresh_drive` 的 `except ValueError` 留（bootstrap 的 JSON，C-4／C-10）；只有 `cli._lost_in_cloud` 的 docstring／註解不再提解碼（C-17；`cache._fresh_drive` 沒有那樣的註解，`cache.py` 不動）。
 9. **範圍外的子行程**：`tui.py:2281`、`tui_sync.py:84`、`agents/opencode.py:898`、`agents/claude.py:1152`、`orphan_guard.py:85`／`:103`、**`tui.py:754-755`**（R-4；最後一個是 rclone 但不經 `_run`，J-634-3 不開單）。
 10. **呼叫端**：第 2.2 節 15 列與 2.3 節 (A)～(P) 共 16 列，每列都有結論；沒有一個呼叫端要改程式（C-5～C-15）。
 11. **不重做已定的行為**：#607 的 `list_one`（C-2 的訊息與嚴格度）、#633 的三個列表方法（含 0 位元組）、#610／#613／#640 的 `_local_ahead`／`waiting_ulids`／`.tmp-` 都沒有改。
@@ -346,12 +362,12 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 | # | 風險 | 處置／誰決定 |
 |---|---|---|
 | R-1 | 真正不在的資料夾（rc=3）若 stderr 恰有非法位元組，會一直是 `failed`／`False`：缺失標記不動、`--not-exist-delete` 不刪、垃圾桶佇列的該筆留著，直到回應恢復可讀 | 這是「讀不懂＝沒有定論」的代價；方向安全（不對讀不懂的回應下不可逆的結論）。T-3、T-9 釘住；不是資料遺失，是延後。 |
-| R-2 | **可重現的壞位元組會不會永久停滯？** 分三種：<br>(a) **rc=0＋壞 stderr**：不會。C-18 不讀 stderr，所以成功的讀取與 copy／purge 照算成功（T-2、T-16、T-17）；v1 的「成功被當失敗、每輪重試」在 v2 不存在。<br>(b) **rc=0＋壞 stdout**：會，而且是無條件的（stdout 是答案通道）。讀取本來就該失敗（沒有答案）；寫入（`copyto`／`copy`／`purge`／`mkdir`）會一直重試：`purge` 會收斂（下一次的列表＋定向查詢看到資料夾不在 → 「當成刪掉」、佇列清掉，T-9 的再確認路徑），`copy` 會留在 outbox（本機資料不動、每輪重試、stderr 有「session.md 沒傳好」），沒有資料遺失、但那一筆上不去。<br>(c) **rc≠0＋壞 stderr（或壞 stdout）**：會停在那一個判斷上（R-1）：`sync` 離線、`pull`／`push` 該批次失敗、垃圾桶那一筆留著、缺失標記不動。 | 接受，這是 PM J-634-4 的「stdout 嚴格、rc≠0 保守」的直接代價；(b) 的寫入停滯與 (c) 都由「rclone 的輸出恢復可解碼」解除，且都不刪資料。若要把 (b) 的寫入也放寬（例如寫入指令不看 stdout），那就要引入 C-18 的鏡像規則並逐指令挑——本設計不採（3.4 的 I）。 |
+| R-2 | **可重現的壞位元組會不會永久停滯？** 分三種：<br>(a) **rc=0＋壞 stderr**：不會。C-18 不讀 stderr，所以成功的讀取與 copy／purge 照算成功（T-2、T-16、T-17）；v1 的「成功被當失敗、每輪重試」在 v2 不存在。<br>(b) **rc=0＋壞 stdout**：會，而且是無條件的（stdout 是答案通道）。讀取本來就該失敗（沒有答案）；寫入（`copyto`／`copy`／`purge`／`mkdir`）會一直重試：`purge` 會收斂——下一次由 `delete_session` 的列表＋定向查詢路徑（§2.3 (H)）看到資料夾不在 → 「當成刪掉」、佇列清掉（**未單獨測**；T-9 是 rc=3＋壞 stderr，不是這一格），`copy` 會留在 outbox（本機資料不動、每輪重試、stderr 有「session.md 沒傳好」），沒有資料遺失、但那一筆上不去。<br>(c) **rc≠0＋壞 stderr（或壞 stdout）**：會停在那一個判斷上（R-1）：`sync` 離線、`pull`／`push` 該批次失敗、垃圾桶那一筆留著、缺失標記不動。 | 接受，這是 PM J-634-4 的「stdout 嚴格、rc≠0 保守」的直接代價；(b) 的寫入停滯與 (c) 都由「rclone 的輸出恢復可解碼」解除，且都不刪資料。若要把 (b) 的寫入也放寬（例如寫入指令不看 stdout），那就要引入 C-18 的鏡像規則並逐指令挑——本設計不採（3.4 的 I）。 |
 | R-3 | 真的 rclone 何時會輸出非 UTF-8 位元組沒有資料（只有推論：檔名或錯誤訊息帶了非 UTF-8 的位元組；`lsjson` 是 JSON，理論上一定是 UTF-8） | 未驗（第 11 節）；本單的規則在「發生時」把整輪中斷變成既有失敗語意，不依賴它常不常發生。 |
 | R-4 | 其他 `text=True` 的子行程（`agents/claude.py:1152`、`orphan_guard.py:85`／`:103`）有同樣的例外型別問題；**`tui.py:754-755` 的 `rclone config create` 是 rclone 但不經 `_run`**（不是 Drive 轉接層），解碼失敗會在 `for line in proc.stdout`（`:756`）穿出授權流程 | 不在本單（錯誤型別與接手處不同；J-634-2 已裁：不另開 d）。`tui.py:754-755` 依 J-634-3 裁 (b)：不納入本單、**不開單**——互動授權流程、失敗後使用者重試即可；J-634-3 未見資料風險。要處理時另案。 |
 | R-5 | `seen_current` 刪掉 `except` 之後，若未來有人在 `_directed_look` 裡引入 `ValueError`，`continue` 會直接失敗而不是完整同步 | 有意的（失敗要響）；`_directed_look` 的例外集合由 C-8 的 docstring 寫明；T-7 釘住現在的行為。 |
 | R-6 | 主 spec 要不要補「解碼」字樣 | J-634-1 已裁：不改（10.2）。 |
-| R-7 | bytes 模式帶來的兩個可觀察差異：失敗訊息裡的 stderr 尾段不再做 universal-newline 轉換（`\r` 可能留在訊息裡）；「先吐壞位元組再卡住」的子行程從 `UnicodeDecodeError` 變成逾時的 `StoreError` | 兩者都不是判斷的改變（訊息外觀／同一個 `returncode=None` 的失敗）；探針 P9、P10 釘住，3.2 寫明。 |
+| R-7 | bytes 模式帶來的三個可觀察差異：失敗訊息裡的 stderr 尾段不再做 universal-newline 轉換（`\r` 可能留在訊息裡）；「先吐壞位元組再卡住」的子行程從 `UnicodeDecodeError` 變成逾時的 `StoreError`；**解碼不再依行程 locale**（`text=True` 不寫 `encoding` 時用行程 locale，改後固定 `.decode("utf-8")`）——非 UTF-8 的 locale 下，原本不丟例外、可能把 UTF-8 的名稱解成亂碼，改後是正確解碼或 `StoreError` | 三者都不是判斷的改變（訊息外觀／同一個 `returncode=None` 的失敗／locale 一項方向是改善）；探針 P9、P10 釘住前兩者；locale 一項沒有在非 UTF-8 locale 下實測（第 11 節），由明示 `.decode("utf-8")` 的程式與開頭第 4 點釘住；3.2 寫明。 |
 
 沒有其他未決。
 
@@ -376,7 +392,7 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 
 ### 10.1 D-53（提案，隨本設計）
 
-完整的一列在 `docs/architecture/decisions.md` 的 D-53（v2）。摘要：
+完整的一列在 `docs/architecture/decisions.md` 的 D-53（v3）。摘要：
 
 - `Drive._run` 是解碼的邊界，**bytes 模式**：stdout 一律 `decode("utf-8")`，解不開 → `StoreError`（`returncode=None`、固定訊息、不含輸出與 `directory not found`、`from None`）。
 - **兩個流的嚴格度不同**：rc=0 時 stderr 不讀（成功的讀取與 copy／purge 不因 stderr 壞字失敗）；rc≠0 時 stderr 也要嚴格，解不開＝`StoreError(None)`＝沒有答案（rc=3＋非法 stderr 不是 `gone`）。一般 rc≠0 的 `returncode` 照舊（C-2）。
@@ -384,7 +400,7 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 - `seen_current` 的 `except (ValueError, TypeError, KeyError, AttributeError)` **刪除**（#607 J-11 的兌現）與 docstring 同步；`cli._lost_in_cloud` 與 `cache._fresh_drive` 的 `except ValueError` **保留**（JSON）。
 - 呼叫端都不改程式（15 個 `_run` 點、16 個接手處）；`tui.py:754-755` 的 rclone 授權依 J-634-3 不納入、不開單。
 - 主 spec 不改（J-634-1）。
-- 一個實作 PR（`store.py`＋`cli.py` 註解＋新測試＋兩個既有測試換接縫）。
+- 一個實作 PR（`store.py`＋`cli.py` 註解＋新測試＋三處既有測試換接縫）。
 
 ### 10.2 主 spec（J-634-1：不改）
 
@@ -404,6 +420,7 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 - 完整 `tests/unit`、integration、真的 `continue`／`delete`／`push` 流程、macOS。
 - 實作後的測試（設計沒有改 repo 的程式；T-1～T-17 的「重現」是讀碼＋原型的推論，不是修好後的測試；6.3 的 13 個探針是形狀驗證）。
 - bytes 模式在 macOS 上的行為（沒有 macOS 可驗；`subprocess` 與 `bytes.decode` 都是 stdlib 的跨平台路徑，但沒有實測）。
+- 非 UTF-8 的行程 locale（R-7 的第三個差異）：沒有實測；程式改成明示 `.decode("utf-8")` 之後，這一項不再取決於環境。
 
 ## 12. 版本
 
@@ -411,3 +428,4 @@ v1 排除 bytes 模式的三個理由，現在逐條回答：
 |---|---|
 | v1 | 初稿：`_run` 為邊界（`text=True, encoding="utf-8"`、解碼失敗→`StoreError(None)`）、15 個呼叫點與 14 個接手處的完整表、C-1～C-17、T-1～T-15、`seen_current` 死碼刪除、D-53、一個 PR |
 | v2 | 依 RULINGS-634 與 REPORT-634-design-review：J-634-4（M-2）改成非對稱嚴格度的 bytes 模式（3.1／3.2 重寫、C-1／C-3 改寫、新增 C-18、T-2 翻轉、新增 T-16／T-17／T-12b、R-2 重寫、新增 R-7）；M-1 補 (O)／(P) 與 (N) 的 `_push_session_md_only`（接手處 14→16）；M-3／J-634-3 把 `tui.py:754-755` 寫進 R-4 與 2.5；L-1（`:7` 的 import）、L-2（overview 的提案語氣）、L-3（`seen_current` docstring）、L-4（T-9 的 fake 分派）全修。原型改在 `/tmp/opencode/rev634-v2`（13 個探針；既有測試 1005 passed、1 failed＝預期的那一格） |
+| v3 | 依 RULINGS-634 的 J-634-5（第 2 輪限縮確認：無高、中 1、低 5）：N-1（`cache._fresh_drive` 的註解要求拿掉；它只剩程式）、L-a（四處行號，先讀 `src` 確認）、L-b（R-2(b) 的交叉引用改成 §2.3 (H)）、L-c（R-7 補 locale 差異，3.2 同步「三個」）、L-d（`really_gone` 的五個呼叫端一行）、L-e（「兩個既有測試」改「三處」）全修（0.1）。**只有文字**：範圍、契約編號（C-1～C-18）、測試策略（T-1～T-17）都沒有動；沒有重跑原型（6.3 是 v2 的程式形狀） |
