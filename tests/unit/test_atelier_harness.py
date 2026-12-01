@@ -247,6 +247,19 @@ PM_V10_NEW_SENTENCES = (
 )
 PM_V10_KEY_SENTENCES = tuple(s for s in PM_V9_KEY_SENTENCES if s != T9_OLD_FRAGMENT) \
     + PM_V10_NEW_SENTENCES
+PM_V11_NEW_SENTENCES = (
+    '接單前先查有沒有人在做；接一張單要先在單上留一則「接單」留言並把狀態改成進行中，再派隊員。',
+    '隊員開工範本是 brief 檔的固定開頭，必含單號 `<repo>#<N>`、branch、worktree、作者模型與 effort（`<provider/model> effort <x>`，照 PMO 輪換表那一格）。',
+    '派工範本全 harness 只這一份，不為個別 repo 另做專用範本。',
+    'brief 要求報告第一行寫實際用的模型（以環境顯示的為準）。',
+    '每條設計契約（C-n）都要有一個轉紅測試：審查者在副本改壞並貼紅燈；沒有轉紅測試的契約不算守住。',
+    '新測試不靠牆鐘：不 sleep 等時間、不比對真實時鐘；需要時間時用注入或可控的假時鐘。',
+    '隊員只跑與改動相關的測試檔並貼原樣輸出；完整測試由 CI（有 CI 時）或 PM 在同一 worktree 跑。',
+    '架構師的結構審查一律用「結構審查：」開頭，PR 留言第一行格式為「結構審查：<provider/model> 結論：可以 merge（head <前 7 碼>）」，要修就寫要修；審查行文法與判定見 PMO 的 `pmo/merge_rules.json`。',
+    '有 CI 的專案，PR 沒有 CI run 就不是綠、不合；純文件與決定檔 PR 照 PMO 規則表的例外。本條是 PM 自己要守的，比 `pmo/merge_rules.json` 的規則 9（`no_ci_fail_for_non_doc`，目前未啟用，merge_check 只 WARN）嚴。',
+)
+PM_V11_KEY_SENTENCES = PM_V10_KEY_SENTENCES + PM_V11_NEW_SENTENCES
+
 #: The T-9 steps of item 7 (pm and pmo v10), in the order they must appear (F-4).
 T9_STEP_MARKERS = ("①", "②", "③", "④", "⑤", "⑥")
 #: The sentence v6:162 (`dont`) keeps and v7 must not weaken: teammates never
@@ -673,6 +686,7 @@ PM_V7_REL = "atelier/worker-team/pm/v7.md"
 PM_V8_REL = "atelier/worker-team/pm/v8.md"
 PM_V9_REL = "atelier/worker-team/pm/v9.md"
 PM_V10_REL = "atelier/worker-team/pm/v10.md"
+PM_V11_REL = "atelier/worker-team/pm/v11.md"
 IMPL_V2_REL = "atelier/worker-team/impl/v2.md"
 REV_V2_REL = "atelier/worker-team/rev/v2.md"
 IMPL_V3_REL = "atelier/worker-team/impl/v3.md"
@@ -904,6 +918,8 @@ def findings_for(path: str, text: str) -> Findings:
     # and earlier are not bound by it.
     pm_version_10_or_later = team == "worker-team" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 10
+    pm_version_11_or_later = team == "worker-team" and role == "pm" \
+        and version_match is not None and int(version_match.group(1)) >= 11
     pmo_version_4_or_later = team == "pmo" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 4
     # The H4 trigger sentence is version-bound (see its list above): v3 and v4
@@ -972,6 +988,7 @@ def findings_for(path: str, text: str) -> Findings:
             (pm_version_8_or_9, (T9_OLD_FRAGMENT,), "v8、v9 的 worker-team pm"),
             (pm_version_9_or_later, PM_V9_NEW_SENTENCES, "v9 起的 worker-team pm"),
             (pm_version_10_or_later, PM_V10_NEW_SENTENCES, "v10 起的 worker-team pm"),
+            (pm_version_11_or_later, PM_V11_NEW_SENTENCES, "v11 起的 worker-team pm"),
             (pmo_version_4_or_later, PMO_V4_KEY_SENTENCES, "v4 起的 pmo pm"),
             (pmo_version_5, PMO_V5_KEY_SENTENCES, "v5 的 pmo pm"),
             (pmo_version_6_or_later, PMO_V6_KEY_SENTENCES, "v6 起的 pmo pm"),
@@ -1284,6 +1301,7 @@ KEY_SENTENCE_CASES: list[tuple[str, str, str]] = (
     + [(PM_V8_REL, sentence, "關鍵句") for sentence in PM_V8_KEY_SENTENCES]
     + [(PM_V9_REL, sentence, "關鍵句") for sentence in PM_V9_KEY_SENTENCES]
     + [(PM_V10_REL, sentence, "關鍵句") for sentence in PM_V10_KEY_SENTENCES]
+    + [(PM_V11_REL, sentence, "關鍵句") for sentence in PM_V11_KEY_SENTENCES]
     + [(PMO_V10_REL, sentence, "關鍵句") for sentence in PMO_V10_KEY_SENTENCES]
     + [(PMO_V8_REL, sentence, "關鍵句") for sentence in PMO_V8_KEY_SENTENCES]
     + [(IMPL_V2_REL, sentence, "關鍵句") for sentence in IMPL_V2_KEY_SENTENCES]
@@ -2163,9 +2181,24 @@ def test_pm_v9_without_a_v8_sentence_is_flagged(sentence):
     assert findings_for(PM_V9_REL, text.replace(sentence, "")).errors
 
 
-def test_pm_v10_is_latest_and_has_matching_version_flags():
+def test_pm_v11_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "worker-team/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v10.md"
+    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v11.md"
+    text = (REPO / PM_V11_REL).read_text(encoding="utf-8")
+    assert "id: atelier:worker-team-pm@v11\n" in text
+    assert "version: v11\n" in text
+    assert "# PM（v11）\n" in text
+    assert not findings_for(PM_V11_REL, text).errors
+
+
+@pytest.mark.parametrize("sentence", PM_V10_KEY_SENTENCES)
+def test_pm_v11_preserves_all_v10_key_sentences(sentence):
+    text = (REPO / PM_V11_REL).read_text(encoding="utf-8")
+    assert sentence in text
+    assert findings_for(PM_V11_REL, text.replace(sentence, "")).errors
+
+
+def test_pm_v10_has_matching_version_flags():
     text = (REPO / PM_V10_REL).read_text(encoding="utf-8")
     assert "id: atelier:worker-team-pm@v10\n" in text
     assert "version: v10\n" in text
@@ -2434,6 +2467,20 @@ def pair_violations(newer_rel: str, old: str, new: str) -> list[str] | None:
     """None when the pair is below its gate (not checked); else the dropped lines."""
     if not is_gated(newer_rel):
         return None
+    if newer_rel == PM_V11_REL:
+        # #580: numbered steps were reordered and new rules added to existing
+        # steps; keep checking the complete old text, allowing only renumbering
+        # and the explicitly ruled wording change for the test result.
+        def unnumber(line: str) -> str:
+            return re.sub(r"^\d+\. ", "", line)
+
+        new_lines = [unnumber(line) for line in content_lines(new)]
+        missing = []
+        for line in content_lines(old):
+            expected = unnumber(line).replace('隊員說「全綠」之後', '隊員說「指定測試綠」之後')
+            if not any(expected in candidate for candidate in new_lines):
+                missing.append(line)
+        return missing
     return dropped_sentences(old, new, _replacements_for(newer_rel))
 
 
