@@ -63,6 +63,8 @@
 
 **流程上的已決**（本人／PMO，10-31～11-01）：每個專案一位常駐的架構師；核准者模式和作者模式並存，預設是核准者模式；衝突依問題種類裁決（形狀和一致性歸架構師，語意、需求、行為、品質歸 PM）；架構師可以 commit 設計路徑，由 PM merge（AGENTS.md）。
 
+| D-54 | **設計提案 v3，待非作者審查及 PMO 確認跨 repo 契約**：#652 將活動與正式 ack 分開，首次 poke 保留；活動以 ticket 綁定後抑制升級，no-ack 由派工者明示。J-652-1～12 已裁，納入本 repo dispatch、open、cli、同單比較模組與 skill，活動下界為 received_at。 | 讀端檢查綁定避免不同 key 的舊活動生效，同名 repo 撞 key 的取捨見設計；純 due 供 tick 與 wake 共用。同單關單後新一輪須由寫端清活動；MyPMO 後續 PR（m1-86；#615 已合併但不含清除）補清並部署先於本 repo 讀端，合併限制與舊寫入者風險見設計。 | PM 已裁行為；PMO 確認跨 repo 契約 | #652；`docs/design-notes/652-watchdog-pm-activity.md` |
+
 ## 待決
 
 | # | 問題 | 誰決定 | 出處 |
