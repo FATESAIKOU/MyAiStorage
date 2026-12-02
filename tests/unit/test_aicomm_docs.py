@@ -150,8 +150,8 @@ def test_idle_wait_is_limited_to_agents_nobody_pokes():
 
 
 def test_the_hint_in_the_cli_matches_the_documented_remedy():
-    cli = (REPO / "src" / "aicomm" / "cli.py").read_text(encoding="utf-8")
-    assert REMEDY in cli and "同一個身分" in cli
+    inbox = (REPO / "src" / "aicomm" / "inbox.py").read_text(encoding="utf-8")
+    assert REMEDY in inbox and "同一個身分" in inbox
 
 
 # --- #258: AI finds the owner at the App address ---
@@ -193,8 +193,8 @@ def test_skill_and_docs_have_log_division_sentence():
 
 
 def test_cli_hint_contains_appended_plain_sentence():
-    cli = (REPO / "src" / "aicomm" / "cli.py").read_text(encoding="utf-8")
-    assert "要補查用 aicomm log（不動游標）。" in cli
+    inbox = (REPO / "src" / "aicomm" / "inbox.py").read_text(encoding="utf-8")
+    assert "要補查用 aicomm log（不動游標）。" in inbox
 
 
 def test_injection_literals_sync_with_cli():

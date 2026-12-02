@@ -16,7 +16,7 @@ import pytest
 
 from _aicomm_fakes import FAKE_ID, SENDER, make_message, make_ready, put_local, run_aicomm
 from _aicomm_fakes import aicomm_world as world  # noqa: F401  (the fixture)
-from aicomm import cli, protocol, spool
+from aicomm import cli, inbox, protocol, spool
 
 REPO = Path(__file__).resolve().parents[2]
 OTHER_ID = "01BBBBBBBBBBBBBBBBBBBBBBBB"
@@ -233,7 +233,7 @@ def test_unreadable_remote_json_is_still_passed_through_after_the_local_mail(
     assert r.out.index("本機信") < r.out.index("not json")
     assert r.out.endswith("not json: from demo-pm-t1\n")
     assert [line for line in r.err.splitlines() if "已原樣轉出" in line] == [
-        cli.SPOOL_REMOTE_UNREADABLE]
+        inbox.SPOOL_REMOTE_UNREADABLE]
 
 
 def test_a_truncated_remote_json_array_is_still_passed_through(world, monkeypatch, capsys):
@@ -247,7 +247,7 @@ def test_a_truncated_remote_json_array_is_still_passed_through(world, monkeypatc
     assert r.out.index("本機信") < r.out.index("遠端信")
     assert r.out.endswith(partial)
     assert [line for line in r.err.splitlines() if "已原樣轉出" in line] == [
-        cli.SPOOL_REMOTE_UNREADABLE]
+        inbox.SPOOL_REMOTE_UNREADABLE]
 
 
 def test_a_remote_array_with_a_non_message_is_passed_through_not_filtered(
@@ -260,7 +260,7 @@ def test_a_remote_array_with_a_non_message_is_passed_through_not_filtered(
     assert r.code == 0
     assert r.out.endswith(mixed)
     assert [line for line in r.err.splitlines() if "已原樣轉出" in line] == [
-        cli.SPOOL_REMOTE_UNREADABLE]
+        inbox.SPOOL_REMOTE_UNREADABLE]
 
 
 def test_an_empty_remote_success_is_still_explained_and_the_local_mail_delivered(
@@ -272,7 +272,7 @@ def test_an_empty_remote_success_is_still_explained_and_the_local_mail_delivered
     assert r.code == 0
     assert "本機信" in r.out
     assert [line for line in r.err.splitlines() if "已原樣轉出" in line] == [
-        cli.SPOOL_REMOTE_UNREADABLE]
+        inbox.SPOOL_REMOTE_UNREADABLE]
     state = json.loads((Path(world.spool_root) / SENDER / "read.json").read_text(encoding="utf-8"))
     assert message["id"] in state["read"]
 
@@ -288,7 +288,7 @@ def test_a_non_utf8_remote_answer_is_replaced_not_dropped_or_a_crash(world, monk
     assert r.out.index("本機信") < r.out.index("not json")
     assert r.out.endswith("not json: 壞\ufffd\n")  # the bad byte came through as a replacement
     assert [line for line in r.err.splitlines() if "已原樣轉出" in line] == [
-        cli.SPOOL_REMOTE_UNREADABLE]
+        inbox.SPOOL_REMOTE_UNREADABLE]
     state = json.loads((Path(world.spool_root) / SENDER / "read.json").read_text(encoding="utf-8"))
     assert message["id"] in state["read"]
 
@@ -309,13 +309,13 @@ def test_json_keeps_one_document_and_sends_the_unreadable_remote_text_to_stderr(
     assert r.code == 0
     assert [item["id"] for item in json.loads(r.out)] == [message["id"]]
     assert [line for line in r.err.splitlines() if "已原樣轉出" in line] == [
-        cli.SPOOL_REMOTE_UNREADABLE]
-    assert cli.SPOOL_REMOTE_RAW in r.err.splitlines()
+        inbox.SPOOL_REMOTE_UNREADABLE]
+    assert inbox.SPOOL_REMOTE_RAW in r.err.splitlines()
     assert "not json: from demo-pm-t1" in r.err
 
 
 def test_json_without_local_mail_is_still_one_empty_array(world, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_local_peek", lambda reader: True)  # the merged branch, no mail
+    monkeypatch.setattr(inbox, "_local_peek", lambda reader: True)  # the merged branch, no mail
     world.setenv("FAKE_ANG_READ_OUT", "not json\n")
     r = run_aicomm(["inbox", "--json"], monkeypatch, capsys)
     assert r.code == 0
@@ -387,7 +387,7 @@ def test_an_unread_body_is_never_cleaned_up(world, monkeypatch, capsys):
 
 
 def short_poll(monkeypatch):
-    monkeypatch.setattr(cli, "WAIT_POLL_INTERVAL", 0.02)
+    monkeypatch.setattr(inbox, "WAIT_POLL_INTERVAL", 0.02)
 
 
 def test_wait_returns_a_local_message_at_once_and_never_reads_remotely(world, monkeypatch, capsys):
@@ -443,7 +443,7 @@ def test_a_broken_local_write_still_reaps_the_wait_child(world, monkeypatch, cap
         _wait_for_file(pidfile)  # the child is really running when the write fails
         raise BrokenPipeError(32, "Broken pipe")
 
-    monkeypatch.setattr(cli, "_emit_locals", broken)
+    monkeypatch.setattr(inbox, "_emit_locals", broken)
     with pytest.raises(BrokenPipeError):
         run_aicomm(["inbox", "--wait", "30"], monkeypatch, capsys)
     deadline = time.monotonic() + 10
@@ -473,7 +473,7 @@ def test_wait_then_reads_both_sources_when_the_child_finishes_first(world, monke
     mine = local(world, content="本機也有")
     world.setenv("FAKE_ANG_READ_OUT", remote_json(remote(content="遠端先到")))
     # the child ends first; the local spool could not be looked at during the wait
-    monkeypatch.setattr(cli, "_deliver_local_if_any", lambda *a, **k: False)
+    monkeypatch.setattr(inbox, "_deliver_local_if_any", lambda *a, **k: False)
     short_poll(monkeypatch)
     r = run_aicomm(["inbox", "--wait", "5"], monkeypatch, capsys)
     assert r.code == 0
@@ -537,19 +537,19 @@ def test_wait_keeps_polling_a_child_that_stays_running(world, monkeypatch, capsy
     ready(world)
     world.setenv("FAKE_ANG_WAIT_EXIT", "3")
     calls = {"count": 0}
-    original = cli._deliver_local_if_any
+    original = inbox._deliver_local_if_any
 
     def counted(*args, **kwargs):
         calls["count"] += 1
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(cli, "_deliver_local_if_any", counted)
+    monkeypatch.setattr(inbox, "_deliver_local_if_any", counted)
     world.setenv("FAKE_ANG_WAIT_SLEEP", "0.15")
     short_poll(monkeypatch)
     r = run_aicomm(["inbox", "--wait", "5"], monkeypatch, capsys)
     assert r.code == 3
     assert calls["count"] >= 2          # the spool is looked at more than once
-    assert cli.WAIT_POLL_INTERVAL <= 1.0  # and at most a second apart by default
+    assert inbox.WAIT_POLL_INTERVAL <= 1.0  # and at most a second apart by default
 
 
 def test_a_held_lock_never_blocks_the_wait(world, monkeypatch, capsys):
