@@ -159,9 +159,9 @@ def test_read_backend_error_gives_no_hint(world, monkeypatch, capsys):
 
 
 def test_420_is_empty_read_treats_a_too_deep_json_as_not_empty():
-    from aicomm import cli
+    from aicomm import inbox
 
-    assert cli._is_empty_read("[" * 200000, True) is False
+    assert inbox._is_empty_read("[" * 200000, True) is False
 
 
 def test_420_a_too_deep_json_read_comes_back_verbatim_without_a_hint(world, monkeypatch, capsys):
