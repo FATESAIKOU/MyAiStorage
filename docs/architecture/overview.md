@@ -321,4 +321,4 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ## #663 aicomm 職責拆分（設計提案，待非作者審查）
 
-`cli → {inbox, local_send, exit_codes, sidecar_link}`；兩個新協調模組依賴 `exit_codes`／`protocol`／`spool`，不反向 import CLI；`spool → protocol`，`exit_codes` 是退出碼的單一來源。PR 1 後 CLI 暫時仍直接依賴 `protocol`／`spool`，PR 2 搬完移除。CLI 持有解析、遠端後援和既有共用叫醒，以窄 port 注入；inbox 管雙來源收件及 wait，local_send 管本機選路與發布。兩個實作 PR 依序處理 inbox、local_send；持久格式與行為沿用 #653。契約、測試接縫及風險見 `docs/design-notes/663-aicomm-split.md`；尚未實作。
+`cli → {inbox, local_send, exit_codes, sidecar_link}`；兩個新協調模組依賴 `exit_codes`／`protocol`／`spool`，不反向 import CLI；`spool → protocol`，`exit_codes` 是退出碼的單一來源。PR 2 完成後 CLI 已不直接 import `protocol`／`spool`。CLI 持有解析、遠端後援和既有共用叫醒，以窄 port 注入；inbox 管雙來源收件及 wait，local_send 管本機選路與發布。兩個實作 PR 依序處理 inbox、local_send；持久格式與行為沿用 #653。契約、測試接縫及風險見 `docs/design-notes/663-aicomm-split.md`；尚未實作。
