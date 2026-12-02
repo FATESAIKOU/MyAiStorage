@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 from typing import NamedTuple, Sequence
 
-from aicomm import __version__, exit_codes, inbox, protocol, sidecar_link, spool
+from aicomm import __version__, exit_codes, inbox, local_send, sidecar_link
 
 # The sidecar's documented default address. Not configurable; `AICOMM_SIDECAR` exists for
 # tests and manual runs only (a sidecar-opened agent never sees it).
@@ -136,12 +136,6 @@ TICKET_RE = re.compile(r"^[A-Za-z0-9._-]+#[0-9]+$")
 # with a blank or a newline cannot be spelled as `state-<state>` and is a `bad-answer`.
 STATE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
 WAKEABLE_STATES = ("idle", "running")
-
-# The local spool (#653). A message is published to the spool only when every one of the
-# route conditions holds (one `--to`, no `--mention`, a legal message and identity, a
-# valid ready marker, and the local sidecar saying the recipient can take it); anything
-# else goes to Angareion exactly once, so no message is ever dropped.
-PUBLISH_UNKNOWN_LINE = "aicomm: 本機 spool 的發布結果未知，勿重送（訊息可能已寫入）。"
 
 
 class UsageError(Exception):
@@ -638,7 +632,12 @@ def _cmd_send(args: argparse.Namespace) -> int:
 
     # The local path, when every one of its conditions holds. It never touches the peer
     # list and never calls Angareion; anything short of that falls through to Angareion.
-    local = _try_local_send(args, me, stdin_text)
+    local = local_send.try_send(
+        local_send.LocalSendOptions(
+            to=args.to, mention=args.mention, channel=args.channel, body=args.body,
+            urgency=args.urgency, ticket=args.ticket, ref=args.ref,
+            in_reply_to=args.in_reply_to, no_wake=args.no_wake, interrupt=args.interrupt),
+        me, stdin_text, ports=_local_ports())
     if local.handled:
         return local.code
 
@@ -690,93 +689,17 @@ def _cmd_send(args: argparse.Namespace) -> int:
     return exit_codes.EXIT_NOT_WOKEN if (args.require_wake and missed) else exit_codes.EXIT_OK
 
 
-class _LocalSend(NamedTuple):
-    """What the local path did: delivered (with its exit code), or fall back to Angareion."""
-
-    handled: bool
-    code: int = exit_codes.EXIT_OK
-    skip_wake: bool = False
-
-
-def _local_message(args: argparse.Namespace, identity: str, stdin_text: str | None) -> dict:
-    """The message the local path would publish; `protocol.MessageError` when it would not."""
-    attachments = protocol.build_attachments(args.ticket, args.ref)
-    return protocol.build_message(
-        identity=identity,
-        to=args.to,
-        channel=args.channel,
-        content=stdin_text if stdin_text is not None else args.body,
-        urgency=protocol.DEFAULT_URGENCY if args.urgency is None else args.urgency,
-        attachments=attachments,
-        in_reply_to=args.in_reply_to,
+def _local_ports() -> local_send.LocalSendPorts:
+    """What the local route gets, assembled on every run so a patched helper is used."""
+    return local_send.LocalSendPorts(
+        sidecar_base=lambda: sidecar_base(os.environ.get(SIDECAR_ENV)),
+        request=_request,
+        agent_state=_agent_state,
+        poke_local=_poke_local,
+        unknown_wake=lambda name: _unknown(name, REASON_INTERNAL_ERROR),
+        get_timeout=GET_TIMEOUT,
+        wakeable_states=WAKEABLE_STATES,
     )
-
-
-def _try_local_send(args: argparse.Namespace, me: str | None,
-                    stdin_text: str | None) -> _LocalSend:
-    """Publish locally when every route condition holds; never raises.
-
-    The conditions (design §3): one `--to` and no `--mention`; a legal identity and
-    message; a valid ready marker for the recipient; the local sidecar answering that
-    the recipient is `idle`/`running`; and a spool that takes the message. The `ready`
-    marker is checked before the lookup, so a recipient that never opted in costs no
-    request at all.
-    """
-    if args.to is None or args.mention:
-        return _LocalSend(False)
-    if not protocol.is_valid_address(me) or not protocol.is_valid_address(args.to):
-        return _LocalSend(False)
-    try:
-        message = _local_message(args, me, stdin_text)
-    except protocol.MessageError:
-        return _LocalSend(False)  # Angareion refuses it, with its own message and exit code
-    root = spool.spool_root()
-    if root is None or not spool.ready_is_valid(root, args.to):
-        return _LocalSend(False)
-
-    try:
-        base = sidecar_base(os.environ.get(SIDECAR_ENV))
-    except ValueError as e:
-        # The local route is available and the hook is broken: deliver through Angareion
-        # and poke nobody, instead of refusing a message the local path could have carried.
-        sys.stderr.write(f"aicomm: {e}；改走 Angareion，本次不叫醒\n")
-        return _LocalSend(False, skip_wake=True)
-
-    quoted = urllib.parse.quote(args.to, safe="")
-    try:
-        status, body = _request("GET", f"{base}/agents/{quoted}", None, GET_TIMEOUT)
-    except (http.client.HTTPException, OSError, urllib.error.URLError):
-        return _LocalSend(False)
-    if status != 200:
-        return _LocalSend(False)
-    state = _agent_state(body)
-    if state not in WAKEABLE_STATES:
-        return _LocalSend(False)
-
-    try:
-        published = spool.publish(root, args.to, message)
-    except (spool.SpoolError, OSError):
-        return _LocalSend(False)  # nothing was delivered; Angareion takes the message
-    if published.kind == spool.PUBLISH_FAILED:
-        return _LocalSend(False)
-    for warning in published.warnings:
-        sys.stderr.write(f"aicomm: {warning}\n")
-
-    sys.stdout.write(message["id"] + "\n")
-    sys.stdout.flush()
-    if published.kind == spool.PUBLISH_UNKNOWN:
-        sys.stderr.write(PUBLISH_UNKNOWN_LINE + "\n")
-        return _LocalSend(True, exit_codes.EXIT_OK)
-    if args.no_wake or args.to == me:
-        return _LocalSend(True, exit_codes.EXIT_OK)
-    try:
-        result = _poke_local(base, args.to, state, args.interrupt, message["id"])
-    except Exception:  # noqa: BLE001 - the message is already delivered; only waking may fail
-        result = _unknown(args.to, REASON_INTERNAL_ERROR)
-    sys.stderr.write(result.line + "\n")
-    # The message is in the spool: waking cannot fail the send, and `--require-wake` does
-    # not turn this into exit 4 (J-653-13) - a local message is never resent either way.
-    return _LocalSend(True, exit_codes.EXIT_OK)
 
 
 def _poke_local(base: str, name: str, state: str, interrupt: bool,

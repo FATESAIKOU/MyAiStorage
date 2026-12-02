@@ -126,22 +126,27 @@ def test_aicomm_imports_neither_the_seat_grammar_nor_the_other_packages():
 
 def test_an_invalid_name_is_not_routeable_whatever_role_word_it_carries(world, monkeypatch, capsys):
     """`demo-pm-t1-1` and `x-impl-y` are invalid names; validity, not the role, decides."""
-    from aicomm import cli, protocol
+    from aicomm import local_send, protocol
 
     for name in ("demo-pm-t1-1", "x-impl-y", "x-pm-y", "demo-impl-t1-1"):
         assert (protocol.is_valid_address(name) is False) == (name in ("demo-pm-t1-1", "x-impl-y"))
 
-    class Args:
-        to = "demo-pm-t1-1"
-        mention: list = []
-        ticket = None
-        ref: list = []
-        channel = "team-demo"
-        body = "hi"
-        urgency = None
-        in_reply_to = None
+    def options(to: str) -> local_send.LocalSendOptions:
+        return local_send.LocalSendOptions(
+            to=to, mention=[], channel="team-demo", body="hi", urgency=None, ticket=None,
+            ref=[], in_reply_to=None, no_wake=False, interrupt=False)
+
+    def not_called(*args, **kwargs):
+        raise AssertionError("no port may be touched for an invalid name")
+
+    # real-shaped ports, every one of them refusing to be called: validity is checked
+    # before the ready marker, the sidecar or the spool is touched.
+    ports = local_send.LocalSendPorts(
+        sidecar_base=not_called, request=not_called, agent_state=not_called,
+        poke_local=not_called, unknown_wake=not_called, get_timeout=3.0,
+        wakeable_states=("idle", "running"))
 
     # an invalid recipient never takes the local route, and no role word changes that
     for recipient in ("demo-pm-t1-1", "x-impl-y"):
-        Args.to = recipient
-        assert cli._try_local_send(Args(), "demo-impl-t1-1", None).handled is False
+        assert local_send.try_send(options(recipient), "demo-impl-t1-1", None,
+                                   ports=ports).handled is False

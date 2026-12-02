@@ -3,13 +3,16 @@ import _guard  # noqa: F401  (T8: these helpers need isolation)
 """C-8: one source for the five exit codes, and the direction of the new modules (#663).
 
 The command's exit codes are part of its contract, so they are defined once, in
-`aicomm.exit_codes`; `cli` and `inbox` take them from there, and nothing in `inbox` imports
-`cli` back. Every check is on the AST, so a comment or a docstring cannot satisfy it.
+`aicomm.exit_codes`; `cli`, `inbox` and `local_send` take them from there, and nothing in
+`inbox` or `local_send` imports `cli` back. Every check is on the AST, so a comment or a
+docstring cannot satisfy it.
 """
 
 import ast
 import sys
 from pathlib import Path
+
+import pytest
 
 from aicomm import exit_codes
 
@@ -140,8 +143,9 @@ def test_c8_the_no_reverse_import_guard_catches_an_appended_relative_import():
     assert "cli" in _submodules_of_source(text)
 
 
-def test_c8_inbox_takes_the_codes_from_exit_codes_and_does_not_import_cli():
-    modules = _aicomm_modules("inbox.py")
+@pytest.mark.parametrize("name", ["inbox.py", "local_send.py"])
+def test_c8_the_new_modules_take_the_codes_from_exit_codes_and_do_not_import_cli(name):
+    modules = _aicomm_modules(name)
     assert "exit_codes" in modules
     assert "cli" not in modules
     assert modules <= {"exit_codes", "protocol", "spool"}, modules
@@ -151,9 +155,17 @@ def test_c8_cli_takes_the_codes_from_exit_codes():
     assert "exit_codes" in _aicomm_modules("cli.py")
 
 
-def test_c8_cli_and_inbox_read_the_codes_as_exit_codes_attributes():
-    for name in ("cli.py", "inbox.py"):
+def test_c8_cli_and_the_new_modules_read_the_codes_as_exit_codes_attributes():
+    for name in ("cli.py", "inbox.py", "local_send.py"):
         used = {node.attr for node in ast.walk(_tree(name))
                 if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
                 and node.value.id == "exit_codes"}
         assert used and used <= set(CODES), (name, used)
+
+
+def test_c8_local_send_defaults_a_delivered_result_to_the_ok_code():
+    """The result's default is the shared constant, not a second zero written down."""
+    from aicomm import local_send
+
+    assert local_send.LocalSendResult(False).code == exit_codes.EXIT_OK
+    assert local_send.LocalSendResult(False).skip_wake is False
