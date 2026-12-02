@@ -108,3 +108,5 @@
 | D-55 | （PR A 已實作〔#659〕；設計 v5 經五輪非作者審查並合併〔#657〕；tick 讀 spool 等 PR B 見 #661）#653 PR A：單一 `--to` 且沒有任何 `--mention` 時，目標在本機 sidecar 為 idle／running、ready 版本及身份相容且同 uid 存取檢查成立，走本機 spool；其餘走 Angareion。非 wait inbox 每次讀兩來源；wait 以子行程執行 `angareion wait` 等遠端、父行程每秒輪詢本機，本機先到即終止子行程並輸出；共用檔案契約凍結（先建 `messages/`、後寫 ready；只有 ready 無 `messages/` 無效），PMO 讀取與帳本列 PR B。發布後 poke 失敗或發布結果未知 exit 0，不重送；留痕及風險見設計。 | 降低同機發送額度，保留額外收件語意。 | 架構師；PM J-653-9～21 | #653；`docs/design-notes/653-local-delivery.md` |
 
 | D-58 | **設計提案，待非作者審查**：#663 將 aicomm inbox 與本機送信協調拆為各自模組，以 CLI 組裝窄 port；共用 wake 實作及 D-28 跨機職責留 CLI，退出碼統一定義於獨立 `exit_codes`，行為及 #653 持久契約不變。 | 分離收件與發布的審查風險，同時避免反向 import 與重複叫醒規則；完整契約與驗證見設計。 | 架構師作者提案 | #663；`docs/design-notes/663-aicomm-split.md` |
+
+| D-59 | **設計提案 v3，待非作者審查**：#661 的 PMO 讀信以 SQLite 佇列及游標快照可重放，spool 延用 #653 協定，外部副作用未知須人工解決；PMO 身分遠端讀者限定 pmo tick／inbox，直送接收時間為首次觀察時刻。 | J-661-1 接受讀者獨占與時間取捨；首次觀察可晚於實際到達，舊信可能影響看門狗，故障與重建限制詳見設計。 | PM J-661-1～2；架構師 | #661；`docs/design-notes/661-pmo-local-inbox.md` |
