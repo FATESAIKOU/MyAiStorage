@@ -318,3 +318,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 ## #660 PMO 送信後叫醒（設計提案 v3，待非作者審查）
 
 `pmo send` 送出成功後，Mac team 用既有 `pmo.ops.poke` 叫醒，worker team 印一行交由 MyPMO 叫醒的說明；不建立 PMO ready。 send 的 log 與 team state 記錄成功後才處理叫醒；`pmo reply` 及各埠不改。404／409 印預期資訊，連線等結果未知印警告；不重送，`--no-ack` 不取消叫醒。PMO spool 讀取與共用游標移至 #661；已知送信逾時限制及部署前提見 `docs/design-notes/660-pmo-local-delivery.md`。
+
+## #663 aicomm 職責拆分（設計提案，待非作者審查）
+
+`cli → {inbox, local_send}`；兩者依賴 `protocol`／`spool`，不反向 import CLI。CLI 持有解析、遠端後援和既有共用叫醒，以窄 port 注入；inbox 管雙來源收件及 wait，local_send 管本機選路與發布。兩個實作 PR 依序處理 inbox、local_send；持久格式與行為沿用 #653。契約、測試接縫及風險見 `docs/design-notes/663-aicomm-split.md`；尚未實作。

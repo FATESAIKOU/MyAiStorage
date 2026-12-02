@@ -106,3 +106,5 @@
 
 | D-56 | **設計 v3（非作者審查兩輪：可以）**：#660 `pmo send` 送出成功後，Mac team 用既有 `pmo.ops.poke` 叫醒，worker team 印一行交由 MyPMO 叫醒的說明；不建立 PMO ready。 send 的 log 與 team state 記錄成功後才處理叫醒；`pmo reply` 及各埠不改。404／409 印預期資訊，連線等結果未知印警告；不重送，`--no-ack` 不取消叫醒。 | 沿用派工頻道與既有 poke，worker 由 MyPMO 負責；#661 另處理 PMO 直送收信。 | PM J-660-1～6；架構師設計 | #660；`docs/design-notes/660-pmo-local-delivery.md`；#661 |
 | D-55 | （PR A 已實作〔#659〕；設計 v5 經五輪非作者審查並合併〔#657〕；tick 讀 spool 等 PR B 見 #661）#653 PR A：單一 `--to` 且沒有任何 `--mention` 時，目標在本機 sidecar 為 idle／running、ready 版本及身份相容且同 uid 存取檢查成立，走本機 spool；其餘走 Angareion。非 wait inbox 每次讀兩來源；wait 以子行程執行 `angareion wait` 等遠端、父行程每秒輪詢本機，本機先到即終止子行程並輸出；共用檔案契約凍結（先建 `messages/`、後寫 ready；只有 ready 無 `messages/` 無效），PMO 讀取與帳本列 PR B。發布後 poke 失敗或發布結果未知 exit 0，不重送；留痕及風險見設計。 | 降低同機發送額度，保留額外收件語意。 | 架構師；PM J-653-9～21 | #653；`docs/design-notes/653-local-delivery.md` |
+
+| D-58 | **設計提案，待非作者審查**：#663 將 aicomm inbox 與本機送信協調拆為各自模組，以 CLI 組裝窄 port；共用 wake 實作及 D-28 跨機職責留 CLI，行為及 #653 持久契約不變。 | 分離收件與發布的審查風險，同時避免反向 import 與重複叫醒規則；完整契約與驗證見設計。 | 架構師作者提案 | #663；`docs/design-notes/663-aicomm-split.md` |
