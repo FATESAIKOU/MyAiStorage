@@ -46,8 +46,16 @@ def write_json(path: Path, data: object, *, sort_keys: bool = False) -> None:
     temporary = path.with_name(f"{path.name}.tmp.{os.getpid()}")
     text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n"
     try:
-        temporary.write_text(text, encoding="utf-8")
+        with temporary.open("w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     except OSError as error:
         temporary.unlink(missing_ok=True)  # 失敗時不留半截的暫存檔
         raise SchemaError(f"state 檔寫不起來 {path}：{error}") from error

@@ -26,7 +26,11 @@ pmo inbox list [--json]                                         # 唯讀：收�
 pmo inbox ack <工作 ID> [--issue <repo#n>] [--schedule 立即開工|排入待開工佇列]
 pmo inbox report <工作 ID> --status <狀態> [--issue <…>] [--pr <…>] [--body -|<文字>]
 pmo inbox decision-send --body -|'<JSON>'                       # 送決定題（urgency 8）
-pmo inbox rebuild [--since <後端時刻>] [--dry-run]              # 由 angareion log 重建收件帳本
+pmo inbox rebuild [--since <後端時刻>] [--dry-run]              # 合併遠端 log 與留存直送資料
+pmo inbox resolve <id> --action ack (--sent <outgoing-id> | --not-sent)
+pmo inbox resolve-conflict <id> --keep local|remote
+pmo inbox cursor-cutover                                        # 停用同身份其他讀者後切換
+pmo inbox cursor-rollback                                       # 清完佇列與未讀後回退
 pmo inbox handoff-close <id>                                    # 結案一筆交接出去的群請求
 pmo check <team>                                                # 派工前預檢（逐項 OK／FAIL）
 pmo send <team> <owner/repo#n> [--no-ack] --body -|'<文字>'                # 送指示信、寫 team 狀態、叫醒 team PM
@@ -119,7 +123,11 @@ PMO 身分讀信**只有一個讀者**：`pmo tick`。`angareion read`／`aicomm
 - **`pmo inbox ack <工作 ID> [--issue …] [--schedule …]`**：手動補發 ack；預設沿用既有的工單號與安排。查無工作 ID 是 exit 1。
 - **`pmo inbox list [--json]`**：唯讀檢視帳本（`[inbox] 秘書工作共 n 筆`）。`--json` 原樣給程式用。
 - **`pmo inbox decision-send --body -`**：送決定題（urgency 8）。JSON 不合格式是 exit 1。收到的作答由 tick 印 `[decision]`，**只印、不是授權**。
-- **`pmo inbox rebuild [--since …] [--dry-run]`**：以 Angareion 為準重建本機帳本。印重建幾筆、新增／更新哪些、`team` 重建不出來的清單、保留的 `notified.poke` 筆數。**`team` 與急件叫醒紀錄不可重建**（log 沒有那個資訊）：重建只補有值的欄位，log 沒說的一律保留本機的值；帳本整個不見時那幾欄就是空的。
+- **`pmo inbox rebuild [--since …] [--dry-run]`**：在 round 鎖下合併 Angareion log、持久佇列與留存直送正文重建本機帳本；不發 ack、不移動游標。直送資料可能已清理或遺失，輸出會警告無法保證完整；dry-run 不寫任何檔案：round 鎖檔尚不存在時直接唯讀，存在時驗 owner／mode 並限時取得既有鎖，不安全或逾時則拒絕。印重建幾筆、新增／更新哪些、`team` 重建不出來的清單、保留的 `notified.poke` 筆數。**`team` 與急件叫醒紀錄不可重建**（log 沒有那個資訊）：重建只補有值的欄位，log 沒說的一律保留本機的值；帳本整個不見時那幾欄就是空的。
+- **結果不明的 ack**：停止自動重送；先停止同身份讀者、查 Angareion log 的收件者、thread 與內容，再檢查 ledger。確定已送用 `pmo inbox resolve <id> --action ack --sent <outgoing-id>`；確定未送用 `pmo inbox resolve <id> --action ack --not-sent`；無法確認就保持 unknown。指令只記錄狀態，不送信；`--sent` 僅驗證 26 字元 ULID 格式，不在線查證。
+- **內容衝突**：停止同身份讀者並備份佇列，核對兩份證據及已發生的副作用；`pmo inbox resolve-conflict <id> --keep local|remote` 留存雙方證據與審計，不重置已完成階段或自動重送。
+- **切換／回退**：先停止 PMO 身分的其他讀者並備份游標、佇列、spool、帳本與 team state；執行 `pmo inbox cursor-cutover`，確認 `test ! -e "$ANGAREION_STATE_DIR/cursor-<identity-slug>.json"`（依實際路徑／身分替換）後才啟用 tick／inbox。舊 cron、直接 `angareion read` 與 `aicomm inbox` 不得讀 PMO 身分。回退前清完佇列、unknown 與未讀 spool，再執行 `pmo inbox cursor-rollback`；它移除 ready 並還原已提交游標，之後才啟用舊讀者。已在途的直送仍可能寫入 spool，舊遠端讀者不會讀這些信；保留正文並人工處理。中斷時保持所有讀者停止，檢查佇列、原游標與備份後重試或人工修復；不得刪掉未處理佇列。
+- **本機直送時間**：PMO 以首次成功掃描觀察的時刻作為 received_at，不是實際送達時刻。規律成功的 tick 才可用 tick 間隔估計延遲；停機、鎖逾時、時鐘跳變或間隔超過 10 分鐘時可能提前 poke／升級，晚掃到的舊活動也可能抑制升級或讓同 ticket ack 停止看門狗。
 - **`pmo inbox handoff-close <id>`**：結案一筆交接出去的群請求，之後不再印 `[group-sweep-due]`。查無 id 是 exit 1。
 
 ## 定時叫醒：`pmo wake`

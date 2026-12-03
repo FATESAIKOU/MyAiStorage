@@ -261,15 +261,15 @@ def test_inbox_read_duplicate_work(pmo_env):
     # 再次讀取相同信件
     rc, out, err = run_cli(["inbox", "read"], pmo_env, msgs=[E.secretary_msg()])
     assert rc == 0
-    assert f"重複工作 {ULID_1}，補發 ack" in out
+    assert f"工作 {ULID_1} 已存在，略過重複處理" in out
 
     # 驗證狀態檔未被洗掉（保留原工單號）
     st = ledger.load_state(pmo_env.state_dir)
     assert st["items"][ULID_1]["issue"] == "demo#230"
 
-    # 驗證補發之 ack 帶有原工單號
-    (send,) = pmo_env.sends()
-    assert "- 建立工單：demo#230" in send.body
+    # 已存在工作不再自動補發 ack。
+    assert pmo_env.sends() == []
+    assert list(st["items"]) == [ULID_1]
 
 
 # --------------------------------------------------------------------------- #
@@ -1116,12 +1116,12 @@ def test_inbox_report_says_sent_when_ledger_write_fails(pmo_env, monkeypatch):
 
 
 def test_duplicate_work_ack_keeps_existing_schedule(pmo_env):
-    """重複工作的補發 ack 要沿用既有 schedule，不是寫死預設（L-3）。"""
+    """已存在工作不補發，既有 schedule 不變（J-661-4）。"""
     seed_item(pmo_env, schedule="立即開工")
     rc, out, _ = run_cli(["inbox", "read"], pmo_env, msgs=[E.secretary_msg()])
     assert rc == 0
-    (send,) = pmo_env.sends()
-    assert "- 預估安排：立即開工" in send.body
+    assert pmo_env.sends() == []
+    assert ledger.load_state(pmo_env.state_dir)["items"][ULID_1]["schedule"] == "立即開工"
 
 
 def test_report_keeps_the_ledger_pr_when_flag_is_omitted(pmo_env):
@@ -1170,17 +1170,25 @@ def test_closed_team_state_is_not_acked(pmo_env):
 
 
 def test_duplicate_ack_failure_is_warned(pmo_env):
-    """補發 ack 送不出去時要印 `[warn]`（新工作的 ack 失敗已有測試，L-3）。"""
+    """首次 ack 逾時要警告，結果不明時後續不得自動重送（J-661-4）。"""
     from pmo.fakes import FakeAngareion
 
-    seed_item(pmo_env, issue="demo#230")
-    pmo_env.ang = FakeAngareion([E.secretary_msg()])
-    pmo_env.ang.errors["send"] = PortError("network failure")
+    class TimedOutAngareion(FakeAngareion):
+        attempts = 0
+        def send(self, **kwargs):
+            self.attempts += 1
+            raise TimeoutError("result unknown")
 
+    pmo_env.ang = TimedOutAngareion([E.secretary_msg()])
     rc, out, _ = run_cli(["inbox", "read"], pmo_env)
     assert rc == 0
-    assert "重複工作" in out
-    assert "補發 ack 失敗" in out
+    assert "[warn]" in out and "結果未知" in out
+    assert pmo_env.ang.attempts == 1
+    rc, _, err = run_cli(["inbox", "read"], pmo_env)
+    assert rc == 0
+    assert "unknown" in err
+    assert pmo_env.ang.attempts == 1
+    assert pmo_env.sends() == []
 
 
 def test_lowercase_ulid_is_rejected_by_ack_and_report(pmo_env):
@@ -1567,3 +1575,12 @@ def test_legacy_decision_answer_still_prints_and_acks(pmo_env, datatype):
     (send,) = pmo_env.sends()
     assert send.body.startswith(f"# 收到叫人：{ULID_3}")
 
+
+
+def test_decision_duplicate_in_one_batch_reports_dedupe_without_reprocessing(pmo_env):
+    msg = _decision_msg(sender=SECRETARY_IDENTITY, channel=DISPATCH_CHANNEL)
+    rc, out, err = run_cli(['inbox', 'read'], pmo_env, msgs=[msg, msg])
+    assert rc == 0, err
+    assert out.count(f'[poke] 秘書急件 id={ULID_3}') == 1
+    assert out.count(f'[dedupe] 秘書急件 id={ULID_3} 已叫過') == 1
+    assert pmo_env.sends() == []

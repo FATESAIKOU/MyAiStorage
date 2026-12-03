@@ -261,13 +261,10 @@ def test_resent_ack_reuses_rebuilt_issue_and_schedule_without_reopening(pmo_env)
     tmp.ang.pending.append(letter_msg())
     rc2, out, err = run_cli(["inbox", "read"], tmp)
     assert (rc2, err) == (0, "")
-    assert f"[secretary] 重複工作 {ULID_1}，補發 ack" in out
+    assert f"[secretary] 工作 {ULID_1} 已存在，略過重複處理" in out
     assert "收到新工作" not in out  # 不重開工單
 
-    (resent,) = tmp.sends()
-    assert resent.in_reply_to == ULID_1
-    assert f"- 建立工單：{ISSUE}" in resent.body
-    assert "- 預估安排：立即開工" in resent.body
+    assert tmp.sends() == []
 
     state = read_ledger(tmp)
     assert list(state["items"]) == [ULID_1]  # 沒有新的項目被開出來

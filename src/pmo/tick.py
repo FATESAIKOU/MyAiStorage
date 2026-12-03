@@ -142,6 +142,10 @@ def tick(ctx: Ctx) -> None:
     exits 2 without touching `tick.json`, the ledger or any team state.
     """
     assert_pmo_identity(ctx.config)
+    _tick_round(ctx)
+
+
+def _tick_round(ctx: Ctx) -> None:
     run = _new_run(ctx)
     _precheck(run)
     _warn_if_stale(run)
@@ -204,7 +208,10 @@ def _run_step(run: TickRun, step: Step) -> None:
     try:
         step.run(run)
     except (SchemaError, PortError, OSError) as error:
-        if step.fatal:
+        from .ports import CursorNotMigrated
+        if step.name == READ_STEP and isinstance(error, CursorNotMigrated):
+            raise SchemaError(str(error)) from error
+        if step.fatal or (step.name == READ_STEP and isinstance(error, SchemaError)):
             raise
         if isinstance(error, PortError):
             detail = (
@@ -218,8 +225,9 @@ def _run_step(run: TickRun, step: Step) -> None:
                 f"[要本人處理] {step.name}出錯（state／磁碟）：{one_line(error)}"
             )
     finally:
-        for event in run.events[before:]:
-            run.ctx.emit(event)
+        if not (step.name == READ_STEP and getattr(run.ctx, '_receive_events_emitted', False)):
+            for event in run.events[before:]:
+                run.ctx.emit(event)
 
 
 def _emit_idle(run: TickRun) -> None:

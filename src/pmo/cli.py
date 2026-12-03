@@ -69,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_inbox = sub.add_parser(
         "inbox",
-        help="PMO 收件匣：read / list / ack / report / decision-send / rebuild / handoff-close",
+        help="PMO 收件匣：read / list / ack / report / decision-send / rebuild / resolve / resolve-conflict / cursor-cutover / cursor-rollback / handoff-close",
     )
     inbox_sub = sp_inbox.add_subparsers(dest="inbox_cmd", required=True)
 
@@ -101,6 +101,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_irb = inbox_sub.add_parser("rebuild", help="從 angareion log 重建收件帳本（帳本以 Angareion 為準，本機是快取）")
     sp_irb.add_argument("--since", default=None, help="只重建這個時刻（含）之後的信（遞給後端的 log）")
     sp_irb.add_argument("--dry-run", action="store_true", help="只算差異，不寫帳本")
+
+    from . import inbox_resolve
+    inbox_resolve.add_parsers(inbox_sub)
+    from . import cursor_cutover
+    cursor_cutover.add_parsers(inbox_sub)
 
     sp_ihc = inbox_sub.add_parser(
         "handoff-close",
@@ -168,6 +173,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cmd_inbox(ctx: Ctx, args: argparse.Namespace) -> int:
     subcmd = getattr(args, "inbox_cmd", None)
+    if subcmd in ("cursor-cutover", "cursor-rollback"):
+        from .cursor_cutover import dispatch
+        return dispatch(ctx, args)
+    if subcmd in ("resolve", "resolve-conflict"):
+        from .inbox_resolve import dispatch
+        return dispatch(ctx, args)
     if subcmd == "read":
         return cmd_inbox_read(ctx)
     if subcmd == "list":
@@ -205,7 +216,7 @@ def cmd_inbox_read(ctx: Ctx) -> int:
 
     if not events:
         ctx.emit("[inbox] 沒有新信件")
-    else:
+    elif not getattr(ctx, '_receive_events_emitted', False):
         for event in events:
             ctx.emit(event)
     return 0
@@ -386,6 +397,8 @@ def cmd_inbox_rebuild(ctx: Ctx, args: argparse.Namespace) -> int:
         f"[rebuild] notified.poke：{report.poke_kept} 筆保留（急件去重只有本機有、"
         f"log 重建不出來；照原樣留著，不會多叫醒）"
     )
+    if report.local_incomplete:
+        ctx.emit("[rebuild] [warn] 直送歷史可能不完整：已清理、遺失或未備份的正文無法重建")
     if args.dry_run:
         ctx.emit("[rebuild] [dry-run] 只算差異，帳本未寫")
     return 0
