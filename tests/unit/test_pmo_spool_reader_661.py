@@ -1,5 +1,6 @@
 import _guard
 
+import copy
 import json
 import os
 
@@ -126,6 +127,37 @@ def test_shared_envelope_vectors_pmo():
     assert _spool_protocol.read_envelope(ENVELOPE) == MESSAGE
     with pytest.raises(ValueError):
         _spool_protocol.read_envelope({**ENVELOPE, 'version': 2})
+
+
+def _vector_cases(expect):
+    from _spool_vectors import VECTORS
+    return [
+        pytest.param(copy.deepcopy(vector['envelope']), id=vector['name'])
+        for vector in VECTORS
+        if vector['expect'] == expect
+    ]
+
+
+@pytest.mark.parametrize('envelope', _vector_cases('accept'))
+def test_pmo_accepts_shared_vector(envelope):
+    from pmo import _spool_protocol
+    assert _spool_protocol.read_envelope(envelope) == envelope['message']
+
+
+@pytest.mark.parametrize('envelope', _vector_cases('reject'))
+def test_pmo_rejects_shared_vector(envelope):
+    from pmo import _spool_protocol
+    with pytest.raises(ValueError):
+        _spool_protocol.read_envelope(envelope)
+
+
+@pytest.mark.parametrize('envelope', _vector_cases('pmo-rejects'))
+def test_pmo_rejects_intentional_pmo_only_strict_vector(envelope):
+    # Intentional (#677): these are exactly the frozen-contract rules pmo applies and
+    # aicomm, as the writer of these files, does not.  See _spool_vectors.
+    from pmo import _spool_protocol
+    with pytest.raises(ValueError):
+        _spool_protocol.read_envelope(envelope)
 
 
 def test_failed_queue_commit_does_not_mark(tmp_path, monkeypatch):
