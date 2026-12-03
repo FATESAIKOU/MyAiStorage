@@ -57,6 +57,7 @@ class FakeAngareion:
         self.log_calls: list[dict[str, str | None]] = []
         self.errors: dict[str, PortError] = {}
         self._next = 0
+        self._snapshot_history: list[dict] = []
 
     def _maybe_fail(self, method: str) -> None:
         error = self.errors.get(method)
@@ -73,7 +74,11 @@ class FakeAngareion:
         urgency: int | None = None,
         ref: str | None = None,
     ) -> str:
-        self._maybe_fail("send")
+        from .ports import SendNotStarted
+        try:
+            self._maybe_fail("send")
+        except PortError as error:
+            raise SendNotStarted(str(error)) from error
         self._next += 1
         message_id = f"{FAKE_ID_PREFIX}{self._next:03d}"
         self.sent.append(
@@ -94,6 +99,35 @@ class FakeAngareion:
         self._maybe_fail("read")
         delivering, self.pending = self.pending, []
         return delivering
+
+    def read_snapshot(self, state_dir: str) -> list[dict]:
+        """Model backend history plus a disposable, snapshot-controlled cursor."""
+        import json
+        import os
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from .inbox import as_dict
+        path = Path(state_dir) / ('cursor-' + os.environ.get('ANGAREION_IDENTITY', '') + '.json')
+        position = 0
+        if path.exists():
+            data = json.loads(path.read_bytes())
+            position = int(data.get('fake', {}).get('position') or 0)
+        if position > len(self._snapshot_history):
+            position = 0  # a new fake backend instance starts a new history
+        for message in self.read():
+            record = as_dict(message)
+            stamp = record.get('received_at') or ''
+            try:
+                moment = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                record['at'] = moment.isoformat()
+            except (AttributeError, ValueError):
+                record['at'] = '1970-01-01T00:00:00+00:00'
+            self._snapshot_history.append(record)
+        result = list(self._snapshot_history[position:])
+        path.write_text(json.dumps({'fake': {'position': str(len(self._snapshot_history)), 'at': None, 'seen': []}}))
+        return result
 
     def log(
         self,

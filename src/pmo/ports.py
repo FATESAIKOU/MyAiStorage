@@ -41,6 +41,14 @@ class PortError(RuntimeError):
         self.returncode = returncode
 
 
+class CursorNotMigrated(PortError):
+    """A legacy cursor has not yet been retired for the durable reader."""
+
+
+class SendNotStarted(PortError):
+    """The sender can prove no external send was attempted."""
+
+
 class AicommTimeout(PortError):
     """The `aicomm send` child timed out: the message may or may not be written.
 

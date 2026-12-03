@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -74,10 +75,32 @@ def _take_guard(entry: _LockEntry, deadline: float | None) -> None:
         raise _Expired()
 
 
-def _take_flock(path: Path, deadline: float | None) -> int:
+def _validate_secure_fd(fd: int, path: Path) -> None:
+    info = os.fstat(fd)
+    named = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) not in (0o600, 0o644)
+            or not stat.S_ISREG(named.st_mode)
+            or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
+        raise OSError('unsafe round lock')
+
+
+def _take_flock(path: Path, deadline: float | None, *, existing_only: bool = False, secure: bool = False) -> int:
     """開 fd 並取得 flock；有期限時 `LOCK_NB` 重試到期限為止（到期丟 `_Expired`）。"""
+    def open_lock():
+        flags = os.O_RDWR | (0 if existing_only else os.O_CREAT)
+        if secure:
+            flags |= getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(str(path), flags, 0o600 if secure else 0o666)
+        if secure:
+            try:
+                _validate_secure_fd(fd, path)
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
     if deadline is None:
-        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o666)
+        fd = open_lock()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
         except BaseException:
@@ -86,7 +109,7 @@ def _take_flock(path: Path, deadline: float | None) -> int:
         return fd
 
     while True:
-        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o666)
+        fd = open_lock()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -103,7 +126,7 @@ def _take_flock(path: Path, deadline: float | None) -> int:
 
 
 @contextmanager
-def path_lock(path: Path, *, timeout: float | None = None) -> Iterator[None]:
+def path_lock(path: Path, *, timeout: float | None = None, existing_only: bool = False, secure: bool = False) -> Iterator[None]:
     """跨進程 flock ＋進程內可重入鎖，綁在一個檔案路徑上。
 
     - 同一線程可重入（巢狀拿同一路徑不會死鎖，flock 只開一次）；
@@ -112,7 +135,8 @@ def path_lock(path: Path, *, timeout: float | None = None) -> Iterator[None]:
       深度、fd 或 `RLock` 的殘留（之後仍取得到）。
     """
     lock_path = Path(path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if not existing_only:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
     entry = _entry_for(lock_path)
     # `timeout=None` 一直等；給秒數時 RLock 與 flock 輪詢共用同一個期限。
     # `given` 是呼叫端原值（負值照傳，不夾成 0.0），只有拿來算期限時才夾。
@@ -127,9 +151,11 @@ def path_lock(path: Path, *, timeout: float | None = None) -> Iterator[None]:
     try:
         if entry.depth == 0:
             try:
-                entry.fd = _take_flock(lock_path, deadline)
+                entry.fd = _take_flock(lock_path, deadline, existing_only=existing_only, secure=secure)
             except _Expired:
                 raise LockTimeout(lock_path, given) from None
+        elif secure and entry.fd is not None:
+            _validate_secure_fd(entry.fd, lock_path)
         entry.depth += 1
         try:
             yield

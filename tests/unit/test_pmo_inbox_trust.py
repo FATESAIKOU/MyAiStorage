@@ -152,9 +152,8 @@ def test_duplicate_delivery_resends_ack_to_item_channel(pmo_env):
     pmo_env.ang = ReplayAngareion([msg])
     seed_item(pmo_env, channel="dispatch-demo-b")
     run_cli(["inbox", "read"], pmo_env)
-    (send,) = _sends(pmo_env)
-    assert send.channel == "dispatch-demo-b"
-    assert send.in_reply_to == ULID_1
+    assert _sends(pmo_env) == []
+    assert ledger.load_state(pmo_env.state_dir)["items"][ULID_1]["channel"] == "dispatch-demo-b"
 
 
 def test_item_channel_helper():

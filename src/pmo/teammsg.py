@@ -160,6 +160,10 @@ def process_team_messages(
         for team in active_teams(ctx.config):
             if team.pm != sender:
                 continue
+            # A directly delivered message belongs to a team only on that
+            # team's configured channel. Remote messages retain legacy rules.
+            if msg.get('_pmo_receive_source') == 'local' and channel != team.channel:
+                continue
             key = team.key
             if key in skipped:
                 continue

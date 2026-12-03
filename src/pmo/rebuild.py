@@ -24,7 +24,12 @@ D-5：收件帳本以 Angareion 為準，本機是快取，可以重建。重建
 
 from __future__ import annotations
 
+import json
+import os
+from contextlib import nullcontext
 import re
+import sqlite3
+from pathlib import Path
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Mapping
@@ -50,6 +55,8 @@ __all__ = [
 
 #: 叫人 ack 的第一行（`inbox.build_call_ack_body` 寫出來的樣式）；重建拿它當
 #: `angareion log --grep` 的字樣，別的信不吃到。
+DRY_RUN_LOCK_TIMEOUT = 10.0
+
 CALL_ACK_MARK = "# 收到叫人："
 
 #: 樣板佔位字（照 `build_ack_body`／`build_report_body` 的寫法）：出現它等於
@@ -389,6 +396,7 @@ class RebuildReport:
     team_blank: list[str]
     call_notified: int
     poke_kept: int
+    local_incomplete: bool = True
 
 
 # --------------------------------------------------------------------------- #
@@ -397,6 +405,84 @@ class RebuildReport:
 
 
 def rebuild(ctx: Ctx, since: str | None = None, dry_run: bool = False) -> RebuildReport:
+    """Serialize rebuild with readers; do not move a cursor or send a message."""
+    from ._lock import LockTimeout, path_lock
+    from .errors import PMOError, SchemaError
+    from .receive_round import guarded_round
+    try:
+        if not dry_run:
+            return guarded_round(ctx, lambda: _rebuild_locked(ctx, since, False))
+        # J-661-7: no existing round-lock inode means no reader has run;
+        # inspect without creating it. Existing locks are opened without
+        # O_CREAT, validated and held for the entire dry-run.
+        from .round import precheck
+        from .runtime import assert_pmo_identity
+        assert_pmo_identity(ctx.config)
+        precheck(ctx)
+        lock = ctx.state_dir / 'receive-round.lock'
+        try:
+            os.lstat(lock)
+        except FileNotFoundError:
+            return _rebuild_locked(ctx, since, True)
+        with path_lock(lock, timeout=DRY_RUN_LOCK_TIMEOUT, existing_only=True, secure=True):
+            return _rebuild_locked(ctx, since, True)
+    except (OSError, sqlite3.Error, LockTimeout) as error:
+        raise SchemaError(f'重建本機資料失敗：{type(error).__name__}') from error
+    except ValueError as error:
+        if isinstance(error, PMOError):
+            raise
+        raise SchemaError('重建本機資料格式不合法') from error
+
+
+def _local_records(ctx: Ctx, since: str | None, *, dry_run: bool) -> tuple[list[dict], dict[str, str], set[str], set[str]]:
+    """Collect retained bodies without marking the spool or advancing the queue."""
+    from . import spool_reader
+    records = []
+    confirmed = {}
+    conflicts = set()
+    direct_ids = set()
+    path = ctx.state_dir / 'receive-queue.sqlite'
+    if path.exists():
+        db = sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)
+        try:
+            row = db.execute("SELECT value FROM metadata WHERE key='identity'").fetchone()
+            if row is None or row[0] != ctx.config.pmo_identity:
+                raise ValueError('receive queue identity mismatch')
+            conflicts = {row[0] for row in db.execute('SELECT id FROM messages WHERE conflict != 0')}
+            for source, body, observed in db.execute("""SELECT e.source,e.body,e.observed_at FROM evidence e
+                JOIN messages m ON m.id=e.id WHERE m.conflict=0 ORDER BY e.rowid"""):
+                message = json.loads(body)
+                if source == 'local':
+                    message['received_at'] = observed
+                    direct_ids.add(str(message['id']))
+                if not since or not _ts(since) or not _ts(message.get('received_at')) or _ts(message['received_at']) >= _ts(since):
+                    records.append(message)
+            for mid, raw in db.execute("SELECT id,data FROM stages WHERE stage='ack' AND status='sent'"):
+                detail = json.loads(raw) if raw else {}
+                if detail.get('outgoing_id'):
+                    confirmed[mid] = str(detail.get('at') or '')
+        finally:
+            db.close()
+    root = spool_reader.spool_root()
+    if root is not None:
+        base = Path(root) / ctx.config.pmo_identity
+        if base.exists() or base.is_symlink():
+            reader = spool_reader.Reader(str(root), ctx.config.pmo_identity)
+            try:
+                lock = base / spool_reader.READ_LOCK
+                use_lock = not dry_run or os.path.lexists(lock)
+                context = reader.open_lock(blocking=True, timeout=1.0, existing_only=dry_run) if use_lock else nullcontext()
+                with context:
+                    state = reader.load_state()
+                    messages, _bad = reader.scan(state)
+                    records.extend(message for message in messages if message['id'] not in conflicts)
+                    direct_ids.update(message['id'] for message in messages if message['id'] not in conflicts)
+            except (spool_reader.SpoolError, OSError):
+                pass  # The public report always warns that local history may be incomplete.
+    return records, confirmed, conflicts, direct_ids
+
+
+def _rebuild_locked(ctx: Ctx, since: str | None, dry_run: bool) -> RebuildReport:
     """收件帳本重建：先驗帳本 → 列舉 → 每個工作一個 thread → 叫人帳 → 併帳。
 
     `--since` 遞給每一次 log（後端做時間下界，§3.3 的 log 合約）；`dry_run`
@@ -411,12 +497,19 @@ def rebuild(ctx: Ctx, since: str | None = None, dry_run: bool = False) -> Rebuil
         ),
         ctx.config,
     )
+    local_records, confirmed, conflicts, direct_ids = _local_records(ctx, since, dry_run=dry_run)
+    letters = {mid: letter for mid, letter in letters.items() if mid not in conflicts}
+    local_letters = collect_letters(local_records, ctx.config)
+    for mid, letter in local_letters.items():
+        letters.setdefault(mid, letter)
     call_acks = collect_call_acks(
         ctx.deps.angareion.log(
             sender=ctx.config.pmo_identity, grep=CALL_ACK_MARK, since=since
         ),
         ctx.config.pmo_identity,
     )
+
+    call_acks = {mid: when for mid, when in call_acks.items() if mid not in conflicts}
 
     acks: dict[str, Mapping | None] = {}
     reports: dict[str, Mapping | None] = {}
@@ -426,13 +519,28 @@ def rebuild(ctx: Ctx, since: str | None = None, dry_run: bool = False) -> Rebuil
             ctx.config.pmo_identity,
             ulid,
         )
+        if ack is None and ulid in confirmed:
+            ack = {'ack_at': confirmed[ulid] or None, 'schedule': None, 'issue': None}
         acks[ulid] = ack
         reports[ulid] = report
 
+    for message in local_records:
+        mid = str(message.get('id') or '')
+        if mid in confirmed and mid not in letters and inbox.is_call(message, ctx.config) and inbox.is_secretary(message, ctx.config):
+            call_acks.setdefault(mid, confirmed[mid])
     now = ctx.deps.now()
-    with ledger.state_lock(ctx.state_dir):
+    lock = nullcontext() if dry_run else ledger.state_lock(ctx.state_dir)
+    with lock:
         state = ledger.load_state(ctx.state_dir)  # 鎖內重讀，不蓋掉並行的寫入
+        # Direct-only records cannot reconstruct later human edits. Keep all
+        # existing fields, including unknown extensions, exactly as they were.
+        preserved = {mid: dict(state['items'][mid]) for mid in direct_ids if mid in letters and mid in state['items']}
         report = merge_rebuild(state, letters, acks, reports, call_acks, now)
+        for mid, existing in preserved.items():
+            merged = state['items'][mid]
+            if not existing.get('ack_at') and merged.get('ack_at'):
+                existing['ack_at'] = merged['ack_at']
+            state['items'][mid] = existing
         if not dry_run:
             ledger.save_state(ctx.state_dir, state, now=now)
     return report

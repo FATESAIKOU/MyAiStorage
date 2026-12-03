@@ -121,25 +121,9 @@ def read_round(
     keeps `pmo inbox read` waiting as before. `lock_skipped` is tick's
     round-level set of teams already skipped, shared with the later steps.
     """
-    assert_pmo_identity(ctx.config)
-    precheck(ctx)
-    messages = list(ctx.deps.angareion.read())
-
-    events: list[str] = []
-    try:
-        events.extend(inbox.process_messages(ctx, messages, handoffs=handoffs))
-    except (SchemaError, PortError, OSError) as error:
-        events.append(_stage_error(SECRETARY_STAGE, secretary_candidates(ctx, messages), error))
-    try:
-        events.extend(
-            teammsg.process_team_messages(
-                ctx,
-                messages,
-                seen=None,
-                lock_timeout=team_lock_timeout,
-                lock_skipped=lock_skipped,
-            )
-        )
-    except (SchemaError, PortError, OSError) as error:
-        events.append(_stage_error(TEAM_STAGE, team_candidates(ctx, messages), error))
+    from .receive_round import run_receive_round
+    ctx._receive_events_emitted = False
+    events = run_receive_round(ctx, team_lock_timeout=team_lock_timeout if team_lock_timeout is not None else 10.0,
+                               lock_skipped=lock_skipped, handoffs=handoffs)
+    ctx._receive_events_emitted = True
     return events

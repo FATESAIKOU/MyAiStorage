@@ -13,6 +13,7 @@ reply`; write plus wake) and the sidecar HTTP calls `pmo poke`／`status`／
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import urllib.error
 import urllib.parse
@@ -27,6 +28,7 @@ from .ports import (
     JobRecord,
     Message,
     PortError,
+    SendNotStarted,
     SidecarError,
     SidecarShapeError,
     seconds_of,
@@ -80,6 +82,7 @@ def _run(
     command: str = ANGAREION_COMMAND,
     *,
     timeout_error: type[PortError] = PortError,
+    env: dict[str, str] | None = None,
 ) -> str:
     # The port does not check the identity: the guard is the core's job
     # (assert_pmo_identity), and `angareion` reads ANGAREION_IDENTITY itself.
@@ -92,9 +95,10 @@ def _run(
             text=True,
             timeout=_TIMEOUT,
             check=False,
+            **({"env": env} if env is not None else {}),
         )
     except FileNotFoundError as e:
-        raise PortError(f"{command} 指令不在 PATH 上") from e
+        raise SendNotStarted(f"{command} 指令不在 PATH 上") from e
     except subprocess.TimeoutExpired as e:
         raise timeout_error(f"{command} 逾時") from e
     except OSError as e:
@@ -105,6 +109,47 @@ def _run(
             returncode=proc.returncode,
         )
     return (proc.stdout or "").strip()
+
+
+def _run_angareion_send(args: list[str], body: str) -> str:
+    """Classify send outcomes at the subprocess boundary (J-661-6).
+
+    An exec failure or exit 1 proves no send and is retryable. Exit 2, 3,
+    every other nonzero exit (including signals), a timeout or an OSError
+    after Popen returns can follow an external effect and remains unknown.
+    No stderr text participates in this classification.
+    """
+    try:
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+    except OSError as error:
+        raise SendNotStarted(f'angareion 無法啟動：{type(error).__name__}') from error
+    try:
+        try:
+            out, err = proc.communicate(input=body, timeout=_TIMEOUT)
+        except (subprocess.TimeoutExpired, OSError) as error:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate()
+            except OSError:
+                proc.wait()
+            raise PortError(f'angareion send 結果未知：{type(error).__name__}') from error
+    finally:
+        # communicate has reaped the child on every normal/error path.
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            proc.wait()
+    if proc.returncode != 0:
+        error_type = SendNotStarted if proc.returncode == 1 else PortError
+        raise error_type(f'angareion exit {proc.returncode}：{(err or "").strip()}',
+                         returncode=proc.returncode)
+    return (out or '').strip()
 
 
 class Angareion:
@@ -128,7 +173,7 @@ class Angareion:
         if ref is not None:
             args += ["--ref", ref]
         args += ["--body", "-"]
-        return _run(args, body=body)
+        return _run_angareion_send(args, body)
 
     def read(self, *, since: str | None = None) -> list[Message]:
         args = [ANGAREION_COMMAND, "read", "--json"]
@@ -142,6 +187,21 @@ class Angareion:
         if not isinstance(records, list):
             raise PortError("angareion read 的輸出不是訊息陣列")
         return [_message_of(record) for record in records]
+
+    def read_snapshot(self, state_dir: str) -> list[dict]:
+        """Read raw records while the child alone uses a private state directory."""
+        env = os.environ.copy()
+        env["ANGAREION_STATE_DIR"] = state_dir
+        out = _run([ANGAREION_COMMAND, "read", "--json"], env=env)
+        try:
+            records = json.loads(out)
+        except (ValueError, RecursionError) as error:
+            raise PortError("angareion read 的輸出不是 JSON") from error
+        if not isinstance(records, list):
+            raise PortError("angareion read 的輸出不是訊息陣列")
+        for record in records:
+            _message_of(record)
+        return records
 
     def log(
         self,
