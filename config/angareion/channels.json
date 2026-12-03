@@ -160,7 +160,13 @@
     },
     "team-mylinuxpool-w4": {
       "backend": "aicompany-channel",
-      "issue": 30
+      "issue": 61,
+      "retired": [
+        {
+          "issue": 30,
+          "until": "2026-12-03T02:52:35Z"
+        }
+      ]
     },
     "team-mylinuxpool-w4-b": {
       "backend": "aicompany-channel",
