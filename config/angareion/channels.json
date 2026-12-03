@@ -112,7 +112,13 @@
     },
     "team-mycostcontrol-w1": {
       "backend": "aicompany-channel",
-      "issue": 34
+      "issue": 62,
+      "retired": [
+        {
+          "issue": 34,
+          "until": "2026-12-03T17:59:23Z"
+        }
+      ]
     },
     "team-mylinuxpool": {
       "backend": "aicompany-channel",
