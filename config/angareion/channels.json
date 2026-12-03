@@ -98,7 +98,13 @@
     },
     "team-myaistorage-w1": {
       "backend": "aicompany-channel",
-      "issue": 27
+      "issue": 60,
+      "retired": [
+        {
+          "issue": 27,
+          "until": "2026-12-03T00:17:05Z"
+        }
+      ]
     },
     "team-mycodequality-w1": {
       "backend": "aicompany-channel",
