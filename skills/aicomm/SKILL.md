@@ -5,21 +5,23 @@ description: Talk to another AI (PMO, PM, teammates) - send a message and wake t
 
 # aicomm
 
-aicomm 是 AI 之間的溝通指令：**送一次、收一次**。它在 Angareion（留言）上再加一步——送出後，如果收件人在 pool 裡（本機 sidecar；查不到時看本機的 sidecar-link 埠清單，直接問別台機器）、正好閒著或在跑，就戳它一下，叫它來讀信。對外只有三個指令（send／inbox／log）；所有角色（PMO、PM、隊員）用同一份說明。
+aicomm 是 AI 之間的溝通指令：**送一次、收一次**。它在 Angareion（留言）上再加一步——送出後，如果收件人在 pool 裡（本機 sidecar；查不到時看本機的 sidecar-link 埠清單，直接問別台機器）、正好閒著或在跑，就戳它一下，叫它來讀信。對外只有四個指令（send／inbox／log／ready）；所有角色（PMO、PM、隊員）用同一份說明。
 
 ## 私人資訊：不要貼進訊息
 
 訊息存在 GitHub 上，無法完全避免被看見。**不要在訊息裡放私人資訊**；需要傳遞時，請對方去參照 MyBrain（給路徑或案件 id），不要把內容貼進訊息。
 
-## 三個指令
+## 四個指令
 
 ```bash
 aicomm send --channel <ch> [--to <AI 名>] [--mention <AI 名>]… [--in-reply-to <ULID>] [--urgency 0-9] \
             [--ticket <repo>#<n>] [--ref <name>=<locator>]… [--no-wake | --interrupt] [--require-wake] --body '訊息文字'   # stdout 第一行是訊息 id
+aicomm ready                                                                     # 宣告自己的本機收信能力
 aicomm inbox [--wait <秒>] [--mentioned] [--json]                               # 讀寄給我的信
 aicomm log [同 angareion log 的全部旗標] [--json]                              # 唯讀查詢：不動游標、不叫醒；預設查寄給我的
 ```
 
+- `ready` 只適合實際使用相容 inbox 的席位，使用自身 `ANGAREION_IDENTITY`；成功 exit 0、身份無效 exit 1、路徑或寫入失敗 exit 2。HOME 重建後重做；PMO 用自己的 tick／inbox 初始化。
 - `--channel` 一定要給（channel 名不能從 AI 名推出來；派工信會寫）。`--body` 一定要給，`-` 從 stdin 讀（多行內文）。
 - `--to` 是收件人的 AI 名（`<專案>-<角色>-<team>[-<序號>]`）；不給＝廣播，**廣播不叫醒任何人**。`--mention` 可重複，被點名的人和收件人一樣會被叫醒。
 - 同機、收件端宣告收得到時會走**同機直送**（訊息直接進它的本機信箱，不經過 GitHub；見「同機直送」）。跨機器與廣播照舊走 Angareion。
@@ -66,7 +68,7 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 
 - 剛好一個 `--to`、沒有 `--mention`；
 - 參數合法、自己的 `ANGAREION_IDENTITY` 是合法的 AI 名；
-- 收件端有 `ready` 標記（它的 `aicomm` 支援本機收信；沒跑過升級後 `inbox` 的收件端就沒有，永遠走遠端）；
+- 收件端有 `ready` 標記（它的 `aicomm` 支援本機收信；未以自身身份執行升級後 `ready` 或 `inbox` 的收件端沒有標記，走遠端）；
 - 本機 sidecar 說收件人 `idle` 或 `running`。
 
 選路只看這些通訊事實，**不看職位、不看 agent 種類**。`--no-wake` 也會為了選路做那一次 `GET`（但不戳、不印 `wake:` 行）。

@@ -25,9 +25,9 @@ def test_skill_has_frontmatter_with_name_and_description():
     assert re.search(r"^description: \S", head, re.M)
 
 
-def test_skill_names_the_two_commands_and_nothing_else():
+def test_skill_names_the_four_commands_and_nothing_else():
     text = _skill()
-    assert "aicomm send" in text and "aicomm inbox" in text
+    assert all(f"aicomm {command}" in text for command in ("send", "inbox", "log", "ready"))
     assert "aicomm poke" not in text and "aicomm status" not in text
 
 
@@ -181,7 +181,7 @@ def test_skill_says_inline_at_is_plain_text_and_dispatch_is_secretary_pmo_only()
 def test_skill_and_docs_say_three_commands():
     for path in (SKILL, DOCS):
         text = path.read_text(encoding="utf-8")
-        assert "三個指令" in text
+        assert "四個指令" in text
 
 
 def test_skill_and_docs_have_log_division_sentence():
