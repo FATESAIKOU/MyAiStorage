@@ -326,3 +326,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 ## PMO 收信設計提案 #661
 
 `pmo tick`／`pmo inbox read` 將以 PMO 專用佇列持久接收 spool 與遠端信；已提交的 Angareion 游標快照與遠端批次同交易，spool 用 #653 共用鎖與已讀格式。佇列保留各階段進度與 unknown，人工解決結果不明的送信。PMO 身分的遠端讀者限於這兩條路徑；直送信使用首次觀察時間，延遲與舊信風險、重建和復原詳見 [#661 設計](../design-notes/661-pmo-local-inbox.md)。提案待非作者審查，尚未實作。
+
+### #679 同機送信覆蓋（設計提案）
+
+`aicomm ready` 提議讓收件者自身啟動環境宣告 #653 spool 能力；sender 仍以 `local_send` 的既有安全檢查選路。啟動接線與部署確認由對應 repo 負責；PMO 使用 #661 讀者建立 ready。遠端 read／wait 不因 ready 節流；完整契約與驗證見 `docs/design-notes/679-send-routing.md`。
