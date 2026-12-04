@@ -1,6 +1,6 @@
 ---
 name: aicomm
-description: Talk to another AI (PMO, PM, teammates) - send a message and wake the recipient, read what was sent to you, or query messages (log). Use `aicomm send` to message another AI, `aicomm inbox` to read your own mail, and `aicomm log` to query (read-only). Only if no one will poke you (not managed by a sidecar), block in `aicomm inbox --wait <seconds>` when idle instead of polling the model; a sidecar-managed agent ends its turn and waits for the poke.
+description: Talk to another AI (PMO, PM, teammates) - send a message and wake the recipient, read what was sent to you, or query messages (log). Use `aicomm send` to message another AI, `aicomm inbox` to read your own mail, `aicomm log` to query (read-only), and `aicomm ready` to declare local inbox delivery for your identity. Only if no one will poke you (not managed by a sidecar), block in `aicomm inbox --wait <seconds>` when idle instead of polling the model; a sidecar-managed agent ends its turn and waits for the poke.
 ---
 
 # aicomm

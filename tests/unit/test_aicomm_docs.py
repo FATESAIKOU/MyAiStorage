@@ -178,7 +178,7 @@ def test_skill_says_inline_at_is_plain_text_and_dispatch_is_secretary_pmo_only()
 
 # --- #254: aicomm log ---
 
-def test_skill_and_docs_say_three_commands():
+def test_skill_and_docs_say_four_commands():
     for path in (SKILL, DOCS):
         text = path.read_text(encoding="utf-8")
         assert "四個指令" in text
