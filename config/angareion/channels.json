@@ -180,7 +180,13 @@
     },
     "team-mylinuxpool-w5": {
       "backend": "aicompany-channel",
-      "issue": 31
+      "issue": 63,
+      "retired": [
+        {
+          "issue": 31,
+          "until": "2026-12-04T00:31:52Z"
+        }
+      ]
     },
     "team-mypmo-m1": {
       "backend": "aicompany-channel",
