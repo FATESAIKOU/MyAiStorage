@@ -7,6 +7,7 @@ checks and the raw download come before it, the upload after it (design §1.2 3)
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -65,7 +66,9 @@ def session_write_lock(paths: store.Paths, ulid: str, *, timeout: float | None =
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except OSError:
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise store.StoreError(f"寫入鎖失敗（errno {e.errno}）：{e}") from e
                 if time.monotonic() >= deadline:
                     raise EditLockTimeout(
                         f"agora:{ulid} 的寫入鎖被別的寫入占住超過 {budget:g} 秒，這次沒有寫入") from None
@@ -152,3 +155,17 @@ def check_expect(agora_id: str, hdr: dict, expect_tags: list[str] | None,
         current_at = h.agora_of(hdr).get("updated_at")
         if current_at != expect_updated_at:
             raise CasConflictError(agora_id, f"updated_at 不符：期望 {expect_updated_at}，目前 {current_at}")
+
+
+def raw_under_lock(paths: store.Paths, ulid: str, current: dict, old: dict,
+                    prefetched: bytes | None) -> bytes | None:
+    """The raw the locked write carries: the prefetched one while the header still names it."""
+    meta = h.agora_of(current).get("raw")
+    if not meta:
+        return None
+    if meta == h.agora_of(old).get("raw") and prefetched is not None:
+        return prefetched
+    raw = local_raw(paths, ulid, meta)
+    if raw is None:
+        raise store.StoreError(f"agora:{ulid} 的 raw 在這次寫入前換了，本機又讀不到，沒有寫入；請重跑")
+    return raw
