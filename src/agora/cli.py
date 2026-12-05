@@ -20,6 +20,7 @@ import contextlib
 import fcntl
 import importlib
 import inspect
+import io
 import json
 import math
 import os
@@ -36,6 +37,7 @@ from pathlib import Path
 
 import jsonschema
 
+from agora import cas_edit
 from agora import fork_ops
 from agora import header as h
 from agora import orphan_guard
@@ -58,6 +60,7 @@ EXIT_ERROR = 2       # header, Drive, agent or unexpected error (argparse usage 
 EXIT_IN_OUTBOX = 3   # saved locally, not on Drive yet (N13)
 EXIT_LOCKED = 4      # this Session is being continued by another run (#54); not an input error
 EXIT_AGENT_FAILED = 5  # `continue`'s agent child died (#76); stderr has `agora-agent-failed rc=<code>`
+EXIT_CAS_CONFLICT = 6  # `edit --expect-*`: an expectation did not hold, nothing written (#684); stderr `agora-cas-conflict <id>`
 #: `continue`'s agent child ended this way, but that is a goodbye, not a crash
 #: (#76): 130 is Ctrl-C and 143 is SIGTERM in the shell convention; -2 (SIGINT)
 #: and -15 (SIGTERM) are the same deaths as negative returncodes. Anything else
@@ -195,7 +198,8 @@ def _updates(args) -> dict:
 
 
 def _save(paths: store.Paths, hdr: dict, body: str, raw: bytes | Path | None, *,
-          update: bool = False, kind: str = "", plan: dict | None = None) -> tuple[str, bool]:
+          update: bool = False, kind: str = "", plan: dict | None = None,
+          upload: bool = True) -> tuple[str, bool | None]:
     """Keep the whole session here, then let the background send it (local-first-writes).
 
     `update` says this overwrites a session Drive already has - the caller knows, and
@@ -205,6 +209,9 @@ def _save(paths: store.Paths, hdr: dict, body: str, raw: bytes | Path | None, *,
     The command is done once the session is safe here and a uploader is on its way. Only
     a uploader that could not start - or, inline, one that did not get through - is a
     failure, and then it is the old exit 3 with the old words.
+
+    `upload=False` stages and remembers only and answers None: the caller holds the
+    session's write lock (#684) and must send after it is let go, so no upload runs under it.
     """
     # change local-first-writes「還沒被 Drive 確認過的」: what is still waiting in the outbox
     # unmarked is a session Drive has never confirmed, so writing it back is still new.
@@ -214,6 +221,8 @@ def _save(paths: store.Paths, hdr: dict, body: str, raw: bytes | Path | None, *,
     if kind == "continue":
         fork_ops.hit_test_hook("save_continue_after_stage")
     store.remember(paths, folder)
+    if not upload:
+        return hdr["id"], None
     return hdr["id"], _uploaded(paths, folder.name)
 
 
@@ -1481,6 +1490,43 @@ class AdoptCollision(Exception):
         self.cause = cause
 
 
+class _Retarget(Exception):
+    """Under the write lock the target no longer resolves to what it resolved to outside it (#684 C-10 2).
+
+    The same rule as AdoptCollision: `_write_one` resolves once more and tries again, and a
+    second mismatch keeps the work pending instead of writing it somewhere it did not decide.
+    """
+
+
+def _latest_under_lock(paths: store.Paths, run: "_Run", ulid: str, target_id: str) -> dict:
+    """The newest header of an existing target, read under its lock (C-10 3).
+
+    Looks at the target once more without Drive: a target that is gone here, or one that now
+    resolves to another session, is `_Retarget`. The header's own changes are not a mismatch -
+    they are what this read is for.
+    """
+    latest = cas_edit.read_latest(paths, ulid)
+    again_id, _, _ = _write_target(paths, run, check_drive=False)
+    if latest is None or again_id != target_id:
+        raise _Retarget(target_id)
+    return latest[0]
+
+
+def _lock_busy(run: "_Run", target_id: str, note: str | None, *, periodic: bool) -> tuple[None, str, str | None]:
+    """The session's write lock stayed with another write: this round does not write (#684 C-10 2).
+
+    A periodic round skips and is not a failure; the last write keeps the work pending, the
+    same as an unresolved target does.
+    """
+    if periodic:
+        store.say("[agora] 寫回取鎖逾時（另一個寫入占著這個 Session），這一輪先跳過，下一輪再寫")
+        return None, target_id, note
+    run.pending_kept = True
+    run.kept_reason = "寫回取鎖逾時（另一個寫入占著這個 Session）"
+    store.say("[agora] 寫回取鎖逾時，工作保留在 pending，下次補存會再試")
+    return None, target_id, note
+
+
 def _keep_pending(run: "_Run", target_id: str, note: str | None, *, periodic: bool = False) -> tuple[None, str, str | None]:
     run.pending_kept = True
     run.kept_reason = "目標的狀態這次確認不了"
@@ -1548,13 +1594,17 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
     try:
         saved, create_note = _save_continue(paths, run, agent, exported, target_id=target_id,
                                             hdr=hdr, is_new=is_new)
-    except AdoptCollision:
+    except cas_edit.EditLockTimeout:
+        # #684 C-10 2: another write holds this session's lock for the whole wait
+        return _lock_busy(run, target_id, note, periodic=not check_drive)
+    except (AdoptCollision, _Retarget):
         # Collision with a concurrent outbox rename (issue #59 M-2): adopting a rescue
         # the uploader is confirming right now can rename outbox/Y mid-read, and
         # `_save_continue` marks only that write retryable (issue #65 F-1 - a mint's
         # collision comes out raw, its composed id is nowhere to resolve to). Resolve
         # once more - the target is indexed by now in the adopt case - and save there
         # instead of failing the round; the raw error of a second collision propagates.
+        # A target that moved under the lock (#684) is resolved once more the same way.
         target_id, hdr, is_new = _write_target(paths, run, check_drive=check_drive)
         try:
             note = _follow(run, target_id) or note
@@ -1571,8 +1621,15 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         try:
             saved, create_note = _save_continue(paths, run, agent, exported, target_id=target_id,
                                                 hdr=hdr, is_new=is_new)
+        except cas_edit.EditLockTimeout:
+            return _lock_busy(run, target_id, note, periodic=not check_drive)
+        except _Retarget:
+            return _keep_pending(run, target_id, note, periodic=not check_drive)
         except AdoptCollision as again:
             raise again.cause from None
+    if saved[1] is None:
+        # The write is staged and the lock is let go: the send is outside the lock now (#684).
+        saved = (saved[0], _uploaded(paths, _ulid_of(saved[0])))
     run.last_md5 = md5      # P8: only after `_save` came back
     run.wrote = True
     try:
@@ -1605,7 +1662,8 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
     Returns what `_save` answered and the rescue explanation, if this call moved the
     work into a session of its own. The explanation is returned, not printed: the
     caller prints it where this round's own words go (the log file mid-run, the
-    terminal at the end).
+    terminal at the end). The answer's upload flag is None: the write is staged and
+    remembered, the lock is let go, and the caller sends it (#684).
     """
     if not is_new and not hdr:
         raise ValueError("Cannot save continue without header when target is not new (not is_new and not hdr)")
@@ -1676,34 +1734,48 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             prefixes = ("", ".done-", ".old-", ".tmp-") if own_claim else ("", ".old-", ".tmp-")
             for prefix in prefixes:
                 shutil.rmtree(paths.outbox / f"{prefix}{old_ulid}", ignore_errors=True)
-        agora = h.agora_of(hdr)
-        old = agora.get("source") or {}
-        if old.get("session_id") and old.get("session_id") != exported.session_id:
-            # the agent session it came from is not "not imported" now: the import tab leaves
-            # it out. Listed once each: a write-back every few minutes would otherwise append
-            # the same id again and again (design「一次寫回」P5).
-            previous = [s for s in agora.setdefault("previous_sources", []) if s != f"{old.get('agent')}:{old['session_id']}"]
-            agora["previous_sources"] = [*previous, f"{old.get('agent')}:{old['session_id']}"]
-        if agora.get("relation") == "merge":   # a continued merge is that conversation now, not its summary
-            agora["relation"] = "continue"
-            agora.pop("merge", None)
-            hdr.pop("status", None)
-        agora["source"] = _source(agent, exported)
-        agora["updated_at"] = h.now_iso()
-        actor = _actor(agent.name, exported.model)
-        hdr["generated"] = {"by": actor, "at": exported.created_at or h.now_iso()}
-        sources = [s for s in hdr.get("sources") or [] if not str(s.get("id", "")).startswith(f"{agent.name}:")]
-        hdr["sources"] = [{"id": f"{agent.name}:{exported.session_id}", "title": f"{agent.name} session",
-                           "author": actor, "last_modified": h.now_iso()[:10]}, *sources]
-        if not hdr.get("description"):
-            hdr["description"] = _description(body)
-        # `kind`: a continue is the one write that is a relation of its own, and if this
-        # session is gone by the time it goes up the work is saved as a session of its own -
-        # as a continue, not as whatever X was (review G2)
-        raw_src = exported.raw_source()
-        saved = _save(paths, h.apply_user_overlay(hdr, record.get("header_updates") or {},
-                                        add_tags=record.get("add_tags") or []), body,
-                      raw_src, update=same_id, kind="continue", plan=_plan_of(run, exported))
+        # #684 C-10 2 / C-12: the header is read, changed and staged under this session's write
+        # lock; the upload happens after it is let go (in `_write_one`). The lock is on the
+        # session that is written: the target, or the new id when this call minted one.
+        lock_ulid = _ulid_of(target_id) if same_id else _ulid_of(hdr["id"])
+        fork_ops.hit_test_hook("save_continue_before_lock")
+        with cas_edit.session_write_lock(paths, lock_ulid):
+            if same_id:
+                hdr = _latest_under_lock(paths, run, lock_ulid, target_id)
+            fork_ops.hit_test_hook("save_continue_locked")
+            agora = h.agora_of(hdr)
+            old = agora.get("source") or {}
+            if old.get("session_id") and old.get("session_id") != exported.session_id:
+                # the agent session it came from is not "not imported" now: the import tab leaves
+                # it out. Listed once each: a write-back every few minutes would otherwise append
+                # the same id again and again (design「一次寫回」P5).
+                previous = [s for s in agora.setdefault("previous_sources", []) if s != f"{old.get('agent')}:{old['session_id']}"]
+                agora["previous_sources"] = [*previous, f"{old.get('agent')}:{old['session_id']}"]
+            if agora.get("relation") == "merge":   # a continued merge is that conversation now, not its summary
+                agora["relation"] = "continue"
+                agora.pop("merge", None)
+                hdr.pop("status", None)
+            agora["source"] = _source(agent, exported)
+            agora["updated_at"] = h.now_iso()
+            actor = _actor(agent.name, exported.model)
+            hdr["generated"] = {"by": actor, "at": exported.created_at or h.now_iso()}
+            sources = [s for s in hdr.get("sources") or [] if not str(s.get("id", "")).startswith(f"{agent.name}:")]
+            hdr["sources"] = [{"id": f"{agent.name}:{exported.session_id}", "title": f"{agent.name} session",
+                               "author": actor, "last_modified": h.now_iso()[:10]}, *sources]
+            if not hdr.get("description"):
+                hdr["description"] = _description(body)
+            # The user's header_updates and add_tags are the first write's to make (C-12): a later
+            # round writes the conversation fields over the newest header, so a tag changed by a
+            # CAS edit in between is not undone.
+            if is_new or not run.wrote:
+                hdr = h.apply_user_overlay(hdr, record.get("header_updates") or {},
+                                           add_tags=record.get("add_tags") or [])
+            # `kind`: a continue is the one write that is a relation of its own, and if this
+            # session is gone by the time it goes up the work is saved as a session of its own -
+            # as a continue, not as whatever X was (review G2)
+            raw_src = exported.raw_source()
+            saved = _save(paths, hdr, body, raw_src, update=same_id, kind="continue",
+                          plan=_plan_of(run, exported), upload=False)
     except (FileNotFoundError, h.HeaderError) as e:
         if not same_id:
             raise                   # a mint: no id to resolve to again (issue #65 F-1)
@@ -2940,31 +3012,94 @@ def cmd_edit(args, paths: store.Paths) -> int:
     agora_id = _the_id(args)
     add_tags = list(getattr(args, "add_tag", []) or [])
     h.check_add_tags(add_tags)   # #303: before the sync and the gone check, as in import and continue
-    index = _sync_for(paths, [agora_id])
+    expect_tags = getattr(args, "expect_tags", None)
+    expect_at = getattr(args, "expect_updated_at", None)
+    cas = expect_tags is not None or expect_at is not None
+    ulid = _ulid_of(agora_id)
+    if cas and ulid not in store.waiting_ulids(paths):
+        # C-10 1: the Drive check is not throttled, runs before the lock, and fails closed
+        try:
+            index = store.sync(paths, throttle=False, kick=False, strict=True, strict_missing=True)
+        except store.StoreError as e:
+            raise store.StoreError(f"CAS 預檢連不上 Drive，沒有寫入：{e}") from None
+    else:
+        index = _sync_for(paths, [agora_id])
     _refuse_if_gone(paths, index, agora_id)
     old = _header_for(index, agora_id)
-    body = _body_for(paths, agora_id)
     updates = _updates(args)
+    overlay = bool(updates or add_tags)
     system = {k: old[k] for k in h.SYSTEM_KEYS if k in old}
-    if updates or add_tags:
+    edited: dict = {}
+    if overlay:
         # Not the editor: a script that says what to change must not end up waiting on `$EDITOR` (#153).
         # `--header` is overlaid first and `--add-tag` appended to the result, so `--header 'tags=[a]'
         # with `--add-tag b` gives [a, b]; tags the Session has already are kept and never doubled.
         new = h.apply_user_overlay(old, updates, add_tags=add_tags)
     else:
-        new = {**_edit_in_editor(old), **system}   # the editor's version replaces the user part whole
+        edited = _edit_in_editor(old)
+        new = {**edited, **system}   # the editor's version replaces the user part whole
         h.validate(new)
-    if new == old:
+    if not cas and new == old:
         print(agora_id)
         print("[agora] 標頭沒有變", file=sys.stderr)
         return 0
-    _refuse_if_gone(paths, index, agora_id)   # the editor was open a while (F8)
+    if not overlay:
+        _refuse_if_gone(paths, index, agora_id)   # the editor was open a while (F8)
     _refuse_unreadable_raw(old)               # 3.15: before the raw is fetched
-    new["agora"] = {**new["agora"], "updated_at": h.now_iso()}
-    # Re-stage with the same raw bytes (same md5, same file name) so the
-    # outbox entry is complete; only session.md really changes.
-    raw = store.fetch_raw(paths, store.Drive(paths), _ulid_of(agora_id), old) if h.agora_of(old).get("raw") else None
-    return _emit(_save(paths, new, body, raw, update=True))
+    # The raw is fetched before the lock (a Drive download must not hold it); the lock
+    # re-checks it against the header it finds there (C-10 1, C-12).
+    prefetched = store.fetch_raw(paths, store.Drive(paths), ulid, old) if h.agora_of(old).get("raw") else None
+
+    def edit_over(current: dict) -> dict:
+        """What this edit writes over `current`: the latest header, read under the lock (C-10 3)."""
+        if overlay:
+            return h.apply_user_overlay(current, updates, add_tags=add_tags)
+        merged = {**edited, **{k: current[k] for k in h.SYSTEM_KEYS if k in current}}
+        h.validate(merged)
+        return merged
+
+    fork_ops.hit_test_hook("edit_before_lock")
+    with cas_edit.session_write_lock(paths, ulid):
+        latest = cas_edit.read_latest(paths, ulid)
+        if latest is None:
+            raise store.StoreError(f"找不到 {agora_id} 的本機副本，沒有寫入")
+        current, body = latest
+        if body is None:
+            raise store.StoreError(f"{agora_id} 沒有本機的 session.md 可以接著寫，沒有寫入")
+        if cas:
+            cas_edit.check_expect(agora_id, current, expect_tags, expect_at)
+        new = edit_over(current)
+        saved = None
+        if new != current:
+            # The clock only moves forward for a CAS edit (C-11); an unchanged header moves nothing.
+            stamp = h.now_iso()
+            if cas:
+                stamp = cas_edit.next_updated_at(h.agora_of(current).get("updated_at"), stamp)
+            new["agora"] = {**new["agora"], "updated_at": stamp}
+            # Re-stage with the same raw bytes (same md5, same file name) so the
+            # outbox entry is complete; only session.md really changes.
+            raw = _raw_under_lock(paths, ulid, current, old, prefetched)
+            saved = _save(paths, new, body, raw, update=True, upload=False)
+    if saved is None:
+        print(agora_id)
+        print("[agora] 標頭沒有變", file=sys.stderr)
+        return 0
+    # The send is outside the lock: the uploader may take as long as Drive does.
+    return _emit((saved[0], _uploaded(paths, _ulid_of(saved[0]))))
+
+
+def _raw_under_lock(paths: store.Paths, ulid: str, current: dict, old: dict,
+                    prefetched: bytes | None) -> bytes | None:
+    """The raw the locked write carries: the prefetched one while the header still names it."""
+    meta = h.agora_of(current).get("raw")
+    if not meta:
+        return None
+    if meta == h.agora_of(old).get("raw") and prefetched is not None:
+        return prefetched
+    raw = cas_edit.local_raw(paths, ulid, meta)
+    if raw is None:
+        raise store.StoreError(f"agora:{ulid} 的 raw 在這次寫入前換了，本機又讀不到，沒有寫入；請重跑")
+    return raw
 
 
 def _edit_in_editor(old: dict) -> dict:
@@ -3257,6 +3392,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--raw", action="store_true", help="show：印出原始匯出")
     p.add_argument("--fingerprint", action="store_true",
                    help="show／search --json：計算並輸出已持久化對話內容的 SHA-256 指紋")
+    p.add_argument("--expect-tags", default=None, metavar="LIST",
+                   help="edit：期望的目前 tags（YAML／JSON 列表）；不符則不寫、退出碼 6（#684）")
+    p.add_argument("--expect-updated-at", default=None, metavar="STR",
+                   help="edit：期望的目前 updated_at（輔助；不符則不寫、退出碼 6）")
     p.add_argument("--no-sync", action="store_true", help="search：不連 Drive，只查本機索引")
     p.add_argument("--strict", action="store_true",
                    help="search：Drive 連不上或找不到 sessions/ 就 exit 2，不退回本機索引；不走 5 分鐘節流；"
@@ -3311,6 +3450,29 @@ def cmd_capabilities(argv: list[str]) -> int:
         return EXIT_INPUT
     print(json.dumps(fingerprint.capabilities_payload(), ensure_ascii=False))
     return 0
+
+
+@contextlib.contextmanager
+def _held_stderr(held: io.StringIO, enabled: bool):
+    """With `--expect-*` the stderr lines wait until the outcome is known (#684 C-10 4, J-682-24).
+
+    A conflict's first stderr line is the conflict, so the lines this run printed before it (the
+    outbox notes, the sync's `[agora]` lines) are held; `main` prints them after the conflict line.
+    Every other outcome writes them out in their original order.
+    """
+    if not enabled:
+        yield
+        return
+    conflict = False
+    try:
+        with contextlib.redirect_stderr(held):
+            yield
+    except cas_edit.CasConflictError:
+        conflict = True
+        raise
+    finally:
+        if not conflict:
+            sys.stderr.write(held.getvalue())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3378,26 +3540,51 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "show" and args.raw:
             print("[agora] show 不能同時用 --fingerprint 與 --raw", file=sys.stderr)
             return EXIT_INPUT
+    if args.expect_tags is not None or args.expect_updated_at is not None:
+        # #684 C-9: the expectations are an edit's, and they only mean something when the edit
+        # has something to change - an editor or a bare edit would not be compared at all.
+        if args.action != "edit":
+            print(f"[agora] {args.action} 不吃 --expect-tags／--expect-updated-at（只有 edit 吃）", file=sys.stderr)
+            return EXIT_INPUT
+        if not (args.header or args.header_file or args.add_tag):
+            print("[agora] --expect-tags／--expect-updated-at 要和 --header、--header-file 或 --add-tag 一起用"
+                  "（不開編輯器）", file=sys.stderr)
+            return EXIT_INPUT
+        try:
+            if args.expect_tags is not None:
+                args.expect_tags = cas_edit.parse_expect_tags(args.expect_tags)
+        except InputError as e:
+            print(f"[agora] {e}", file=sys.stderr)
+            return EXIT_INPUT
+    held = io.StringIO()
+    cas = args.action == "edit" and (args.expect_tags is not None or args.expect_updated_at is not None)
     try:
-        # #608 C-19: a continue of exactly one Session names that record, so its refusal can
-        # say why it is unsaved. Anything else passes no name (the same finish as before).
-        report = _ulid_of(args.ids[0].rstrip(",")) if args.action in ("continue", "fork") and len(args.ids) == 1 else None
-        # #608 C-1 / C-13: the opening continue takes only its own record. Without --agent it is
-        # refused anyway, so it keeps the finish of every record (only=None).
-        only = report if report is not None and args.agent else None
-        args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync, only=only, report=report)
-        for line in store.take_notices(paths):
-            print(f"[agora] {line}", file=sys.stderr)
-        if waiting := store.outbox_count(paths):
-            print(f"[agora] outbox 有 {waiting} 筆未上傳", file=sys.stderr)
-        if queued := store.queued_for_trash(paths):
-            # N10 / design L4: what is still on Drive because a purge failed. Not while
-            # the background is on it - that run says so itself, in upload.log.
-            if not store.uploader_is_running(paths):
-                print(f"[agora] 有 {len(queued)} 個等著移到 Drive 垃圾桶", file=sys.stderr)
-        if bad := store.bad_count(paths):
-            print(f"[agora] 有 {bad} 筆壞檔放在 {paths.state}/*/.bad，請檢查", file=sys.stderr)
-        return ACTIONS[args.action](args, paths)
+        with _held_stderr(held, cas):
+            # #608 C-19: a continue of exactly one Session names that record, so its refusal can
+            # say why it is unsaved. Anything else passes no name (the same finish as before).
+            report = _ulid_of(args.ids[0].rstrip(",")) if args.action in ("continue", "fork") and len(args.ids) == 1 else None
+            # #608 C-1 / C-13: the opening continue takes only its own record. Without --agent it is
+            # refused anyway, so it keeps the finish of every record (only=None).
+            only = report if report is not None and args.agent else None
+            args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync, only=only, report=report)
+            for line in store.take_notices(paths):
+                print(f"[agora] {line}", file=sys.stderr)
+            if waiting := store.outbox_count(paths):
+                print(f"[agora] outbox 有 {waiting} 筆未上傳", file=sys.stderr)
+            if queued := store.queued_for_trash(paths):
+                # N10 / design L4: what is still on Drive because a purge failed. Not while
+                # the background is on it - that run says so itself, in upload.log.
+                if not store.uploader_is_running(paths):
+                    print(f"[agora] 有 {len(queued)} 個等著移到 Drive 垃圾桶", file=sys.stderr)
+            if bad := store.bad_count(paths):
+                print(f"[agora] 有 {bad} 筆壞檔放在 {paths.state}/*/.bad，請檢查", file=sys.stderr)
+            return ACTIONS[args.action](args, paths)
+    except cas_edit.CasConflictError as e:
+        # The conflict line leads; the lines held above follow it (#684 J-682-24).
+        print(f"agora-cas-conflict {e.agora_id}", file=sys.stderr)
+        print(f"[agora] 期望值不符，沒有寫入：{e.reason}", file=sys.stderr)
+        sys.stderr.write(held.getvalue())
+        return EXIT_CAS_CONFLICT
     except LockedError as e:
         # #54: the fixed line first - callers read it and do not parse the Chinese -
         # then the same explanation the early check has always given.
