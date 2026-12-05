@@ -72,6 +72,10 @@
       "backend": "aicompany-channel",
       "issue": 9
     },
+    "team-findashboard-w1": {
+      "backend": "aicompany-channel",
+      "issue": 64
+    },
     "team-life-w1": {
       "backend": "aicompany-channel",
       "issue": 15
