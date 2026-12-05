@@ -20,6 +20,7 @@ import contextlib
 import fcntl
 import importlib
 import inspect
+import io
 import json
 import math
 import os
@@ -3058,32 +3059,27 @@ def cmd_edit(args, paths: store.Paths) -> int:
         return merged
 
     fork_ops.hit_test_hook("edit_before_lock")
-    try:
-        with cas_edit.session_write_lock(paths, ulid):
-            latest = cas_edit.read_latest(paths, ulid)
-            if latest is None:
-                raise store.StoreError(f"找不到 {agora_id} 的本機副本，沒有寫入")
-            current, body = latest
-            if body is None:
-                raise store.StoreError(f"{agora_id} 沒有本機的 session.md 可以接著寫，沒有寫入")
+    with cas_edit.session_write_lock(paths, ulid):
+        latest = cas_edit.read_latest(paths, ulid)
+        if latest is None:
+            raise store.StoreError(f"找不到 {agora_id} 的本機副本，沒有寫入")
+        current, body = latest
+        if body is None:
+            raise store.StoreError(f"{agora_id} 沒有本機的 session.md 可以接著寫，沒有寫入")
+        if cas:
+            cas_edit.check_expect(agora_id, current, expect_tags, expect_at)
+        new = edit_over(current)
+        saved = None
+        if new != current:
+            # The clock only moves forward for a CAS edit (C-11); an unchanged header moves nothing.
+            stamp = h.now_iso()
             if cas:
-                cas_edit.check_expect(agora_id, current, expect_tags, expect_at)
-            new = edit_over(current)
-            saved = None
-            if new != current:
-                # The clock only moves forward for a CAS edit (C-11); an unchanged header moves nothing.
-                stamp = h.now_iso()
-                if cas:
-                    stamp = cas_edit.next_updated_at(h.agora_of(current).get("updated_at"), stamp)
-                new["agora"] = {**new["agora"], "updated_at": stamp}
-                # Re-stage with the same raw bytes (same md5, same file name) so the
-                # outbox entry is complete; only session.md really changes.
-                raw = _raw_under_lock(paths, ulid, current, old, prefetched)
-                saved = _save(paths, new, body, raw, update=True, upload=False)
-    except cas_edit.CasConflictError as e:
-        print(f"agora-cas-conflict {agora_id}", file=sys.stderr)
-        print(f"[agora] 期望值不符，沒有寫入：{e.reason}", file=sys.stderr)
-        return EXIT_CAS_CONFLICT
+                stamp = cas_edit.next_updated_at(h.agora_of(current).get("updated_at"), stamp)
+            new["agora"] = {**new["agora"], "updated_at": stamp}
+            # Re-stage with the same raw bytes (same md5, same file name) so the
+            # outbox entry is complete; only session.md really changes.
+            raw = _raw_under_lock(paths, ulid, current, old, prefetched)
+            saved = _save(paths, new, body, raw, update=True, upload=False)
     if saved is None:
         print(agora_id)
         print("[agora] 標頭沒有變", file=sys.stderr)
@@ -3456,6 +3452,29 @@ def cmd_capabilities(argv: list[str]) -> int:
     return 0
 
 
+@contextlib.contextmanager
+def _held_stderr(held: io.StringIO, enabled: bool):
+    """With `--expect-*` the stderr lines wait until the outcome is known (#684 C-10 4, J-682-24).
+
+    A conflict's first stderr line is the conflict, so the lines this run printed before it (the
+    outbox notes, the sync's `[agora]` lines) are held; `main` prints them after the conflict line.
+    Every other outcome writes them out in their original order.
+    """
+    if not enabled:
+        yield
+        return
+    conflict = False
+    try:
+        with contextlib.redirect_stderr(held):
+            yield
+    except cas_edit.CasConflictError:
+        conflict = True
+        raise
+    finally:
+        if not conflict:
+            sys.stderr.write(held.getvalue())
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "migrate":
@@ -3537,26 +3556,35 @@ def main(argv: list[str] | None = None) -> int:
         except InputError as e:
             print(f"[agora] {e}", file=sys.stderr)
             return EXIT_INPUT
+    held = io.StringIO()
+    cas = args.action == "edit" and (args.expect_tags is not None or args.expect_updated_at is not None)
     try:
-        # #608 C-19: a continue of exactly one Session names that record, so its refusal can
-        # say why it is unsaved. Anything else passes no name (the same finish as before).
-        report = _ulid_of(args.ids[0].rstrip(",")) if args.action in ("continue", "fork") and len(args.ids) == 1 else None
-        # #608 C-1 / C-13: the opening continue takes only its own record. Without --agent it is
-        # refused anyway, so it keeps the finish of every record (only=None).
-        only = report if report is not None and args.agent else None
-        args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync, only=only, report=report)
-        for line in store.take_notices(paths):
-            print(f"[agora] {line}", file=sys.stderr)
-        if waiting := store.outbox_count(paths):
-            print(f"[agora] outbox 有 {waiting} 筆未上傳", file=sys.stderr)
-        if queued := store.queued_for_trash(paths):
-            # N10 / design L4: what is still on Drive because a purge failed. Not while
-            # the background is on it - that run says so itself, in upload.log.
-            if not store.uploader_is_running(paths):
-                print(f"[agora] 有 {len(queued)} 個等著移到 Drive 垃圾桶", file=sys.stderr)
-        if bad := store.bad_count(paths):
-            print(f"[agora] 有 {bad} 筆壞檔放在 {paths.state}/*/.bad，請檢查", file=sys.stderr)
-        return ACTIONS[args.action](args, paths)
+        with _held_stderr(held, cas):
+            # #608 C-19: a continue of exactly one Session names that record, so its refusal can
+            # say why it is unsaved. Anything else passes no name (the same finish as before).
+            report = _ulid_of(args.ids[0].rstrip(",")) if args.action in ("continue", "fork") and len(args.ids) == 1 else None
+            # #608 C-1 / C-13: the opening continue takes only its own record. Without --agent it is
+            # refused anyway, so it keeps the finish of every record (only=None).
+            only = report if report is not None and args.agent else None
+            args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync, only=only, report=report)
+            for line in store.take_notices(paths):
+                print(f"[agora] {line}", file=sys.stderr)
+            if waiting := store.outbox_count(paths):
+                print(f"[agora] outbox 有 {waiting} 筆未上傳", file=sys.stderr)
+            if queued := store.queued_for_trash(paths):
+                # N10 / design L4: what is still on Drive because a purge failed. Not while
+                # the background is on it - that run says so itself, in upload.log.
+                if not store.uploader_is_running(paths):
+                    print(f"[agora] 有 {len(queued)} 個等著移到 Drive 垃圾桶", file=sys.stderr)
+            if bad := store.bad_count(paths):
+                print(f"[agora] 有 {bad} 筆壞檔放在 {paths.state}/*/.bad，請檢查", file=sys.stderr)
+            return ACTIONS[args.action](args, paths)
+    except cas_edit.CasConflictError as e:
+        # The conflict line leads; the lines held above follow it (#684 J-682-24).
+        print(f"agora-cas-conflict {e.agora_id}", file=sys.stderr)
+        print(f"[agora] 期望值不符，沒有寫入：{e.reason}", file=sys.stderr)
+        sys.stderr.write(held.getvalue())
+        return EXIT_CAS_CONFLICT
     except LockedError as e:
         # #54: the fixed line first - callers read it and do not parse the Chinese -
         # then the same explanation the early check has always given.

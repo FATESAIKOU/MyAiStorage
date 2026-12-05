@@ -192,6 +192,26 @@ def test_c10_updated_at_mismatch_writes_nothing_and_exits_6(env, capsys):
     assert _text_of(ulid) == before
 
 
+def test_c10_conflict_line_is_first_even_with_a_pending_upload(env, monkeypatch, tmp_path, capsys):
+    """A pending upload makes the sync print `[agora]` lines first; the conflict line still leads (J-682-24)."""
+    sid, ulid = _session()
+    broken = tmp_path / "rclone-broken"
+    broken.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    broken.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(broken))
+    code, _, err = _run(capsys, "edit", "session", sid, "--add-tag", "x:y")
+    assert code == cli.EXIT_IN_OUTBOX, err
+    assert _waiting(ulid)
+    before = _text_of(ulid)
+    code, out, err = _run(capsys, "edit", "session", sid, "--expect-tags", '["nope"]', "--add-tag", "z:z")
+    assert code == cli.EXIT_CAS_CONFLICT, err
+    assert err.splitlines()[0] == f"agora-cas-conflict {sid}"
+    assert any(line.startswith("[agora]") for line in err.splitlines()[1:]), "the held sync lines follow it"
+    assert out == ""
+    assert _text_of(ulid) == before
+    assert _waiting(ulid)
+
+
 def test_c10_single_string_tags_compare_as_one_item_list(env, capsys):
     """`old["tags"]` may be a bare string; the comparison reads it the way header.LIST_KEYS does."""
     sid, ulid = _session(tags="role:coder")
@@ -561,3 +581,45 @@ def test_c12_plain_edit_takes_the_same_lock_as_cas(env, monkeypatch, capsys):
     assert code == cli.EXIT_ERROR
     assert "寫入鎖" in err and out == ""
     assert _text_of(ulid) == before
+
+
+# ---------------------------------------------------------------------------
+# #684 review W2: the raw is fetched outside the lock, and the locked check refuses a raw it cannot read
+# ---------------------------------------------------------------------------
+
+def test_w2_raw_is_fetched_before_the_lock_is_taken(env, monkeypatch, capsys):
+    """The Drive download is not inside the write lock: the lock is free when the raw is fetched (C-10 1, C-12)."""
+    sid, _ = _session()
+    seen = []
+    real_fetch = store.fetch_raw
+
+    def probe(paths_, drive, ulid_, header, **kw):
+        seen.append(_lock_is_held(paths_, ulid_))
+        return real_fetch(paths_, drive, ulid_, header, **kw)
+    monkeypatch.setattr(store, "fetch_raw", probe)
+    code, _, err = _run(capsys, "edit", "session", sid, "--expect-tags", '["role:coder","env:prod"]',
+                        "--add-tag", "x:y")
+    assert code == 0, err
+    assert seen == [False], "the raw was fetched once, and not while the lock was held"
+
+
+def test_w2_raw_swapped_under_the_lock_with_no_local_copy_is_refused(env, monkeypatch, capsys):
+    """The header's raw changes between the fetch and the lock, and this machine cannot read the new one: refuse."""
+    sid, ulid = _session()
+    real_fetch = store.fetch_raw
+
+    def swap_after_fetch(paths_, drive, ulid_, header, **kw):
+        raw = real_fetch(paths_, drive, ulid_, header, **kw)
+        hdr, body = h.split_document(_text_of(ulid_))
+        hdr["agora"] = {**hdr["agora"], "raw": {**hdr["agora"]["raw"], "md5": "0" * 32}}
+        (paths_.mirror / ulid_ / "session.md").write_text(h.dump_document(hdr, body), encoding="utf-8")
+        return raw
+    monkeypatch.setattr(store, "fetch_raw", swap_after_fetch)
+    code, out, err = _run(capsys, "edit", "session", sid, "--expect-tags", '["role:coder","env:prod"]',
+                          "--add-tag", "x:y")
+    assert code == cli.EXIT_ERROR, err
+    assert "的 raw 在這次寫入前換了" in err
+    assert out == ""
+    assert _header_of(ulid)["agora"]["raw"]["md5"] == "0" * 32, "the swapped header is left as it was"
+    assert "x:y" not in _text_of(ulid)
+    assert not _waiting(ulid)
