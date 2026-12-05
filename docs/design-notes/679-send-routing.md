@@ -53,6 +53,43 @@ PR 1：本 repo 的 ready 命令、文件與 §4 新舊測試，獨立可回歸�
 
 回退先停止新直送來源、排空或交接未讀 spool，依 #653 安全撤銷各身份 ready，再停啟動接線；確認舊版讀者不再漏收後降版。PMO 另依 #661 停所有讀者、處理 unknown／佇列與還原游標，不能直接刪 state。回退過程中未能確認發布的信人工查證，不自動重送。
 
+### 5.1 撤銷 ready 程序（單席與全面）
+
+本節只用既有行為，不新增程式；依據是讀 `src/aicomm/spool.py`、`inbox.py` 並以隔離暫存目錄實測（`ready_is_valid`／`ensure_reader` 在各動作下的結果，見下表）。**真機各席位實測未做**；步驟在真機的結果須由執行者逐步確認並記錄，與預期不符就停手回報。
+
+**為什麼不能只刪 `ready.json`。** `aicomm inbox`（非 wait 與 wait）每次都會依 #653 §2 重建 `messages/` 與 ready，啟動接線的 `aicomm ready` 也會；只刪檔，該席位下一次 inbox 就把能力宣告補回去，sender 又選本機。所以撤銷要讓該席位的讀者**建不回來**。可用的開關是檔案系統權限（不需重啟任何行程）：
+
+| 動作（在該 HOME 下，執行者必須是 spool 的 owner） | sender `ready_is_valid` | 該席位 `ensure_reader`（inbox／ready） |
+|---|---|---|
+| 只刪 `spool/<id>/ready.json` | 否 | 下一次 inbox 重建 → 又是「是」 |
+| `chmod 000 spool/<id>`（身份目錄） | 否（後援遠端） | 失敗：inbox 印一行 spool 警告並只讀遠端；`aicomm ready` 退出碼 2 |
+| `chmod 000 spool`（根，整個 HOME 全面） | 否 | 全部身份同上 |
+| 還原：`chmod 700` 同一路徑 | 回到「是」（ready 與 messages 都在時） | 恢復建立能力 |
+
+**單席撤銷**（以身份 `<id>`、其實際 `HOME`／`AICOMM_SPOOL_DIR` 解析出 `<root>`；依序，每步確認再下一步）：
+
+1. 先停該席位的啟動接線（PR 2 的 `aicomm ready` 呼叫）：不停的話，之後每次重啟都會嘗試重建，雖會因 000 失敗而警告，但解除時會被誤當成已恢復。
+2. `chmod 000 <root>/<id>`。從這一刻起 sender 的下一次 send 一律走遠端；已通過 ready 檢查、正在發布的 send 不受影響。
+3. 等待至少 10 秒（sender 的本機 GET 逾時 3 秒＋發布時間，留餘裕），讓在途發布落地。
+4. 排空：暫時 `chmod 700 <root>/<id>`，以該身份的環境讀出尚未讀的直送信——只列檔名，不讀正文：`ls <root>/<id>/messages` 的檔名**去掉 `.json`** 後（ULID），對照 `<root>/<id>/read.json` 的 `read` 鍵（`read.json` 不存在視為空；尚未收過任何本機信時就是不存在），兩者差集就是未讀；不去掉 `.json` 差集永遠不會收斂；有未讀就以該身份執行一次 `aicomm inbox` 交給席位（或人工轉交），直到差集為空，**然後立刻**再 `chmod 000 <root>/<id>` 並回到第 3 步重新計時；連續兩輪差集為空才算排空。排空期間 ready 可能被 inbox 重建，所以每一輪都要以 `chmod 000` 收尾。殘留風險：第 4 步的短暫開放期間 sender 可能再次選本機；以「連續兩輪為空」降低而非消除，結果以第 5 步核對。
+5. 確認已撤回（三項都要）：
+   - 檔案系統：`stat -c '%a' <root>/<id>` 為 `0`。
+   - sender 視角（唯讀，不送信）：在 sender 的 HOME 下執行 `python3 -c "from aicomm import spool; print(spool.ready_is_valid(str(spool.spool_root()), '<id>'))"`，必須印 `False`（`python3` 要用含 `aicomm` 的環境，例如該部署的 `.venv/bin/python` 或 `uv run python`；此指令只讀、不建目錄也不改檔）。
+   - 端到端：由一個 sender 席位送一則合成短信給 `<id>`（`--no-wake`），用 `aicomm log` 查到它出現在 Angareion（耗一次後端 send，只做一次）。
+6. 要降版或換實例（重用 id）前，確認第 5 步都過、未讀為空，**再刪 `<root>/<id>/ready.json`**（#653 §2 的撤銷順序；這樣之後恢復時 `chmod 700` 不會在 `aicomm ready` 之前就讓 sender 選本機），再動版本。
+
+**全面回到遠端**（同一 HOME 下所有席位；一台機器各 HOME 各做一次）：
+
+1. 停所有席位的啟動接線，再把 `ls <root>` 列出的每個身份目錄依序做單席第 2～5 步。
+2. 最後 `chmod 000 <root>`：此後該 HOME 下沒有任何身份能建立或使用 spool，sender 與 inbox 都回到遠端；只做這一步而不先排空，會讓未讀信留在不可讀目錄。
+3. 確認：`stat -c '%a' <root>` 為 `0`；任一 sender 席位用上面的唯讀指令對任一身份都印 `False`；`aicomm inbox` 在各席位只讀遠端且每次輸出一行 spool 警告（這是預期，不是故障）。
+4. 已在跑 `aicomm inbox --wait` 的席位：`chmod 000` 不會中斷遠端等待，但每秒向 stderr 印一次「本機 spool 讀取已停止」直到該次 wait 結束（實測）；撤銷前先讓它結束一輪較乾淨。
+5. PMO 不在此列：PMO 的 spool 依 #661 的程序（停讀者、unknown／佇列、還原游標）處理，不用 `chmod`。
+
+**恢復**：反向——先 `chmod 700 <root>`（再逐一 `chmod 700 <root>/<id>`），確認 owner／mode 無誤，再啟動接線（`aicomm ready`）並以合成信小範圍驗證，才擴大。
+
+**限制**：`chmod 000` 會擋住 owner 本人的程式（實測 `SpoolError: Permission denied`），但擋不住 root；本機直送本就不是安全邊界（#653 §1）。撤銷只保證「sender 依 #653 的檢查不再選本機」，不保證在途信、已讀狀態或他人手動寫入；不同 HOME／uid 的席位各自有自己的 `<root>`，要各做一次。
+
 ## 6. 跨 repo 依賴
 
 MyPMO#297 課題 1 與本單節流／叫醒風險相鄰，請 PMO 確認範圍及新裁定；MyPMO#575 用量 Dashboard 請負責方定義資料來源、計數與權限，本設計只要求可區分 HTTP 與 sidecar。啟動接線、各實際 HOME／uid、PMO 部署及重建清單由 PMO／部署方確認；跨機持久傳輸涉及 sidecar／Angareion，另案討論協議與安全，不在此定義。#653 留痕取捨仍待 PMO 確認。
