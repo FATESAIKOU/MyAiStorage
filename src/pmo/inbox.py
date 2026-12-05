@@ -250,9 +250,6 @@ DISPATCH_INTENT_KEYWORDS: tuple[str, ...] = (
     "幫我做",
     "請派",
     "留個構想單",
-    "留個單",
-    "開個單",
-    "建個單",
 )
 
 _DISPATCH_QUESTION_MARKERS: tuple[str, ...] = (
@@ -276,12 +273,8 @@ _DISPATCH_COMPLETED_MARKERS: tuple[str, ...] = (
     "不建單",
     "不用開單",
     "不用建單",
-    "已留個單",
-    "已經留個單",
-    "已開個單",
-    "已經開個單",
-    "已建個單",
-    "已經建個單",
+    "已留個構想單",
+    "已經留個構想單",
 )
 
 

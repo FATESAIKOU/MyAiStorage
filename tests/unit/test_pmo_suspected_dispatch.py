@@ -93,7 +93,7 @@ def _deps(ang=None, *, messages=None) -> Deps:
 
 
 def test_the_keyword_table_is_the_saved_source_literals():
-    """C-5：字面十二項（`_pmo_dispatch_vectors.KEYWORDS`）與被測常數相等、順序相同。"""
+    """C-5：字面九項（`_pmo_dispatch_vectors.KEYWORDS`）與被測常數相等、順序相同。"""
     assert tuple(V.KEYWORDS) == inbox.DISPATCH_INTENT_KEYWORDS
     assert V.KEYWORDS == (
         "請派給",
@@ -105,9 +105,6 @@ def test_the_keyword_table_is_the_saved_source_literals():
         "幫我做",
         "請派",
         "留個構想單",
-        "留個單",
-        "開個單",
-        "建個單",
     )
 
 
@@ -115,8 +112,7 @@ def test_completed_marker_table_is_literal():
     assert tuple((
         "已開單", "已經開單", "已建單", "已經建單",
         "不開單", "不建單", "不用開單", "不用建單",
-        "已留個單", "已經留個單", "已開個單", "已經開個單",
-        "已建個單", "已經建個單",
+        "已留個構想單", "已經留個構想單",
     )) == inbox._DISPATCH_COMPLETED_MARKERS
 
 
