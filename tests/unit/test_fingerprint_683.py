@@ -385,6 +385,12 @@ def test_c8_outbox_preferred_over_mirror_and_no_flag_omits_key(env, capsys):
     hdr, _ = fingerprint.read_session_document(paths, ulid)
     (paths.outbox / ulid / "session.md").write_bytes(h.dump_document(hdr, outbox_body).encode("utf-8"))
 
+    # Direct read/fingerprint without sync must prefer outbox over mirror
+    assert h.split_document((paths.mirror / ulid / "session.md").read_text(encoding="utf-8"))[1] == mirror_body
+    _, direct_body = fingerprint.read_session_document(paths, ulid)
+    assert direct_body == outbox_body
+    assert fingerprint.session_fingerprint(paths, ulid) == _sha256(outbox_body)
+
     code, out, _ = _run(capsys, "show", "session", sid, "--fingerprint")
     assert code == 0 and out.strip() == _sha256(outbox_body)
 
