@@ -520,7 +520,8 @@ def cmd_search(args, paths: store.Paths) -> int:
         missing = not index.cloud_has(ulid)     # T1 3.4: the row is here, Drive's copy is not
         if args.json:
             rows.append(_search_json_row(paths, ulid, hdr, locked=locked,
-                                         in_outbox=in_outbox, missing=missing))
+                                         in_outbox=in_outbox, missing=missing,
+                                         with_fingerprint=args.fingerprint))
         else:
             date = _updated_cell(hdr)
             mark = "  (使用中)" if locked else ""
@@ -557,7 +558,7 @@ def _limit_of(args) -> int | None:
 
 
 def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
-                     in_outbox: bool, missing: bool) -> dict:
+                     in_outbox: bool, missing: bool, with_fingerprint: bool = False) -> dict:
     """One `--json` row (#301): the same session the text line would name, as fields.
 
     `updated_at` is the header's own RFC 3339 value, not the date cell's `YYYY-MM-DD`;
@@ -565,7 +566,7 @@ def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
     """
     agora = h.agora_of(hdr)
     details = store.continuing_details(paths, ulid) if locked else None
-    return {
+    row = {
         "id": f"agora:{ulid}",
         "agent": (agora.get("source") or {}).get("agent"),
         "relation": agora.get("relation"),
@@ -580,6 +581,10 @@ def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
         "in_outbox": in_outbox,
         "missing_in_cloud": missing,
     }
+    if with_fingerprint:
+        from agora import fingerprint
+        row["content_fingerprint"] = fingerprint.row_fingerprint(paths, ulid, hdr)
+    return row
 
 
 def _updated_cell(header: dict) -> str:
@@ -3065,6 +3070,10 @@ def cmd_show(args, paths: store.Paths) -> int:
     hdr = _header_for(index, agora_id)
     if not index.cloud_has(_ulid_of(agora_id)):
         print(f"[agora] {_cloud_lost(agora_id, index)}", file=sys.stderr)
+    if args.fingerprint:
+        from agora import fingerprint
+        print(fingerprint.session_fingerprint(paths, _ulid_of(agora_id)))
+        return 0
     if args.raw:
         _refuse_unreadable_raw(hdr)
         if not h.agora_of(hdr).get("raw"):
@@ -3280,6 +3289,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true",
                    help="delete：連正在接續中的一起刪（要加 --yes；刪掉之後那個 agent 的寫回會另存成新的 Session）")
     p.add_argument("--raw", action="store_true", help="show：印出原始匯出")
+    p.add_argument("--fingerprint", action="store_true",
+                   help="show／search --json：計算並輸出已持久化對話內容的 SHA-256 指紋")
     p.add_argument("--no-sync", action="store_true", help="search：不連 Drive，只查本機索引")
     p.add_argument("--strict", action="store_true",
                    help="search：Drive 連不上或找不到 sessions/ 就 exit 2，不退回本機索引；不走 5 分鐘節流；"
@@ -3323,10 +3334,25 @@ def cmd_migrate(argv: list[str]) -> int:
     return 0
 
 
+def cmd_capabilities(argv: list[str]) -> int:
+    """`agora capabilities --json`: read-only, offline capability probe (C-0)."""
+    from agora import fingerprint
+    parser = argparse.ArgumentParser(prog="agora capabilities", description="唯讀能力探測")
+    parser.add_argument("--json", action="store_true", help="輸出能力 JSON")
+    args = parser.parse_args(argv)
+    if not args.json:
+        print("[agora] capabilities 目前只支援 --json（請加上 --json）", file=sys.stderr)
+        return EXIT_INPUT
+    print(json.dumps(fingerprint.capabilities_payload(), ensure_ascii=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "migrate":
         return cmd_migrate(argv[1:])
+    if argv and argv[0] == "capabilities":
+        return cmd_capabilities(argv[1:])
     if not argv:                 # the interactive mode (design 5.9), only for a person at a terminal (review T1)
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             build_parser().print_usage(sys.stderr)
@@ -3375,6 +3401,17 @@ def main(argv: list[str] | None = None) -> int:
         # #302: --sort／--limit are search's, same rule as --json above; refused before anything runs.
         print(f"[agora] {args.action} 不吃 --sort／--limit（只有 search 吃）", file=sys.stderr)
         return EXIT_INPUT
+    if args.fingerprint:
+        if args.action not in ("show", "search"):
+            print(f"[agora] {args.action} 不吃 --fingerprint（只有 show 與 search --json 吃）",
+                  file=sys.stderr)
+            return EXIT_INPUT
+        if args.action == "search" and not args.json:
+            print("[agora] search --fingerprint 必須同時加上 --json", file=sys.stderr)
+            return EXIT_INPUT
+        if args.action == "show" and args.raw:
+            print("[agora] show 不能同時用 --fingerprint 與 --raw", file=sys.stderr)
+            return EXIT_INPUT
     try:
         # #608 C-19: a continue of exactly one Session names that record, so its refusal can
         # say why it is unsaved. Anything else passes no name (the same finish as before).
