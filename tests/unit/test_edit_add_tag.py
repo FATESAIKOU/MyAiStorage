@@ -88,17 +88,17 @@ def test_edit_add_tag_changes_only_the_header_and_sends_no_segment(env, capsys):
 def test_a_command_that_does_not_read_add_tag_refuses_it(env, capsys, argv):
     code, out, err = run(capsys, *argv, "--add-tag", "ignored")
     assert code == cli.EXIT_INPUT and out == ""
-    assert "不吃 --add-tag" in err and "import、continue、edit" in err
+    assert "不吃 --add-tag" in err and "import、continue、fork、edit" in err
 
 
 def test_the_help_names_the_commands_that_read_add_tag(capsys):
     with pytest.raises(SystemExit):
         cli.main(["--help"])
     text = capsys.readouterr().out
-    assert "--add-tag" in text and "import／continue／edit" in text
+    assert "--add-tag" in text and "import／continue／fork／edit" in text
 
 
 def test_import_and_continue_still_take_add_tag(env, capsys):
     _, sid, _ = _import(capsys, "--add-tag", "x")
     assert _tags(sid) == ["x"]
-    assert "import" in cli.ADD_TAG_ACTIONS and "continue" in cli.ADD_TAG_ACTIONS and "edit" in cli.ADD_TAG_ACTIONS
+    assert all(a in cli.ADD_TAG_ACTIONS for a in ("import", "continue", "fork", "edit"))

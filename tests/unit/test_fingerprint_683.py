@@ -136,13 +136,13 @@ def test_c0_capabilities_offline_no_side_effects(capsys, monkeypatch, tmp_path):
     assert data == {
         "schema_version": 1,
         "capabilities": {
-            "version": 1,
+            "version": 2,
             "fingerprint_stable": True,
-            "live_fork_no_spawn": False,
+            "live_fork_no_spawn": True,
             "set_tags_atomic_cas": False,
         },
         "cli": {
-            "fork_command": False,
+            "fork_command": True,
             "show_fingerprint_flag": True,
             "search_fingerprint_flag": True,
             "edit_expect_flags": False,
@@ -166,7 +166,9 @@ def test_c0_capabilities_flags_match_live_behavior(env, capsys):
     code, out, _ = _run(capsys, "capabilities", "--json")
     assert code == 0
     caps = json.loads(out)
-    assert caps["capabilities"]["version"] == 1
+    assert caps["capabilities"]["version"] == 2
+    assert caps["capabilities"]["live_fork_no_spawn"] is True
+    assert caps["cli"]["fork_command"] is True
 
     body = "## user\nhello\n"
     sid = _stage_session(body=body, agent="claude")
@@ -181,6 +183,12 @@ def test_c0_capabilities_flags_match_live_behavior(env, capsys):
         assert c_search == 0
         rows = json.loads(out_search)
         assert rows[0]["content_fingerprint"] == _sha256(body)
+
+    if caps["capabilities"]["live_fork_no_spawn"] and caps["cli"]["fork_command"]:
+        c_fork, out_fork, _ = _run(capsys, "fork", "session", sid, "--add-tag", "role:twin")
+        assert c_fork == 0
+        forked_id = out_fork.strip()
+        assert forked_id.startswith("agora:") and forked_id != sid
 
 
 # ---------------------------------------------------------------------------

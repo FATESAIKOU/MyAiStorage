@@ -36,6 +36,7 @@ from pathlib import Path
 
 import jsonschema
 
+from agora import fork_ops
 from agora import header as h
 from agora import orphan_guard
 from agora import private_tmp
@@ -193,54 +194,19 @@ def _source(agent: Agent, exported: Exported) -> dict:
     }
 
 
-_ROLE_TAG_PREFIX = "role:"
-
-
 def _with_user(hdr: dict, updates: dict, *, add_tags: "list[str] | tuple[str, ...]" = ()) -> dict:
-    """The user's overlay wins over the automatic fields; system fields stay ours.
-
-    `add_tags` (--add-tag) is applied after the overlay, as an append to the
-    header's existing tags: the tag is added, never a replacement of what the
-    Session already carries (session-continue「附加 tag」).
-    """
-    system = {k: hdr[k] for k in h.SYSTEM_KEYS if k in hdr}
-    merged = h.overlay(hdr, updates)
-    merged.update(system)
-    current = merged.get("tags") or []
-    if isinstance(current, str):
-        current = [current]
-    existing = {tag for tag in current if isinstance(tag, str) and tag.startswith(_ROLE_TAG_PREFIX)}
-    _add_tags(merged, add_tags)
-    if "title" not in updates:
-        for tag in merged.get("tags") or []:
-            if (isinstance(tag, str) and tag.startswith(_ROLE_TAG_PREFIX)
-                    and tag not in existing and tag[len(_ROLE_TAG_PREFIX):].strip()):
-                merged["title"] = tag[len(_ROLE_TAG_PREFIX):]
-    h.validate(merged)
-    return merged
+    """The user's overlay wins over the automatic fields; system fields stay ours."""
+    return fork_ops.apply_user_overlay(hdr, updates, add_tags=add_tags)
 
 
 def _check_add_tags(tags: "list[str] | tuple[str, ...]") -> None:
-    """#303: an empty or whitespace-only --add-tag is a usage error (exit 1), never a
-    silent drop - `edit` with only `--add-tag ''` would otherwise fall into $EDITOR."""
-    for tag in tags:
-        if not tag or tag.isspace():
-            raise InputError("--add-tag 的值不能是空的")
+    """#303: an empty or whitespace-only --add-tag is a usage error (exit 1)."""
+    fork_ops.check_add_tags(tags)
 
 
 def _add_tags(hdr: dict, tags: "list[str] | tuple[str, ...]") -> None:
     """Append tags to `hdr["tags"]`, keeping existing ones and dropping duplicates."""
-    _check_add_tags(tags)
-    if not tags:
-        return
-    current = hdr.get("tags") or []
-    if isinstance(current, str):
-        current = [current]
-    out = list(current)
-    for tag in tags:
-        if tag not in out:
-            out.append(tag)
-    hdr["tags"] = out
+    fork_ops.add_tags_to_header(hdr, tags)
 
 
 def _updates(args) -> dict:
@@ -264,6 +230,8 @@ def _save(paths: store.Paths, hdr: dict, body: str, raw: bytes | Path | None, *,
     # Read before `stage`, which would leave a fresh folder that never has the marker.
     update = update and not store.never_confirmed(paths, _ulid_of(hdr["id"]))
     folder = store.stage(paths, hdr, body, raw, update=update, kind=kind, plan=plan)
+    if kind == "continue":
+        fork_ops.hit_test_hook("save_continue_after_stage")
     store.remember(paths, folder)
     return hdr["id"], _uploaded(paths, folder.name)
 
@@ -2258,32 +2226,13 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
 
 
 def _fork_base(parent: dict, source_id: str, parent_md5: str | None, updates: dict) -> dict:
-    """The session a fork makes, before the agent has said anything (design「流程」2).
-
-    Everything that does not need the agent's data: the user's header copied, a new id,
-    `relation: fork`, `parents` pointing at the original, and A itself as a source. The
-    user's own `--header` is applied and checked here, so a header this version does not
-    know fails before an agent session is opened and left behind (F16).
-    """
-    drop = set(FORK_DROP_KEYS)
-    if h.agora_of(parent).get("relation") == "merge":
-        drop |= set(FORK_DROP_KEYS_MERGE)
-    hdr = {k: v for k, v in parent.items() if k not in h.SYSTEM_KEYS and k not in drop}
-    hdr["id"] = f"agora:{h.new_ulid(int(store.now() * 1000))}"
-    hdr["title"] = _fork_title(parent, source_id)
-    stamp = _now_iso()
-    hdr["agora"] = {"header": h.HEADER_VERSION, "created_at": stamp, "updated_at": stamp,
-                    "relation": "fork", "parents": [{"id": source_id, "raw_md5": parent_md5}]}
-    # Where A came from stays in A: B points at A (design「header」).
-    hdr["sources"] = [{"id": source_id, "title": parent.get("title") or source_id,
-                       "last_modified": str(h.agora_of(parent).get("updated_at") or "")[:10]}]
-    return _with_user(hdr, updates)
+    """The session a fork makes, before the agent has said anything (delegates to fork_ops)."""
+    return fork_ops.build_fork_header(parent, source_id, parent_md5, updates)
 
 
 def _fork_title(parent: dict, source_id: str) -> str:
-    """`A-fork`, named after whatever A has to name it. `--header title=…` wins over this
-    (the user's overlay is applied on top), and never gets the suffix."""
-    return f"{parent.get('title') or parent.get('description') or source_id}-fork"
+    """`A-fork`, named after whatever A has to name it."""
+    return fork_ops.fork_title(parent, source_id)
 
 
 def _fork_after_launch(base: dict, agent: Agent, exported: Exported) -> dict:
@@ -3128,12 +3077,60 @@ def _ids_of(args, action: str) -> list[str]:
     return ids
 
 
+def _refuse_fork_continue_flags(args) -> None:
+    """Reject `continue`-only flags when invoking `agora fork` (C-4)."""
+    checks = (
+        ("--agent", getattr(args, "agent", None) is not None),
+        ("--dir", getattr(args, "dir", None) is not None),
+        ("--headless", bool(getattr(args, "headless", False))),
+        ("--headless-port", getattr(args, "headless_port", None) is not None),
+        ("--sync-period", getattr(args, "sync_period", None) is not None),
+        ("--harness-file", getattr(args, "harness_file", None) is not None),
+        ("--fork", bool(getattr(args, "fork", False))),
+    )
+    bad = [flag for flag, present in checks if present]
+    if bad:
+        raise InputError(f"fork 不支援 {'、'.join(bad)}（fork 不會啟動 code agent）")
+
+
+def cmd_fork(args, paths: store.Paths) -> int:
+    """`agora fork session <id>`: persistent fork without spawning a code agent (#682)."""
+    _refuse_fork_continue_flags(args)
+    if len(_split_ids(args.ids)) > 1:
+        raise InputError("fork 只能給一個 session id")
+    source_id = _the_id(args)
+    updates = _updates(args)
+    add_tags = list(getattr(args, "add_tag", []) or [])
+    fork_ops.check_add_tags(add_tags)
+
+    index = _sync_for(paths, [source_id])
+    _refuse_if_gone(paths, index, source_id)
+    parent = _header_for(index, source_id)
+    _refuse_unreadable_raw(parent)
+
+    ulid = _ulid_of(source_id)
+    busy = store.continuing(paths, ulid)
+    if not busy:
+        _refuse_unsaved(paths, source_id, args)
+
+    snap_hdr, body, raw_bytes, parent_md5 = fork_ops.read_consistent_snapshot(
+        paths, ulid, continuing=busy, drive=store.Drive(paths),
+    )
+    _refuse_unreadable_raw(snap_hdr)
+    new_hdr = fork_ops.build_fork_header(
+        snap_hdr, source_id, parent_md5, updates, add_tags=add_tags,
+    )
+    saved = _save(paths, new_hdr, body, raw_bytes, update=False, kind="fork")
+    return _emit(saved)
+
+
 #: The commands that read `--add-tag`; the others refuse it instead of ignoring it (#153).
-ADD_TAG_ACTIONS = ("import", "continue", "edit")
+ADD_TAG_ACTIONS = ("import", "continue", "fork", "edit")
 
 ACTIONS = {
     "search": cmd_search, "import": cmd_import, "merge": cmd_merge, "continue": cmd_continue,
-    "delete": cmd_delete, "edit": cmd_edit, "show": cmd_show, "pull": cmd_pull, "push": cmd_push,
+    "fork": cmd_fork, "delete": cmd_delete, "edit": cmd_edit, "show": cmd_show,
+    "pull": cmd_pull, "push": cmd_push,
 }
 
 
@@ -3270,7 +3267,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sync-period", default=None,
                    help="continue：每幾分鐘自動寫回一次（預設 5；0 就只在結束時寫回）")
     p.add_argument("--add-tag", action="append", default=[],
-                   help="import／continue／edit：附加 tag 到 Session 的 tags（可重複；原有的會保留、不重複；"
+                   help="import／continue／fork／edit：附加 tag 到 Session 的 tags（可重複；原有的會保留、不重複；"
                         "edit 帶了它就不開編輯器，可以和 --header 一起用，先套 --header 再附加）。"
                         "其他指令不吃，收到會報錯")
     p.add_argument("--headless", action="store_true",
@@ -3415,7 +3412,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # #608 C-19: a continue of exactly one Session names that record, so its refusal can
         # say why it is unsaved. Anything else passes no name (the same finish as before).
-        report = _ulid_of(args.ids[0].rstrip(",")) if args.action == "continue" and len(args.ids) == 1 else None
+        report = _ulid_of(args.ids[0].rstrip(",")) if args.action in ("continue", "fork") and len(args.ids) == 1 else None
         # #608 C-1 / C-13: the opening continue takes only its own record. Without --agent it is
         # refused anyway, so it keeps the finish of every record (only=None).
         only = report if report is not None and args.agent else None
