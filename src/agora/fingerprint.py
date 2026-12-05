@@ -13,16 +13,16 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 2,
+        "version": 3,
         "fingerprint_stable": True,
         "live_fork_no_spawn": True,
-        "set_tags_atomic_cas": False,
+        "set_tags_atomic_cas": True,
     },
     "cli": {
         "fork_command": True,
         "show_fingerprint_flag": True,
         "search_fingerprint_flag": True,
-        "edit_expect_flags": False,
+        "edit_expect_flags": True,
         "cas_conflict_exit_code": 6,
     },
 }

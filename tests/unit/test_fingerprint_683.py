@@ -136,16 +136,16 @@ def test_c0_capabilities_offline_no_side_effects(capsys, monkeypatch, tmp_path):
     assert data == {
         "schema_version": 1,
         "capabilities": {
-            "version": 2,
+            "version": 3,
             "fingerprint_stable": True,
             "live_fork_no_spawn": True,
-            "set_tags_atomic_cas": False,
+            "set_tags_atomic_cas": True,
         },
         "cli": {
             "fork_command": True,
             "show_fingerprint_flag": True,
             "search_fingerprint_flag": True,
-            "edit_expect_flags": False,
+            "edit_expect_flags": True,
             "cas_conflict_exit_code": 6,
         },
     }
@@ -166,7 +166,7 @@ def test_c0_capabilities_flags_match_live_behavior(env, capsys):
     code, out, _ = _run(capsys, "capabilities", "--json")
     assert code == 0
     caps = json.loads(out)
-    assert caps["capabilities"]["version"] == 2
+    assert caps["capabilities"]["version"] == 3
     assert caps["capabilities"]["live_fork_no_spawn"] is True
     assert caps["cli"]["fork_command"] is True
 
@@ -189,6 +189,13 @@ def test_c0_capabilities_flags_match_live_behavior(env, capsys):
         assert c_fork == 0
         forked_id = out_fork.strip()
         assert forked_id.startswith("agora:") and forked_id != sid
+
+    if caps["capabilities"]["set_tags_atomic_cas"] and caps["cli"]["edit_expect_flags"]:
+        paths = store.Paths.from_env()
+        current = store.Index(paths).header(sid.split(":", 1)[1])["tags"]
+        c_cas, _, err_cas = _run(capsys, "edit", "session", sid, "--expect-tags", json.dumps(current),
+                                 "--add-tag", "role:cas")
+        assert c_cas == 0, err_cas
 
 
 # ---------------------------------------------------------------------------
