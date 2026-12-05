@@ -26,7 +26,7 @@ def test_reimport_tag_effects(rollout, lab, capsys, monkeypatch, tmp_path, chang
         return save(*a, **kw)
 
     monkeypatch.setattr(cli, '_save', counted_save)
-    monkeypatch.setattr(cli, '_now_iso', lambda: '2099-01-01T00:00:00Z')
+    monkeypatch.setattr(store, 'now', lambda: 4070908800.0)
     if change == 'raw':
         rollout.write_bytes(rollout.read_bytes() + json.dumps(
             {'type': 'future_event', 'payload': {}}).encode() + b'\n')
