@@ -206,6 +206,10 @@
       "backend": "aicompany-channel",
       "issue": 39
     },
+    "team-mypublicrelations-w1": {
+      "backend": "aicompany-channel",
+      "issue": 65
+    },
     "test-decision-1116": {
       "backend": "aicompany-channel",
       "issue": 33
