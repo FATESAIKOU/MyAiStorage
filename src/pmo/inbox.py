@@ -239,7 +239,7 @@ def is_call(msg: Mapping, config: Any) -> bool:
 
 #: #662（MyPMO#523／PR #620，e23357a）：派工頻道內秘書一般訊息明確要求派工的
 #: 祈使片語表。**順序照來源**，跨 repo 同步見設計 C-5；改這裡要同時提 MyPMO
-#: 的同步 PR（兩邊各跑同一份字面向量）。
+#: 的同步 PR（兩邊各跑同一份字面向量）。MyPMO 側同步 PR 待 PMO 提。
 DISPATCH_INTENT_KEYWORDS: tuple[str, ...] = (
     "請派給",
     "請幫我開單",
@@ -249,6 +249,10 @@ DISPATCH_INTENT_KEYWORDS: tuple[str, ...] = (
     "請分派",
     "幫我做",
     "請派",
+    "留個構想單",
+    "留個單",
+    "開個單",
+    "建個單",
 )
 
 _DISPATCH_QUESTION_MARKERS: tuple[str, ...] = (
@@ -262,6 +266,7 @@ _DISPATCH_QUESTION_MARKERS: tuple[str, ...] = (
     "需不需要",
 )
 
+#: 此表與關鍵字表一樣需同步；MyPMO 側同步 PR 待 PMO 提。
 _DISPATCH_COMPLETED_MARKERS: tuple[str, ...] = (
     "已開單",
     "已經開單",
@@ -271,6 +276,12 @@ _DISPATCH_COMPLETED_MARKERS: tuple[str, ...] = (
     "不建單",
     "不用開單",
     "不用建單",
+    "已留個單",
+    "已經留個單",
+    "已開個單",
+    "已經開個單",
+    "已建個單",
+    "已經建個單",
 )
 
 
