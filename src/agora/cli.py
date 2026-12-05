@@ -324,15 +324,16 @@ def _cloud_lost(agora_id: str, index: "store.Index | None" = None) -> str:
     return store.cloud_lost(agora_id, header)
 
 
-def _refuse_if_gone(paths: store.Paths, index: store.Index, agora_id: str) -> None:
+def _refuse_if_gone(paths: store.Paths, index: store.Index, agora_id: str, *, local_only: bool = False) -> None:
     """The write-side guard for the long paths: continue, edit (review M1, F1).
 
     Two signals, and one refusal is enough: the marker (this machine already saw
     the delete) and Drive right now. Asking Drive alone used to let a session that
-    was *already* marked come back whenever this machine was offline.
+    was *already* marked come back whenever this machine was offline. With local_only,
+    recheck just the marker while holding the write lock; the Drive check was done outside.
     """
     _need_in_cloud(index, agora_id)
-    if _lost_in_cloud(paths, agora_id):
+    if not local_only and _lost_in_cloud(paths, agora_id):
         raise InputError(_cloud_lost(agora_id, index))
 
 
@@ -1506,8 +1507,8 @@ def _latest_under_lock(paths: store.Paths, run: "_Run", ulid: str, target_id: st
     they are what this read is for.
     """
     latest = cas_edit.read_latest(paths, ulid)
-    again_id, _, _ = _write_target(paths, run, check_drive=False)
-    if latest is None or again_id != target_id:
+    again_id, _, is_new = _write_target(paths, run, check_drive=False)
+    if latest is None or again_id != target_id or is_new:
         raise _Retarget(target_id)
     return latest[0]
 
@@ -3064,6 +3065,7 @@ def cmd_edit(args, paths: store.Paths) -> int:
         if latest is None:
             raise store.StoreError(f"找不到 {agora_id} 的本機副本，沒有寫入")
         current, body = latest
+        _refuse_if_gone(paths, store.Index(paths), agora_id, local_only=True)
         if body is None:
             raise store.StoreError(f"{agora_id} 沒有本機的 session.md 可以接著寫，沒有寫入")
         if cas:
@@ -3078,7 +3080,7 @@ def cmd_edit(args, paths: store.Paths) -> int:
             new["agora"] = {**new["agora"], "updated_at": stamp}
             # Re-stage with the same raw bytes (same md5, same file name) so the
             # outbox entry is complete; only session.md really changes.
-            raw = _raw_under_lock(paths, ulid, current, old, prefetched)
+            raw = cas_edit.raw_under_lock(paths, ulid, current, old, prefetched)
             saved = _save(paths, new, body, raw, update=True, upload=False)
     if saved is None:
         print(agora_id)
@@ -3086,20 +3088,6 @@ def cmd_edit(args, paths: store.Paths) -> int:
         return 0
     # The send is outside the lock: the uploader may take as long as Drive does.
     return _emit((saved[0], _uploaded(paths, _ulid_of(saved[0]))))
-
-
-def _raw_under_lock(paths: store.Paths, ulid: str, current: dict, old: dict,
-                    prefetched: bytes | None) -> bytes | None:
-    """The raw the locked write carries: the prefetched one while the header still names it."""
-    meta = h.agora_of(current).get("raw")
-    if not meta:
-        return None
-    if meta == h.agora_of(old).get("raw") and prefetched is not None:
-        return prefetched
-    raw = cas_edit.local_raw(paths, ulid, meta)
-    if raw is None:
-        raise store.StoreError(f"agora:{ulid} 的 raw 在這次寫入前換了，本機又讀不到，沒有寫入；請重跑")
-    return raw
 
 
 def _edit_in_editor(old: dict) -> dict:

@@ -623,3 +623,116 @@ def test_w2_raw_swapped_under_the_lock_with_no_local_copy_is_refused(env, monkey
     assert _header_of(ulid)["agora"]["raw"]["md5"] == "0" * 32, "the swapped header is left as it was"
     assert "x:y" not in _text_of(ulid)
     assert not _waiting(ulid)
+
+@pytest.mark.parametrize("outcome", ["success", "offline", "store", "locked", "interrupt", "exit", "conflict"])
+def test_held_stderr_preserves_lines_for_each_cas_outcome(env, monkeypatch, capsys, outcome):
+    sid, _ = _session()
+    capsys.readouterr()
+    def action(args, paths):
+        print("first α", file=sys.stderr)
+        print("second β", file=sys.stderr)
+        if outcome == "offline":
+            raise store.StoreError("CAS 預檢連不上 Drive")
+        if outcome == "store":
+            raise store.StoreError("failure")
+        if outcome == "locked":
+            raise cli.LockedError(sid, "locked")
+        if outcome == "interrupt":
+            raise KeyboardInterrupt
+        if outcome == "exit":
+            raise SystemExit(7)
+        if outcome == "conflict":
+            raise cas_edit.CasConflictError(sid, "changed")
+        return 0
+    monkeypatch.setitem(cli.ACTIONS, "edit", action)
+    argv = ["edit", "session", sid, "--expect-tags", "[]", "--add-tag", "x:y"]
+    if outcome == "exit":
+        with pytest.raises(SystemExit, match="7"):
+            cli.main(argv)
+    else:
+        assert cli.main(argv) == {"success": 0, "offline": cli.EXIT_ERROR, "store": cli.EXIT_ERROR,
+                                  "locked": cli.EXIT_LOCKED, "interrupt": 130, "conflict": cli.EXIT_CAS_CONFLICT}[outcome]
+    lines = capsys.readouterr().err.splitlines()
+    assert [line for line in lines if line in ("first α", "second β")] == ["first α", "second β"]
+    if outcome == "conflict":
+        assert lines[0] == f"agora-cas-conflict {sid}"
+    else:
+        assert lines[:2] == ["first α", "second β"]
+
+@pytest.mark.parametrize("extra", [[], ["--add-tag", "x:y"]])
+def test_plain_edit_stderr_is_immediate(env, monkeypatch, capsys, extra):
+    sid, _ = _session()
+    capsys.readouterr()
+    def action(args, paths):
+        print("immediate", file=sys.stderr)
+        assert capsys.readouterr().err == "immediate\n"
+        return 0
+    monkeypatch.setitem(cli.ACTIONS, "edit", action)
+    assert cli.main(["edit", "session", sid, *extra]) == 0
+
+
+def test_new_target_under_lock_retargets(env, monkeypatch):
+    sid, ulid = _session()
+    paths = store.Paths.from_env()
+    monkeypatch.setattr(cli, "_write_target", lambda *a, **k: (sid, {}, True))
+    with pytest.raises(cli._Retarget):
+        cli._latest_under_lock(paths, object(), ulid, sid)
+
+
+def test_edit_rechecks_cloud_marker_under_lock(env, monkeypatch, capsys):
+    sid, ulid = _session()
+    before = _text_of(ulid)
+    real_hook = cli.fork_ops.hit_test_hook
+    def mark_before_lock(name):
+        if name == "edit_before_lock":
+            store.Index(store.Paths.from_env()).add_missing([ulid])
+        return real_hook(name)
+    monkeypatch.setattr(cli.fork_ops, "hit_test_hook", mark_before_lock)
+    code, out, err = _run(capsys, "edit", "session", sid, "--add-tag", "x:y")
+    assert code == cli.EXIT_INPUT and err
+    assert out == "" and _text_of(ulid) == before
+
+
+def test_lock_enolck_fails_immediately(env, monkeypatch):
+    import errno
+    calls = []
+    def fail(*args):
+        calls.append(1)
+        raise OSError(errno.ENOLCK, "no locks available")
+    monkeypatch.setattr(cas_edit.fcntl, "flock", fail)
+    monkeypatch.setattr(cas_edit.time, "sleep", lambda _: pytest.fail("must not retry ENOLCK"))
+    with pytest.raises(store.StoreError, match=f"errno {errno.ENOLCK}"):
+        with cas_edit.session_write_lock(store.Paths.from_env(), h.new_ulid(), timeout=10):
+            pytest.fail("lock acquired")
+    assert len(calls) == 1
+
+
+def test_cas_offline_preflight_flushes_real_notices(env, monkeypatch, capsys):
+    sid, ulid = _session()
+    before = _text_of(ulid)
+    def offline(*args, **kwargs):
+        print("sync first", file=sys.stderr)
+        print("sync second", file=sys.stderr)
+        raise store.StoreError("offline")
+    monkeypatch.setattr(store, "sync", offline)
+    code, out, err = _run(capsys, "edit", "session", sid, "--expect-tags", "[]", "--add-tag", "x:y")
+    assert code == cli.EXIT_ERROR and out == ""
+    assert err.splitlines()[:2] == ["sync first", "sync second"]
+    assert "CAS 預檢連不上 Drive" in err and _text_of(ulid) == before
+
+
+def test_deleted_target_during_both_locked_checks_keeps_pending(env, wb, capsys, monkeypatch):
+    sid = _import_a(capsys)
+    ulid = sid.split(":", 1)[1]
+    paths = store.Paths.from_env()
+    run = _wb_run(sid)
+    wb.sessions["ses_a"].append("ZZ 第三句")
+    before = _text_of(ulid)
+    real = cli._write_target
+    def vanished(paths_, run_, *, check_drive):
+        target, hdr, is_new = real(paths_, run_, check_drive=check_drive)
+        return target, hdr, True if not check_drive else is_new
+    monkeypatch.setattr(cli, "_write_target", vanished)
+    saved, _, _ = cli._write_one(paths, run, wb.export("ses_a"), wb, check_drive=True)
+    assert saved is None and run.pending_kept
+    assert _text_of(ulid) == before
