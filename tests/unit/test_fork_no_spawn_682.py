@@ -12,7 +12,7 @@ import multiprocessing
 import os
 import subprocess
 import sys
-import select
+import selectors
 from pathlib import Path
 
 import pytest
@@ -28,6 +28,10 @@ SRC_FORK_OPS = Path(__file__).resolve().parents[2] / "src" / "agora" / "fork_ops
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """Isolated fake Drive + inline upload + controllable clock."""
+    monkeypatch.delenv("AGORA_TEST_HOOK_DIR", raising=False)
+    for name in tuple(os.environ):
+        if name.startswith("FAKE_RCLONE_"):
+            monkeypatch.delenv(name, raising=False)
     remote = tmp_path / "remote"
     remote.mkdir()
     wrapper = tmp_path / "rclone"
@@ -105,11 +109,33 @@ def _read_fifo_with_timeout(path: Path, timeout: float = HOOK_WAIT_SECONDS) -> N
     """
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        ready, _, _ = select.select([fd], [], [], timeout)
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            ready = selector.select(timeout)
         if not ready or not os.read(fd, 4096):
             raise AssertionError(f"hook {path.name} was never reached within {timeout}s")
     finally:
         os.close(fd)
+
+
+def test_fifo_wait_accepts_high_numbered_fd(tmp_path, monkeypatch):
+    fifo = _mkfifo(tmp_path / "ready")
+    original_open = os.open
+    writer = original_open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        os.write(writer, b"ready\n")
+
+        def open_high_fd(path, flags):
+            fd = original_open(path, flags)
+            try:
+                return fcntl.fcntl(fd, fcntl.F_DUPFD, 1024)
+            finally:
+                os.close(fd)
+
+        monkeypatch.setattr(os, "open", open_high_fd)
+        _read_fifo_with_timeout(fifo, timeout=1)
+    finally:
+        os.close(writer)
 
 
 def _signal_ready_and_release(hook_dir: Path, name: str, action=None) -> None:
@@ -176,22 +202,41 @@ def test_c2_fork_no_spawn_and_source_untouched(env, capsys, monkeypatch):
 
     rclone_bin = os.environ["AGORA_RCLONE"]
     real_popen = subprocess.Popen
+    real_spawn = {name: getattr(os, name) for name in ("posix_spawn", "posix_spawnp")
+                  if hasattr(os, name)}
+    rclone_popen_active = False
 
     class _OnlyRclonePopen(real_popen):
         """Drive's rclone calls are subprocesses too; any other child (an agent) is refused."""
 
         def __init__(self, args, *a, **kw):
+            nonlocal rclone_popen_active
             argv0 = str(args[0]) if isinstance(args, (list, tuple)) else str(args)
             if argv0 != rclone_bin:
                 raise AssertionError(f"subprocess.Popen must not start anything but rclone during fork: {args}")
-            super().__init__(args, *a, **kw)
+            # CPython may use posix_spawn internally for this allowed rclone.
+            # Keep direct os calls forbidden outside this verified Popen invocation.
+            rclone_popen_active = True
+            try:
+                super().__init__(args, *a, **kw)
+            finally:
+                rclone_popen_active = False
 
     monkeypatch.setattr(subprocess, "Popen", _OnlyRclonePopen)
     def forbidden(*args, **kwargs):
         raise AssertionError("process creation forbidden")
+    def spawn_guard(name):
+        def guarded(path, *args, **kwargs):
+            if not rclone_popen_active or str(path) != rclone_bin:
+                return forbidden(path, *args, **kwargs)
+            return real_spawn[name](path, *args, **kwargs)
+        return guarded
     for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp", "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe"):
         if hasattr(os, name):
-            monkeypatch.setattr(os, name, forbidden)
+            monkeypatch.setattr(os, name, spawn_guard(name) if name in real_spawn else forbidden)
+    for name in real_spawn:
+        with pytest.raises(AssertionError, match="process creation forbidden"):
+            getattr(os, name)(rclone_bin, [rclone_bin], {})
     monkeypatch.setattr(cli, "_start_child", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_start_child forbidden")))
 
     monkeypatch.setenv("AGORA_NOW", "1790000100")
@@ -390,7 +435,8 @@ def test_c3_b_exceeding_max_retries_fails_with_exit_2_and_leaves_no_fork(env, tm
         # Drive cannot serve A's raw either (every rclone call that names A fails), so each
         # attempt's fallback fails too; otherwise a Drive copy of the old raw matched its
         # header and the fork succeeded at attempt 0, leaving the test waiting for a hook.
-        child_env = {**os.environ, "AGORA_TEST_HOOK_DIR": str(hook_dir), "FAKE_RCLONE_FAIL": ulid_a}
+        child_env = {**os.environ, "AGORA_TEST_HOOK_DIR": str(hook_dir),
+                     "FAKE_RCLONE_FAIL": ulid_a, "AGORA_UPLOAD": "inline"}
         ctx = multiprocessing.get_context("spawn")
         q_fork = ctx.Queue()
         p_fork = ctx.Process(target=_fork_worker, args=(["fork", "session", sid_a], child_env, q_fork))
