@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agora import header as h
 from agora import cli, store
 from test_cli import _import, env, run  # noqa: F401
 
@@ -232,13 +233,13 @@ def test_no_add_tag_leaves_tags_alone(env, capsys):
 
 
 def test_add_tags_with_no_tags_is_a_no_op():
-    """`_add_tags` with nothing to add returns at once: no `tags` key is created and an
+    """`add_tags_to_header` with nothing to add returns at once: no `tags` key is created and an
     existing non-list value is left as it is (rev 中-1: without the early return both change)."""
     no_key = {"title": "x"}
-    cli._add_tags(no_key, [])
+    h.add_tags_to_header(no_key, [])
     assert no_key == {"title": "x"}
     as_text = {"tags": "csv"}
-    cli._add_tags(as_text, [])
+    h.add_tags_to_header(as_text, [])
     assert as_text == {"tags": "csv"}
 
 

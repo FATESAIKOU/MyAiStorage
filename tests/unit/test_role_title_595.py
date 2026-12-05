@@ -2,6 +2,7 @@ import _guard  # noqa: F401
 
 import json
 import pytest
+from agora import header as h
 from agora import cli
 from test_cli_fork import (env, during_agent, run, _import, _fork, header_of,
                            document_of, paths, _fork_session)  # noqa: F401
@@ -97,7 +98,7 @@ def test_role_order_and_duplicate(env, capsys):
 def test_overlay_and_role_rules(env, capsys, updates, tags, expected):
     _, sid, _ = _import(capsys, '--header', 'title=X', '--header', 'tags=[role:A, role:operator]')
     hdr = header_of(sid)
-    result = cli._with_user(hdr, updates, add_tags=tags)
+    result = h.apply_user_overlay(hdr, updates, add_tags=tags)
     assert result['title'] == expected
 
 
@@ -105,7 +106,7 @@ def test_non_string_historical_tag(env, capsys):
     _, sid, _ = _import(capsys)
     hdr = header_of(sid)
     hdr['tags'] = [42, {'old': 'tag'}]
-    assert cli._with_user(hdr, {}, add_tags=['role: R '])['title'] == ' R '
+    assert h.apply_user_overlay(hdr, {}, add_tags=['role: R '])['title'] == ' R '
 
 
 def test_existing_role_fork_fallback_and_plain_continue(env, capsys):

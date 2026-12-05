@@ -1828,7 +1828,7 @@ def test_continue_ticked_fork_with_space_passes_fork_flag():
 
 
 def test_continue_fork_hint_uses_description_when_title_missing():
-    """Low: header 沒有 title、有 description 時，fork 提示用 description（和 cli._fork_title 同一順序）."""
+    """Low: header 沒有 title、有 description 時，fork 提示用 description（和 fork_ops.fork_title 同一順序）."""
     from agora import cli as cli_mod
     hdr_b = _hdr("01BBBBBBBBBBBBBBBBBBBBBBBB", "第二個", sid="ses_2")
     hdr_b["title"] = None
@@ -1854,7 +1854,8 @@ def test_continue_fork_hint_uses_description_when_title_missing():
             await pilot.pause()
             assert app.screen.picked
             effect = str(app.screen.query_one("#effect", Static).render())
-            expected = cli_mod._fork_title(hdr_b, "agora:01BBBBBBBBBBBBBBBBBBBBBBBB")
+            from agora import fork_ops
+            expected = fork_ops.fork_title(hdr_b, "agora:01BBBBBBBBBBBBBBBBBBBBBBBB")
             assert expected == "表格的描述-fork"
             assert f"會多一個 {expected} 的新 Session，原本的不動" in effect
             await pilot.press("enter")                       # confirm
