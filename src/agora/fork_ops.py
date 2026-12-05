@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -14,13 +13,7 @@ from agora.errors import InputError
 
 FORK_DROP_KEYS: tuple[str, ...] = ()
 FORK_DROP_KEYS_MERGE: tuple[str, ...] = ("status",)
-_ROLE_TAG_PREFIX = "role:"
 MAX_SNAPSHOT_RETRIES = 3
-
-
-def now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format using store.now()."""
-    return datetime.fromtimestamp(store.now(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def hit_test_hook(name: str, attempt: int | None = None) -> None:
@@ -39,47 +32,6 @@ def hit_test_hook(name: str, attempt: int | None = None) -> None:
         if go.exists():
             with open(go, "r", encoding="utf-8") as f:
                 f.read()
-
-
-def check_add_tags(tags: Sequence[str]) -> None:
-    """#303: an empty or whitespace-only --add-tag is a usage error (exit 1)."""
-    for tag in tags:
-        if not tag or tag.isspace():
-            raise InputError("--add-tag 的值不能是空的")
-
-
-def add_tags_to_header(hdr: dict, tags: Sequence[str]) -> None:
-    """Append tags to `hdr['tags']`, keeping existing ones and dropping duplicates."""
-    check_add_tags(tags)
-    if not tags:
-        return
-    current = hdr.get("tags") or []
-    if isinstance(current, str):
-        current = [current]
-    out = list(current)
-    for tag in tags:
-        if tag not in out:
-            out.append(tag)
-    hdr["tags"] = out
-
-
-def apply_user_overlay(hdr: dict, updates: dict, *, add_tags: Sequence[str] = ()) -> dict:
-    """Overlay user header updates and `--add-tag` while preserving system keys (#595)."""
-    system = {k: hdr[k] for k in h.SYSTEM_KEYS if k in hdr}
-    merged = h.overlay(hdr, updates)
-    merged.update(system)
-    current = merged.get("tags") or []
-    if isinstance(current, str):
-        current = [current]
-    existing = {tag for tag in current if isinstance(tag, str) and tag.startswith(_ROLE_TAG_PREFIX)}
-    add_tags_to_header(merged, add_tags)
-    if "title" not in updates:
-        for tag in merged.get("tags") or []:
-            if (isinstance(tag, str) and tag.startswith(_ROLE_TAG_PREFIX)
-                    and tag not in existing and tag[len(_ROLE_TAG_PREFIX):].strip()):
-                merged["title"] = tag[len(_ROLE_TAG_PREFIX):]
-    h.validate(merged)
-    return merged
 
 
 def fork_title(parent: dict, source_id: str) -> str:
@@ -103,7 +55,7 @@ def build_fork_header(
     hdr = {k: v for k, v in parent.items() if k not in h.SYSTEM_KEYS and k not in drop}
     hdr["id"] = f"agora:{h.new_ulid(int(store.now() * 1000))}"
     hdr["title"] = fork_title(parent, source_id)
-    stamp = now_iso()
+    stamp = h.now_iso()
     agora_block: dict = {
         "header": h.HEADER_VERSION,
         "created_at": stamp,
@@ -120,7 +72,7 @@ def build_fork_header(
         "title": parent.get("title") or source_id,
         "last_modified": str(parent_agora.get("updated_at") or "")[:10],
     }]
-    return apply_user_overlay(hdr, updates, add_tags=add_tags)
+    return h.apply_user_overlay(hdr, updates, add_tags=add_tags)
 
 
 def _read_session_md(paths: store.Paths, ulid: str) -> tuple[dict, str]:
@@ -185,7 +137,6 @@ def read_consistent_snapshot(
     """Read (header, body, raw_bytes, raw_md5) consistently, retrying if continuing rotates raw."""
     drive_obj = drive or store.Drive(paths)
     attempts = (max_retries + 1) if continuing else 1
-    last_err: Exception | None = None
     for attempt in range(attempts):
         hdr, body = _read_session_md(paths, ulid)
         raw_meta = h.agora_of(hdr).get("raw")
@@ -201,8 +152,6 @@ def read_consistent_snapshot(
             raw_bytes = _read_matching_raw(paths, drive_obj, ulid, hdr, raw_meta)
             return hdr, body, raw_bytes, raw_meta.get("md5")
         except (FileNotFoundError, store.StoreError) as e:
-            last_err = e
             if continuing and attempt + 1 < attempts:
                 continue
-            raise store.StoreError(str(e)) from None
-    raise store.StoreError(str(last_err))
+            raise store.StoreError(str(e)) from e

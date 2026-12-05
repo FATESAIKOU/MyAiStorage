@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Sequence
 
 import yaml
+
+from agora.errors import InputError
 
 HEADER_VERSION = 2
 ENTITIES = ("mybrain", "agora", "foundry", "atelier")
@@ -262,3 +266,53 @@ def new_ulid(now_ms: int | None = None) -> str:
     ms = int(time.time() * 1000) if now_ms is None else now_ms
     value = (ms << 80) | int.from_bytes(os.urandom(10), "big")
     return "".join(_CROCKFORD[(value >> (5 * i)) & 31] for i in range(25, -1, -1))
+
+
+def now_iso() -> str:
+    """Return the current Agora clock as a UTC timestamp."""
+    from agora import store
+    return datetime.fromtimestamp(store.now(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_ROLE_TAG_PREFIX = "role:"
+
+
+def check_add_tags(tags: Sequence[str]) -> None:
+    """#303: an empty or whitespace-only --add-tag is a usage error (exit 1)."""
+    for tag in tags:
+        if not tag or tag.isspace():
+            raise InputError("--add-tag 的值不能是空的")
+
+
+def add_tags_to_header(hdr: dict, tags: Sequence[str]) -> None:
+    """Append tags to `hdr['tags']`, keeping existing ones and dropping duplicates."""
+    check_add_tags(tags)
+    if not tags:
+        return
+    current = hdr.get("tags") or []
+    if isinstance(current, str):
+        current = [current]
+    out = list(current)
+    for tag in tags:
+        if tag not in out:
+            out.append(tag)
+    hdr["tags"] = out
+
+
+def apply_user_overlay(hdr: dict, updates: dict, *, add_tags: Sequence[str] = ()) -> dict:
+    """Overlay user header updates and `--add-tag` while preserving system keys (#595)."""
+    system = {k: hdr[k] for k in SYSTEM_KEYS if k in hdr}
+    merged = overlay(hdr, updates)
+    merged.update(system)
+    current = merged.get("tags") or []
+    if isinstance(current, str):
+        current = [current]
+    existing = {tag for tag in current if isinstance(tag, str) and tag.startswith(_ROLE_TAG_PREFIX)}
+    add_tags_to_header(merged, add_tags)
+    if "title" not in updates:
+        for tag in merged.get("tags") or []:
+            if (isinstance(tag, str) and tag.startswith(_ROLE_TAG_PREFIX)
+                    and tag not in existing and tag[len(_ROLE_TAG_PREFIX):].strip()):
+                merged["title"] = tag[len(_ROLE_TAG_PREFIX):]
+    validate(merged)
+    return merged

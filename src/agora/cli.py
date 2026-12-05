@@ -131,10 +131,6 @@ def load_agent(name: str) -> Agent:
     return module.ADAPTER
 
 
-def _now_iso() -> str:
-    return datetime.fromtimestamp(store.now(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def _ulid_of(agora_id: str) -> str:
     return agora_id.split(":", 1)[1] if agora_id.startswith("agora:") else agora_id
 
@@ -159,7 +155,7 @@ def _description(body: str) -> str | None:
 def _auto_header(relation: str, parents: list[dict], body: str, *, title: str | None,
                  exported: Exported | None = None, agent: Agent | None = None,
                  parent_headers: list[dict] = ()) -> dict:
-    stamp = _now_iso()
+    stamp = h.now_iso()
     hdr: dict = {"type": h.SESSION_TYPE, "title": title, "description": _description(body), "tags": []}
     sources = []
     if exported is not None and agent is not None:
@@ -192,21 +188,6 @@ def _source(agent: Agent, exported: Exported) -> dict:
         "host": socket.gethostname(), "agent_version": exported.agent_version,
         "created_at": exported.created_at,
     }
-
-
-def _with_user(hdr: dict, updates: dict, *, add_tags: "list[str] | tuple[str, ...]" = ()) -> dict:
-    """The user's overlay wins over the automatic fields; system fields stay ours."""
-    return fork_ops.apply_user_overlay(hdr, updates, add_tags=add_tags)
-
-
-def _check_add_tags(tags: "list[str] | tuple[str, ...]") -> None:
-    """#303: an empty or whitespace-only --add-tag is a usage error (exit 1)."""
-    fork_ops.check_add_tags(tags)
-
-
-def _add_tags(hdr: dict, tags: "list[str] | tuple[str, ...]") -> None:
-    """Append tags to `hdr["tags"]`, keeping existing ones and dropping duplicates."""
-    fork_ops.add_tags_to_header(hdr, tags)
 
 
 def _updates(args) -> dict:
@@ -601,7 +582,7 @@ def cmd_import(args, paths: store.Paths) -> int:
     agent = load_agent(args.agent)
     updates = _updates(args)
     add_tags = list(getattr(args, "add_tag", []) or [])
-    _check_add_tags(add_tags)   # before the sync: one bad value refuses the whole command, not per id
+    h.check_add_tags(add_tags)   # before the sync: one bad value refuses the whole command, not per id
     ids = [i.strip() for raw in args.external_session_id for i in raw.split(",") if i.strip()]
     if not ids:
         raise InputError("--external-session-id 沒有內容")
@@ -687,7 +668,7 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                 f"agora import … --as-new；舊的留著（閱讀版可讀）或自己 delete")
         unchanged = (h.agora_of(old).get("raw") or {}).get("md5") == new_md5
         tagged = dict(old)
-        _add_tags(tagged, add_tags)
+        h.add_tags_to_header(tagged, add_tags)
         if unchanged and not updates and tagged == old:
             print(f"agora:{existing[0]}")
             return 0
@@ -715,9 +696,9 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                         f"或先對這個 Session 做一次非 fork 的接續（`agora continue session agora:{existing[0]}"
                         " --agent opencode`，接續後會分支）再重新匯入，依分支規則另存成新的 Session。"
                         "（接續中要有至少一則新對話：沒有新內容就不會留下子版本，再重新匯入仍被拒。）")
-            hdr = _with_user(old, updates, add_tags=add_tags)
+            hdr = h.apply_user_overlay(old, updates, add_tags=add_tags)
             hdr["agora"]["source"] = _source(agent, exported)
-            hdr["agora"]["updated_at"] = _now_iso()
+            hdr["agora"]["updated_at"] = h.now_iso()
             return _emit(_save(paths, hdr, body, raw_src, update=True, plan=plan))
         # Already continued or merged from: keep the old version and branch (S7).
         parents = [{"id": f"agora:{existing[0]}", "raw_md5": (h.agora_of(old).get("raw") or {}).get("md5")}]
@@ -726,7 +707,7 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
     else:
         auto = _auto_header("import", [], body, title=exported.title, exported=exported, agent=agent)
     # a new session: its id is minted in _save's header, so there is no earlier cursor to append to
-    return _emit(_save(paths, _with_user(auto, updates, add_tags=add_tags), body, raw_src, plan=plan))
+    return _emit(_save(paths, h.apply_user_overlay(auto, updates, add_tags=add_tags), body, raw_src, plan=plan))
 
 
 def _branched(index: store.Index, ulid: str) -> bool:
@@ -916,11 +897,11 @@ def cmd_merge(args, paths: store.Paths) -> int:
     auto["description"] = description if len(description) <= DESCRIPTION_MAX else description[:DESCRIPTION_MAX] + "…"
     model = "+".join(sorted(m for m in models if m)) or None
     actor = _actor(agent.name, model)
-    auto["generated"] = {"by": actor, "at": _now_iso()}
+    auto["generated"] = {"by": actor, "at": h.now_iso()}
     auto["status"] = "draft"                     # an AI wrote it; the user can --header status=stable
     auto["agora"]["merge"] = {"kind": "sections", "by": actor, "prompt": SUMMARY_PROMPT_VERSION}
     raw = json.dumps({"sections": sections}, ensure_ascii=False, indent=2).encode()
-    return _emit(_save(paths, _with_user(auto, updates), body, raw))
+    return _emit(_save(paths, h.apply_user_overlay(auto, updates), body, raw))
 
 
 def _sections_cache_dir(paths: store.Paths) -> Path:
@@ -1708,19 +1689,19 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             agora.pop("merge", None)
             hdr.pop("status", None)
         agora["source"] = _source(agent, exported)
-        agora["updated_at"] = _now_iso()
+        agora["updated_at"] = h.now_iso()
         actor = _actor(agent.name, exported.model)
-        hdr["generated"] = {"by": actor, "at": exported.created_at or _now_iso()}
+        hdr["generated"] = {"by": actor, "at": exported.created_at or h.now_iso()}
         sources = [s for s in hdr.get("sources") or [] if not str(s.get("id", "")).startswith(f"{agent.name}:")]
         hdr["sources"] = [{"id": f"{agent.name}:{exported.session_id}", "title": f"{agent.name} session",
-                           "author": actor, "last_modified": _now_iso()[:10]}, *sources]
+                           "author": actor, "last_modified": h.now_iso()[:10]}, *sources]
         if not hdr.get("description"):
             hdr["description"] = _description(body)
         # `kind`: a continue is the one write that is a relation of its own, and if this
         # session is gone by the time it goes up the work is saved as a session of its own -
         # as a continue, not as whatever X was (review G2)
         raw_src = exported.raw_source()
-        saved = _save(paths, _with_user(hdr, record.get("header_updates") or {},
+        saved = _save(paths, h.apply_user_overlay(hdr, record.get("header_updates") or {},
                                         add_tags=record.get("add_tags") or []), body,
                       raw_src, update=same_id, kind="continue", plan=_plan_of(run, exported))
     except (FileNotFoundError, h.HeaderError) as e:
@@ -2225,25 +2206,15 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
     return reason
 
 
-def _fork_base(parent: dict, source_id: str, parent_md5: str | None, updates: dict) -> dict:
-    """The session a fork makes, before the agent has said anything (delegates to fork_ops)."""
-    return fork_ops.build_fork_header(parent, source_id, parent_md5, updates)
-
-
-def _fork_title(parent: dict, source_id: str) -> str:
-    """`A-fork`, named after whatever A has to name it."""
-    return fork_ops.fork_title(parent, source_id)
-
-
 def _fork_after_launch(base: dict, agent: Agent, exported: Exported) -> dict:
     """The same header once the agent session exists: B is an import of this launch, so
     `source`, `generated` and the first `sources` entry describe that session (design「流程」6)."""
     hdr = dict(base)
     actor = _actor(agent.name, exported.model)
-    hdr["generated"] = {"by": actor, "at": exported.created_at or _now_iso()}
+    hdr["generated"] = {"by": actor, "at": exported.created_at or h.now_iso()}
     hdr["agora"] = {**base["agora"], "source": _source(agent, exported)}
     hdr["sources"] = [{"id": f"{agent.name}:{exported.session_id}", "title": f"{agent.name} session",
-                       "author": actor, "last_modified": _now_iso()[:10]},
+                       "author": actor, "last_modified": h.now_iso()[:10]},
                       *(base.get("sources") or [])]
     return hdr
 
@@ -2299,7 +2270,7 @@ def _load_for_launch(paths: store.Paths, state: dict) -> dict:
         own = store.fetch_raw(paths, store.Drive(paths), _ulid_of(source_id), parent)
         parent_md5 = store.hashlib.md5(own).hexdigest()   # what we really continued from (C9)
         merge_turn = None
-    base = _fork_base(parent, source_id, parent_md5, updates) if fork else None   # F16
+    base = fork_ops.build_fork_header(parent, source_id, parent_md5, updates) if fork else None   # F16
     src = agora.get("source") or {}
     if merge_turn is not None:
         raw = agent.native(merge_turns([*merge_turn, *fork_turns]))
@@ -2368,7 +2339,7 @@ def _load_for_launch(paths: store.Paths, state: dict) -> dict:
         # a given `generated.*` or `sources` (review M4) - and the given title stays
         # without `-fork` on the B that is saved here, which the write-back may never
         # touch again (M2).
-        fork_hdr = _with_user(_fork_after_launch(base, agent, exported), updates,
+        fork_hdr = h.apply_user_overlay(_fork_after_launch(base, agent, exported), updates,
                               add_tags=add_tags)
         fork_id, fork_title = fork_hdr["id"], fork_hdr["title"]
         fork_md5 = exported.raw_digest()
@@ -2448,7 +2419,7 @@ def cmd_continue(args, paths: store.Paths) -> int:
         harness_path = harness_p
     updates = _updates(args)
     add_tags = list(getattr(args, "add_tag", []) or [])
-    _check_add_tags(add_tags)   # #303: before the sync, the lock check, any agent half and the pending record
+    h.check_add_tags(add_tags)   # #303: before the sync, the lock check, any agent half and the pending record
     headless = bool(getattr(args, "headless", False))
     headless_port = getattr(args, "headless_port", None)
     if headless_port is not None and not (0 < headless_port <= 65535):
@@ -2516,7 +2487,7 @@ def cmd_continue(args, paths: store.Paths) -> int:
             "agent_session_id": launch.agent_session_id, "dir": launch.cwd,
             "parent": {"id": fork_id, "raw_md5": fork_md5},
             "title": payload["fork_title"], "before_count": launch.before_count,
-            "started_at": _now_iso(), "header_updates": updates,
+            "started_at": h.now_iso(), "header_updates": updates,
             "add_tags": add_tags,
             "fork": True, "saved_md5": fork_md5,
         }
@@ -2528,7 +2499,7 @@ def cmd_continue(args, paths: store.Paths) -> int:
             "parent": {"id": source_id, "raw_md5": parent_md5},
             "parent_headers": [{"id": source_id, "title": parent.get("title"), "agora": {"updated_at": agora.get("updated_at")}}],
             "title": parent.get("title"), "before_count": launch.before_count,
-            "started_at": _now_iso(), "header_updates": updates,
+            "started_at": h.now_iso(), "header_updates": updates,
             "add_tags": add_tags,
             # the baseline "nothing new" compares against: what was just loaded (design P8)
             "saved_md5": payload["saved_md5"],
@@ -2968,7 +2939,7 @@ def _remember_deleted(paths: store.Paths, ulid: str) -> None:
 def cmd_edit(args, paths: store.Paths) -> int:
     agora_id = _the_id(args)
     add_tags = list(getattr(args, "add_tag", []) or [])
-    _check_add_tags(add_tags)   # #303: before the sync and the gone check, as in import and continue
+    h.check_add_tags(add_tags)   # #303: before the sync and the gone check, as in import and continue
     index = _sync_for(paths, [agora_id])
     _refuse_if_gone(paths, index, agora_id)
     old = _header_for(index, agora_id)
@@ -2979,7 +2950,7 @@ def cmd_edit(args, paths: store.Paths) -> int:
         # Not the editor: a script that says what to change must not end up waiting on `$EDITOR` (#153).
         # `--header` is overlaid first and `--add-tag` appended to the result, so `--header 'tags=[a]'
         # with `--add-tag b` gives [a, b]; tags the Session has already are kept and never doubled.
-        new = _with_user(old, updates, add_tags=add_tags)
+        new = h.apply_user_overlay(old, updates, add_tags=add_tags)
     else:
         new = {**_edit_in_editor(old), **system}   # the editor's version replaces the user part whole
         h.validate(new)
@@ -2989,7 +2960,7 @@ def cmd_edit(args, paths: store.Paths) -> int:
         return 0
     _refuse_if_gone(paths, index, agora_id)   # the editor was open a while (F8)
     _refuse_unreadable_raw(old)               # 3.15: before the raw is fetched
-    new["agora"] = {**new["agora"], "updated_at": _now_iso()}
+    new["agora"] = {**new["agora"], "updated_at": h.now_iso()}
     # Re-stage with the same raw bytes (same md5, same file name) so the
     # outbox entry is complete; only session.md really changes.
     raw = store.fetch_raw(paths, store.Drive(paths), _ulid_of(agora_id), old) if h.agora_of(old).get("raw") else None
@@ -3096,12 +3067,10 @@ def _refuse_fork_continue_flags(args) -> None:
 def cmd_fork(args, paths: store.Paths) -> int:
     """`agora fork session <id>`: persistent fork without spawning a code agent (#682)."""
     _refuse_fork_continue_flags(args)
-    if len(_split_ids(args.ids)) > 1:
-        raise InputError("fork 只能給一個 session id")
     source_id = _the_id(args)
     updates = _updates(args)
     add_tags = list(getattr(args, "add_tag", []) or [])
-    fork_ops.check_add_tags(add_tags)
+    h.check_add_tags(add_tags)
 
     index = _sync_for(paths, [source_id])
     _refuse_if_gone(paths, index, source_id)

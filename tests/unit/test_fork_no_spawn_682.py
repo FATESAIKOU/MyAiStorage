@@ -12,7 +12,7 @@ import multiprocessing
 import os
 import subprocess
 import sys
-import threading
+import select
 from pathlib import Path
 
 import pytest
@@ -103,23 +103,13 @@ def _read_fifo_with_timeout(path: Path, timeout: float = HOOK_WAIT_SECONDS) -> N
     A bare `open()` on a FIFO waits for a writer with no limit: when the code under test
     finishes early (no hook reached), the test used to hang there for ever (#682 PR 2).
     """
-    done = threading.Event()
-    errors: list[BaseException] = []
-
-    def _reader() -> None:
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                f.read()
-        except BaseException as e:  # noqa: BLE001 - reported below
-            errors.append(e)
-        finally:
-            done.set()
-
-    threading.Thread(target=_reader, daemon=True).start()
-    if not done.wait(timeout):
-        raise AssertionError(f"hook {path.name} was never reached within {timeout}s")
-    if errors:
-        raise errors[0]
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        ready, _, _ = select.select([fd], [], [], timeout)
+        if not ready or not os.read(fd, 4096):
+            raise AssertionError(f"hook {path.name} was never reached within {timeout}s")
+    finally:
+        os.close(fd)
 
 
 def _signal_ready_and_release(hook_dir: Path, name: str, action=None) -> None:
@@ -145,9 +135,7 @@ def _writeback_worker(ulid: str, new_body: str, new_raw: bytes, env_vars: dict[s
     paths = store.Paths.from_env()
     hdr = store.Index(paths).header(ulid)
     assert hdr is not None
-    folder = store.stage(paths, hdr, new_body, new_raw, update=True, kind="continue")
-    fork_ops.hit_test_hook("save_continue_after_stage")
-    store.remember(paths, folder)
+    cli._save(paths, hdr, new_body, new_raw, update=True, kind="continue")
     result_q.put("done")
 
 
@@ -199,6 +187,11 @@ def test_c2_fork_no_spawn_and_source_untouched(env, capsys, monkeypatch):
             super().__init__(args, *a, **kw)
 
     monkeypatch.setattr(subprocess, "Popen", _OnlyRclonePopen)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("process creation forbidden")
+    for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp", "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe"):
+        if hasattr(os, name):
+            monkeypatch.setattr(os, name, forbidden)
     monkeypatch.setattr(cli, "_start_child", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_start_child forbidden")))
 
     monkeypatch.setenv("AGORA_NOW", "1790000100")
@@ -252,6 +245,7 @@ def test_c3_a_fork_succeeds_while_source_is_continuing(env, capsys):
     paths.pending.mkdir(parents=True, exist_ok=True)
     pending_file = paths.pending / f"{ulid_a}.json"
     pending_file.write_text(json.dumps({"agora_id": sid_a}), encoding="utf-8")
+    pending_before = pending_file.read_bytes()
 
     # Hold exclusive flock on pending/<A>.json to mark A as `continuing`
     with open(pending_file, "r+", encoding="utf-8") as lock_f:
@@ -262,6 +256,7 @@ def test_c3_a_fork_succeeds_while_source_is_continuing(env, capsys):
             assert code == 0, err
             assert out.strip().startswith("agora:")
             assert out.strip() != sid_a
+            assert pending_file.read_bytes() == pending_before
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
@@ -278,12 +273,13 @@ def test_c3_c_fork_refuses_unlocked_pending_record(env, capsys):
     record = {"agora_id": sid_a, "agent": "no-such-agent", "dir": "/tmp", "parent": None}
     (paths.pending / f"{ulid_a}.json").write_text(json.dumps(record), encoding="utf-8")
     assert store.continuing(paths, ulid_a) is False
+    pending_before = (paths.pending / f"{ulid_a}.json").read_bytes()
 
     code, out, err = _run(capsys, "fork", "session", sid_a)
     assert code == cli.EXIT_ERROR
     assert out == ""
     assert "還沒補存" in err
-    assert (paths.pending / f"{ulid_a}.json").exists()
+    assert (paths.pending / f"{ulid_a}.json").read_bytes() == pending_before
 
 
 def test_c3_b_bounded_retry_succeeds_across_writeback_raw_rotation(env, tmp_path, monkeypatch):
@@ -362,6 +358,11 @@ def test_c3_b_bounded_retry_succeeds_across_writeback_raw_rotation(env, tmp_path
         b_raw_name = store.raw_name(h.agora_of(b_hdr)["raw"])
         assert (paths.mirror / ulid_b / b_raw_name).read_bytes() == raw_v2
     finally:
+        for process in (locals().get("p_fork"), locals().get("p_wb")):
+            if process is not None and process.pid is not None:
+                if process.is_alive():
+                    process.terminate()
+                process.join(timeout=10)
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
         lock_f.close()
 
@@ -417,6 +418,11 @@ def test_c3_b_exceeding_max_retries_fails_with_exit_2_and_leaves_no_fork(env, tm
         assert [hdr["id"] for _u, hdr, _s in idx.search([])] == [sid_a]
         assert [p.name for p in paths.outbox.iterdir() if not p.name.startswith(".")] in ([], [ulid_a])
     finally:
+        for process in (locals().get("p_fork"), locals().get("p_wb")):
+            if process is not None and process.pid is not None:
+                if process.is_alive():
+                    process.terminate()
+                process.join(timeout=10)
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
         lock_f.close()
 
@@ -566,18 +572,13 @@ def test_c5_merge_source_drops_status_and_has_no_raw_or_source(env, capsys):
     assert "raw" not in b_agora
 
 
-def test_c5_cli_fork_base_delegates_to_build_fork_header(monkeypatch):
-    called = {}
-    sentinel = {"id": "agora:TEST"}
-
-    def _spy(parent, source_id, parent_md5, updates, *, add_tags=()):
-        called["args"] = (parent, source_id, parent_md5, updates, add_tags)
-        return sentinel
-
-    monkeypatch.setattr(fork_ops, "build_fork_header", _spy)
-    res = cli._fork_base({"id": "agora:A"}, "agora:A", "abc", {"title": "T"})
-    assert res is sentinel
-    assert called["args"][1:4] == ("agora:A", "abc", {"title": "T"})
+def test_c5_continue_builds_fork_header_directly():
+    import inspect
+    tree = ast.parse(inspect.getsource(cli._load_for_launch))
+    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+               and isinstance(node.func.value, ast.Name)
+               and node.func.value.id == "fork_ops" and node.func.attr == "build_fork_header"
+               for node in ast.walk(tree))
 
 
 def test_c5_fork_command_builds_header_through_build_fork_header(env, capsys, monkeypatch):
@@ -595,3 +596,16 @@ def test_c5_fork_command_builds_header_through_build_fork_header(env, capsys, mo
     code, out, err = _run(capsys, "fork", "session", sid_a)
     assert code == 0, err
     assert calls == [sid_a]
+
+
+def test_c3_b_retry_limit_is_exactly_three(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(fork_ops, "_read_session_md", lambda *a: ({"agora": {"raw": {"layout": "segments-v1"}}}, "body"))
+    monkeypatch.setattr(store, "require_usable_raw", lambda hdr: None)
+    def fail(*args):
+        calls.append(1)
+        raise store.StoreError("rotated")
+    monkeypatch.setattr(fork_ops, "_read_matching_raw", fail)
+    with pytest.raises(store.StoreError, match="rotated"):
+        fork_ops.read_consistent_snapshot(store.Paths.from_env(), "A", continuing=True, drive=object())
+    assert len(calls) == 4
