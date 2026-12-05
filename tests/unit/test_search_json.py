@@ -261,3 +261,24 @@ def test_json_says_a_session_missing_in_drive_is_missing_in_cloud(remote, capsys
     row = json.loads(out)[0]
     assert row["id"] == agora_id
     assert row["missing_in_cloud"] is True
+
+
+def test_json_with_fingerprint_adds_content_fingerprint_only_when_requested(remote, capsys):
+    """#683 PR 1: `--fingerprint` adds `content_fingerprint` without altering plain `--json`."""
+    import hashlib
+
+    body = "## user\n把 CSV 轉成 Markdown 表格\n"
+    supported_id = _staged(body=body, agent="opencode", session_id="ses_ok")
+    unsupported_id = _staged(body="## user\nunknown\n", agent="unknown_agent", session_id="ses_bad")
+
+    code, out_plain, _ = run(capsys, "search", "session", "--json", "--no-sync")
+    assert code == 0
+    for row in json.loads(out_plain):
+        assert "content_fingerprint" not in row
+
+    code_fp, out_fp, _ = run(capsys, "search", "session", "--json", "--fingerprint", "--no-sync")
+    assert code_fp == 0
+    by_id = {row["id"]: row for row in json.loads(out_fp)}
+    expected = f"sha256:{hashlib.sha256(body.encode('utf-8')).hexdigest()}"
+    assert by_id[supported_id]["content_fingerprint"] == expected
+    assert by_id[unsupported_id]["content_fingerprint"] is None

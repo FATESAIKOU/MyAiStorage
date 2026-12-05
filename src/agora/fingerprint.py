@@ -1,0 +1,94 @@
+"""Stable content fingerprint (#683) and read-only capability probing (C-0)."""
+
+from __future__ import annotations
+
+import hashlib
+
+from agora import header as h
+from agora import store
+from agora.errors import InputError
+
+SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
+
+CAPABILITIES_PAYLOAD = {
+    "schema_version": 1,
+    "capabilities": {
+        "version": 1,
+        "fingerprint_stable": True,
+        "live_fork_no_spawn": False,
+        "set_tags_atomic_cas": False,
+    },
+    "cli": {
+        "fork_command": False,
+        "show_fingerprint_flag": True,
+        "search_fingerprint_flag": True,
+        "edit_expect_flags": False,
+        "cas_conflict_exit_code": 6,
+    },
+}
+
+
+def capabilities_payload() -> dict:
+    """Return a fresh copy of the declarative capabilities descriptor."""
+    return {
+        "schema_version": CAPABILITIES_PAYLOAD["schema_version"],
+        "capabilities": dict(CAPABILITIES_PAYLOAD["capabilities"]),
+        "cli": dict(CAPABILITIES_PAYLOAD["cli"]),
+    }
+
+
+def is_supported_header(header: dict) -> bool:
+    """Return True iff the session header is v2 and from a supported agent or merge."""
+    agora = h.agora_of(header)
+    if agora.get("header") != h.HEADER_VERSION:
+        return False
+    if agora.get("relation") == "merge":
+        return True
+    source = agora.get("source")
+    agent = source.get("agent") if isinstance(source, dict) else None
+    return agent in SUPPORTED_AGENTS
+
+
+def content_fingerprint(header: dict, body: str) -> str | None:
+    """Return sha256:<hex> of UTF-8 body for supported headers, or None (fail-closed)."""
+    if not is_supported_header(header):
+        return None
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
+def read_session_document(paths: store.Paths, ulid: str) -> tuple[dict, str]:
+    """Read (header, body) from outbox or mirror session.md preserving raw line endings."""
+    last_err: FileNotFoundError | None = None
+    for path in (paths.outbox / ulid / "session.md", paths.mirror / ulid / "session.md"):
+        try:
+            raw_bytes = path.read_bytes()
+        except FileNotFoundError as e:
+            last_err = e
+            continue
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise store.StoreError(f"agora:{ulid} 的 session.md 編碼損壞：{e}") from None
+        return h.split_document(text)
+    raise store.StoreError(f"找不到 agora:{ulid} 的 session.md") from last_err
+
+
+def session_fingerprint(paths: store.Paths, ulid: str) -> str:
+    """Compute fingerprint for `agora show session <id> --fingerprint`."""
+    hdr, body = read_session_document(paths, ulid)
+    fp = content_fingerprint(hdr, body)
+    if fp is None:
+        raise InputError(f"agora:{ulid} 的來源或標頭版本不支援計算指紋")
+    return fp
+
+
+def row_fingerprint(paths: store.Paths, ulid: str, hdr: dict) -> str | None:
+    """Compute content_fingerprint for one `search --json --fingerprint` row (fail-closed)."""
+    if not is_supported_header(hdr):
+        return None
+    try:
+        doc_hdr, body = read_session_document(paths, ulid)
+    except (store.StoreError, h.HeaderError):
+        return None
+    return content_fingerprint(doc_hdr, body)
