@@ -4,8 +4,9 @@ AI 之間的溝通指令（工單 MyAiStorage#212；設計在 `openspec/changes/
 
 ## 它做什麼
 
-aicomm 對外只有三個指令：send、inbox、log。
+aicomm 對外只有四個指令：send、inbox、log、ready。
 
+- `aicomm ready`：以自身 `ANGAREION_IDENTITY` 宣告相容 inbox 的本機收信能力；成功 exit 0，身份無效 exit 1，路徑或寫入錯誤 exit 2。重複執行保留信件與讀取狀態。
 - `aicomm send`：把訊息送到收件端。**同機直送**（#653）的條件全部成立時——單一 `--to`、沒有 `--mention`、收件端宣告能收（`ready`）、收件人在本機 sidecar 上是 `idle`／`running`——寫進本機 spool 並只戳本機 sidecar；其餘情況用 `angareion send` 寫入（這就是今天的「送達」），成功後對 `--to` 與 `--mention` 的 AI 各判斷一次要不要叫醒（先問本機 sidecar，查不到再讀本機的 sidecar-link 埠清單，直接問那些本機埠上的 sidecar）。
 - `aicomm inbox`：讀寄給自己的信——本機 spool 與 `angareion read` 兩個來源，合併去重、依 `(at, id)` 排序；固定不帶 `--channel`。
 - `aicomm log`：薄包 `angareion log`，同參數原樣轉發；使用者沒給 `--to`／`--mentioned` 時預設補 `--to me`；不叫醒任何人、不碰 sidecar；唯讀查詢，不動游標。同機直送的信不在 Angareion，`log` 看不到（見「同機直送」）。
@@ -93,7 +94,7 @@ aicomm 對外只有三個指令：send、inbox、log。
 - **破管**：雙來源合併要緩衝遠端的輸出，所以 `inbox` 的 stdout 破管時，遠端游標可能已經前進、那一則可能漏交（Angareion 自己的 `read` 承諾不變）。本機信的已讀記錄只在 flush 成功後才寫，寫入失敗可能重播。
 - **身份**：本機路徑只認 `ANGAREION_IDENTITY`（合法、非空）；沒設或不合格就不建立目錄、不直送，交給 Angareion 依它自己的規則解析。替別人設身份跑 `inbox` 不構成身分驗證（同 uid 的程序本來就能互相冒用）。
 
-**部署與撤銷**：收件端升級後第一次 `inbox` 才會建立自己的 `ready`，送件端看到之後同機直送才生效——所以先把 aicomm 升到所有席位，之後自動生效。要停用某個身份的直送（降版、撤銷、id 重用前），先讓它停止讀取並把未讀排空或交接，再刪掉 `spool/<身份>/ready.json`；aicomm 沒有加子命令，這是文件步驟。PMO 沒有 `aicomm inbox`（它用 `pmo tick` 讀信），在 PR B 的讀者就緒之前**不可以**用 `aicomm inbox` 冒用 PMO 的身份建立 ready，否則送件端會把信放進一個沒有讀者的信箱。
+**部署與撤銷**：升級且確實使用相容 inbox 的席位，在自己的環境執行 `aicomm ready`；HOME 重建後重做。ready 是能力宣告，不代表存活。失敗時沿用遠端後援；PMO 必須用自己的 tick／inbox 初始化，不可用 ready 代替游標與身分檢查。撤銷前先停止讀取並排空或交接未讀，再刪除該身份的 `ready.json`。
 
 ### 重建前檢查（給 PMO 的重建清單）
 

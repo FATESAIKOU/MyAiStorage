@@ -359,6 +359,12 @@ def test_c1_the_vectors_are_not_vacuous(baseline_src, tmp_path):
 def test_c1_the_pre_split_and_split_cli_answer_the_same_vector(vector, baseline_src, tmp_path):
     baseline = _run(vector, baseline_src, tmp_path / "baseline")
     candidate = _run(vector, REPO / "src", tmp_path / "candidate")
+    if vector.name == "no_command":
+        old = "aicomm 只有 send、inbox 與 log 三個指令".encode()
+        new = "aicomm 只有 send、inbox、log 與 ready 四個指令".encode()
+        assert old in baseline[2]
+        assert new in candidate[2]
+        baseline = (*baseline[:2], baseline[2].replace(old, new), *baseline[3:])
     assert candidate[:3] == baseline[:3], (f"vector {vector.name} differs\n"
                                            f"  baseline : {baseline[:3]!r}\n"
                                            f"  candidate: {candidate[:3]!r}")

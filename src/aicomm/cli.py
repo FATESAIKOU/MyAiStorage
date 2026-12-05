@@ -1,6 +1,6 @@
 """aicomm: send a message to another AI (and wake it), read what was sent to me.
 
-Three commands only. `send` writes the message with the `angareion` command - that is the
+Four commands: send, inbox, log and ready. `send` writes the message with the `angareion` command - that is the
 delivery - and then, as a best effort, pokes the recipient on the local sidecar; a
 recipient that is not on this machine is looked up on the sidecars the sidecar-link
 directory names (`GET http://127.0.0.1:<port>/agents/<id>`), and every one that has it is
@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 from typing import NamedTuple, Sequence
 
-from aicomm import __version__, exit_codes, inbox, local_send, sidecar_link
+from aicomm import __version__, exit_codes, inbox, local_send, ready_cmd, sidecar_link
 
 # The sidecar's documented default address. Not configurable; `AICOMM_SIDECAR` exists for
 # tests and manual runs only (a sidecar-opened agent never sees it).
@@ -173,7 +173,7 @@ def sidecar_base(override: str | None) -> str:
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str):  # argparse would exit 2; this tool's usage code is 1
         if "invalid choice" in message:  # a wrong subcommand name; other mistakes are about arguments
-            message += "（aicomm 只有 send、inbox 與 log）"
+            message += "（aicomm 只有 send、inbox、log 與 ready）"
         raise UsageError(message)
 
 
@@ -214,6 +214,8 @@ def _build_parser() -> argparse.ArgumentParser:
                          help="Wait in `angareion wait` and watch the local spool; exit 3 on timeout, 2 on a backend error.")
     p_inbox.add_argument("--mentioned", action="store_true", help="Only messages addressed to or mentioning me.")
     p_inbox.add_argument("--json", action="store_true", help="Print angareion's JSON as it is.")
+
+    sub.add_parser("ready", help="Declare this identity ready for local inbox delivery.")
 
     # `log` declares no flags: everything after it is forwarded verbatim to
     # `angareion log` (see main()). add_help=False so `--help` is forwarded too.
@@ -751,7 +753,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser = _build_parser()
         args, extras = parser.parse_known_args(argv)
         if args.command is None:
-            raise UsageError("aicomm 只有 send、inbox 與 log 三個指令")
+            raise UsageError("aicomm 只有 send、inbox、log 與 ready 四個指令")
         if args.command == "send":
             if extras:
                 raise UsageError(f"無法識別的引數：{' '.join(extras)}")
@@ -760,6 +762,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if extras:
                 raise UsageError(f"無法識別的引數：{' '.join(extras)}")
             return _cmd_inbox(args)
+        if args.command == "ready":
+            if extras:
+                raise UsageError(f"無法識別的引數：{' '.join(extras)}")
+            return ready_cmd.run()
         # log: forward extras verbatim to `angareion log`, injecting --to me when needed.
         if not _user_specified_recipient(extras):
             forwarded = ["--to", "me", *extras]

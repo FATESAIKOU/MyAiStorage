@@ -475,14 +475,21 @@ skill MUST NOT 修改 Angareion 的協定或程式；它對 Angareion 只用其�
 
 #### Scenario: 不發查紀錄的請求
 - **WHEN** `send` 的叫醒結果帶 `record=`，檢查 aicomm 期間對所有 sidecar 與 sidecar-link 的存取
-- **THEN** 對每一台 sidecar 只有 `GET /agents/<id>` 與 `POST /agents/<id>/poke`，沒有 `GET /pokes/…`；對 sidecar-link 只讀 `heartbeat` 與 `ports`；poke 的 body 只有 `text`、`interrupt`、`via` 與選用的 `ref`；子指令仍只有 `send`、`inbox`、`log`
+- **THEN** 對每一台 sidecar 只有 `GET /agents/<id>` 與 `POST /agents/<id>/poke`，沒有 `GET /pokes/…`；對 sidecar-link 只讀 `heartbeat` 與 `ports`；poke 的 body 只有 `text`、`interrupt`、`via` 與選用的 `ref`；子指令仍只有 `send`、`inbox`、`log`、`ready`
 
-### Requirement: 對外只有 send、inbox、log 三個指令
-skill MUST 對外只提供 `send`、`inbox` 與 `log` 三個子指令（另有 `--version`／`--help`）。skill MUST NOT 提供 channel 建刪、開關 agent、單獨戳 agent、狀態查詢或 ack 等指令。
+### Requirement: ready 宣告自己的本機收信能力
+`ready` MUST 只使用合法的 `ANGAREION_IDENTITY`，依序安全建立 messages 與原子寫入 ready；不接受目標身份，不呼叫後端或 sidecar。成功 exit 0，身份無效 exit 1，路徑或寫入失敗 exit 2，錯誤寫入 stderr。重複執行保留信件與讀取狀態。只有實際使用相容 inbox 的席位適用；PMO 使用自己的 tick／inbox 初始化。
+
+#### Scenario: 宣告能力
+- **WHEN** 合法身份執行 `aicomm ready`
+- **THEN** 建立自己的 messages 與 ready，exit 0
+
+### Requirement: 對外只有 send、inbox、log、ready 四個指令
+skill MUST 對外只提供 `send`、`inbox`、`log` 與 `ready` 四個子指令（另有 `--version`／`--help`）。skill MUST NOT 提供 channel 建刪、開關 agent、單獨戳 agent、狀態查詢或 ack 等指令。
 
 #### Scenario: 不認得的子指令
 - **WHEN** 呼叫 `aicomm poke` 或 `aicomm status`
-- **THEN** exit 1，stderr 說明只有 `send`、`inbox` 與 `log`
+- **THEN** exit 1，stderr 說明只有 `send`、`inbox`、`log` 與 `ready`
 
 ### Requirement: log 薄包 angareion log，原樣轉發、不叫醒
 `aicomm log` MUST 以 Angareion 的 `log` 指令查詢：
@@ -532,7 +539,7 @@ skill MUST 對外只提供 `send`、`inbox` 與 `log` 三個子指令（另有 `
 
 #### Scenario: SKILL.md 補 log 的分工句
 - **WHEN** 檢查 `skills/aicomm/SKILL.md`
-- **THEN** 有「被叫醒先 inbox；要前後文或補讀用 log」與「不要用 `read --since` 反覆撈」的明文，並把 `log` 列進指令清單（三個指令）
+- **THEN** 有「被叫醒先 inbox；要前後文或補讀用 log」與「不要用 `read --since` 反覆撈」的明文，並把 `log` 列進指令清單（四個指令）
 
 ### Requirement: 跨機叫醒的時間預算
 收件人 MUST 一個一個處理。查埠清單 MUST 有總預算 10 秒（從第一台開始查起算）：每個埠的 `GET /agents/<id>` 逾時 MUST 是 3 秒與「剩下預算」中較小的一個；預算用完還沒查的埠 MUST 當成「查不到」（見「每一個埠怎麼查」）。能戳的每一台，戳 MUST 各用 5 秒，不另設總預算。超過上限的那一次請求的結果照「跨機查詢與戳的連線結果」判讀，MUST NOT 讓 `send` 卡住或失敗。

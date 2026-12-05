@@ -55,7 +55,7 @@ def test_unknown_subcommand_exits_1_and_says_only_send_and_inbox(world, monkeypa
     assert world.calls() == [] and world.sidecar.requests == []
 
 
-SUFFIX = "aicomm 只有 send、inbox 與 log"
+SUFFIX = "aicomm 只有 send、inbox、log 與 ready"
 
 
 @pytest.mark.parametrize("argv", [
