@@ -330,3 +330,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 ## #679 同機送信覆蓋（設計提案）
 
 `aicomm ready` 提議讓收件者自身啟動環境宣告 #653 spool 能力；sender 仍以 `local_send` 的既有安全檢查選路。啟動接線與部署確認由對應 repo 負責；PMO 使用 #661 讀者建立 ready。遠端 read／wait 不因 ready 節流；完整契約與驗證見 `docs/design-notes/679-send-routing.md`。
+
+## #682／#683／#684 孿生壓縮前置能力（設計提案）
+
+`cli.py → {fingerprint, fork_ops, cas_edit} → {store, header, errors}`（無反向 import）。`agora fork session <id>`（#682）對含活躍 `continuing` 的來源取一致性快照（單次 `session.md`＋md5/size 驗證 `raw`）複製新 session 而不啟動 code agent，並與 `continue --fork` 共用 `fork_ops.build_fork_header`；`agora show session <id> --fingerprint` 與 `search --json` 的 `content_fingerprint`（#683）對 `claude`／`opencode`／`agy`／`codex`／`merge` 計算已持久化 `body` 的 `sha256:` 指紋，unknown 明確拒絕／回 `null`；`agora edit session <id> --expect-tags`／`--expect-updated-at`（#684）在 per-ULID `flock` 與非節流遠端預檢下做 CAS，不符回 `EXIT_CAS_CONFLICT (6)`、成功單調推進 `updated_at`。詳細契約、三個 PR 切分與受影響測試見 `docs/design-notes/682-session-twin-primitives.md`、D-61；尚未實作。
