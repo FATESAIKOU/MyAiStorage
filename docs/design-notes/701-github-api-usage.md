@@ -142,7 +142,7 @@ sidecar listener 無認證、綁 loopback；能 SSH 到 worker 或接觸轉發�
 - **D6** 409 poke_timeout、無法證明未送出的其他拒絕、5xx、無法判定 HTTP 狀態的壞回應、發出後連線中斷或逾時 → unknown、exit 6，印「未知，勿重送」及 id，保留 outbox；不得自動重送或宣稱送達。結果狀態寫入失敗亦報 unknown；崩潰後初始 pending 一律視 unknown，人工核對。
 - **D7** B1 無自動補登、無 500 筆上限或 7 日清理；人工透過可信管道核對再用正常頻道補寄，帶 `direct=<id>`。保留 outbox 供復原，手動存檔僅作 B1 不可用的替代，不維持第二狀態機。
 - **D8** 收件者只視為未驗證通知、回覆確認；不能依前綴／id 授權或無條件執行。限公開摘要，不傳私人資訊／憑證。
-- **D9** B1 實作 PR 同步更新 `docs/aicomm.md` 的退出碼契約（含改寫 `docs/aicomm.md:30`「送達」與 `:205`「結束碼」兩處的 direct 段，明寫 direct exit 0 ≠ 已送達）及 `src/aicomm/exit_codes.py` 數字清單與常數；既有 `--require-wake` exit 4 仍是頻道已送達、勿重送。B1 含 §3 skill 文案；一般 send 的已送信但 wake 失敗不得被誤認為 direct 失敗或自動重送。操作 JSONL 屬 §4 另案。
+- **D9** B1 實作 PR 同步更新 `docs/aicomm.md` 的退出碼契約（`docs/aicomm.md` 新增 `--direct` 專節；`:30`「送達」與 `:205`「結束碼」各加一句「`send --direct`（非 #653 同機直送）的 exit 0 不等於已送達」，**不改 #653 同機直送的既有句子**）及 `src/aicomm/exit_codes.py` 數字清單與常數；既有 `--require-wake` exit 4 仍是頻道已送達、勿重送。B1 含 §3 skill 文案；一般 send 的已送信但 wake 失敗不得被誤認為 direct 失敗或自動重送。操作 JSONL 屬 §4 另案。
 
 ### 7.3 B2 補登契約 C-D10～D15
 
@@ -178,7 +178,7 @@ sidecar listener 無認證、綁 loopback；能 SSH 到 worker 或接觸轉發�
 | D6 | 注入 409 in-flight、5xx、無法判定狀態的壞回應、發送後斷線／逾時及結果寫入失敗 → 6、unknown、勿重送、單次 poke；將 unknown 當 5／0 或重送即紅 |
 | D7 | pending crash 重啟、人工補登 → 檔保留、ref 一致，未有自動 POST／清理；刪保留或自動重送即紅 |
 | D8 | 偽造 from／id 及內文夾第二個前綴進接收流程 → 只認行首第一個封裝、未驗證且無狀態變更；信任前綴或接受第二封裝即紅 |
-| D9 用語鎖 | 檢查 `docs/aicomm.md` 與 `skills/aicomm/SKILL.md` 的 direct 段含「outbox 已落盤且 sidecar 受理」且不把 direct exit 0 稱為「已送達」；缺或混用即紅 |
+| D9a 用語鎖 | 檢查 `docs/aicomm.md` 與 `skills/aicomm/SKILL.md` 的 `--direct` 段（不含 #653「同機直送」段）含「outbox 已落盤且 sidecar 受理」且不把 direct exit 0 稱為「已送達」；缺或混用即紅 |
 | D9 | 一般 send POST 成功而 `--require-wake` 未叫醒／unknown → exit 4、已送達且勿重送；各被拒旗標逐一併 direct、以及省略 `--to` → exit 1 且無 outbox；`--body -` 成功讀 stdin，poke 無 interrupt；重送、改變 4 或漏拒旗標即紅 |
 | D10 | delivered／unknown／pending／claimed／refused／bad 分別執行 B2 → 僅 delivered 嘗試；放寬狀態即紅 |
 | D11 | 兩獨立行程同 id 用 FIFO 控制 POST 前交錯 → 一次並行 POST；claim 後 POST 前 crash 釋鎖、殘留 claim 視 unknown 且不自動 POST、要人工確認；移除鎖／恢復保守規則即紅 |
