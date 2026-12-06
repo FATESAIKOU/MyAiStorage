@@ -2,7 +2,7 @@
 
 狀態：2026-12-06 提案，待非作者審查、PMO 帶本人看過；不授權實作。範圍是量測、降量、403 備援及跨 repo 記錄契約。沒有對真機發 poke、沒有讀憑證。
 
-## 0. 一頁摘要（v3，PM J-701-1～8）
+## 0. 一頁摘要（v4，PM J-701-1～15）
 
 提案尚未實作及實機驗證。A1 減少 primary 額度；B1 在額度耗盡時傳公開急件。**直送是未驗證通知，不是授權**；接收者需用可信管道確認後才改變狀態。
 
@@ -76,19 +76,7 @@ sidecar remote POST '/agents/<PMO_ID>/poke' --port <發布埠> --connect-port <�
 
 ## 4. aicomm 操作記錄與 MCC 邊界
 
-現況：MLP sidecar 文件 §2.10／2.11 定義 `<state_dir>/pokes/pokes.jsonl` 與 `<state_dir>/costs/costs.jsonl`，各目錄 0700、檔 0600、4 MiB 加 `.1`–`.3`、best effort；pokes 使用 id、時間、source、result 等結構且不保存文字。成本是 sidecar 自己的 schema，`GET /costs` 讀其帳本；MyCostControl `costcontrol/pull.py` 是透過各主機 `GET /costs` 分頁取得，**不是掃同一目錄中的任意 JSONL**。因此「放同處 MCC 就會收」不成立。參考 [sidecar 文件](https://github.com/FATESAIKOU/MyLinuxPool/blob/main/modules/sidecar/docs/sidecar.md) 與 [MCC pull](https://github.com/FATESAIKOU/MyCostControl/blob/main/costcontrol/pull.py)。
-
-建議 sidecar 提供可發現的、由其部署配置明定的 `<state_dir>/costs/aicomm-operations.jsonl` 同目錄獨立檔；不得混寫 `costs.jsonl`、不得假稱現有 `/costs` 收新檔。目錄可寫權限、容器／主機路徑映射與跨 process 輪替由 MLP 確認；不可假設所有 agent 都能寫 0700 目錄。若不可安全共用，MLP 應提供受限本機 append 介面與採集出口，aicomm 仍是事件語意的產生者。容器重建會丟本機檔，需匯出與缺口告警。
-
-每個 aicomm send／inbox／direct **一次完成一列**，包含失敗及只 poke 的情況，建議 schema v1：
-
-```json
-{"version":1,"at":"2026-12-06T12:00:00Z","identity":"example-pm-w1","channel":null,"recipient":null,"action":"inbox","github_api_attempts":null,"result":"ok"}
-```
-
-欄位為 UTC 結束時間、合法 identity、可知頻道與對象（多對象用經驗證的有界陣列；不適用／未知為 null）、封閉 action（send/inbox/direct）、非負 GitHub HTTP 嘗試數或 null、封閉結果碼（ok/refused/failed/unknown；不要存任意錯誤字串）。沿 pokelog 慣例另給隨機 `id`、`source`、`status`（HTTP 不適用 null），id 供輪替與採集去重；不可記 text、body、token、URL、命令列、原始錯誤。identity／channel／recipient 有關係資訊，白名單驗證、限制長度與數量、只交授權操作員，公開前聚合／去識別。4 MiB 輪替三代、0600／0700、跨行程鎖、上限單行 1 KiB、短寫處理、受控節流警告且絕不改送信／退出碼；不承諾 crash 一定落盤。
-
-避免重算：**angareion usage 是 HTTP 嘗試的唯一計數來源**；aicomm 不靠時間窗口相減猜次數（同身分並行不可靠），本期 `github_api_attempts` 一律 null，純 direct poke 能確定零才填 0。未來要精確每次 aicomm 數量需 angareion 傳遞隨機 operation id 並標到每個 HTTP attempt，涵蓋重試、子行程與多頻道；只做關聯、不把兩份數值相加。現有 usage 不含 channel／發起程式，無法獨立給 MCC 每小時「aicomm 來源」完整分解；先按 identity／command 給已知部分並標未知，不能用 null 當 0。新來源出口與 MCC 的 reader、cursor／去重、輪替／丟失偵測、授權及保留期需跨 repo 契約；現有 `/costs` 不應默默混進新 schema。操作日誌不作送達稽核或保證，sidecar pokelog 同樣不是訊息已讀證據。
+**不在本 PR／B1 範圍，另案。** 本人構想將 aicomm 操作記錄交由相關系統採集，具體出口及 MCC 整合須另議。angareion usage 是 GitHub HTTP 嘗試的唯一計數來源；操作記錄不得與之重複加總，也不可假設現有 MCC 採集介面會收取新來源。B1 留痕只有 outbox。
 
 ## 5. 分工與待決
 
@@ -110,7 +98,7 @@ sidecar remote POST '/agents/<PMO_ID>/poke' --port <發布埠> --connect-port <�
 - **C-R10** 多頻道每個候選須對應已 flush、已提交的 cursor；整批失敗不留下未交付證據。
 - **C-R11** 304 primary 額度依 [GitHub 官方文件](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests)：正確授權的條件請求回 304 不計 primary；secondary 仍適用。
 - **C-R12** 非空、滿頁、next、舊頁或任何不能證明安全的情形無條件；不以測試執行順序推論安全。
-- **C-R13** 同一 identity 在 state 目錄使用固定 inode 的跨行程 flock，涵蓋讀取 cursor、請求、flush、cursor commit 和 validator confirm；所有 cursor 寫者包含 wait 的 cursor 寫入都必須遵守同一鎖。read validator 使用獨立檔，wait 的 cache 檔所有 wait writer 也需另以固定鎖包住整檔 load／修改／write；鎖次序 identity 後 wait-cache，禁止反向。讀取拿不到 identity 鎖時無條件讀且不寫 validator；為避免覆蓋 cursor，此降級也不提交 cursor，明示可能重複。wait 寫 cursor 拿不到鎖則不提交並明示；不可繞過鎖。持鎖程序 crash 由 OS 釋鎖；cursor 已提交但 validator 未確認時安全退化。鎖失效／IO 錯誤不確認，鎖的語意與共享檔系統須部署驗證；未更新的外部 writer 不受保護，部署前需全部升級或停用。
+- **C-R13** GET 與輸出 flush 均在鎖外；flush 成功後非阻塞取得每 identity 固定 inode flock，在鎖內重讀並比對磁碟完整 cursor 與本次讀取起點：相等才 commit cursor、寫 validator；不等則不提交、不寫 validator，稍後重讀，避免覆蓋別人進度或漏交付。拿不到鎖亦跳過 cursor 與 validator，可能重複但不漏信。所有 cursor writer（含 wait）須遵守同一鎖及鎖內重讀／比對；wait 另以固定鎖保護其 cache 整檔 load／修改／write，鎖次序 identity → wait-cache，禁止反向。鎖內不做網路或 stdout flush，僅做本機比對及寫入；本機 IO 仍可能阻塞，毫秒級是目標而非硬上限。crash 由 OS 釋鎖；commit 後 confirm 前 crash 只丟快取。鎖或 IO 失敗不確認；共享檔系統鎖語意未驗，外部 writer 須升級或停用。
 
 ### 6.1 轉紅測試契約
 
@@ -130,7 +118,7 @@ sidecar remote POST '/agents/<PMO_ID>/poke' --port <發布埠> --connect-port <�
 | R10 | 多頻道一邊失敗或輸出失敗 → 不確認未交付候選；漏隔離即紅 |
 | R11 | 授權條件 304 fake 記一次 HTTP，效益僅依官方契約；把 304 算成沒有 HTTP 即紅 |
 | R12 | 非空、滿頁、next、舊頁分別驗無條件，刪任一保守判斷即紅 |
-| R13 | 兩個獨立行程以 FIFO 握手卡在載入／commit／confirm，交錯同 identity 不同頻道及 read／wait；驗 cursor 無互蓋、wait cache 不互蓋、爭鎖降級無 cursor／validator 寫、crash 釋鎖可恢復；移除任一鎖或降級限制即紅 |
+| R13 | 兩獨立行程以 FIFO／selectors 卡住第一個 stdout flush，第二個仍能提交 cursor；另在第一個 flush 後讓第二個推進 cursor，驗第一個鎖內比對不符時不提交、不寫 validator。交錯不同頻道及 read／wait、爭鎖、crash，驗無互蓋、wait cache 完整、爭鎖不寫、釋鎖可恢復；移除鎖、比對或把 flush 放鎖內即紅 |
 
 既有回歸候選（實作者逐一核對影響）：`test_angareion_etag.py`、`test_angareion_paged_read.py`、`test_angareion_library.py`、`test_angareion_cli.py`、`test_angareion_backend.py`、`test_angareion_pages.py`、`test_angareion_new_identity.py`。A0 聚合工具 d；A1 上述整套 c，鎖與提交不可拆成不安全的先行 PR；A2 wait 間隔 d。PR 跑 `.github/workflows/quality.yml` 的 MyCodeQuality deterministic diff metrics（超過 1000 行、新函式 AST 重複、解析失敗有 gate），審架構後可依流程用 `quality:arch-ok`；與 mutation 測試不同，實際結果尚未驗。
 
@@ -140,28 +128,41 @@ sidecar remote POST '/agents/<PMO_ID>/poke' --port <發布埠> --connect-port <�
 
 B1 限 `aicomm send --direct --channel C --to T --body B`、單一收件者及公開急件摘要；不自動降級一般 send，不走 `local_send.try_send` 或 #653 spool，也不進 inbox。現有 local_send 自行 build 另一 id，spool unknown 亦 exit 0，不能用作此契約。#311／#314 的獨立介面由 `--direct` 取代；草案 #314 可關或改引用本設計，最新狀態未查。
 
-sidecar listener 無認證、綁 loopback；能 SSH 到 worker 或接觸轉發的人可呼叫，`from` 與 id 均自報。跨機簽章至多證明傳送機器，不證明文字的 from；實際授權映射未驗。接收者對所有前綴視為未驗證通知，不得據以改變狀態；需可信管道確認。此取捨不引入新簽章或授權機制。
+直送旗標矩陣：只接受 `--channel`、必填 `--to`、`--body`（包含 `--body -` 從 stdin 讀）；省略 `--to` 或使用 `--mention`、`--in-reply-to`、`--urgency`、`--ticket`、`--ref`、`--no-wake`、`--interrupt`、`--require-wake` 任一者均 exit 1，且在建立 outbox 之前拒絕。poke 不帶 interrupt。
+
+sidecar listener 無認證、綁 loopback；能 SSH 到 worker 或接觸轉發的人可呼叫，`from` 與 id 均自報。跨機簽章至多證明傳送機器，不證明文字的 from；實際授權映射未驗。接收者只把行首第一個封裝視為有效封裝，仍視為未驗證通知，不得據以改變狀態；需可信管道確認。此取捨不引入新簽章或授權機制。
 
 ### 7.2 B1 契約 C-D1～D9
 
 - **D1** 用 `protocol.build_message` 恰一次建立完整訊息及 id；stdout、outbox 檔名與內容、poke 前綴、日後 ref 均同 id。前綴 `[aicomm-direct v1 id=<id> from=<identity> ch=<channel>]` 後接單行公開摘要；欄位按既有地址格式驗證，禁止偽造封裝的控制字元。
-- **D2** body 單行；拒絕所有 Unicode 控制字元（包括換行、CR、tab、DEL）及不能編碼的文字，exit 1，不靜默改寫。完整 UTF-8 poke text（前綴、空格、body、尾註）最多 1000 bytes；JSON 編碼後整個請求 body 最多 4096 bytes，超限 exit 1、無網路。兩值是設計上限，sidecar 實際限制與非 ASCII 傳遞未驗，請 MLP PM 確認；特定 TUI 會剝控制字元，原文不保證保留。
+- **D2** body 單行；含 `[aicomm-direct` 字樣一律 exit 1；拒絕所有 Unicode 控制字元（包括換行、CR、tab、DEL）及不能編碼的文字，exit 1，不靜默改寫。完整 UTF-8 poke text（前綴、空格、body、尾註）最多 1000 bytes；JSON 編碼後整個請求 body 最多 4096 bytes，超限 exit 1、無網路。兩值是設計上限，sidecar 實際限制與非 ASCII 傳遞未驗，請 MLP PM 確認；特定 TUI 會剝控制字元，原文不保證保留。
 - **D3** poke 前以 0700 目錄、0600 檔原子建立 outbox，包含完整訊息、目標、頻道、結果狀態；落盤失敗不送。outbox 本文不上傳操作／成本帳本；poke 傳內容到對端及其 session，pokelog 不存文字，其他日誌及轉發鏈未驗。
 - **D4** 同機直接本機 sidecar；跨機沿用 `_wake_elsewhere`／sidecar_link／sidecar remote 可用的傳輸能力並擴充 text 與分類，不走 spool；實際部署和傳輸待驗。不能將現有 `_poke_answer` 的所有 409 當明確失敗。
-- **D5** 僅 200 且有效 `poke_outcome=sent`／`queued` 表示 sidecar 受理、exit 0；這不是已讀或執行。可證明未開始送出的明確拒絕或連線建立前失敗為 exit 4；記錄 refused。無法證明未送出的一律 unknown。
-- **D6** 409 poke_timeout、無法證明未送出的其他拒絕、5xx、壞回應、發出後連線中斷或逾時 → unknown、exit 5，印「未知，勿重送」及 id，保留 outbox；不得自動重送或宣稱送達。結果狀態寫入失敗亦報 unknown；崩潰後初始 pending 一律視 unknown，人工核對。
+- **D5** HTTP 200 表示 sidecar 受理（woken 或 queued）、exit 0；`poke_outcome` 缺少或值非預期不影響受理判斷，僅 `queued` 表示排隊；這不是已讀或執行。可證明未開始送出的明確拒絕或連線建立前失敗為 exit 5（可重送）；記錄 refused。無法證明未送出的一律 unknown。
+- **D6** 409 poke_timeout、無法證明未送出的其他拒絕、5xx、無法判定 HTTP 狀態的壞回應、發出後連線中斷或逾時 → unknown、exit 6，印「未知，勿重送」及 id，保留 outbox；不得自動重送或宣稱送達。結果狀態寫入失敗亦報 unknown；崩潰後初始 pending 一律視 unknown，人工核對。
 - **D7** B1 無自動補登、無 500 筆上限或 7 日清理；人工透過可信管道核對再用正常頻道補寄，帶 `direct=<id>`。保留 outbox 供復原，手動存檔僅作 B1 不可用的替代，不維持第二狀態機。
 - **D8** 收件者只視為未驗證通知、回覆確認；不能依前綴／id 授權或無條件執行。限公開摘要，不傳私人資訊／憑證。
-- **D9** B1 含 §3 skill 文案；一般 send 的已送信但 wake 失敗不得被誤認為 direct 失敗或自動重送。操作 JSONL 屬 §4 另案。
+- **D9** B1 實作 PR 同步更新 `docs/aicomm.md` 的退出碼契約及 `src/aicomm/exit_codes.py` 數字清單與常數；既有 `--require-wake` exit 4 仍是頻道已送達、勿重送。B1 含 §3 skill 文案；一般 send 的已送信但 wake 失敗不得被誤認為 direct 失敗或自動重送。操作 JSONL 屬 §4 另案。
 
 ### 7.3 B2 補登契約 C-D10～D15
 
-- **D10** `aicomm backfill` 顯式選 outbox，僅對已受理（delivered）紀錄操作；unknown／pending／refused 必須人工核對後處理，不能自動 POST。補登訊息帶 `direct=<id>` ref；at-least-once，可能重複，ref 不是去重保證。
+- **D10** `aicomm backfill` 顯式選 outbox，僅對已受理（delivered）紀錄操作；unknown／pending／claimed／refused／bad 必須人工核對後處理，不能自動 POST。補登訊息帶 `direct=<id>` ref；at-least-once，可能重複，ref 不是去重保證。
 - **D11** 每 id 用不隨檔案原子替換而變動的固定 inode lock 檔跨行程 flock，持鎖讀取／claim、POST、確認寫回；重讀已 backfilled 就跳過。crash 釋鎖；殘留 claim／POST 回應遺失皆為結果未知，恢復時可 best-effort 查近期同 ref，查不到亦不能證明不存在；提示人工決定重試，重試可能重複。非交錯寫入不代表外部 POST exactly once。
-- **D12** 成功 POST 後才原子標 backfilled；成功後標記前 crash 或回應遺失可能重複。若標記失敗保留 unknown、提示勿盲重送。讀頻道近期 ref 最多 best-effort 一次查詢，不可假設搜索完整；單條毀損改名 `.bad` 並報告、繼續其他條；隔離失敗亦報告並跳過，原檔保留。
+- **D12** 成功 POST 後才原子標 backfilled；成功後標記前 crash 或回應遺失可能重複。若標記失敗，殘留 claim 在恢復時視為 unknown、提示勿盲重送。讀頻道近期 ref 最多 best-effort 一次查詢，不可假設搜索完整；單條毀損改名 `.bad` 並報告、繼續其他條；隔離失敗亦報告並跳過，原檔保留。
 - **D13** 收件方跨 poke、正常頻道及可能的既有 local spool 以 `direct=<id>` 辨識已處理的通知；同 ref 不保證自動去重或信任身分。重複及無法確認者需人工核對。
 - **D14** 自動保留期限與數量上限延後另議；B1／B2 都不自動刪檔。空間不足的寫入失敗不送、不丟既有檔。
 - **D15** B2 只處理明確請求的補登；一般 send 已 POST 而 wake 失敗不得補 POST，失敗／unknown 不得謊報完成。B2 不使 B1 的單一 id 契約改變。
+
+補登狀態表（狀態持久化在同一 outbox；`backfilled` 為 delivered 的完成標記，不是第二套狀態）：
+
+| 轉移／事件 | 崩潰後行為 | 測試 |
+|---|---|---|
+| 建立 pending → poke 受理 delivered 或明確未送 refused；結果未知 → unknown | pending 殘留視為 unknown，人工確認，不自動 poke／POST | D5–D7 |
+| delivered 未標記 → 持鎖持久化 claimed → POST | claim 前仍 delivered 可由明確執行的 backfill 重試；claim 後即使 POST 前崩潰也視 unknown，人工確認、不自動 POST | D10–D11 |
+| claimed → POST 成功 → delivered 加 backfilled 標記 | 成功後標記前崩潰或回應遺失視 unknown；人工查證後決定是否重試，可能重複 | D11–D12 |
+| claimed → POST 失敗或無法確知 → unknown | 保留，人工確認；不自動 POST | D12 |
+| unknown／pending／refused → 人工核對後處理；bad 隔離 | 不自動 POST；壞檔改名 `.bad`，失敗則保留原檔並跳過，其他檔繼續 | D7、D10、D12 |
+| delivered 已 backfilled → 跳過；bad → 隔離 | 重啟仍跳過已完成；隔離中崩潰後重新檢查該檔 | D10、D12 |
 
 ### 7.4 轉紅測試
 
@@ -170,16 +171,16 @@ sidecar listener 無認證、綁 loopback；能 SSH 到 worker 或接觸轉發�
 | 契約 | 可觀測測試與紅因 |
 |---|---|
 | D1 | 固定 fake ID，檢 stdout、outbox 名稱／內容、poke、補登 ref 相同；多次 build 或換 id 即紅 |
-| D2 | 以 UTF-8 多位元、完整前綴測 text 1000／1001 bytes，JSON 4096／4097，逐項控制字元及換行 → 超限／非法 exit 1、零請求；移除完整計算／拒絕即紅 |
-| D3 | 寫入／replace／權限故障 → 不 poke；檢 0700／0600，操作記錄無本文；移除先落盤即紅 |
+| D2 | 以 UTF-8 多位元、完整前綴測 text 1000／1001 bytes，JSON 4096／4097，逐項控制字元、換行及 body 含 `[aicomm-direct` → 超限／非法 exit 1、零請求；移除完整計算／拒絕即紅 |
+| D3 | 寫入／replace／權限故障 → 不 poke；檢 0700／0600、outbox 保留本文；移除先落盤即紅 |
 | D4 | fake 同機／跨機驗傳同 text、不呼叫 spool；移除路由或借用 spool 即紅 |
-| D5 | 200 sent／queued → 0；明確拒絕、連線前失敗 → 4；壞 200 不成功；放寬成功條件即紅 |
-| D6 | 注入 409 in-flight、5xx、壞 JSON、發送後斷線／逾時及結果寫入失敗 → 5、unknown、勿重送、單次 poke；將 unknown 當 4／0 或重送即紅 |
+| D5 | 200 的 queued、缺欄位及非預期欄位各回 0；明確拒絕、連線前失敗 → 5；錯判 200 或重用 4 即紅 |
+| D6 | 注入 409 in-flight、5xx、無法判定狀態的壞回應、發送後斷線／逾時及結果寫入失敗 → 6、unknown、勿重送、單次 poke；將 unknown 當 5／0 或重送即紅 |
 | D7 | pending crash 重啟、人工補登 → 檔保留、ref 一致，未有自動 POST／清理；刪保留或自動重送即紅 |
-| D8 | 偽造 from／id 的前綴進接收流程 → 未驗證且無狀態變更；信任前綴即紅 |
-| D9 | 一般 send POST 成功而 wake 失敗 → 不再 POST；B1 skill 提示未驗證；重送或誤報即紅 |
-| D10 | delivered／unknown／pending／refused 分別執行 B2 → 僅 delivered 嘗試；放寬狀態即紅 |
-| D11 | 兩獨立行程同 id 用 FIFO 控制 POST 前交錯 → 一次並行 POST；crash 釋鎖、殘留 claim 要人工確認；移除鎖／恢復保守規則即紅 |
+| D8 | 偽造 from／id 及內文夾第二個前綴進接收流程 → 只認行首第一個封裝、未驗證且無狀態變更；信任前綴或接受第二封裝即紅 |
+| D9 | 一般 send POST 成功而 `--require-wake` 未叫醒／unknown → exit 4、已送達且勿重送；各被拒旗標逐一併 direct、以及省略 `--to` → exit 1 且無 outbox；`--body -` 成功讀 stdin，poke 無 interrupt；重送、改變 4 或漏拒旗標即紅 |
+| D10 | delivered／unknown／pending／claimed／refused／bad 分別執行 B2 → 僅 delivered 嘗試；放寬狀態即紅 |
+| D11 | 兩獨立行程同 id 用 FIFO 控制 POST 前交錯 → 一次並行 POST；claim 後 POST 前 crash 釋鎖、殘留 claim 視 unknown 且不自動 POST、要人工確認；移除鎖／恢復保守規則即紅 |
 | D12 | 各步 crash、POST 成功回應遺失、狀態更新失敗、壞檔加好檔 → unknown／可能重複，壞檔隔離而好檔繼續；宣稱 exactly-once 或遇壞檔全停即紅 |
 | D13 | 同 id poke、頻道、spool 的 ref → 可辨識重複但仍未驗證；依 ref 授權或遺漏任一來源即紅 |
 | D14 | 人造各狀態及滿磁碟 → 無自動清理、既有檔保留、未送新 poke；錯刪或忽略落盤錯即紅 |
@@ -189,4 +190,4 @@ sidecar listener 無認證、綁 loopback；能 SSH 到 worker 或接觸轉發�
 
 ### 7.5 未驗
 
-sidecar 實際 text／JSON 上限、via、非 ASCII、部署版本、跨機金鑰與可達性、其他 driver／session／轉發日誌均未驗；outbox 若在易失 HOME 中會隨容器消失，部署需提供持久私有目錄。以上均為待審設計，無真機、真 Drive 測試。
+sidecar 回應欄位實際值（MLP）、實際 text／JSON 上限、via、非 ASCII、部署版本、跨機金鑰與可達性、其他 driver／session／轉發日誌均未驗；outbox 若在易失 HOME 中會隨容器消失，部署需提供持久私有目錄。以上均為待審設計，無真機、真 Drive 測試。
