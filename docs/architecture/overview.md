@@ -337,4 +337,4 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ## #695 跨機 session 租約（設計提案）
 
-本人接受 best_effort，PM J-695-1～5 提議在發布點檢查；新 `lease.py`／`lease_cli.py` 由組裝層接到既有 uploader 與 mirror push，沿用本機寫鎖和 outbox。無原子保證；同一身分重用、不同身分共用 outbox、舊 outbox 在新寫入後自動取得租約可覆寫新內容，與 MLP 現行 C-5／C-26 不符，接線前須協調。新 session 先租約未支援；完整契約、反例、測試與回退見 `docs/design-notes/695-cross-machine-lease.md`、D-62；尚未實作，待非作者審查。
+本人接受 best_effort，PM J-695-1～13 提議發布前定向檢查已有租約的 session；`upload_batch`／`push_mirror` 以函式內 import 接入 `lease.py`，沿用本機寫鎖和 outbox。受管更新比對既有 md5，無租約走既有路徑，離線依本機曾見記號分流。無原子保證；同身分重用、不同身分共用 outbox、租約釋放後舊 outbox 仍可覆寫，與 MLP 現行 C-5／C-26 不等價，接線前須協調。新 session 先租約未支援；完整契約、反例、測試與回退見 `docs/design-notes/695-cross-machine-lease.md`、D-62；尚未實作，待非作者審查。
