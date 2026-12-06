@@ -1075,6 +1075,9 @@ def stage(paths: Paths, header: dict, body: str,
     fresh folder having no marker.
     """
     ulid = header["id"].split(":", 1)[1]
+    from agora import publish          # function-local: publish imports this module
+    # The base is read before the mirror changes (#695 C-6), under the session's write lock.
+    base = publish.stage_base(paths, ulid) if update else None
     paths.outbox.mkdir(parents=True, exist_ok=True)
     folder = paths.outbox / ulid
     tmp = paths.outbox / f".tmp-{ulid}"
@@ -1136,6 +1139,7 @@ def stage(paths: Paths, header: dict, body: str,
         _write_file(tmp / "session.md", h.dump_document(header, body).encode("utf-8"))
         if update:
             mark_update(tmp, kind)          # into the folder that is about to go in, not the one that is there
+            _write_marker(tmp, kind, base)  # the base goes with it (#695 C-7), before the swap
         _fsync_dir(tmp)                    # the files and the names pointing at them
         # Swap in whole, so a crash never leaves an outbox entry without session.md
         # (C4): the old entry is renamed aside, the new one moved in, then the old removed (R6).
@@ -1501,8 +1505,10 @@ def read_entry(folder: Path) -> dict:
     return _entry_header(folder, _entry_bytes(folder))[0]
 
 
-def _push_session_md_only(drive: Drive, folder: Path, ulid: str) -> None:
+def _push_session_md_only(drive: Drive, paths: Paths, folder: Path, ulid: str) -> None:
     """A session with no raw (a merge): session.md alone, then Drive's own md5 decides."""
+    from agora import publish          # function-local: publish imports this module
+    publish.refuse_mirror(drive, paths, ulid, md5_file(folder / "session.md"))   # #695 C-6, managed only
     drive.upload(folder / "session.md", ulid, "session.md")
     _fault("after-session-upload")
     remote = drive.list_one(ulid)
@@ -1529,6 +1535,8 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
     manifest = raw_segments(raw)
     try:
         on_drive = drive.list_one(ulid)
+        from agora import publish      # #695 C-6: the same directed listing decides whether it is managed
+        publish.refuse_mirror(drive, paths, ulid, hashlib.md5(data).hexdigest(), on_drive)
     except StoreError as e:
         if e.returncode == 3 or "directory not found" in str(e):
             on_drive = {}               # the session is not there (a revive): all of it goes
@@ -1582,7 +1590,7 @@ def push_mirror(drive: Drive, paths: Paths, ulid: str, header: dict) -> None:
     if kind == "chunks":
         _push_chunked(drive, paths, folder, ulid, data, raw)
     elif kind == "none":
-        _push_session_md_only(drive, folder, ulid)
+        _push_session_md_only(drive, paths, folder, ulid)
     else:
         raise StoreError(f"{ulid}：{LEGACY_RAW_MESSAGE}")      # never write the old layout back
 
@@ -1614,7 +1622,28 @@ def mirror_one(paths: Paths, drive: Drive, index: "Index", ulid: str,
 UPDATE_MARK = ".update"      # written when the session is an existing id (review N4)
 
 
-def mark_update(folder: Path, kind: str = "") -> None:
+#: The `.update` format from #695 C-6/C-7: UTF-8 JSON, so the base travels with the entry.
+UPDATE_VERSION = 1
+_MD5 = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def _parse_update(text: str) -> tuple[str, str | None]:
+    """(kind, base_md5) of a `.update` text. Plain text is the old format: base unknown (None)."""
+    if text.lstrip().startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return "", None
+        if not isinstance(data, dict) or data.get("version") != UPDATE_VERSION:
+            return "", None
+        kind, base = data.get("kind"), data.get("base_md5")
+        if not isinstance(kind, str) or not (base is None or (isinstance(base, str) and _MD5.match(base))):
+            return "", None
+        return kind, base
+    return text.strip(), None
+
+
+def mark_update(folder: Path, kind: str = "", base_md5: str | None = None) -> None:
     """Say that this entry overwrites a session Drive already has, and what kind of write
     it is (`continue` for one; an edit is not a relation and keeps X's own).
 
@@ -1628,17 +1657,36 @@ def mark_update(folder: Path, kind: str = "") -> None:
     `stage(..., update=True, kind=...)` writes the same thing before the swap, so a
     caller that already knows does not have to come back for it (P13); this stays for
     the callers that decide afterwards.
+
+    `base_md5` is the md5 of the Drive `session.md` this version was written over (#695
+    C-6); None means unknown. It only matters for a managed session (publish.py).
     """
     folder.mkdir(parents=True, exist_ok=True)
-    _write_file(folder / UPDATE_MARK, kind.encode("utf-8"))
+    _write_marker(folder, kind, base_md5)
+
+
+def _write_marker(folder: Path, kind: str, base_md5: str | None) -> None:
+    body = {"version": UPDATE_VERSION, "kind": kind, "base_md5": base_md5}
+    _write_file(folder / UPDATE_MARK, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+
+def _update_text(folder: Path) -> str | None:
+    try:
+        return (folder / UPDATE_MARK).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def update_kind(folder: Path) -> str:
     """What the writer said it was (`""` when it did not say)."""
-    try:
-        return (folder / UPDATE_MARK).read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
+    text = _update_text(folder)
+    return "" if text is None else _parse_update(text)[0]
+
+
+def update_base(folder: Path) -> str | None:
+    """The base md5 the entry was written over, or None: unknown, old format, or no marker."""
+    text = _update_text(folder)
+    return None if text is None else _parse_update(text)[1]
 
 
 def _is_update(folder: Path) -> bool:
@@ -1967,7 +2015,9 @@ def _recreated_by_us(drive: Drive, ulid: str, ours: set[str], say, blocked: list
     look = _directed_look(drive, ulid)
     state = _folder_state(look)
     if state == "alive":
-        others = sorted(set(look.files) - ours)
+        # #695 C-6: a lease.json is not somebody else's data; another machine's lease in the
+        # folder must not keep our own purged copy alive (both callers of this exclude it).
+        others = sorted(set(look.files) - ours - {"lease.json"})
         if not others:
             return True
         if blocked is not None:
@@ -2364,7 +2414,8 @@ def _warn_legacy_once(paths: Paths, ulid: str, say, notices: bool, corrupt: bool
         pass
 
 
-def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -> list[str]:
+def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False,
+                 refusals: dict | None = None) -> list[str]:
     """Send the whole outbox in a fixed number of rclone calls (spec「一批只連固定幾次 Drive」).
 
     raws first, then session.md: a reader tells a version is finished by its session.md,
@@ -2382,12 +2433,19 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
     left = []
     entries = {}
     documents = {}          # the session.md bytes each entry's md5s were taken from
+    sent_bases = {}         # {ulid: the base the entry was read with} (#695 C-6, publish.rebase_waiting)
+    unpaired = set()        # IDs whose marker changed while their documents were read (#695 C-6, J-31)
     manifests = {}          # {ulid: [segment dicts]} of every entry that has a raw
     for ulid in sorted(outbox_ulids(paths)):
         folder = paths.outbox / ulid
         try:
+            base_before = update_base(folder)
             entries[ulid], documents[ulid] = _entry_for_batch(folder)
             raw_block = _raw_block(documents[ulid])
+            sent_bases[ulid] = update_base(folder)     # read again after the documents (C-6 snapshot)
+            if sent_bases[ulid] != base_before:        # not one snapshot: the base is not known for this entry
+                unpaired.add(ulid)
+                sent_bases[ulid] = None
         except (OSError, h.HeaderError):
             quarantine(folder, paths.outbox / ".bad", f"outbox 的 {ulid} 壞了")
             continue
@@ -2416,6 +2474,8 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
             # could put back what another machine just deleted, so the updates wait for
             # a round whose listing works; the new ids go up as usual.
             say(f"列不出 Drive 的檔案，{len(updates)} 筆更新留在 outbox 等下一次：{remote}")
+            from agora import publish
+            publish.unverified_if_seen(paths, updates, refusals)
             entries = {u: m for u, m in entries.items() if u not in updates}
             left.extend(updates)
             updates = []
@@ -2427,6 +2487,19 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
         for ulid in (u for u in updates
                      if remote is not None
                      and (u not in remote or "session.md" not in remote[u])):
+            if "lease.json" in (remote.get(ulid) or {}):
+                # #695 C-6: a lease in a folder with no session.md is not a deletion to rescue
+                # from; it is unverified until a directed look says what it is.
+                from agora import publish
+                code = publish.refuse(drive, paths, [(ulid, remote.get(ulid))], unpaired).get(ulid)
+                if code is not None:
+                    say(publish.REFUSAL_WORDS[code].format(ulid))
+                    entries.pop(ulid, None)
+                    if (paths.outbox / ulid).is_dir():
+                        left.append(ulid)
+                    if refusals is not None:
+                        refusals[ulid] = code
+                    continue
             if not really_gone(drive, ulid, say):
                 # The listing missed it or the look failed. Do not send it from a list
                 # we know is wrong, and do not rescue it: it waits for the next round.
@@ -2461,11 +2534,26 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
         # What is still left over - one call between this look and the copies - is
         # written down in the design's Risks; the next round's L7 catches it.
         again = _listing_with_md5(drive)
+        if isinstance(again, dict):
+            # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
+            # version it was written over, and no other machine may hold its lease. Unmanaged
+            # sessions are not decided here (publish.refuse returns nothing for them).
+            from agora import publish
+            checked = [(u, again.get(u)) for u in updates
+                       if u in entries and "session.md" in (again.get(u) or {})]
+            for u, code in publish.refuse(drive, paths, checked, unpaired).items():
+                say(publish.REFUSAL_WORDS[code].format(u))
+                entries.pop(u)
+                left.append(u)
+                if refusals is not None:
+                    refusals[u] = code
         if isinstance(again, StoreError):
             # Same rule as above (V6): a listing that fails is not seeing it there
             # either, so the updates wait for a round that can see.
             pending = [u for u in updates if u in entries]
             say(f"上傳前再列一次 Drive 失敗，{len(pending)} 筆更新留在 outbox 等下一次：{again}")
+            from agora import publish
+            publish.unverified_if_seen(paths, pending, refusals)
             for u in pending:
                 entries.pop(u)
                 left.append(u)
@@ -2701,6 +2789,11 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
             left.append(ulid)
             continue
         if now_md5 != sent_md5 or (sent_raw and now_raw != sent_raw):
+            if now_md5 != sent_md5 and _is_update(done):
+                # The version that replaced ours was staged over ours, which Drive now has
+                # (the listing above confirmed its md5): it is built on sent_md5 now.
+                from agora import publish
+                publish.rebase_waiting(done, sent_bases.get(ulid), sent_md5)
             _put_back(done, folder)              # a newer version: it stays for the next round
             left.append(ulid)
             if now_md5 != sent_md5:
@@ -2712,12 +2805,16 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
             # R1: the edit landed after we renamed our copy aside. What we sent is on
             # Drive and confirmed, so the folder we compared can go; the outbox entry
             # is a newer version, so this ULID is still waiting either way.
+            from agora import publish
+            publish.rebase_waiting(folder, sent_bases.get(ulid), sent_md5)
             shutil.rmtree(done, ignore_errors=True)
             left.append(ulid)
             say(f"{ulid} 上傳期間又有新版本，留在 outbox 下一輪再送")
             continue
         shutil.rmtree(done, ignore_errors=True)
         _forget_folder_record(paths, ulid)          # confirmed: the folder is the one we think
+        from agora import publish
+        publish.REFUSED.pop(ulid, None)
         if ulid in manifests:
             confirmed.append((ulid, manifests[ulid], files))
     _fault("after-confirm")        # confirmed and out of the outbox, nothing cleaned yet

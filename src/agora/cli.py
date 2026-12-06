@@ -41,7 +41,7 @@ from agora import cas_edit
 from agora import fork_ops
 from agora import header as h
 from agora import orphan_guard
-from agora import private_tmp
+from agora import private_tmp, publish
 from agora import store
 from agora.continue_shell import (CONTINUE_LOG, RoundChildDead, StartChildDead, _apply_diff,
                                   _reap_group, _round_child, _round_timeout, _start_child,
@@ -61,6 +61,9 @@ EXIT_IN_OUTBOX = 3   # saved locally, not on Drive yet (N13)
 EXIT_LOCKED = 4      # this Session is being continued by another run (#54); not an input error
 EXIT_AGENT_FAILED = 5  # `continue`'s agent child died (#76); stderr has `agora-agent-failed rc=<code>`
 EXIT_CAS_CONFLICT = 6  # `edit --expect-*`: an expectation did not hold, nothing written (#684); stderr `agora-cas-conflict <id>`
+EXIT_LEASE_CONFLICT = 7  # #695 C-8: another machine holds the session, or the write was over a version that is gone; stderr `agora-lease-conflict <id>`
+EXIT_LEASE_UNVERIFIED = 8  # #695 C-8: the lease or the base could not be confirmed; nothing written; stderr `agora-lease-unverified <id>`
+SEARCH_LEASE_LIMIT = 100  # #695 C-9: `search --strict` reads at most this many candidate leases
 #: `continue`'s agent child ended this way, but that is a goodbye, not a crash
 #: (#76): 130 is Ctrl-C and 143 is SIGTERM in the shell convention; -2 (SIGINT)
 #: and -15 (SIGTERM) are the same deaths as negative returncodes. Anything else
@@ -249,11 +252,36 @@ def _uploaded(paths: store.Paths, ulid: str) -> bool:
     return False
 
 
+def _lease_exit(ids: list[str]) -> int | None:
+    """#695 C-8: 7 or 8 when a command's own IDs were refused by the lease gate, else None.
+
+    Prints one marker line per refused ID (`agora-lease-conflict|unverified <id>`) and a JSON line
+    with the code. The marker is not guaranteed to be the first stderr line: a command's own
+    progress lines come first, because push and the save commands print as they go (pinned by
+    their tests). 8 wins over 7 when both occur: an unknown answer is the one to look at first.
+    """
+    refused = {}
+    for value in ids:
+        ulid = value.split(":", 1)[1] if value.startswith("agora:") else value
+        if ulid in publish.REFUSED:
+            refused[ulid] = publish.REFUSED[ulid]
+    if not refused:
+        return None
+    for ulid, code in refused.items():
+        word = "unverified" if code == "unverified" else "conflict"
+        print(f"agora-lease-{word} agora:{ulid}", file=sys.stderr)
+        print(json.dumps({"id": f"agora:{ulid}", "code": code}, ensure_ascii=False), file=sys.stderr)
+    return EXIT_LEASE_UNVERIFIED if "unverified" in refused.values() else EXIT_LEASE_CONFLICT
+
+
 def _emit(saved: tuple[str, bool], *, quiet: bool = False) -> int:
     if not quiet:                 # headless: stdout belongs to the agent (D6)
         # A hung-up terminal must not turn the answer into exit 120 (#107 M1):
         # the id is the whole reply, and `say_out` only costs the line.
         store.say_out(saved[0])
+    lease_exit = _lease_exit([saved[0]])
+    if lease_exit is not None:
+        return lease_exit
     return 0 if saved[1] else EXIT_IN_OUTBOX
 
 
@@ -455,6 +483,14 @@ def cmd_search(args, paths: store.Paths) -> int:
         print(f"[agora] 索引未齊：{pending} 筆寫回還沒進索引，這次的結果可能缺列", file=sys.stderr)
     seen: dict[tuple, str] = {}
     said: set[tuple] = set()      # T7 F2: the same source gets at most one line
+    drive = store.Drive(paths) if args.strict and args.json else None
+    listing = None                # #695 C-9: the strict search's one recursive listing, read on demand
+    if drive is not None:
+        try:
+            listing = drive.list_sessions_with_ids()
+        except store.StoreError:
+            listing = None
+    unchecked = 0                 # #695 C-9: rows past SEARCH_LEASE_LIMIT, said once at the end
     outbox = store.waiting_ulids(paths)
     rows = []
     kept = 0                      # rows emitted so far, both forms (#302 --limit)
@@ -478,9 +514,16 @@ def cmd_search(args, paths: store.Paths) -> int:
         in_outbox = ulid in outbox
         missing = not index.cloud_has(ulid)     # T1 3.4: the row is here, Drive's copy is not
         if args.json:
-            rows.append(_search_json_row(paths, ulid, hdr, locked=locked,
-                                         in_outbox=in_outbox, missing=missing,
-                                         with_fingerprint=args.fingerprint))
+            row = _search_json_row(paths, ulid, hdr, locked=locked,
+                                   in_outbox=in_outbox, missing=missing,
+                                   with_fingerprint=args.fingerprint)
+            if drive is not None:
+                if len(rows) < SEARCH_LEASE_LIMIT:
+                    _strict_lease(row, ulid, drive, listing)
+                else:
+                    row["lock_authority"] = None
+                    unchecked += 1
+            rows.append(row)
         else:
             date = _updated_cell(hdr)
             mark = "  (使用中)" if locked else ""
@@ -495,6 +538,9 @@ def cmd_search(args, paths: store.Paths) -> int:
             # --limit counts kept rows, both forms (#302): the dedupe above does not
             # eat a slot, so the row after a held-back duplicate still comes through.
             break
+    if unchecked:
+        print(f"[agora] --strict 只查前 {SEARCH_LEASE_LIMIT} 筆租約，另 {unchecked} 筆沒查"
+              f"（lock_authority／checked_at 為 null）", file=sys.stderr)
     if args.json:
         # One document for the caller: notes and warnings have already gone to stderr.
         print(json.dumps(rows, ensure_ascii=False))
@@ -539,11 +585,42 @@ def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
                       if details is not None else None),
         "in_outbox": in_outbox,
         "missing_in_cloud": missing,
+        "lock_authority": "hint",      # #695 C-9: the local record only, no Drive look
+        "checked_at": None,
     }
     if with_fingerprint:
         from agora import fingerprint
         row["content_fingerprint"] = fingerprint.row_fingerprint(paths, ulid, hdr)
     return row
+
+
+def _strict_lease(row: dict, ulid: str, drive: store.Drive, listing) -> None:
+    """#695 C-9: one row's lease for `search --strict`, from the recursive listing (no per-session look).
+
+    `listing` is the one recursive listing this search made (None if it could not be read). A
+    lease the listing shows is read once; a valid one adds its owner, host, epoch and expiry to
+    `locked_by` (the local details stay) and marks the row locked. An answer that cannot be
+    read leaves the authority and the check time null - never a `false` that reads as free.
+    """
+    from agora import lease
+    if not isinstance(listing, dict):
+        row["lock_authority"] = None
+        return
+    holder = None
+    if "lease.json" in (listing.get(ulid) or {}):
+        try:
+            holder = lease.read_holder(drive, ulid)
+        except (store.StoreError, OSError, ValueError, TypeError, RecursionError):
+            row["lock_authority"] = None
+            return
+    row["lock_authority"] = "strict"
+    row["checked_at"] = lease.timestamp(store.now())
+    if holder is not None and store.now() < lease.parse_time(holder["expires_at"]):
+        details = dict(row["locked_by"] or {})
+        details.update({"owner_id": holder["owner_id"], "host": holder["host"],
+                        "epoch": holder["lease_epoch"], "expires_at": holder["expires_at"]})
+        row["locked_by"] = details
+        row["locked"] = True
 
 
 def _updated_cell(header: dict) -> str:
@@ -3149,6 +3226,10 @@ def _pull_or_push(args, paths: store.Paths, action: str) -> int:
                                          **{flag: getattr(args, flag)})
     print(f"[agora] {'拉下' if action == 'pull' else '寫回'} {done} 個"
           + (f"，{failed} 個失敗" if failed else ""))
+    if action == "push":
+        lease_exit = _lease_exit(_ids_of(args, action))
+        if lease_exit is not None:
+            return lease_exit
     return EXIT_ERROR if failed else 0
 
 
@@ -3465,6 +3546,7 @@ def _held_stderr(held: io.StringIO, enabled: bool):
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    publish.REFUSED.clear()              # #695 C-8: what this command refused, not what an earlier one did
     if argv and argv[0] == "lease":
         from agora import lease_cli
         return lease_cli.main(argv[1:])

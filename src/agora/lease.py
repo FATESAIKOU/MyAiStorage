@@ -109,12 +109,131 @@ def validate(data: object, ulid: str) -> dict:
     return data
 
 
-class LeaseError(Exception):
-    """A lease answer that is not success; `code` is C-8's occupied/lost/unverified."""
+class LeaseError(store.StoreError):
+    """A lease answer that is not success; `code` is C-8's occupied/lost/stale-base/unverified.
+
+    A `StoreError`, so every caller that already treats a failed Drive write as "not sent"
+    keeps doing so; the exit code is `lease_cli`'s and `cli`'s to map.
+    """
 
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+#: The lease file's name inside `sessions/<ULID>/`, and the directory of the local marks (C-7).
+LEASE_FILE = "lease.json"
+SEEN_DIR = "lease-seen"
+
+
+def seen_path(paths: store.Paths, ulid: str) -> Path:
+    """`state/lease-seen/<ULID>`: this machine has seen a lease on the session (C-7)."""
+    return paths.state / SEEN_DIR / ulid
+
+
+def mark_seen(paths: store.Paths, ulid: str) -> None:
+    """Durably create the seen mark. OSError propagates: the caller answers 8 (C-7)."""
+    path = seen_path(paths, ulid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    store._fsync_dir(path.parent)
+
+
+def _forget_seen(paths: store.Paths, ulid: str) -> None:
+    """Remove the mark once a directed look shows a session and no lease. A failure keeps it (C-7)."""
+    try:
+        seen_path(paths, ulid).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def read_holder(drive: store.Drive, ulid: str) -> dict | None:
+    """The lease on `sessions/<ULID>`, read as bytes (one download, no directed look), or None.
+
+    For `search --strict` (C-9), which has the recursive listing already. Raises ValueError or
+    StoreError when the lease is unreadable: the caller answers unknown, never free.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "lease.json"
+        drive.download(ulid, LEASE_FILE, path)
+        return validate(json.loads(path.read_text(encoding="utf-8")), ulid)
+
+
+def _look(drive: store.Drive, paths: store.Paths, ulid: str,
+          listed: dict | None) -> tuple[bool, str | None, bool]:
+    """C-6/C-7 for one session, without taking anything: (managed, session.md md5 now, take).
+
+    A session is managed when a lease is on Drive or this machine has seen one (the mark).
+    An unmanaged session with neither is answered from the listing with no look at all, so an
+    ordinary batch costs nothing extra and the existing rules decide it (J-695-24). `take`
+    says a lease on Drive is not ours to keep and must be taken (C-4). Raises LeaseError when a
+    managed session cannot be confirmed.
+    """
+    try:
+        seen = seen_path(paths, ulid).exists()
+    except OSError:
+        raise LeaseError("unverified") from None
+    if listed is not None and not seen and LEASE_FILE not in listed:
+        return False, listed.get("session.md"), False
+    look = store._directed_look(drive, ulid)
+    if look.there is None:
+        # A failed look: unknown if the session is managed, otherwise the existing path answers.
+        if seen or (listed is not None and LEASE_FILE in listed):
+            raise LeaseError("unverified")
+        return False, None, False
+    if look.there is False:
+        return seen, None, False                 # the folder is not there: the existing rules, if unmanaged
+    if LEASE_FILE not in look.files:
+        if seen and "session.md" in look.files:
+            _forget_seen(paths, ulid)            # managed until this look; a session and no lease now
+        return seen, look.files.get("session.md"), False
+    # A lease is there: keep the mark first (C-7), then C-4 and C-6 decide.
+    if not seen:
+        try:
+            mark_seen(paths, ulid)
+        except OSError:
+            raise LeaseError("unverified") from None
+    if "session.md" not in look.files:
+        raise LeaseError("unverified")           # a lease in a folder with no session is not one
+    return True, look.files.get("session.md"), True
+
+
+def gate(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | None]]) -> dict:
+    """C-6/C-7 for several sessions at once: {ULID: (managed, session.md md5 now, code)}.
+
+    `code` is None or C-8's occupied/lost/unverified. Every lease that must be taken is taken
+    together: one settle for the whole batch, then each read back (J-695-26, C-6).
+    """
+    out: dict = {}
+    pending: list[str] = []
+    for ulid, listed in items:
+        try:
+            managed, remote, take = _look(drive, paths, ulid, listed)
+        except LeaseError as e:
+            out[ulid] = (True, None, e.code)
+            continue
+        out[ulid] = (managed, remote, None)
+        if take:
+            pending.append(ulid)
+    if pending:
+        codes = Leases(drive).acquire_all(pending)
+        for ulid in pending:
+            managed, remote, _ = out[ulid]
+            out[ulid] = (managed, remote, codes[ulid])
+    return out
+
+
+def base_check(base: str | None, remote: str | None) -> None:
+    """C-6 for a managed update: the base must be the version Drive has (`stale-base` 7 if not,
+    `unverified` 8 if either is unknown). Called only for managed sessions."""
+    if base is None or remote is None:
+        raise LeaseError("unverified")
+    if base != remote:
+        raise LeaseError("stale-base")
 
 
 class Leases:
@@ -238,3 +357,67 @@ class Leases:
                 or (check["holder"]["owner_id"], check["holder"]["host"]) != (owner, host)):
             raise LeaseError("unverified")
         return check["holder"]
+
+    def _plan_acquire(self, ulid: str) -> dict | None:
+        """C-4 for a lease that is on Drive, decided without writing: None keeps the current
+        valid one (mine, not extended); otherwise the lease to write. Raises LeaseError."""
+        owner, host = self._who()
+        row = self.inspect(ulid)
+        if row["state"] in ("unknown", "missing") or row["holder"] is None:
+            raise LeaseError("unverified")
+        old = row["holder"]
+        same = (old["owner_id"], old["host"]) == (owner, host)
+        current = store.now()
+        if same and current < parse_time(old["expires_at"]):
+            return None
+        if current <= parse_time(old["expires_at"]) + self.slack:
+            raise LeaseError("lost" if same else "occupied")
+        return {
+            "version": 1, "session_id": "agora:" + ulid, "owner_id": owner, "host": host,
+            "agent": old["agent"], "started_at": timestamp(current),
+            "expires_at": timestamp(current + TTL_MIN), "ttl": TTL_MIN,
+            "lease_epoch": old["lease_epoch"] + 1,
+        }
+
+    def acquire_all(self, ulids: list[str]) -> dict[str, str | None]:
+        """Take several leases with one settle (C-4 × N, J-695-26): decide each, write all that
+        need writing, wait the settle once, then read each back. {ULID: None or code}."""
+        result: dict[str, str | None] = {}
+        writes: dict[str, dict] = {}
+        for ulid in ulids:
+            try:
+                data = self._plan_acquire(ulid)
+            except LeaseError as e:
+                result[ulid] = e.code
+                continue
+            except ValueError:                       # no identity (C-7)
+                result[ulid] = "unverified"
+                continue
+            if data is None:
+                result[ulid] = None
+            else:
+                writes[ulid] = data
+        if not writes:
+            return result
+        started = self.monotonic()
+        for ulid, data in writes.items():
+            try:
+                self._write(ulid, data)
+            except (store.StoreError, OSError):
+                result[ulid] = "unverified"
+        if any(u not in result for u in writes):
+            self.waiter(self.settle)
+        owner, host = self._who()
+        for ulid, data in writes.items():
+            if ulid in result:
+                continue
+            try:
+                check = self.inspect(ulid)
+            except (store.StoreError, OSError):
+                result[ulid] = "unverified"
+                continue
+            held = check["state"] == "held" and check["holder"] is not None and \
+                (check["holder"]["owner_id"], check["holder"]["host"]) == (owner, host)
+            result[ulid] = None if held and self.monotonic() - started < data["ttl"] else "unverified"
+        return result
+

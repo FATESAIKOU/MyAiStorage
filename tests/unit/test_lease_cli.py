@@ -43,10 +43,10 @@ def fake_drive(monkeypatch, tmp_path):
     return folder
 
 
-def test_capability_v4_matches_live_lease(monkeypatch, tmp_path, capsys):
+def test_capability_v5_matches_live_lease(monkeypatch, tmp_path, capsys):
     caps = capabilities_payload()["capabilities"]
     assert (caps["version"], caps["lease_v1"], caps["pre_write_check"],
-            caps["min_ttl"], caps["max_ttl"]) == (4, "best_effort", False, 600, 3600)
+            caps["min_ttl"], caps["max_ttl"]) == (5, "best_effort", True, 600, 3600)   # #695 PR 2 (C-9): v5
     assert not {"strict_check", "atomic_publish", "new_session_lease_first"} & set(caps)
 
     folder = fake_drive(monkeypatch, tmp_path)
