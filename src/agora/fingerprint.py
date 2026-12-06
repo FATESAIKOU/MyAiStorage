@@ -13,7 +13,11 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 3,
+        "version": 4,
+        "lease_v1": "best_effort",
+        "pre_write_check": False,
+        "min_ttl": 600,
+        "max_ttl": 3600,
         "fingerprint_stable": True,
         "live_fork_no_spawn": True,
         "set_tags_atomic_cas": True,
