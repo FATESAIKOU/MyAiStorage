@@ -129,7 +129,6 @@ def test_c1_session_id_and_identity_forms():
     lambda d: d.update(lease_epoch=0),
     lambda d: d.update(lease_epoch=True),
     lambda d: d.update(started_at=d["expires_at"]),
-    lambda d: d.update(started_at="2026-01-01Z"),
     lambda d: d.update(expires_at="not-a-time"),
     lambda d: d.pop("agent"),
     lambda d: d.update(extra=1),
@@ -139,6 +138,20 @@ def test_c1_bad_objects_are_rejected(change):
     data = sample()
     change(data)
     with pytest.raises(ValueError):
+        lease.validate(data, ID)
+
+
+@pytest.mark.parametrize("bad", [
+    "2026-01-01 00:00:00Z",      # space instead of T
+    "2026-01-01T00:00:00z",      # lower-case Z
+    "2026-01-01Z",               # a bare date with Z
+    "2026-01-01T00:00:00",       # no Z
+    "2026-01-01T00:00:00+00:00", # an offset instead of Z
+])
+def test_c1_timestamp_format_alone_is_rejected(bad):
+    # The order is legal (started before expires), so only the RFC3339 format can refuse it.
+    data = sample(started_at=bad, expires_at="2027-01-01T00:00:00Z")
+    with pytest.raises(ValueError, match="invalid timestamp"):
         lease.validate(data, ID)
 
 
@@ -242,6 +255,22 @@ def test_c3_slack_boundary_and_takeover_epoch(monkeypatch):
         leases.change("renew", ID)
 
 
+def test_c4_session_gone_renew_is_lost_and_acquire_is_unverified(monkeypatch):
+    # A lease left behind with session.md deleted: renew is definitely lost (7), acquire
+    # has nothing to take (8). PM ruling J-695-19.
+    pin(monkeypatch, now=1000000)
+    drive = Drive()
+    leases = service(drive)
+    leases.change("acquire", ID, ttl=600)
+    drive.files.pop("session.md")
+    with pytest.raises(lease.LeaseError) as renew:
+        leases.change("renew", ID)
+    assert renew.value.code == "lost"
+    with pytest.raises(lease.LeaseError) as acquire:
+        leases.change("acquire", ID)
+    assert acquire.value.code == "unverified"
+
+
 def test_c3_deadline_is_measured_from_before_the_write(monkeypatch):
     pin(monkeypatch)
     clock = iter([0, 600])
@@ -256,9 +285,10 @@ def test_c3_injection_defaults_and_bad_settings(monkeypatch):
     leases = lease.Leases(Drive())
     assert (leases.settle, leases.slack) == (30, 90)
     monkeypatch.setenv("AGORA_LEASE_SETTLE", "0")
-    monkeypatch.setenv("AGORA_LEASE_SLACK", "5")
+    monkeypatch.setenv("AGORA_LEASE_SLACK", "5")     # not read any more: slack is an argument only
     leases = lease.Leases(Drive())
-    assert (leases.settle, leases.slack) == (0, 5)
+    assert (leases.settle, leases.slack) == (0, 90)
+    assert lease.Leases(Drive(), slack=5).slack == 5
     monkeypatch.setenv("AGORA_LEASE_SETTLE", "-1")
     with pytest.raises(ValueError):
         lease.Leases(Drive())

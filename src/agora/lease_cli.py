@@ -53,7 +53,9 @@ def main(argv: list[str]) -> int:
             else:
                 rows.append(row)
         result = rows if args.action == "inspect" and len(ids) > 1 else rows[0]
-        print(json.dumps(result, ensure_ascii=False) if args.json else result)
+        # JSON either way (C-8 asks for it under --json; without it a dict repr is neither
+        # human- nor machine-readable). `--json` stays accepted so existing callers still parse.
+        print(json.dumps(result, ensure_ascii=False))
         return code
     except (ValueError, store.StoreError, OSError) as e:
         print(str(e), file=sys.stderr)

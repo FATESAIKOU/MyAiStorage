@@ -2,9 +2,10 @@
 
 C-1..C-4 of `docs/design-notes/695-cross-machine-lease.md`. The wall clock is
 `store.now()` (so `AGORA_NOW` pins it), and the settle wait, the monotonic clock
-and the takeover slack are injectable. `AGORA_LEASE_SETTLE` and
-`AGORA_LEASE_SLACK` are the subprocess forms of that injection (the conformance
-test runs real child processes); unset they are 30 and 90 seconds.
+and the takeover slack are injectable. `AGORA_LEASE_SETTLE` is the subprocess form
+of the settle injection (the conformance test runs real child processes, which have
+no argument to pass it); it is test-only injection and not a public option. Unset it
+is 30 seconds; the slack is 90 seconds and is set only by `Leases(slack=)`.
 
 A lease lives at `sessions/<ULID>/lease.json` and says who may publish the
 session. `free`/`held`/`expired`/`missing`/`unknown` are answers to one directed
@@ -68,7 +69,7 @@ def parse_time(value: str) -> float:
 
 
 def _env_seconds(name: str, default: int) -> int:
-    """`AGORA_LEASE_SETTLE`/`AGORA_LEASE_SLACK`; a bad value is an error, never a default."""
+    """`AGORA_LEASE_SETTLE` (test-only injection); a bad value is an error, never a default."""
     value = os.environ.get(name)
     if value is None or value == "":
         return default
@@ -124,7 +125,7 @@ class Leases:
         self.drive = drive
         self.waiter = waiter
         self.monotonic = monotonic
-        self.slack = _env_seconds("AGORA_LEASE_SLACK", DEFAULT_SLACK) if slack is None else slack
+        self.slack = DEFAULT_SLACK if slack is None else slack
         self.settle = _env_seconds("AGORA_LEASE_SETTLE", DEFAULT_SETTLE) if settle is None else settle
 
     def _who(self) -> tuple[str, str]:
@@ -198,7 +199,9 @@ class Leases:
             return {"released": True}
 
         if row["state"] == "missing":
-            raise LeaseError("unverified")      # not a valid session: nothing to take
+            # Not a valid session. renew: the session is definitely gone, so lost (C-4);
+            # acquire: nothing to take, and the code is unverified (C-4, PM ruling).
+            raise LeaseError("lost" if action == "renew" else "unverified")
 
         if action == "renew":
             if not same or current >= parse_time(old["expires_at"]):

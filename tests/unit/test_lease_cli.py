@@ -102,6 +102,14 @@ def test_c8_single_result_is_one_json_object(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["state"] == "free"
 
 
+def test_c8_output_is_valid_json_without_json_flag(monkeypatch, capsys):
+    # PM ruling J-695-22: no dict repr on stdout, whether or not --json is given.
+    Service.outcome = "free"
+    monkeypatch.setattr(lease_cli.lease, "Leases", Service)
+    assert cli.main(["lease", "inspect", "--session", ID]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "free"
+
+
 @pytest.mark.parametrize("action, expected, prefix, code", [
     ("acquire", 7, "conflict", "occupied"),
     ("renew", 7, "conflict", "lost"),
