@@ -327,6 +327,8 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             if ulid in store.queued_for_trash(paths):   # M5/N10: on its way to the trash
                 raise store.StoreError(f"{agora_id} 正在刪除，不能 push")
             if isinstance(listing, store.StoreError):
+                from agora import publish      # #695 C-7: a lease seen here makes this 8, not just failed
+                publish.unverified_if_seen(paths, [ulid])
                 raise store.StoreError(f"連不上 Drive：{listing}")
             if ulid in staged:
                 if ulid in left:
@@ -351,7 +353,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                         raise fresh
                 _push_back(paths, drive, ulid, listing, fresh=fresh is True)
             else:
-                _push_mirrored(paths, drive, ulid)
+                _push_mirrored(paths, drive, ulid, listed=listing.get(ulid))
             done += 1
         except Exception as e:      # one session must not stop the rest (review K5)
             failed += 1
@@ -443,7 +445,7 @@ def _push_back(paths: store.Paths, drive: store.Drive, ulid: str,
                 f"稍後重試：列表正常後直接 push（不加旗標）或先 pull，才不會用本機的舊版蓋掉它")
         raise store.StoreError(
             f"{ulid} 列表裡沒有，直接查是空的，不能確認它真的不在，這次不傳；下一次再試")
-    _push_mirrored(paths, drive, ulid, need_raw=True)
+    _push_mirrored(paths, drive, ulid, need_raw=True, listed=look.files)
     # A crash earlier may have left the pre-send folder ID of the folder that is gone now. The
     # folder just put back has another ID, and the next round would read that as "purged and
     # re-created by our own copy" and take the revived session down (#173). It is revived on
@@ -452,7 +454,7 @@ def _push_back(paths: store.Paths, drive: store.Drive, ulid: str,
 
 
 def _push_mirrored(paths: store.Paths, drive: store.Drive, ulid: str, *,
-                   need_raw: bool = False) -> None:
+                   need_raw: bool = False, listed: dict | None = None) -> None:
     """One session up from the mirror: the two files its header names.
 
     `need_raw` is for putting back a session Drive no longer has: there the raw is
@@ -467,4 +469,4 @@ def _push_mirrored(paths: store.Paths, drive: store.Drive, ulid: str, *,
         raw = h.agora_of(hdr).get("raw")
         if store.raw_kind(raw) == "chunks" and not (paths.mirror / ulid / store.raw_name(raw)).is_file():
             raise store.StoreError(f"標頭指到的 {store.raw_name(raw)} 本機沒有，不傳半套")
-    store.push_mirror(drive, paths, ulid, hdr)
+    store.push_mirror(drive, paths, ulid, hdr, listed)

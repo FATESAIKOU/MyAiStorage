@@ -175,7 +175,13 @@ def test_S5_strict_success_matches_plain_search(remote, capsys, kind):
     plain = _run(capsys, "search", "session", "--json")
     strict = _run(capsys, "search", "session", "--strict", "--json")
     assert plain[0] == strict[0] == 0
-    assert plain[1] == strict[1]
+    # #695 C-9: the lock authority says where a row's lock came from; the rest is the same rows
+    def content(doc):
+        return [{k: v for k, v in r.items() if k not in ("lock_authority", "checked_at")}
+                for r in json.loads(doc)]
+    assert content(plain[1]) == content(strict[1])
+    assert {r["lock_authority"] for r in json.loads(plain[1])} == {"hint"}
+    assert {r["lock_authority"] for r in json.loads(strict[1])} == {"strict"}
 
 
 def test_S6_strict_and_no_sync_are_mutually_exclusive(remote, capsys):

@@ -1,0 +1,122 @@
+"""#695 publish side: which updates are managed, what they are checked against, what is refused.
+
+Only a **managed** session is checked (J-695-24): one with a `lease.json` on Drive or a
+`lease-seen` mark here (C-7). Every other session takes the existing path unchanged, so
+an ordinary publish, a mirror push of an edited mirror, or an update with an old-format
+marker behaves exactly as on main. `store.py` only calls in from here.
+"""
+
+from __future__ import annotations
+
+from agora import lease, store
+
+#: The C-8 code of each ID refused in this process; `cli` maps it to exit 7/8 (foreground and inline).
+REFUSED: dict[str, str] = {}
+
+#: What a refused update says, by C-8's code (`{}` is the bare ULID). The marker is first (C-8),
+#: and the ID is written `agora:<ULID>` as the foreground stderr writes it, so upload.log and the
+#: foreground read the same way.
+REFUSAL_WORDS = {
+    "occupied": "agora-lease-conflict agora:{} occupied：另一台持有租約，這筆留在 outbox",
+    "lost": "agora-lease-conflict agora:{} lost：自己的租約已過期，這筆留在 outbox",
+    "stale-base": "agora-lease-conflict agora:{} stale-base：Drive 上的版本不是這筆寫回所依據的版本，這筆留在 outbox",
+    "unverified": "agora-lease-unverified agora:{}：無法確認租約或基底，這筆留在 outbox",
+}
+
+
+def stage_base(paths: store.Paths, ulid: str) -> str | None:
+    """The base md5 a new update entry is written over (#695 C-6).
+
+    An unpublished entry - whatever `outbox_folders` reports as newest - already carries the
+    base of the version it holds, so this stage inherits it. Otherwise the base is the md5 of
+    the mirror's session.md as it is now, before this stage changes the mirror. None is unknown.
+    """
+    found = store.outbox_folders(paths).get(ulid)
+    if found is not None:
+        text = store._update_text(found)
+        return None if text is None else store._parse_update(text)[1]
+    try:
+        return store.md5_file(paths.mirror / ulid / "session.md")
+    except OSError:
+        return None
+
+
+def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | None]],
+           unpaired: set[str] = frozenset()) -> dict[str, str]:
+    """{ULID: code} of the updates that may not go up now (C-6). `items` are (ULID, listing).
+
+    Unmanaged sessions are never refused here. A managed one is refused when its lease is
+    not ours to publish under (7/8, from `lease.gate`), or when the version Drive has is not
+    the one it was written over (7 `stale-base`, or 8 when either base is unknown). A managed
+    session whose remote `session.md` already is our own version (a crashed round's copy) has
+    nothing to overwrite, and passes (J-695-28).
+    """
+    refused: dict[str, str] = {}
+    if not items:
+        return refused
+    try:
+        decided = lease.gate(drive, paths, items)
+    except (OSError, ValueError):
+        return {ulid: "unverified" for ulid, _ in items}
+    for ulid, (managed, remote, code) in decided.items():
+        if code is None and managed and ulid in unpaired:
+            # C-6 (J-31): the entry changed while its documents were read; the base cannot be
+            # trusted, so a managed update is not guessed at: unverified (8), outbox kept.
+            code = "unverified"
+        elif code is None and managed:
+            if remote is not None and remote == store._outbox_session_md5(paths.outbox / ulid):
+                continue
+            try:
+                lease.base_check(store.update_base(paths.outbox / ulid), remote)
+            except lease.LeaseError as e:
+                code = e.code
+        if code is not None:
+            refused[ulid] = REFUSED[ulid] = code
+    return refused
+
+
+def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5: str,
+                  listed: dict | None = None) -> None:
+    """C-6 for a mirror push: a managed session's mirror must be the version Drive has.
+
+    Raises LeaseError (a StoreError, so the existing failure paths keep working). An unmanaged
+    session, or one with no session on Drive, is the existing rules' business (no change).
+    """
+    try:
+        managed, remote, code = lease.gate(drive, paths, [(ulid, listed)])[ulid]
+    except (OSError, ValueError):
+        REFUSED[ulid] = "unverified"
+        raise lease.LeaseError("unverified") from None
+    if code is None and managed and remote is not None and mirror_md5 != remote:
+        code = "unverified"
+    if code is not None:
+        REFUSED[ulid] = code
+        raise lease.LeaseError(code)
+
+
+def _seen_here(paths: store.Paths, ulid: str) -> bool:
+    """The C-7 mark is there, or cannot be read (then it is assumed there: unknown, not free)."""
+    try:
+        return lease.seen_path(paths, ulid).exists()
+    except OSError:
+        return True
+
+
+def unverified_if_seen(paths: store.Paths, ulids: list[str]) -> None:
+    """C-7: no listing and a lease seen here before: the update is unverified (8), not just
+    waiting. Without a mark the existing wait is the answer and nothing new is said."""
+    for u in ulids:
+        if _seen_here(paths, u):
+            REFUSED[u] = "unverified"
+
+
+def rebase_waiting(folder, sent_base: str | None, sent_md5: str) -> None:
+    """C-6: a newer managed update staged over the version we sent is built on that version.
+
+    It inherited the sent version's base, and the sent version is what Drive now has, so its
+    base becomes `sent_md5`. Only when it inherited exactly the sent entry's base; anything
+    else is left alone and refused as stale rather than rebased on a guess.
+    """
+    if not store._is_update(folder) or sent_base is None or store.update_base(folder) != sent_base:
+        return
+    store.mark_update(folder, store.update_kind(folder), sent_md5)

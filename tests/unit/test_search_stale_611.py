@@ -35,7 +35,8 @@ NEVER = PREFIX + "從未同步，結果可能不是最新；請確認有定期�
 FUTURE = PREFIX + "的同步時戳在未來（時鐘不對？），結果可能不是最新；請確認有定期同步的更新者"
 
 ROW_KEYS = {"id", "agent", "relation", "tags", "updated_at", "conversation_date",
-            "title", "description", "locked", "locked_by", "in_outbox", "missing_in_cloud"}
+            "title", "description", "locked", "locked_by", "in_outbox", "missing_in_cloud",
+            "lock_authority", "checked_at"}      # #695 C-9: the lock authority fields
 
 
 @pytest.fixture

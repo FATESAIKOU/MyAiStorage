@@ -32,7 +32,8 @@ def main(argv: list[str]) -> int:
         ids = list(dict.fromkeys(lease.session_id(value) for value in values))
         if not lease.TTL_MIN <= ttl <= lease.TTL_MAX:
             raise ValueError("invalid ttl")
-        service = lease.Leases(store.Drive(store.Paths.from_env()))
+        paths = store.Paths.from_env()
+        service = lease.Leases(store.Drive(paths))
         rows = []
         code = 0
         for ulid in ids:
@@ -42,9 +43,13 @@ def main(argv: list[str]) -> int:
             else:
                 try:
                     row = service.change(args.action, ulid, ttl)
+                    if args.action == "acquire":
+                        lease.mark_seen(paths, ulid)     # C-7: this machine has seen the lease
                     failure = None
                 except lease.LeaseError as e:
                     row, failure = _row(ulid, e.code), e.code
+                except OSError:                          # the mark would not persist: 8 (C-7)
+                    row, failure = _row(ulid, "unverified"), "unverified"
             if failure:
                 rows.append({**row, "code": failure} if args.action == "inspect" else row)
                 code = 8 if failure == "unverified" else max(code, 7)

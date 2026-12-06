@@ -136,9 +136,9 @@ def test_c0_capabilities_offline_no_side_effects(capsys, monkeypatch, tmp_path):
     assert data == {
         "schema_version": 1,
         "capabilities": {
-            "version": 4,
+            "version": 5,                  # #695 PR 2: the publish-side check is in (C-9)
             "lease_v1": "best_effort",
-            "pre_write_check": False,
+            "pre_write_check": True,
             "min_ttl": 600,
             "max_ttl": 3600,
             "fingerprint_stable": True,
@@ -170,7 +170,7 @@ def test_c0_capabilities_flags_match_live_behavior(env, capsys):
     code, out, _ = _run(capsys, "capabilities", "--json")
     assert code == 0
     caps = json.loads(out)
-    assert caps["capabilities"]["version"] == 4
+    assert caps["capabilities"]["version"] == 5
     assert caps["capabilities"]["live_fork_no_spawn"] is True
     assert caps["cli"]["fork_command"] is True
 
