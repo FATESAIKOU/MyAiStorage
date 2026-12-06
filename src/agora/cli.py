@@ -3465,6 +3465,9 @@ def _held_stderr(held: io.StringIO, enabled: bool):
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "lease":
+        from agora import lease_cli
+        return lease_cli.main(argv[1:])
     if argv and argv[0] == "migrate":
         return cmd_migrate(argv[1:])
     if argv and argv[0] == "capabilities":

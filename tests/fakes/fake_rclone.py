@@ -82,6 +82,23 @@ first touches `<path>.waiting`, then polls every 0.02 s until `<path>` exists an
 then goes on (and is logged). Still missing after 30 s, it says so on stderr and exits 1.
 Other calls are not held. A test that wants a sync to sit at its listing, and not
 merely for a while, uses it (#491 PR-1).
+
+FAKE_RCLONE_GATE=<dir>: every call waits for a release first (#695 C-4/T-4 conformance).
+The call takes the next number from `<dir>/counter` (under flock), opens
+`<dir>/NNNNNN-<cmd>.fifo` read/write so a release cannot be lost before the test opens
+it, and writes `<dir>/NNNNNN-<cmd>.ready` holding
+`{"argv": [...], "pid": ..., "now": ..., "identity": ...}` - the argv plus the parts of
+the child environment a two-process test has to see inherited. It then waits with
+`selectors` for up to 30 s for a release on the FIFO: `go` runs the call against the
+shared remote, `refresh` first refreshes the view below and then runs it. The test
+control directory is not snapshotted.
+
+FAKE_RCLONE_VIEW=<dir>: a per-client read view (#695). Reads (`lsjson`, and the source
+of a `copyto`) come from the view instead of the shared remote, so one client keeps
+seeing an old snapshot until a call is released with `refresh`; writes still go to the
+shared remote. Only meaningful together with FAKE_RCLONE_GATE (the refresh point).
+Combined with the gate this makes concurrent clients real: each write that completes
+last wins (LWW), and the other client's next stale read cannot tell.
 """
 
 import hashlib
@@ -257,11 +274,58 @@ while i < len(args):
 
 cmd, params = rest[0], rest[1:]
 
+# Each call has its own FIFO; opening it read/write prevents a release from being
+# lost between publishing the ready marker and the controller opening the FIFO.
+view_root = None
+if os.environ.get("FAKE_RCLONE_GATE"):
+    import fcntl
+    import selectors
+    gate = Path(os.environ["FAKE_RCLONE_GATE"])
+    gate.mkdir(parents=True, exist_ok=True)
+    with (gate / "counter").open("a+") as counter:
+        fcntl.flock(counter, fcntl.LOCK_EX)
+        counter.seek(0)
+        number = int(counter.read() or "0") + 1
+        counter.seek(0)
+        counter.truncate()
+        counter.write(str(number))
+        counter.flush()
+    stem = f"{number:06d}-{cmd}"
+    fifo = gate / (stem + ".fifo")
+    os.mkfifo(fifo)
+    fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        (gate / (stem + ".ready")).write_text(json.dumps({
+            "argv": args,
+            "pid": os.getpid(),
+            "parent": os.getppid(),
+            "now": os.environ.get("AGORA_NOW"),
+            "identity": os.environ.get("ANGAREION_IDENTITY"),
+        }), encoding="utf-8")
+        selector = selectors.DefaultSelector()
+        selector.register(fd, selectors.EVENT_READ)
+        if not selector.select(30):
+            fail("FAKE_RCLONE_GATE timed out")
+        release = os.read(fd, 1024).decode("utf-8").strip()
+    finally:
+        os.close(fd)
+        fifo.unlink(missing_ok=True)
+    if release not in ("go", "refresh"):
+        fail("FAKE_RCLONE_GATE invalid release")
+    view = os.environ.get("FAKE_RCLONE_VIEW")
+    if view:
+        view_root = Path(view)
+        if release == "refresh":
+            if view_root.exists():
+                shutil.rmtree(view_root)
+            shutil.copytree(remote, view_root)
 
-def resolve(target):
+
+def resolve(target, *, read=False):
     if not target.startswith("gdrive:"):
         return None
-    return root / target[len("gdrive:"):]
+    base = (view_root / root.relative_to(remote)) if read and view_root is not None else root
+    return base / target[len("gdrive:"):]
 
 
 #: Flags whose next word is a value, not a path (#364: `--transfers 16` must not be
@@ -319,7 +383,7 @@ def log_copies(src: Path, names: list[str]) -> None:
 if cmd == "mkdir":
     make_dirs(resolve(params[0]))
 elif cmd == "lsjson":
-    base = resolve(params[0])
+    base = resolve(params[0], read=True)
     if not base.exists():
         # #152: a real rclone exits 3 for a folder that is not there. The default
         # stays rc=1 + the words older tests match; with the switch the message says
@@ -382,12 +446,22 @@ elif cmd == "lsjson":
     print(json.dumps(out))
 elif cmd == "copyto":
     src, dst = params[0], params[1]
-    src_p = resolve(src) or Path(src)
+    src_p = resolve(src, read=True) or Path(src)
     dst_p = resolve(dst) or Path(dst)
     if not src_p.exists():
         fail("source not found")
     make_dirs(dst_p.parent)
-    shutil.copy2(src_p, dst_p)
+    if resolve(dst) is not None and os.environ.get("FAKE_RCLONE_GATE"):
+        import tempfile
+        fd, tmp = tempfile.mkstemp(dir=dst_p.parent)
+        os.close(fd)
+        try:
+            shutil.copy2(src_p, tmp)
+            os.replace(tmp, dst_p)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    else:
+        shutil.copy2(src_p, dst_p)
 elif cmd == "copy" and "--files-from" in params:
     # local -> Drive, one call for a whole batch (local-first-writes M4); the other
     # direction is several files down from the remote (#256)
@@ -520,4 +594,5 @@ def purge_after():
 
 clean_after()
 purge_after()
-snapshot()
+if not os.environ.get("FAKE_RCLONE_GATE"):
+    snapshot()

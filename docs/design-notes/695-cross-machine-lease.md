@@ -15,7 +15,7 @@
 | capability、search 擴充、7／8 與 JSON code | MLP 需區分部署階段、持有者、衝突和不可確認；完整定義僅列 C-8／C-9。 |
 | `lease.py`、`lease_cli.py` | 協定與命令邏輯分離，避免已超千行的 store／cli 再膨脹。 |
 
-不新增 handle、pending 欄位、adopt、force、audit、常駐程序或 opt-in 旗標。保留 #684 的鎖外 resolve → 鎖內重讀、stage＋remember → 釋鎖後上傳；session 寫鎖內不做網路。`free/held/expired/unknown` 是查詢結果。既有 CAS 非跨機原子。
+不新增 handle、pending 欄位、adopt、force、audit、常駐程序或 opt-in 旗標。保留 #684 的鎖外 resolve → 鎖內重讀、stage＋remember → 釋鎖後上傳；session 寫鎖內不做網路。`free/held/expired/missing/unknown` 是查詢結果；狀態集合含 `missing`（資料夾不在、空，或只有 lease.json 無 session.md），inspect 對 missing 退出 0，**不是 free**，MLP adapter 要認五態。既有 CAS 非跨機原子。
 
 ## 2. B-1：既有程式與隔離實測
 
@@ -56,11 +56,11 @@ R-2：不採 handle、epoch 比對或鎖內查詢；MLP C-5／C-26、離線 adap
 
 **C-1 身分與格式。** owner 為非空 `ANGAREION_IDENTITY`，host 為 `socket.gethostname()`，逐字比對並拒絕控制字元及空白。UTF-8 object：version 1、session_id `agora:<ULID>`、owner_id、host、agent（可 null）、started_at、expires_at（RFC3339 UTC）、ttl 整秒、lease_epoch 正整數；錯欄位／時間順序／ID 為 unknown。epoch 初次 1、接手加 1，可重複或回退；不存憑證。**T-1** 合法往返、壞版本、ID、欄位及時間；拿掉驗證則壞資料被接受而紅。
 
-**C-2 定向查詢。** inspect `--sessions` 去重；每 ID 用 `Drive.list_one` 的 `_directed_look` 定向列一次，有 lease 才讀其 bytes；folder rc=3／directory not found 與其他失敗區分。session.md 不存在不等於有效 session，inspect 顯示不存在／unknown，不可取得；確認正常已有 session 且無 lease 才 free。單筆 unknown 時整命令 exit 8，逐列附 state、checked_at、strict 和 holder；非法 ID exit 2。不做全域 sync。**T-2** 測缺檔、rc=3、壞回應、權限、離線及 lease-only；拿掉錯誤分類或 session.md 檢查即紅。
+**C-2 定向查詢。** inspect `--sessions` 去重；每 ID 用 `Drive.list_one` 的 `_directed_look` 定向列一次，有 lease 才讀其 bytes；folder rc=3／directory not found 與其他失敗區分。session.md 不存在不等於有效 session，inspect 顯示不存在／unknown，不可取得；確認正常已有 session 且無 lease 才 free；狀態集合含 `missing`（資料夾不在、空，或只有 lease.json 無 session.md），inspect 對 missing 退出 0，不是 free，MLP adapter 要認五態。單筆 unknown 時整命令 exit 8，逐列附 state、checked_at、strict 和 holder；非法 ID exit 2。不做全域 sync。**T-2** 測缺檔、rc=3、壞回應、權限、離線及 lease-only；拿掉錯誤分類或 session.md 檢查即紅。
 
 **C-3 時間。** TTL 600～3600 整秒、預設 600；超界 exit 2。接手需 `now_wall > expires_at + 90秒`；持有者發佈／續約須 `< expires_at`。90 秒是假設 60 秒檢查上限＋30 秒相對時鐘偏差，NTP 與偏差未驗。MLP 單調鐘 deadline 從寫入前 t0 起算 `ttl-margin`，margin 不小於實測單次檢查上限＋30 秒；讀回前不延長。**T-3** 假牆鐘測期限／slack 邊界、不同機時鐘及 TTL；拿掉比較或邊界即紅。已查 `store.now()` 讀 `AGORA_NOW`，lease 尚未實作，必須顯式共用此注入點；注入 monotonic、settle waiter／slack 而非實際等待。
 
-**C-4 取／續／釋。** acquire 先 C-2：有效同身分返回現有租約而不延長；他人未過 slack 回 7 occupied，自己過期但未過 slack 回 7 lost；無租約或過 slack 寫入，等待可注入的 30 秒 settle 後定向讀回同 owner／host 且未過期才成功；寫入前起算 TTL，時間不足回 8。renew 定向讀後僅同 owner／host 且未過期寫入，讀回驗證；不存在、過期、異主 7 lost，未知 8。release 同身分才刪，不符或不存在 `{released:false}` exit 0；未知 8。寫後讀與 check-delete 非原子，不能保證冪等；未知不得盲重送。renew 在寫之前和讀回都要求 session.md 存在：刪除後通常 lost，刪除發生在檢查與寫入間仍可能重建 lease-only 目錄，讀回失敗並回 8；是否殘留未驗。**T-4** 有序異主 occupied、續期失敗不延長、不符不刪、刪除競態、LWW 雙成功和 check-delete 誤刪；移除身分／期限／session 或讀回檢查即紅。
+**C-4 取／續／釋。** acquire 先 C-2：有效同身分返回現有租約而不延長；他人未過 slack 回 7 occupied，自己過期但未過 slack 回 7 lost；無租約或過 slack 寫入，等待可注入的 30 秒 settle 後定向讀回同 owner／host 且未過期才成功；寫入前起算 TTL，時間不足回 8。renew 定向讀後僅同 owner／host 且未過期寫入，讀回驗證；不存在、過期、異主 7 lost，未知 8。acquire 遇 missing 回 8；renew 遇 missing 回 7 lost（session.md 已確定不存在，不是未知）。release 同身分才刪，不符或不存在 `{released:false}` exit 0；未知 8。寫後讀與 check-delete 非原子，不能保證冪等；未知不得盲重送。renew 在寫之前和讀回都要求 session.md 存在：刪除後通常 lost，刪除發生在檢查與寫入間仍可能重建 lease-only 目錄，讀回失敗並回 8；是否殘留未驗。**T-4** 有序異主 occupied、續期失敗不延長、不符不刪、刪除競態、LWW 雙成功和 check-delete 誤刪；移除身分／期限／session 或讀回檢查即紅。
 
 **C-5 本機寫入。** 照 #684 鎖外 resolve、鎖內重讀 stage＋remember 與 `_keep_pending`，不存 handle、不在 session 寫鎖內網路。離線開啟警告但不拒絕，成功 stage 的版本留 outbox，依 C-6 原子記錄基底；stage 失敗仍依既有 pending，不承諾來源被清理後可重建。**T-5** 離線 stage、失敗 pending、併發 tags 與鎖內禁網路；移除 stage 保全或移入網路即紅。
 
@@ -91,6 +91,8 @@ batch 需接手者先全寫入，再共同 settle 一次、各自讀回，逐 ID
 conformance 由 PR1 實作者擴充 `tests/fakes/fake_rclone.py`：沿用現有 `FAKE_RCLONE_FAIL`、`FAKE_RCLONE_DELAY`（真 sleep）、`FAKE_RCLONE_HOLD`（僅遞迴列表）與 PURGE_AFTER；新測試不可依真 sleep。新增測試專用 `FAKE_RCLONE_GATE=<控制目錄>`：依呼叫序號及操作建立 ready 檔，從獨立 FIFO 收 release，限制時間並以 selectors 等待；`FAKE_RCLONE_VIEW=<視圖目錄>` 提供每客戶端延遲可見快照，受 gate 控制刷新；寫入至共享遠端最後完成者勝（LWW），可控故障仍沿用 FAIL。假牆鐘透過各子行程 `AGORA_NOW`，monotonic／settle 用可注入 waiter（跨行程用同一 gate），slack 可測試注入。新增介面只供測試，因現有 gate 不支援定向讀／寫與延遲視圖。PR1 的 fake 自測分別斷言最後完成寫獲勝、舊視圖到刷新才變、FAIL 回錯、兩側假鐘不同、ready／release 不遺失；移除 gate、刷新或錯誤注入即紅。兩行程、FIFO 用 selectors 與有界 timeout，不依測試順序或 Python 3.14 subprocess 意外行為，明確驗證子行程繼承 env；使用隔離 fixture、fake wrapper 與 `AGORA_UPLOAD=inline`。這些能力及工作量未驗。
 
 PR1：capability、lease CLI、定向協定及 fake／conformance，version 4；不接既有發佈。PR2：stage 基底與標記格式、batch／mirror 發佈檢查、記號、search、7／8、兩處 recreated，version 5；每 PR 各跑適用契約與上列回歸。無租約且無記號的正常批次相容性與零額外查詢待測；例外情境定向讀有成本。真實相容性未驗。
+
+`AGORA_LEASE_SETTLE` 僅測試注入、不公開（conformance 子行程走 CLI、沒有參數可傳）；slack 只由 `Leases(slack=)` 建構參數注入。
 
 架構：`cli → lease_cli → lease → store`；`upload_batch` 與 `push_mirror` 在函式內 lazy import `lease`，直接調用，避免模組載入循環與 detached／直接呼叫漏注入；所有入口測試如 T-6。`fingerprint.capabilities_payload()` 放 capability 值。`cli.py` 3606、`store.py` 3825 行；估 lease.py 250～400、lease_cli.py 100～200，cli／store 各增 30～100，cache／background 各 10～40，記號及 fake 另增；行數／qmetrics、lazy import 與測試替身相容性未驗。實作者跑現行 qmetrics、避免新模組超 1000 行。
 

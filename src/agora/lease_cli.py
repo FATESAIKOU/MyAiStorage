@@ -1,0 +1,62 @@
+"""CLI for the independent lease protocol (C-8): JSON on stdout, 7/8 on stderr."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from agora import lease, store
+
+
+def _row(ulid: str, code: str) -> dict:
+    """The JSON row for a failed change; inspect already has a complete row."""
+    return {"session_id": "agora:" + ulid, "state": "unknown", "code": code}
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="agora lease")
+    subs = parser.add_subparsers(dest="action", required=True)
+    for action in ("inspect", "acquire", "renew", "release"):
+        sub = subs.add_parser(action)
+        group = sub.add_mutually_exclusive_group(required=True)
+        group.add_argument("--session")
+        if action == "inspect":
+            group.add_argument("--sessions", nargs="+")
+        if action in ("acquire", "renew"):
+            sub.add_argument("--ttl", type=int, default=lease.TTL_MIN)
+        sub.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    values = [args.session] if args.session else args.sessions
+    ttl = getattr(args, "ttl", lease.TTL_MIN)
+    try:
+        ids = list(dict.fromkeys(lease.session_id(value) for value in values))
+        if not lease.TTL_MIN <= ttl <= lease.TTL_MAX:
+            raise ValueError("invalid ttl")
+        service = lease.Leases(store.Drive(store.Paths.from_env()))
+        rows = []
+        code = 0
+        for ulid in ids:
+            if args.action == "inspect":
+                row = service.inspect(ulid)
+                failure = "unverified" if row["state"] == "unknown" else None
+            else:
+                try:
+                    row = service.change(args.action, ulid, ttl)
+                    failure = None
+                except lease.LeaseError as e:
+                    row, failure = _row(ulid, e.code), e.code
+            if failure:
+                rows.append({**row, "code": failure} if args.action == "inspect" else row)
+                code = 8 if failure == "unverified" else max(code, 7)
+                prefix = "unverified" if failure == "unverified" else "conflict"
+                print(f"agora-lease-{prefix} agora:{ulid}", file=sys.stderr)
+            else:
+                rows.append(row)
+        result = rows if args.action == "inspect" and len(ids) > 1 else rows[0]
+        # JSON either way (C-8 asks for it under --json; without it a dict repr is neither
+        # human- nor machine-readable). `--json` stays accepted so existing callers still parse.
+        print(json.dumps(result, ensure_ascii=False))
+        return code
+    except (ValueError, store.StoreError, OSError) as e:
+        print(str(e), file=sys.stderr)
+        return 2
