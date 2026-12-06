@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from agora import cache, header as h, store
+from agora import cache, header as h, publish, store
 
 FAKE = Path(__file__).resolve().parent.parent / "fakes" / "fake_rclone.py"
 
@@ -89,9 +89,9 @@ def test_an_old_format_marker_on_an_unmanaged_session_publishes(world, tmp_path,
     cache.pull(a, [ulid], {})
     folder = _edit(a, ulid, "舊格式標記")
     (folder / store.UPDATE_MARK).write_text("continue", encoding="utf-8")   # base unknown
-    left, refusals = [], {}
-    left = store.upload_batch(store.Drive(a), a, refusals=refusals)
-    assert left == [] and refusals == {}
+    publish.REFUSED.clear()
+    left = store.upload_batch(store.Drive(a), a)
+    assert left == [] and publish.REFUSED == {}
     assert "舊格式標記" in _remote(world, ulid)
 
 
@@ -106,9 +106,9 @@ def test_a_stale_base_on_an_unmanaged_session_overwrites_as_on_main(world, tmp_p
     assert store.upload_batch(store.Drive(b), b) == []
     a = machine(tmp_path, "a", monkeypatch)
     _edit(a, ulid, "A 後")
-    refusals: dict = {}
-    assert store.upload_batch(store.Drive(a), a, refusals=refusals) == []
-    assert refusals == {} and "A 後" in _remote(world, ulid)
+    publish.REFUSED.clear()
+    assert store.upload_batch(store.Drive(a), a) == []
+    assert publish.REFUSED == {} and "A 後" in _remote(world, ulid)
 
 
 def test_an_update_over_a_session_never_pulled_publishes_as_on_main(world, tmp_path, monkeypatch):
@@ -119,13 +119,12 @@ def test_an_update_over_a_session_never_pulled_publishes_as_on_main(world, tmp_p
     folder = store.stage(b, _header(ulid, "B 沒拉過"), "## user\nB\n", b'{"v": 2}', update=True, kind="continue")
     store.remember(b, folder)
     assert store.update_base(folder) is None
-    refusals: dict = {}
-    assert store.upload_batch(store.Drive(b), b, refusals=refusals) == []
-    assert refusals == {} and "B 沒拉過" in _remote(world, ulid)
+    publish.REFUSED.clear()
+    assert store.upload_batch(store.Drive(b), b) == []
+    assert publish.REFUSED == {} and "B 沒拉過" in _remote(world, ulid)
 
 
 def test_the_pushed_mirror_of_an_unmanaged_session_has_no_refusal_codes(world, tmp_path, monkeypatch):
-    from agora import publish
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})

@@ -13,12 +13,14 @@ from agora import lease, store
 #: The C-8 code of each ID refused in this process; `cli` maps it to exit 7/8 (foreground and inline).
 REFUSED: dict[str, str] = {}
 
-#: What a refused update says, by C-8's code (`{}` is the ULID). The marker is first (C-8).
+#: What a refused update says, by C-8's code (`{}` is the bare ULID). The marker is first (C-8),
+#: and the ID is written `agora:<ULID>` as the foreground stderr writes it, so upload.log and the
+#: foreground read the same way.
 REFUSAL_WORDS = {
-    "occupied": "agora-lease-conflict {} occupied：另一台持有租約，這筆留在 outbox",
-    "lost": "agora-lease-conflict {} lost：自己的租約已過期，這筆留在 outbox",
-    "stale-base": "agora-lease-conflict {} stale-base：Drive 上的版本不是這筆寫回所依據的版本，這筆留在 outbox",
-    "unverified": "agora-lease-unverified {}：無法確認租約或基底，這筆留在 outbox",
+    "occupied": "agora-lease-conflict agora:{} occupied：另一台持有租約，這筆留在 outbox",
+    "lost": "agora-lease-conflict agora:{} lost：自己的租約已過期，這筆留在 outbox",
+    "stale-base": "agora-lease-conflict agora:{} stale-base：Drive 上的版本不是這筆寫回所依據的版本，這筆留在 outbox",
+    "unverified": "agora-lease-unverified agora:{}：無法確認租約或基底，這筆留在 outbox",
 }
 
 
@@ -92,17 +94,20 @@ def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5:
         raise lease.LeaseError(code)
 
 
-def unverified_if_seen(paths: store.Paths, ulids: list[str], refusals: dict | None) -> None:
+def _seen_here(paths: store.Paths, ulid: str) -> bool:
+    """The C-7 mark is there, or cannot be read (then it is assumed there: unknown, not free)."""
+    try:
+        return lease.seen_path(paths, ulid).exists()
+    except OSError:
+        return True
+
+
+def unverified_if_seen(paths: store.Paths, ulids: list[str]) -> None:
     """C-7: no listing and a lease seen here before: the update is unverified (8), not just
     waiting. Without a mark the existing wait is the answer and nothing new is said."""
-    if refusals is None:
-        return
     for u in ulids:
-        try:
-            if lease.seen_path(paths, u).exists():
-                refusals[u] = REFUSED[u] = "unverified"
-        except OSError:
-            refusals[u] = REFUSED[u] = "unverified"
+        if _seen_here(paths, u):
+            REFUSED[u] = "unverified"
 
 
 def rebase_waiting(folder, sent_base: str | None, sent_md5: str) -> None:

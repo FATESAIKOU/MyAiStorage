@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from agora import cache, header as h, lease, store
+from agora import cache, header as h, lease, publish, store
 
 FAKE = Path(__file__).resolve().parent.parent / "fakes" / "fake_rclone.py"
 NOW = 1_800_000_000                    # a pinned wall clock (2027-01-15T08:00:00Z)
@@ -85,11 +85,12 @@ def _edit(paths, ulid, title, tags=None) -> Path:
     return folder
 
 
-def _publish(paths, refusals=None) -> tuple[list[str], dict, list[str]]:
+def _publish(paths) -> tuple[list[str], dict, list[str]]:
+    """One round. What it refused is `publish.REFUSED` (C-8's one channel, cleared per round)."""
     said: list[str] = []
-    refusals = {} if refusals is None else refusals
-    left = store.upload_batch(store.Drive(paths), paths, warn=said.append, refusals=refusals)
-    return left, refusals, said
+    publish.REFUSED.clear()
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+    return left, dict(publish.REFUSED), said
 
 
 def _remote_session(remote: Path, ulid: str) -> bytes:
@@ -350,6 +351,45 @@ def test_a_mirror_push_over_a_lease_held_by_another_is_refused(world, tmp_path, 
     assert caught.value.code == "occupied"
 
 
+def _new_without_raw(paths, title="無 raw") -> str:
+    """A merge: a session with no raw (`_push_session_md_only`), sent once."""
+    ulid = h.new_ulid()
+    folder = store.stage(paths, _header(ulid, title), f"## user\n{title}\n", None)
+    store.remember(paths, folder)
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    return ulid
+
+
+def test_a_raw_less_mirror_push_over_a_lease_held_by_another_is_refused(world, tmp_path, monkeypatch):
+    """J-695-36: the md-only path checks too (M15): another holder's lease is 7, and nothing is sent."""
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new_without_raw(a)
+    cache.pull(a, [ulid], {})
+    (a.mirror / ulid / "session.md").write_text(
+        (a.mirror / ulid / "session.md").read_text(encoding="utf-8") + "\n本機改的\n", encoding="utf-8")
+    _write_lease(world, ulid, OTHER, NOW + 300)
+    publish.REFUSED.clear()
+    assert cache.push(a, [ulid], {}) == (0, 1)
+    assert publish.REFUSED == {ulid: "occupied"}
+    assert "本機改的" not in _remote_session(world, ulid).decode("utf-8"), "the refused edit is not sent"
+
+
+def test_a_raw_less_mirror_push_with_a_mark_and_no_way_to_look_is_8(world, tmp_path, monkeypatch):
+    """J-695-36: the md-only path checks too: a lease seen here and a look that fails is 8, not sent."""
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new_without_raw(a)
+    cache.pull(a, [ulid], {})
+    lease.mark_seen(a, ulid)
+    (a.mirror / ulid / "session.md").write_text(
+        (a.mirror / ulid / "session.md").read_text(encoding="utf-8") + "\n離線改的\n", encoding="utf-8")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", ulid)     # only the directed look of this session fails
+    publish.REFUSED.clear()
+    assert cache.push(a, [ulid], {}) == (0, 1)
+    assert publish.REFUSED == {ulid: "unverified"}
+    monkeypatch.delenv("FAKE_RCLONE_FAIL")
+    assert "離線改的" not in _remote_session(world, ulid).decode("utf-8")
+
+
 # --- T-7: the ordinary batch adds no look ------------------------------------------
 
 
@@ -370,10 +410,14 @@ def test_an_ordinary_update_round_makes_no_directed_look(world, tmp_path, monkey
 
 
 def _ids_of_write(args: list[str], files_from: dict[str, list[str]]) -> set[str]:
-    """The session IDs one rclone write names: from its arguments or its `--files-from` list."""
+    """The session IDs one rclone write names: from its arguments or its `--files-from` list.
+
+    A write is one with a `gdrive:` argument. The destination is not always the last argument
+    (`copy <src> gdrive:sessions --files-from <list>` ends with the list path), so any of them
+    counts. A download (`copyto gdrive:… <local>`) matches too: that only makes the spy stricter.
+    """
     ids: set[str] = set()
-    dest = args[-1]
-    if not dest.startswith("gdrive:"):
+    if not any(a.startswith("gdrive:") for a in args):
         return ids
     for a in args:
         if a.startswith("gdrive:sessions/"):
@@ -396,6 +440,7 @@ def test_every_session_write_is_behind_a_check_of_its_id(world, tmp_path, monkey
     _edit(a, one, "一改")
     _edit(a, two, "二改")
     checked: set[str] = set()
+    written: set[str] = set()                  # every ID a write named, from its arguments or list
     trail: list[tuple[str, set[str]]] = []
     real_run = store.Drive._run
     real_gate = lease.gate
@@ -415,6 +460,7 @@ def test_every_session_write_is_behind_a_check_of_its_id(world, tmp_path, monkey
                 except OSError:
                     pass
             ids = _ids_of_write(list(args), files_from)
+            written.update(ids)
             is_lease_file = any(a.endswith("lease.json") for a in args)
             trail.append((args[0], ids - checked if not is_lease_file else set()))
         return real_run(self, *args, **kw)
@@ -426,6 +472,7 @@ def test_every_session_write_is_behind_a_check_of_its_id(world, tmp_path, monkey
     unchecked = [t for t in trail if t[1]]
     assert unchecked == [], f"writes not behind a check of their ID: {unchecked}"
     assert trail, "the round wrote something, so the guard had something to check"
+    assert {one, two} <= written, f"the spy must see the IDs the batch copy names, got {written}"
 
 
 # --- T-10: the residual the design admits, reproduced as it is ---------------------
@@ -488,11 +535,10 @@ def test_a_detached_round_refuses_with_the_same_codes_and_keeps_the_entry(world,
     _edit(a, ulid, "A 的版本")
     _write_lease(world, ulid, OTHER, NOW + 300)
     said: list[str] = []
-    refusals: dict = {}
-    left = store.upload_batch(store.Drive(a), a, warn=said.append, notices=True, refusals=refusals)
-    assert left == [ulid] and refusals == {ulid: "occupied"}
-    assert any(line.startswith(f"agora-lease-conflict {ulid}") or f"agora-lease-conflict {ulid}" in line
-               for line in said), said
+    publish.REFUSED.clear()
+    left = store.upload_batch(store.Drive(a), a, warn=said.append, notices=True)
+    assert left == [ulid] and publish.REFUSED == {ulid: "occupied"}
+    assert any(line.startswith(f"agora-lease-conflict agora:{ulid} occupied") for line in said), said
     assert (a.outbox / ulid).is_dir()
 
 
@@ -557,6 +603,10 @@ def test_two_takeovers_in_one_round_wait_one_settle_and_both_read_back(world, tm
 
 
 def test_the_detached_uploader_as_a_child_process_refuses_and_says_so_in_upload_log(world, tmp_path, monkeypatch):
+    """The real `python -m agora.background`, with its stderr on `state/upload.log` as
+    `background.start` puts it (that call returns before the child ends, so this waits instead).
+    The refused entry stays, the log has the C-8 marker with the foreground's `agora:<ULID>`, and
+    the child exits 0: a detached run is not given the refusal's exit code (J-695-37)."""
     import os
     import subprocess
     src = Path(__file__).resolve().parent.parent.parent / "src"
@@ -566,12 +616,15 @@ def test_the_detached_uploader_as_a_child_process_refuses_and_says_so_in_upload_
     _write_lease(world, ulid, OTHER, NOW + 300)
     _edit(a, ulid, "子行程發佈")
     monkeypatch.delenv("AGORA_UPLOAD", raising=False)
-    proc = subprocess.run([sys.executable, "-m", "agora.background"], capture_output=True, text=True,
-                          timeout=120, env={**os.environ, "PYTHONPATH": str(src)})
-    assert proc.returncode not in (7, 8), "a detached run is not given the refusal's exit code"
+    with open(a.state / "upload.log", "ab") as log:
+        proc = subprocess.run([sys.executable, "-m", "agora.background"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=log, timeout=120,
+                              env={**os.environ, "PYTHONPATH": str(src)})
+    assert proc.returncode == 0
     assert (a.outbox / ulid).is_dir(), "the refused entry stays in the outbox"
-    # `background.start` sends this child's stderr to upload.log; the child's own words are the log's
-    assert f"agora-lease-conflict {ulid} occupied" in proc.stderr, proc.stderr
+    lines = (a.state / "upload.log").read_text(encoding="utf-8").splitlines()
+    assert any(f"agora-lease-conflict agora:{ulid} occupied" in line for line in lines), lines   # after "[agora] "
+    assert not any(f"agora-lease-conflict {ulid}" in line for line in lines), "the ID is agora:<ULID>, as in the foreground"
     assert "子行程發佈" not in _remote_session(world, ulid).decode("utf-8")
 
 

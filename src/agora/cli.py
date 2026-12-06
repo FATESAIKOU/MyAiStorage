@@ -259,6 +259,8 @@ def _lease_exit(ids: list[str]) -> int | None:
     with the code. The marker is not guaranteed to be the first stderr line: a command's own
     progress lines come first, because push and the save commands print as they go (pinned by
     their tests). 8 wins over 7 when both occur: an unknown answer is the one to look at first.
+    `publish.REFUSED` is process-wide: `main()` clears it at its start, so one command's refusals
+    do not reach the next command run in the same process.
     """
     refused = {}
     for value in ids:

@@ -241,3 +241,117 @@ def test_capabilities_version_5_with_the_publish_check_on(world, capsys):
     assert caps["pre_write_check"] is True
     assert caps["lease_v1"] == "best_effort" and caps["min_ttl"] == 600 and caps["max_ttl"] == 3600
     assert fingerprint.capabilities_payload()["capabilities"]["version"] == 5
+
+
+# --- C-7 through `cli.main`: offline with a mark is 8; offline with none is the existing path -----
+
+
+def _offline_publish(paths, ulid) -> None:
+    """A round that cannot list Drive (`lsjson` fails), with the update staged here first."""
+    _edit_here(paths, ulid)
+    assert store.upload_batch(store.Drive(paths), paths) == [ulid]
+
+
+def _edit_here(paths, ulid) -> None:
+    folder = store.stage(paths, _header(ulid, "離線改"), "## user\n離線改\n", b'{"v": 2}', update=True, kind="continue")
+    store.remember(paths, folder)
+
+
+def test_an_offline_save_with_a_mark_exits_8_and_says_so(world, tmp_path, monkeypatch, capsys):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    lease.mark_seen(a, ulid)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    _offline_publish(a, ulid)
+    capsys.readouterr()
+    code = cli._emit((f"agora:{ulid}", False))
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_LEASE_UNVERIFIED == 8, err
+    lines = err.splitlines()
+    at = lines.index(f"agora-lease-unverified agora:{ulid}")
+    assert json.loads(lines[at + 1]) == {"id": f"agora:{ulid}", "code": "unverified"}
+
+
+def test_an_offline_save_without_a_mark_is_the_existing_wait_exit_3(world, tmp_path, monkeypatch, capsys):
+    """Without the mark nothing new is said: the update waits in the outbox, exit 3 as on main."""
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    _offline_publish(a, ulid)
+    capsys.readouterr()
+    code = cli._emit((f"agora:{ulid}", False))
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_IN_OUTBOX == 3, err
+    assert "agora-lease-" not in err
+
+
+def test_an_offline_push_with_a_mark_exits_8_through_main(world, tmp_path, monkeypatch, capsys):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    lease.mark_seen(a, ulid)
+    (a.mirror / ulid / "session.md").write_text(
+        (a.mirror / ulid / "session.md").read_text(encoding="utf-8") + "\n離線編輯\n", encoding="utf-8")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    capsys.readouterr()
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_LEASE_UNVERIFIED == 8, err
+    lines = err.splitlines()
+    at = lines.index(f"agora-lease-unverified agora:{ulid}")
+    assert json.loads(lines[at + 1])["code"] == "unverified"
+
+
+def test_an_offline_push_without_a_mark_exits_as_on_main(world, tmp_path, monkeypatch, capsys):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    (a.mirror / ulid / "session.md").write_text(
+        (a.mirror / ulid / "session.md").read_text(encoding="utf-8") + "\n離線編輯\n", encoding="utf-8")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    capsys.readouterr()
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == 2, err
+    assert "agora-lease-" not in err
+
+
+def test_an_offline_push_of_a_staged_update_with_a_mark_exits_8_through_main(world, tmp_path, monkeypatch, capsys):
+    """The staged update (what `edit` leaves in the outbox) pushed through `cli.main`: 8 and the marker."""
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    lease.mark_seen(a, ulid)
+    _edit_here(a, ulid)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    capsys.readouterr()
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_LEASE_UNVERIFIED == 8, err
+    lines = err.splitlines()
+    at = lines.index(f"agora-lease-unverified agora:{ulid}")
+    assert json.loads(lines[at + 1])["code"] == "unverified"
+    assert (a.outbox / ulid).is_dir(), "the entry waits in the outbox"
+
+
+def test_a_chunked_push_whose_directed_look_fails_with_a_mark_is_8_and_without_one_is_as_on_main(
+        world, tmp_path, monkeypatch, capsys):
+    """C-7 at the mirror push (`_push_chunked`): the listing works, the session's own look does not.
+    With a mark it is 8 and the marker says so; without one the push fails as on main (exit 2)."""
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    (a.mirror / ulid / "session.md").write_text(
+        (a.mirror / ulid / "session.md").read_text(encoding="utf-8") + "\n離線編輯\n", encoding="utf-8")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", ulid)     # only this session's own look fails
+    lease.mark_seen(a, ulid)
+    capsys.readouterr()
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_LEASE_UNVERIFIED == 8, err
+    lines = err.splitlines()
+    at = lines.index(f"agora-lease-unverified agora:{ulid}")
+    assert json.loads(lines[at + 1])["code"] == "unverified"
+    lease.seen_path(a, ulid).unlink()
+    publish.REFUSED.clear()
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == 2, err
+    assert "agora-lease-" not in err
