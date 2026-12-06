@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 import email.utils
 import json
 import re
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.parse
 
 from angareion.backend import (
@@ -32,7 +32,9 @@ from angareion.backend import (
     PageUnavailableError,
     RateLimitError,
     ReadResult,
+    ReadValidator,
     WriteRefusedError,
+    advance_cursor,
     comment_is_new,
     cursor_after_read,
     cursor_since,
@@ -104,6 +106,15 @@ def _whole_seconds(raw: str | None) -> int | None:
     return value if value >= 0 else None
 
 
+class _Listing(NamedTuple):
+    """One page's listing as `_fetch_listing` returns it (#701)."""
+
+    comments: list[dict[str, Any]]
+    first_date: str | None
+    not_modified: bool
+    single_etag: str | None
+
+
 class GitHubIssuesBackend:
     """ChannelBackend over GitHub issues and comments, positioned by the config files.
 
@@ -121,6 +132,8 @@ class GitHubIssuesBackend:
         transport: HttpTransport | None = None,
         base_url: str = "https://api.github.com",
         etag_cache: ETagCache | None = None,
+        read_validators: ETagCache | None = None,
+        read_generation: str | None = None,
     ):
         self.store = store
         self.token = token
@@ -129,6 +142,11 @@ class GitHubIssuesBackend:
         # The last clean conditional-request state (#96). In memory by default;
         # the CLI injects a file-backed cache so a restarted `wait` keeps it.
         self._etags: ETagCache = etag_cache if etag_cache is not None else MemoryETagCache()
+        # #701 read validators: confirmed only by a committed read (see `read`). Off
+        # unless both a cache and the credential generation are given: without a
+        # generation the authorisation cannot be shown unchanged (C-R1).
+        self._read_validators: ETagCache | None = read_validators
+        self._read_generation: str | None = read_generation
         # wait-process-only scan window (D2 rule 3): the newest backend time
         # already scanned, minus the margin. Never part of the cursor.
         self._scan_since: dict[str, str] = {}
@@ -630,21 +648,53 @@ class GitHubIssuesBackend:
 
     def _listing(self, page: Entity, since: str | None) -> tuple[list[dict[str, Any]], str | None]:
         """Every comment of one page since `since` (all its listing pages), and the first response's time (#224)."""
+        listing = self._fetch_listing(page, since)
+        return listing.comments, listing.first_date
+
+    def _fetch_listing(self, page: Entity, since: str | None, etag: str | None = None) -> _Listing:
+        """One page's listing, optionally conditional on `etag` (#701 C-R4).
+
+        A 304 answers for the first response only and carries no comments. `single_etag`
+        is the first response's ETag when that response was the whole listing and not
+        full (C-R2); it is None otherwise, so a multi-page or full listing never validates.
+        """
         url = self._listing_url(page, since=since)
-        resp = self._request("GET", url, headers=self._headers(), allow_refusal=True)
+        resp = self._request("GET", url, headers=self._headers(etag=etag), allow_refusal=True)
+        if resp.status == 304 and etag is not None:
+            return _Listing([], None, True, None)
         if resp.status >= 400:
             raise self._listing_failure(resp, self._full_url(url), "Failed to read messages")
         first_date = self._backend_now(resp)
-        comments: list[dict[str, Any]] = []
-        while True:
-            comments.extend(self._json(resp, "reading messages"))
-            next_url = self._next_page_url(resp)
-            if not next_url:
-                break
+        first_etag = resp.headers.get("etag") or None
+        items = self._json(resp, "reading messages")
+        comments: list[dict[str, Any]] = list(items)
+        next_url = self._next_page_url(resp)
+        single_etag = first_etag if next_url is None and len(items) < LISTING_PAGE_SIZE else None
+        while next_url:
             resp = self._request("GET", next_url, headers=self._headers(), allow_refusal=True)
             if resp.status >= 400:
                 raise self._listing_failure(resp, next_url, "Failed to read messages (page fetch failed)")
-        return comments, first_date
+            comments.extend(self._json(resp, "reading messages"))
+            next_url = self._next_page_url(resp)
+        return _Listing(comments, first_date, False, single_etag)
+
+    def _read_key(self, page: Entity, recipient: str | None, mentioned: str | None) -> str:
+        """The read validator's key: backend endpoint, credential generation, page, and reader mode (#701 C-R1)."""
+        return f"{self.base_url}|{self._read_generation}|{self._etag_key(page, recipient, mentioned)}|read"
+
+    def _read_etag(self, key: str, base: Cursor, url: str) -> str | None:
+        """The confirmed validator's ETag, if it speaks for this exact URL and this exact page start (#701 C-R1)."""
+        if self._read_validators is None:
+            return None
+        record = self._read_validators.get(key)
+        if record is None or record.url != url or not self._same_cursor(record.cursor, base):
+            return None
+        return record.etag
+
+    def _drop_read_validator(self, key: str | None) -> None:
+        """A failed or unexpected answer forgets the page's validator, so the next read asks in full (#701 C-R9)."""
+        if key is not None and self._read_validators is not None:
+            self._read_validators.drop(key)
 
     def read(
         self,
@@ -654,6 +704,7 @@ class GitHubIssuesBackend:
         recipient: str | None = None,
         mentioned: str | None = None,
         new_recipient: bool = False,
+        conditional: bool = False,
     ) -> ReadResult:
         """Read the messages after the cursor, oldest first, across every page of the channel.
 
@@ -666,27 +717,48 @@ class GitHubIssuesBackend:
         """
         pages = pages_to_read(entity, cursor)
         wants_floor = new_recipient and recipient is not None and mentioned is None
+        # Only a single-page channel reads with validators (C-R12: other pages are unconditional).
+        validating = (
+            conditional
+            and len(pages) == 1
+            and self._read_validators is not None
+            and self._read_generation is not None
+        )
         floor: str | None = None
         floor_taken = False
         warnings: list[str] = []
         entries_by_page: dict[int, list[tuple[int, str]]] = {}
         matched: list[tuple[int, Message]] = []
+        validators: list[ReadValidator] = []
 
         for page in pages:
             base = page_base(cursor, page.issue)
+            since = cursor_since(base)
+            url = self._full_url(self._listing_url(page, since=since))
+            key = self._read_key(page, recipient, mentioned) if validating else None
             try:
-                comments, first_date = self._listing(page, cursor_since(base))
+                listing = self._fetch_listing(page, since, etag=self._read_etag(key, base, url) if key else None)
             except PageUnavailableError as error:
+                self._drop_read_validator(key)
                 if page.issue == entity.issue:
                     raise
                 warnings.append(skipped_page_warning(entity.channel, error.status))
                 continue
+            except BackendError:
+                self._drop_read_validator(key)
+                raise
             if not floor_taken:
-                floor = first_date if wants_floor else None
+                floor = listing.first_date if wants_floor else None
                 floor_taken = True
+            if listing.not_modified:
+                # 304: this page has nothing new since its start, and no body to deliver (C-R4).
+                entries_by_page[page.issue] = []
+                continue
 
+            complete = all(self._comment_meta(comment) is not None for comment in listing.comments)
             entries: list[tuple[int, str]] = []
-            for comment in comments:
+            matched_before = len(matched)
+            for comment in listing.comments:
                 parsed = parse_message(comment.get("body", ""))
                 if parsed is None:
                     continue
@@ -712,13 +784,24 @@ class GitHubIssuesBackend:
                 matched.append((comment_id, parsed))
             entries_by_page[page.issue] = entries
 
+            # C-R2: a candidate only when the response was fully consumed and nothing
+            # was delivered from it and the page's cursor did not move (C-R4, C-R12).
+            if (
+                key is not None
+                and listing.single_etag is not None
+                and complete
+                and len(matched) == matched_before
+                and self._same_cursor(advance_cursor(base, entries), base)
+            ):
+                validators.append(ReadValidator(key, ETagRecord(url=url, cursor=base, etag=listing.single_etag)))
+
         matched.sort(key=lambda pair: pair[0])
         messages = [message for _, message in matched]  # oldest arrival first
 
         if cursor.position is None and cursor.at is not None:
             return ReadResult(messages, cursor, tuple(warnings))  # `--since`: the local cursor must not move
         new_cursor = cursor_after_read(cursor, [page.issue for page in pages], entries_by_page)
-        return ReadResult(messages, new_cursor, tuple(warnings))
+        return ReadResult(messages, new_cursor, tuple(warnings), tuple(validators))
 
     # -- enumeration (read-only listing for `log`) -----------------------
     def enumerate_conditional(self, entity, *, since=None, etag=None):
