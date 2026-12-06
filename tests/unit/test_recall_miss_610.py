@@ -489,7 +489,10 @@ def test_c11_search_says_the_index_is_not_complete_once(env, capsys, monkeypatch
     assert code == 0, err
     lines = [line for line in err.splitlines() if line.startswith("[agora] 索引未齊")]
     assert lines == ["[agora] 索引未齊：1 筆寫回還沒進索引，這次的結果可能缺列"], err
-    assert out == base_out
+    # #695 C-9: strict's checked_at is wall-clock time, so the two runs differ only there
+    def without_checked_at(doc):
+        return [{k: v for k, v in r.items() if k != "checked_at"} for r in json.loads(doc)]
+    assert without_checked_at(out) == without_checked_at(base_out)
 
 
 def test_c15_index_md5_three_branches(env, capsys):
