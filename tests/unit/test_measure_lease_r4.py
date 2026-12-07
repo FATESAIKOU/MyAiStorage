@@ -67,24 +67,29 @@ def test_path_guard_allows_the_bootstrap_and_rooted_targets():
     assert m.guard_violation(["mkdir", f"gdrive:{FOLDER}"], FOLDER) is None
     assert m.guard_violation(
         ["--config", "c", "--drive-root-folder-id", "ID", "lsjson", "gdrive:", "--dirs-only"],
-        FOLDER, config="c") is None
+        FOLDER, config="c", expected_root="ID") is None
     assert m.guard_violation(
         ["--drive-root-folder-id", "ID", "lsjson", "gdrive:sessions/X", "--files-only"],
-        FOLDER) is None
+        FOLDER, expected_root="ID") is None
     assert m.guard_violation(
         ["--drive-root-folder-id", "ID", "copyto", "/tmp/lease.json",
-         "gdrive:sessions/X/lease.json"], FOLDER) is None
+         "gdrive:sessions/X/lease.json"], FOLDER, expected_root="ID") is None
 
 
 def test_path_guard_rejects_targets_outside_the_folder():
     assert "not under" in m.guard_violation(["lsjson", "gdrive:agora"], FOLDER)
-    # A relative path under an explicit root id is under the folder by definition.
+    # A rooted path is under the folder by definition, but review 5 narrowed it: the
+    # path-mutating subcommands must name a folder agora really keeps (`sessions`),
+    # not any relative name.
+    assert "不是" in m.guard_violation(
+        ["--drive-root-folder-id", "ID", "purge", "gdrive:other-folder"], FOLDER,
+        expected_root="ID")
     assert m.guard_violation(
-        ["--drive-root-folder-id", "ID", "purge", "gdrive:other-folder"], FOLDER) is None
+        ["--drive-root-folder-id", "ID", "lsjson", "gdrive:/etc/passwd"], FOLDER,
+        expected_root="ID")
     assert m.guard_violation(
-        ["--drive-root-folder-id", "ID", "lsjson", "gdrive:/etc/passwd"], FOLDER)
-    assert m.guard_violation(
-        ["--drive-root-folder-id", "ID", "copyto", "/tmp/x", "gdrive:../outside"], FOLDER)
+        ["--drive-root-folder-id", "ID", "copyto", "/tmp/x", "gdrive:../outside"], FOLDER,
+        expected_root="ID")
     assert m.guard_violation(["--drive-root-folder-id"], FOLDER)
 
 
@@ -95,8 +100,11 @@ def test_wrapper_refuses_off_target_without_running_the_real_rclone(tmp_path):
     marker, calls = tmp_path / "violation.log", tmp_path / "calls.log"
     wrapper = tmp_path / "wrapper"
     m.write_wrapper(wrapper, calls_log=calls, marker=marker)
+    root_file = tmp_path / "root-id"
+    root_file.write_text("ID", encoding="utf-8")
     env = {**os.environ, "MEASURE_R4_FOLDER": FOLDER,
            "MEASURE_R4_CALLS": str(calls), "MEASURE_R4_MARKER": str(marker),
+           "MEASURE_R4_ROOT": str(root_file),
            "MEASURE_R4_REAL_RCLONE": str(real)}
 
     bad = subprocess.run([str(wrapper), "--drive-root-folder-id", "ID",
@@ -376,7 +384,7 @@ def test_path_guard_rejects_on_the_fly_backends():
     (["--drive-root-folder-id", "ID", "purge", '":drive:/Real"'], "not gdrive"),
 ])
 def test_path_guard_fails_closed_on_every_colon_target(argv, needle):
-    reason = m.guard_violation(argv, FOLDER)
+    reason = m.guard_violation(argv, FOLDER, expected_root="ID")
     assert reason is not None, argv
     assert needle in reason, (argv, reason)
 
@@ -385,14 +393,14 @@ def test_path_guard_allows_gdrive_under_folder_and_colon_free_local_paths():
     assert m.guard_violation(["mkdir", f"gdrive:{FOLDER}/sessions"], FOLDER) is None
     assert m.guard_violation(
         ["--drive-root-folder-id", "ID", "copyto", "/tmp/lease-r4.json",
-         "gdrive:sessions/X"], FOLDER) is None
+         "gdrive:sessions/X"], FOLDER, expected_root="ID") is None
     assert m.guard_violation(
         ["--drive-root-folder-id", "ID", "copyto", "./out-r4", "gdrive:sessions/X"],
-        FOLDER) is None
+        FOLDER, expected_root="ID") is None
     # A whitelisted flag whose value is a plain integer stays allowed.
     assert m.guard_violation(
         ["--drive-root-folder-id", "ID", "copy", "--transfers=4",
-         "gdrive:sessions/X"], FOLDER) is None
+         "gdrive:sessions/X"], FOLDER, expected_root="ID") is None
 
 
 # ---------------------------------------------------------------------------
@@ -403,8 +411,9 @@ CONF = "/tmp/measure-r4/config/rclone.conf"
 TMP = "/tmp/measure-r4"
 
 
-def guarded(argv, *, config=CONF, tmp_roots=(TMP,)):
-    return m.guard_violation(argv, FOLDER, config=config, tmp_roots=tmp_roots)
+def guarded(argv, *, config=CONF, tmp_roots=(TMP,), expected_root="ID"):
+    return m.guard_violation(argv, FOLDER, config=config, tmp_roots=tmp_roots,
+                             expected_root=expected_root)
 
 
 def test_allowlist_accepts_every_shape_agora_sends():
@@ -458,9 +467,9 @@ def test_config_must_be_exactly_the_measured_file():
 
 def test_drive_root_folder_id_value_must_be_an_id():
     assert guarded(["--drive-root-folder-id", "ID-1_x", "lsjson",
-                    "gdrive:sessions/X"]) is None
+                    "gdrive:sessions/X"], expected_root="ID-1_x") is None
     assert guarded(["--drive-root-folder-id=ID-1_x", "lsjson",
-                    "gdrive:sessions/X"]) is None
+                    "gdrive:sessions/X"], expected_root="ID-1_x") is None
     for bad, sep in (("gdrive:x", ""), ("../x", ""), ("a/b", ""), ("", "="),
                      ("gdrive:x", "="), ("a b", "=")):
         argv = ["--drive-root-folder-id", bad, "lsjson", "gdrive:sessions/X"] if not sep \
@@ -528,7 +537,7 @@ def test_numeric_include_and_files_from_value_rules():
                                           "gdrive:sessions/X"])
     assert "MEASURE_R4_TMP" in m.guard_violation(
         ["--drive-root-folder-id", "ID", "copy", "--files-from", f"{TMP}/list.txt",
-         "gdrive:sessions/X"], FOLDER, config=CONF)
+         "gdrive:sessions/X"], FOLDER, config=CONF, expected_root="ID")
 
 
 def test_ask_password_is_only_ever_false():
@@ -559,8 +568,11 @@ def test_wrapper_records_rc_and_stderr_of_the_real_rclone(tmp_path):
         tmp_path / "results.log"
     wrapper = tmp_path / "wrapper"
     m.write_wrapper(wrapper, calls_log=calls, marker=marker)
+    root_file = tmp_path / "root-id"
+    root_file.write_text("ID", encoding="utf-8")
     env = {**os.environ, "MEASURE_R4_FOLDER": FOLDER,
            "MEASURE_R4_CALLS": str(calls), "MEASURE_R4_MARKER": str(marker),
+           "MEASURE_R4_ROOT": str(root_file),
            "MEASURE_R4_RESULTS": str(results), "MEASURE_R4_REAL_RCLONE": str(real)}
     proc = subprocess.run([str(wrapper), "--drive-root-folder-id", "ID",
                            "lsjson", "gdrive:sessions/X"],
@@ -707,3 +719,140 @@ raise SystemExit(m.main(["--dry-run", "--rounds", "1"]))
     assert result["residue"]["drive_trash"]["checked"] is False
     assert result["residue"]["drive_trash"]["maybe_trashed"] == result["sessions"]
 
+
+# ---------------------------------------------------------------------------
+# Review 5 (#711): the exact non-root lsjson shape, the rooted path names, the
+# root-id file the wrapper compares, and the --files-from symlink rule
+# ---------------------------------------------------------------------------
+
+def test_non_root_lsjson_gdrive_is_only_the_exact_dirs_only_shape():
+    """review 5 中1: `lsjson gdrive: --dirs-only` (and nothing else) may list the root."""
+    # The shape store.py:662 / cache.py:391 send, through _run's --config pair.
+    assert guarded(["lsjson", "gdrive:", "--dirs-only"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "lsjson", "gdrive:",
+                    "--dirs-only"]) is None
+    for argv in (
+        ["lsjson", "gdrive:"],
+        ["lsjson", "gdrive:", "--dirs-only", "-R"],
+        ["lsjson", "gdrive:", "--dirs-only", "--hash"],
+        ["lsjson", "gdrive:", "--dirs-only", "--fast-list"],
+        ["lsjson", "gdrive:", "--dirs-only", "--files-only"],
+        ["--config", CONF, "--ask-password=false", "lsjson", "gdrive:",
+         "--dirs-only", "--hash"],
+        ["lsjson", "gdrive:", "--dirs-only", "gdrive:sessions"],
+    ):
+        assert guarded(argv), argv
+
+
+def test_root_mode_refuses_the_root_and_names_agora_never_uses():
+    """review 5 中2: the rooted path-mutating subcommands name a real agora path."""
+    # No `rel == ""`: purging/deleting/copying to the folder root itself.
+    for cmd in ("purge", "delete", "deletefile"):
+        assert guarded(["--drive-root-folder-id", "ID", cmd, "gdrive:"]), cmd
+    assert guarded(["--drive-root-folder-id", "ID", "copyto", "/tmp/lease.json",
+                    "gdrive:"])
+    # The first segment must be a name agora really keeps under its folder (only
+    # `sessions` today: store.py / lease.py / cache.py).
+    assert guarded(["--drive-root-folder-id", "ID", "purge", "gdrive:other-folder"])
+    assert guarded(["--drive-root-folder-id", "ID", "delete", "gdrive:lease"])
+    # `moveto` / `rmdir` are refused even earlier: not agora subcommands at all.
+    for cmd in ("moveto", "rmdir"):
+        assert "不在白名單" in guarded(["--drive-root-folder-id", "ID", cmd,
+                                       "gdrive:sessions/X"]), cmd
+    # What agora really sends is still allowed.
+    assert guarded(["--drive-root-folder-id", "ID", "purge", "gdrive:sessions/X"]) is None
+    assert guarded(["--drive-root-folder-id", "ID", "delete", "gdrive:sessions"]) is None
+    assert guarded(["--drive-root-folder-id", "ID", "deletefile",
+                    "gdrive:sessions/X/lease.json"]) is None
+    assert guarded(["--drive-root-folder-id", "ID", "copyto", "/tmp/lease.json",
+                    "gdrive:sessions/X/lease.json"]) is None
+    # A root listing is a real agora call too (cache.py:395): not a path mutation.
+    assert guarded(["--drive-root-folder-id", "ID", "lsjson", "gdrive:",
+                    "--dirs-only"]) is None
+
+
+def test_drive_root_folder_id_must_be_the_measured_folder():
+    """review 5 中2: the rooted id is the one the run resolved, never the caller's word."""
+    # No MEASURE_R4_ROOT value (no root-id file) is fail-closed, not open.
+    assert "MEASURE_R4_ROOT" in m.guard_violation(
+        ["--drive-root-folder-id", "ID", "lsjson", "gdrive:sessions/X"], FOLDER)
+    assert "不是量測資料夾" in m.guard_violation(
+        ["--drive-root-folder-id", "ID", "lsjson", "gdrive:sessions/X"], FOLDER,
+        expected_root="OTHER")
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "lsjson", "gdrive:sessions/X"], FOLDER,
+        expected_root="ID") is None
+
+
+def test_wrapper_reads_the_root_id_file_and_fails_closed_without_it(tmp_path):
+    """review 5 中2: the wrapper's expected root is the file the run wrote, every call."""
+    real = tmp_path / "real-rclone"
+    real.write_text("#!/bin/sh\necho ran\n", encoding="utf-8")
+    real.chmod(0o755)
+    marker, calls = tmp_path / "violation.log", tmp_path / "calls.log"
+    wrapper = tmp_path / "wrapper"
+    m.write_wrapper(wrapper, calls_log=calls, marker=marker)
+    root_file = tmp_path / "root-id"
+    argv = ["--drive-root-folder-id", "ID", "lsjson", "gdrive:sessions/X"]
+
+    def run(root):
+        env = {**os.environ, "MEASURE_R4_FOLDER": FOLDER,
+               "MEASURE_R4_CALLS": str(calls), "MEASURE_R4_MARKER": str(marker),
+               "MEASURE_R4_REAL_RCLONE": str(real)}
+        env.pop("MEASURE_R4_ROOT", None)
+        if root is not None:
+            env["MEASURE_R4_ROOT"] = str(root)
+        return subprocess.run([str(wrapper), *argv], env=env,
+                              capture_output=True, text=True)
+
+    missing = run(root_file)          # the file the run has not written yet
+    assert missing.returncode == m.GUARD_RC and missing.stdout == ""
+    assert run(None).returncode == m.GUARD_RC          # not even configured
+    root_file.write_text("OTHER", encoding="utf-8")    # another folder's id
+    assert run(root_file).returncode == m.GUARD_RC
+    root_file.write_text("ID\n", encoding="utf-8")     # the resolved one
+    good = run(root_file)
+    assert good.returncode == 0 and good.stdout.strip() == "ran"
+    assert len(marker.read_text(encoding="utf-8").splitlines()) == 3
+
+
+def test_files_from_must_stay_under_the_temp_dirs_after_resolving_links(tmp_path):
+    """review 5 中3: a listing reached through a symlink or `..` is outside the run."""
+    inside = tmp_path / "tmp"
+    inside.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("x", encoding="utf-8")
+    link = inside / "list.txt"
+    link.symlink_to(outside)
+    own = inside / "own.txt"
+    own.write_text("x", encoding="utf-8")
+
+    def checked(path):
+        return m.guard_violation(
+            ["--drive-root-folder-id", "ID", "copy", "--files-from", str(path),
+             "gdrive:sessions"], FOLDER, config=CONF, tmp_roots=(str(inside),),
+            expected_root="ID")
+
+    assert "不在腳本暫存目錄下" in checked(link)
+    assert "不在腳本暫存目錄下" in checked(inside / ".." / "secret.txt")
+    assert checked(own) is None
+
+
+def test_dry_run_writes_the_folder_id_the_guard_compares(tmp_path):
+    """review 5 中2: the dry-run flow still runs and the root-id is the fake's folder id."""
+    proc = _drive_driver(tmp_path, "root_id_driver", '''
+from pathlib import Path
+real = m.create_sessions
+seen = {}
+def spy(paths, home_root, count, **kwargs):
+    out = real(paths, home_root, count, **kwargs)
+    seen["root"] = Path(kwargs["root_id_file"]).read_text(encoding="utf-8")
+    return out
+m.create_sessions = spy
+code = m.main(["--dry-run", "--rounds", "1"])
+Path(__file__).with_name("root-id.txt").write_text(seen["root"], encoding="utf-8")
+raise SystemExit(code)
+''')
+    assert proc.returncode == 0, proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert (tmp_path / "root-id.txt").read_text(encoding="utf-8") == FOLDER
