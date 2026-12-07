@@ -771,6 +771,43 @@ def test_root_mode_refuses_the_root_and_names_agora_never_uses():
                     "--dirs-only"]) is None
 
 
+DOTDOT_TARGETS = ["sessions/../x", "sessions/./../x", "sessions//..",
+                  "sessions/../..", "sessions/../../x", "..", "../x"]
+
+
+@pytest.mark.parametrize("path", DOTDOT_TARGETS)
+def test_root_mode_purge_refuses_a_dotdot_segment(path):
+    """review 6 中1: `purge gdrive:sessions/../x` names `x` at the folder root, not under `sessions`."""
+    reason = guarded(["--drive-root-folder-id", "ID", "purge", f"gdrive:{path}"])
+    assert reason is not None, path
+    assert "escape" in reason, (path, reason)
+    # The same name without `..` is what agora really sends, so the refusal is the climb.
+    assert guarded(["--drive-root-folder-id", "ID", "purge", "gdrive:sessions/x"]) is None
+
+
+@pytest.mark.parametrize("path", DOTDOT_TARGETS)
+def test_root_mode_deletefile_refuses_a_dotdot_segment(path):
+    """review 6 中1: `deletefile gdrive:sessions/../x` must not delete outside the folder."""
+    reason = guarded(["--drive-root-folder-id", "ID", "deletefile", f"gdrive:{path}"])
+    assert reason is not None, path
+    assert "escape" in reason, (path, reason)
+    assert guarded(["--drive-root-folder-id", "ID", "deletefile",
+                    "gdrive:sessions/X/lease.json"]) is None
+
+
+@pytest.mark.parametrize("cmd", ["delete", "copyto"])
+def test_root_mode_other_path_mutators_refuse_a_dotdot_segment(cmd):
+    """The same climb through `delete` / `copyto` is refused too (one rule, every subcommand)."""
+    for path in DOTDOT_TARGETS:
+        argv = ["--drive-root-folder-id", "ID", cmd, f"gdrive:{path}"]
+        if cmd == "copyto":
+            argv = ["--drive-root-folder-id", "ID", cmd, "/tmp/lease.json",
+                    f"gdrive:{path}"]
+        reason = guarded(argv)
+        assert reason is not None, (cmd, path)
+        assert "escape" in reason, (cmd, path, reason)
+
+
 def test_drive_root_folder_id_must_be_the_measured_folder():
     """review 5 中2: the rooted id is the one the run resolved, never the caller's word."""
     # No MEASURE_R4_ROOT value (no root-id file) is fail-closed, not open.
