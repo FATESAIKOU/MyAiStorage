@@ -361,7 +361,19 @@ def _refuse_if_gone(paths: store.Paths, index: store.Index, agora_id: str, *, lo
     the delete) and Drive right now. Asking Drive alone used to let a session that
     was *already* marked come back whenever this machine was offline. With local_only,
     recheck just the marker while holding the write lock; the Drive check was done outside.
+
+    A session this machine never had is not one another machine deleted (#706): it
+    gets the same「找不到」line `show` prints, before the Drive look can dress a typo
+    up as a deletion. The deleted-elsewhere wording below is for a header we do hold.
+
+    An id this machine deleted through `agora delete` has no header either, but it is
+    not a typo: the tombstone (`_deleted_ids`, which `delete` already uses to tell a
+    re-run from an unknown id) keeps the old refusal for it. That case is not #706's
+    "never existed", and its wording is unchanged.
     """
+    ulid = _ulid_of(agora_id)
+    if index.header(ulid) is None and ulid not in _deleted_ids(paths):
+        raise InputError(f"找不到 {agora_id}")
     _need_in_cloud(index, agora_id)
     if not local_only and _lost_in_cloud(paths, agora_id):
         raise InputError(_cloud_lost(agora_id, index))
