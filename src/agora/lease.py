@@ -307,7 +307,7 @@ class Leases:
             if not same:
                 return {"released": False}
             try:
-                self.drive._run("deletefile", f"gdrive:sessions/{ulid}/lease.json")
+                self.drive.delete_file(f"gdrive:sessions/{ulid}/lease.json")
                 self.waiter(self.settle)
                 after = self.inspect(ulid)
             except (store.StoreError, OSError):

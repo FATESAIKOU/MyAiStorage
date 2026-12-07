@@ -45,6 +45,9 @@ class Drive:
             raise self.delete_error
         self.files.pop("lease.json", None)
 
+    def delete_file(self, target):
+        self._run("deletefile", target)
+
 
 def pin(monkeypatch, now=1000000, who="alice"):
     monkeypatch.setenv("ANGAREION_IDENTITY", who)
