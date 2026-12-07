@@ -11,3 +11,8 @@ EXIT_BACKEND = 2
 EXIT_TIMEOUT = 3
 # `--require-wake`: the message is delivered, but somebody was not woken. Never resend.
 EXIT_NOT_WOKEN = 4
+# `send --direct` (#701 B1): nothing was sent - the sidecar refused it explicitly, or it never
+# got a connection - so resending is safe.
+EXIT_REFUSED = 5
+# `send --direct`: the sidecar may have taken the poke and we cannot tell. Never resend.
+EXIT_UNKNOWN = 6

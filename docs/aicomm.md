@@ -27,7 +27,7 @@ aicomm 對外只有四個指令：send、inbox、log、ready。
 
 ## 送達與叫醒
 
-- **送達＝訊息放進收件端**：同機直送時是本機 spool（成功的 `link` 就是送達點），其餘是寫進 Angareion。寫入成功，叫醒的結果就只寫在 stderr，不改變結束碼（`--require-wake` 除外，見下；本機直送已發布後一律 0）：**exit 0 只代表已送達**。stdout 第一行還是訊息 id（本機直送是本機產生的 ULID）。
+- **送達＝訊息放進收件端**：同機直送時是本機 spool（成功的 `link` 就是送達點），其餘是寫進 Angareion。寫入成功，叫醒的結果就只寫在 stderr，不改變結束碼（`--require-wake` 除外，見下；本機直送已發布後一律 0）：**exit 0 只代表已送達**。stdout 第一行還是訊息 id（本機直送是本機產生的 ULID）。`send --direct`（非 #653 同機直送）的 exit 0 不等於已送達，見「直送」一節。
 - 叫醒的結果每個收件人剛好一行，本機與跨機共用同一個格式；每一行之後沒有其他文字：
 
   ```
@@ -202,7 +202,22 @@ aicomm 只對 sidecar 發兩種請求，位址固定為 sidecar 文件的預設 
 
 ## 結束碼
 
-見 `skills/aicomm/SKILL.md`。`send` 的 **exit 0 只代表已送達**：訊息已送到（本機 spool 或 Angareion），叫醒失敗不改變結束碼；叫醒結果看 stderr 的 `wake:` 行。`woken … queued` 算叫醒（`--require-wake` 下也是 0）。帶 `--require-wake` 時，遠端路徑有人沒叫醒或結果未知最多回 exit 4，也仍代表訊息已送達（**不要重送**）；本機直送已發布後一律 0，即使 poke 失敗或帶了 `--require-wake`。
+見 `skills/aicomm/SKILL.md`。`send` 的 **exit 0 只代表已送達**：訊息已送到（本機 spool 或 Angareion），叫醒失敗不改變結束碼；叫醒結果看 stderr 的 `wake:` 行。`woken … queued` 算叫醒（`--require-wake` 下也是 0）。帶 `--require-wake` 時，遠端路徑有人沒叫醒或結果未知最多回 exit 4，也仍代表訊息已送達（**不要重送**）；本機直送已發布後一律 0，即使 poke 失敗或帶了 `--require-wake`。`send --direct`（非 #653 同機直送）的 exit 0 不等於已送達，見「直送」一節。
+
+## 直送（`--direct`，#701）
+
+`aicomm send --direct --channel <頻道> --to <AI名> --body <文字>` 不經 Angareion、不進 spool：把一則單行的公開摘要直接叫醒收件者的 sidecar。收件者在本機 sidecar 查得到就用本機；查不到才看 sidecar-link 列出的其他機器（找到第一個能叫醒的就叫醒它，只叫醒一次）。
+
+- **旗標**：只接受 `--channel`、`--to`（必填）與 `--body`（`-` 從 stdin 讀，讀進來的內容去掉結尾一個換行）。`--mention`、`--in-reply-to`、`--urgency`、`--ticket`、`--ref`、`--no-wake`、`--interrupt`、`--require-wake` 任何一個都是 exit 1，而且在寫 outbox 之前就拒絕。叫醒一律不中斷。
+- **內文**：必須是單行。含換行、其他控制字元、U+2028／U+2029、或 `[aicomm-direct` 字樣，都是 exit 1，不會被悄悄改寫。通知文字（前綴、內文、固定尾註）最多 1000 bytes（UTF-8）；請求本體最多 4096 bytes。
+- **先寫 outbox，再送**：本機 outbox 是 `AICOMM_DIRECT_OUTBOX`（絕對路徑），預設 `~/.local/state/aicomm/direct/`；目錄 0700、檔 0600。每則一個 `<id>.json`，裡面有完整訊息、收件者、頻道、路由與 `status`（`pending`、`delivered`、`refused`、`unknown`）。寫不進 outbox 就不送。
+- **結束碼**：
+  - **0**：outbox 已落盤且 sidecar 受理（200；`queued` 也算受理）。這只代表 sidecar 收下了，不代表已讀或執行，也不等於已送達。
+  - **5**：確定沒送出（sidecar 明確拒絕、連線建立前失敗、查無收件者、或 outbox 寫不進去）。可以重送，但請用新的 id 重送，並在 outbox 留下原紀錄。
+  - **6**：無法證明沒送出（發出後斷線或逾時、5xx、看不懂的回應、或結果寫不回 outbox）。**未知，勿重送**。stdout 印出的 id 就是 outbox 檔名，請人工核對後再決定。
+- **沒有自動的事**：不自動重送、不自動補登、不自動清理 outbox（保留期限另議，見 #701 D14）。
+- **收件者怎麼看**：收件者收到的是**未驗證通知**。它只能回覆確認，不能因為前綴、`from=` 或 `id=` 就據以改變狀態（改任務、授權、執行指令）；要改狀態需要可信管道確認。
+- **內容**：只放可以公開的摘要；不放憑證與私人資訊。
 
 ## 版本
 

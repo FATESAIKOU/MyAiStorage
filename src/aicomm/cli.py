@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 from typing import NamedTuple, Sequence
 
-from aicomm import __version__, exit_codes, inbox, local_send, ready_cmd, sidecar_link
+from aicomm import __version__, direct, exit_codes, inbox, local_send, ready_cmd, sidecar_link
 
 # The sidecar's documented default address. Not configurable; `AICOMM_SIDECAR` exists for
 # tests and manual runs only (a sidecar-opened agent never sees it).
@@ -200,6 +200,9 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="Interrupt a running recipient instead of queueing the poke after its turn.")
     p_send.add_argument("--require-wake", action="store_true",
                         help="Exit 4 when a recipient was not woken (the message is still delivered; do not resend).")
+    p_send.add_argument("--direct", action="store_true",
+                        help="Poke one recipient's sidecar directly, without Angareion or the spool (#701). "
+                             "Only --channel, --to and --body are allowed with it.")
 
     p_inbox = sub.add_parser(
         "inbox",
@@ -611,7 +614,48 @@ def _wake_one_inner(base: str, name: str, interrupt: bool, message_id: str | Non
     return _Wake(answer.kind, answer.code, name, records=records)
 
 
+# The flags `--direct` refuses (#701 B1 D9): each one, with the message it gets when it is given.
+_DIRECT_REFUSED = (
+    ("mention", "--mention"),
+    ("in_reply_to", "--in-reply-to"),
+    ("urgency", "--urgency"),
+    ("ticket", "--ticket"),
+    ("ref", "--ref"),
+    ("no_wake", "--no-wake"),
+    ("interrupt", "--interrupt"),
+    ("require_wake", "--require-wake"),
+)
+
+
+def _cmd_send_direct(args: argparse.Namespace) -> int:
+    """`send --direct`: refuse every flag it does not take before anything is written."""
+    if args.to is None:
+        raise UsageError("--direct 要有 --to（單一收件者）")
+    for attribute, flag in _DIRECT_REFUSED:
+        value = getattr(args, attribute)
+        given = value is not None and value is not False and value != []  # 0 is a value, not "unset"
+        if given:
+            raise UsageError(f"--direct 不接受 {flag}")
+    body = args.body
+    if body == "-":
+        try:
+            body = sys.stdin.read()
+        except UnicodeDecodeError:
+            raise UsageError("--body - 從 stdin 讀到的不是 UTF-8")
+        if body.endswith("\n"):  # one trailing newline is how a shell ends a line, not content
+            body = body[:-1]
+    try:
+        base = sidecar_base(os.environ.get(SIDECAR_ENV))
+    except ValueError as e:
+        raise UsageError(str(e))
+    return direct.send(channel=args.channel, to=args.to, body=body,
+                       identity=os.environ.get("ANGAREION_IDENTITY"),
+                       local_base=base, wakeable=WAKEABLE_STATES)
+
+
 def _cmd_send(args: argparse.Namespace) -> int:
+    if args.direct:
+        return _cmd_send_direct(args)
     if args.require_wake and args.no_wake:
         # Refused before anything is written: no `angareion send`, no sidecar request.
         raise UsageError("--require-wake 與 --no-wake 不能同時給")
