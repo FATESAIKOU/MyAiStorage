@@ -117,7 +117,6 @@ LINK_REASONS = {
 # could not be asked is not part of it. The values are `sidecar_api`'s; `direct` reads the
 # same lookup classes with its own name for the unreadable-200 case.
 QUERY_ABSENT = sidecar_api.ABSENT
-QUERY_ANSWERED = sidecar_api.FOUND
 QUERY_UNREADABLE = sidecar_api.UNREADABLE
 QUERY_UNREACHABLE = sidecar_api.UNREACHABLE
 

@@ -85,11 +85,7 @@ REASON_BAD_ANSWER = sidecar_api.REASON_BAD_ANSWER
 REASON_CONNECT = "connect-failed"
 REASON_NO_ANSWER = "no-answer"
 REASON_POKE_TIMEOUT = sidecar_api.REASON_POKE_TIMEOUT
-REASON_NOT_RUNNING = sidecar_api.REASON_AGENT_NOT_RUNNING
-REASON_AWAITING_ANSWER = sidecar_api.REASON_AWAITING_ANSWER
 REASON_QUEUED = "queued"
-REASON_STATE = sidecar_api.REASON_STATE      # `state-<state>`
-REASON_HTTP = sidecar_api.REASON_HTTP        # `http-<code>`
 REASON_OUTBOX = "outbox-write-failed"
 REASON_RECORD = "outbox-record-failed"
 
