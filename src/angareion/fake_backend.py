@@ -314,7 +314,10 @@ class FakeBackend:
         recipient: str | None = None,
         mentioned: str | None = None,
         new_recipient: bool = False,
+        conditional: bool = False,
     ) -> ReadResult:
+        # The fake keeps no read validators (#701): `conditional` is accepted so the
+        # protocol is the same, and the reply carries no candidates.
         self._check_injected_error()
         # #224: the backend's own "now" is the floor for a new identity's
         # broadcasts; the fake answers with its injected clock, like the real

@@ -58,7 +58,7 @@ from angareion.registry import (
 from angareion.log_cache import LogCache
 from angareion.rollover import PageWriter
 from angareion.log_query import AnchorNotFoundError, select as select_log
-from angareion.state import CursorStore, FileETagCache, PendingPageStore
+from angareion.state import CursorStore, FileETagCache, PendingPageStore, ReadValidatorCache, read_validator_file_path
 from angareion.transport import DefaultHttpTransport
 from angareion.usage import FileUsageLog, UsageTransport
 
@@ -215,6 +215,18 @@ def _read_body(args: argparse.Namespace) -> str:
     if args.body == "-":
         return sys.stdin.read()
     return args.body
+
+
+def _token_generation(config: Config) -> str | None:
+    """A stamp of the credential's file (#701 C-R1): changes when the token is replaced, never reads its content.
+
+    None when the file cannot be inspected: the read then uses no validators at all.
+    """
+    try:
+        stat = config.token_file.stat()
+    except OSError:
+        return None
+    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
 
 
 def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: str) -> int:
@@ -754,6 +766,8 @@ def main(
         transport = UsageTransport(transport or DefaultHttpTransport(), log=FileUsageLog(config.state_dir),
                                    identity=config.identity, command=args.command)
 
+    # Stamp the token file before loading it: a token replaced in between then never gets the new stamp (#701 C-R1).
+    read_generation = _token_generation(config)
     # Load the token where possible (also to mask it out of later messages).
     token = ""
     try:
@@ -768,11 +782,15 @@ def main(
         active_store = store if store is not None else ChannelStore(
             config.config_dir, interval=config.config_pull_interval
         )
+        # #701: the read-side validators live in their own file, bound to this identity.
+        active_read_validators = ReadValidatorCache(path=read_validator_file_path(config.state_dir, config.identity))
         active_backend = backend if backend is not None else GitHubIssuesBackend(
             active_store,
             token=token,
             transport=transport,
             etag_cache=FileETagCache(config.state_dir, config.identity),
+            read_validators=active_read_validators,
+            read_generation=read_generation,
         )
         active_registry = registry if registry is not None else RegistryClient(
             config.registry_repo, config.registry_issue, token=token, transport=transport
@@ -801,7 +819,12 @@ def main(
         sleeper=active_sleeper,
     )
     app = Angareion(
-        active_backend, CursorStore(config.state_dir, config.identity), active_store, config.identity, writer=writer
+        active_backend,
+        CursorStore(config.state_dir, config.identity),
+        active_store,
+        config.identity,
+        writer=writer,
+        read_validators=active_read_validators,
     )
 
     try:

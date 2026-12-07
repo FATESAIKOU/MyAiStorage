@@ -409,12 +409,28 @@ def skipped_page_warning(channel: str, status: int) -> str:
     return f"an older page of channel '{channel}' could not be read (HTTP {status}); skipped"
 
 
+class ReadValidator(NamedTuple):
+    """A read-side conditional state that a read may confirm once its cursor is committed (#701 C-R5/C-R6).
+
+    `key` names the page-and-scope it speaks for; `record` is what the next read
+    may send as `If-None-Match`. Nothing is stored until the caller has flushed
+    the messages and committed the cursor it belongs to.
+    """
+
+    key: str
+    record: ETagRecord
+
+
 class ReadResult(NamedTuple):
-    """What `read` returns: the new messages (oldest first), the new cursor, and warnings (skipped older pages)."""
+    """What `read` returns: the new messages (oldest first), the new cursor, and warnings (skipped older pages).
+
+    `validators` are the read-side candidates (#701); a backend that makes none leaves it empty.
+    """
 
     messages: list[Message]
     cursor: Cursor
     warnings: tuple[str, ...] = ()
+    validators: tuple[ReadValidator, ...] = ()
 
 
 class ETagRecord(NamedTuple):
@@ -515,12 +531,16 @@ class ChannelBackend(Protocol):
         recipient: str | None = None,
         mentioned: str | None = None,
         new_recipient: bool = False,
+        conditional: bool = False,
     ) -> ReadResult:
         """Read the messages after the cursor (oldest first), and the new cursor.
 
         `new_recipient` marks the reader's first "to me" read (it has no "to me"
         cursor at all yet): messages addressed to it read from the start, a
         plain broadcast only from the backend's current time (#224).
+        `conditional` allows a conditional request when a confirmed read-side
+        validator matches (#701 C-R1..C-R4); the caller sets it only for a
+        persisted cursor read that is not `--since` and not a first "to me" read.
         """
         ...
 

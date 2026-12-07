@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Any, Callable, NamedTuple
 
-from angareion.backend import BackendRef, ChannelBackend, Cursor, Entity, EntityResolver, Target
+from angareion.backend import BackendRef, ChannelBackend, Cursor, Entity, EntityResolver, ETagCache, ReadValidator, Target
 from angareion.messages import Message, received_at_key
 from angareion.rollover import PageWriter
 from angareion.state import CursorStore, channel_cursor_key, mention_cursor_key, recipient_cursor_key
@@ -30,6 +30,11 @@ CHECK_TIMEOUT_CAP_SECONDS = 30.0
 # round trips. The per-entity reads are read-only and the transport opens a
 # fresh connection per request, so sharing them across threads is safe.
 READ_CONCURRENCY = 8
+
+
+def _conditional(enabled: bool) -> dict[str, Any]:
+    """The `conditional` keyword, passed only when it is on: backends without it keep their signature (#701)."""
+    return {"conditional": True} if enabled else {}
 
 
 class ReadBatch(NamedTuple):
@@ -56,12 +61,29 @@ class Angareion:
         store: EntityResolver,
         identity: str,
         writer: PageWriter | None = None,
+        read_validators: ETagCache | None = None,
     ):
         self.backend = backend
         self.cursors = cursors
         self.store = store
         self.identity = identity
         self.writer = writer
+        # #701: where a committed read's validators are confirmed (the same cache the backend reads).
+        self.read_validators = read_validators
+
+    def _commit(self, changes: dict[str, tuple[Cursor, Cursor]], validators: dict[str, tuple[ReadValidator, ...]]) -> None:
+        """Move the cursors under the identity lock, then confirm the validators of the keys that moved (#701 C-R5, C-R13).
+
+        Nothing is confirmed when the lock is not held or a cursor was moved by someone else.
+        """
+        if not changes:
+            return
+        accepted = self.cursors.commit_checked(changes)
+        if self.read_validators is None:
+            return
+        for key in accepted:
+            for validator in validators.get(key, ()):
+                self.read_validators.put(validator.key, validator.record)
 
     def write(self, entity: Entity, message: Message) -> str:
         """Post one message to the page the channel's state calls for (design 542 §1.3); `send` and `decision` use it."""
@@ -169,16 +191,17 @@ class Angareion:
             entity = self.store.entity_for(target.channel)
             key = channel_cursor_key(entity.channel)
             cursor = self.cursors.cursor(key) if use_local_cursor else Cursor(at=since)
-            result = self.backend.read(entity, cursor)
+            result = self.backend.read(entity, cursor, **_conditional(use_local_cursor))
 
             def commit_channel() -> None:
                 if use_local_cursor:
-                    self.cursors.save(key, result.cursor)
+                    self._commit({key: (cursor, result.cursor)}, {key: result.validators})
 
             return ReadBatch(result.messages, commit_channel, result.warnings)
 
         messages: list[Message] = []
         updates: dict[str, Cursor] = {}
+        validators: dict[str, tuple[ReadValidator, ...]] = {}
         first_to_me_read = (
             use_local_cursor and target.recipient is not None and not self.cursors.has_to_me_cursor()
         )
@@ -189,7 +212,10 @@ class Angareion:
             cursor = self.cursors.cursor(key) if use_local_cursor else Cursor(at=since)
             if first_to_me_read:
                 scope = {**scope, "new_recipient": True}
+            # A first "to me" read is never conditional (#701 C-R3).
+            scope = {**scope, **_conditional(use_local_cursor and not first_to_me_read)}
             jobs.append((key, entity, cursor, scope))
+        starts: dict[str, Cursor] = {key: cursor for key, _, cursor, _ in jobs}
 
         # The entity reads do not depend on one another, so fetch them
         # concurrently (#417). Results are consumed in submission order, which
@@ -212,6 +238,7 @@ class Angareion:
             messages.extend(result.messages)
             if use_local_cursor:
                 updates[key] = result.cursor
+                validators[key] = result.validators
             if result.warnings:
                 warned.append((entity.channel, result.warnings))
 
@@ -219,8 +246,7 @@ class Angareion:
         messages.sort(key=lambda m: (received_at_key(getattr(m, "received_at", None)), m.channel, m.id))
 
         def commit_recipient() -> None:
-            if updates:
-                self.cursors.save_many(updates)
+            self._commit({key: (starts[key], cursor) for key, cursor in updates.items()}, validators)
 
         warnings = tuple(text for _, texts in sorted(warned, key=lambda item: item[0]) for text in texts)
         return ReadBatch(messages, commit_recipient, warnings)

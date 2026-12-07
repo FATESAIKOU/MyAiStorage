@@ -10,14 +10,16 @@ files are naturally abandoned — a new identity starts from the beginning.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from angareion.backend import Cursor, ETagRecord
 from angareion.config import identity_slug
@@ -37,6 +39,52 @@ WAIT_STATE_VERSION = 2  # 2: "to me" also counts a mention (#209); a v1 ETag mus
 def wait_state_file_path(state_dir: Path | str, identity: str) -> Path:
     """Path of the wait/ETag state file for an agent name: wait-<identity>.json."""
     return Path(state_dir) / f"wait-{identity_slug(identity)}.json"
+
+
+def read_validator_file_path(state_dir: Path | str, identity: str) -> Path:
+    """Path of the read-side validator file for an agent name: read-<identity>.json (#701).
+
+    A file of its own, apart from the wait file: a read's validator never answers for `wait`.
+    """
+    return Path(state_dir) / f"read-{identity_slug(identity)}.json"
+
+
+def _lock_path_for(path: Path) -> Path:
+    """The fixed lock file next to a state file. It is never replaced, so every process locks the same inode.
+
+    Hidden (leading dot), for cursor, wait and read state alike (#701 J-701-19): a directory listing of the
+    state files never shows it next to the file it guards.
+    """
+    return path.with_name("." + path.name + ".lock")
+
+
+@contextmanager
+def _flock(path: Path, *, blocking: bool) -> Iterator[bool]:
+    """Hold an exclusive flock on `path`; yields whether it is held (#701 C-R13).
+
+    A non-blocking attempt that finds the lock taken, or a lock file that cannot
+    be opened, yields False: the caller then writes nothing (a missed write is
+    only a duplicate read later, never a lost message).
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield False
+        return
+    held = False
+    try:
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, flags)
+            held = True
+        except OSError:
+            held = False
+        yield held
+    finally:
+        if held:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _warn_to_stderr(message: str) -> None:
@@ -89,6 +137,9 @@ class FileETagCache:
     injected `warn`) and otherwise ignored: the cache must never fail a wait.
     """
 
+    # Whether put/drop wait for the file lock. The read-side validators turn this off (#701 C-R13).
+    blocking_writes: bool = True
+
     def __init__(
         self,
         state_dir: Path | str | None = None,
@@ -132,18 +183,26 @@ class FileETagCache:
         return records.get(key)
 
     def put(self, key: str, record: ETagRecord) -> None:
-        records, needs_rewrite = self._load()
-        if not needs_rewrite and records.get(key) == record:
-            return
-        records[key] = record
-        self._write(records)
+        # Blocking: two writers of this file take turns. The lock is best effort: if the
+        # lock file cannot be opened the write goes ahead unlocked and reports as before.
+        with _flock(_lock_path_for(self.path), blocking=self.blocking_writes) as held:
+            if not held and not self.blocking_writes:
+                return  # C-R13: the validator is only a cache; skipping it means an unconditional read next time
+            records, needs_rewrite = self._load()
+            if not needs_rewrite and records.get(key) == record:
+                return
+            records[key] = record
+            self._write(records)
 
     def drop(self, key: str) -> None:
-        records, needs_rewrite = self._load()
-        if key not in records and not needs_rewrite:
-            return
-        records.pop(key, None)
-        self._write(records)
+        with _flock(_lock_path_for(self.path), blocking=self.blocking_writes) as held:
+            if not held and not self.blocking_writes:
+                return  # C-R13: a skipped drop leaves a validator that the server still checks
+            records, needs_rewrite = self._load()
+            if key not in records and not needs_rewrite:
+                return
+            records.pop(key, None)
+            self._write(records)
 
     def _write(self, records: dict[str, ETagRecord]) -> None:
         payload = {
@@ -177,6 +236,16 @@ class FileETagCache:
             f"could not write the wait state file {self.path} ({error}); "
             "waits will use full queries until it can be written. Messages are not affected."
         )
+
+
+class ReadValidatorCache(FileETagCache):
+    """The read-side validators (#701 C-R1): the same file format, but writes never wait for the lock (C-R13).
+
+    A put or drop that finds the lock taken is skipped; the next read then asks in full
+    (a put) or keeps a validator the server still checks (a drop).
+    """
+
+    blocking_writes = False
 
 
 def channel_cursor_key(channel: str) -> str:
@@ -306,13 +375,41 @@ class CursorStore:
         return any(key.startswith("to:") for key in self._load())
 
     def save(self, key: str, cursor: Cursor) -> None:
-        """Store the cursor for one target key, atomically."""
+        """Store the cursor for one target key, under the same lock as commit_checked."""
         self.save_many({key: cursor})
 
     def save_many(self, cursors: dict[str, Cursor]) -> None:
-        """Store several cursors at once (a "to me" read spans channels)."""
-        current = self._load()
-        current.update(cursors)
+        """Store several cursors at once (a "to me" read spans channels).
+
+        No writer bypasses the identity lock (#701 C-R13): this goes through commit_checked,
+        comparing each key with the value read just before. A key moved in between is left
+        alone, and a lock held elsewhere means nothing is written.
+        """
+        self.commit_checked({key: (self.cursor(key), cursor) for key, cursor in cursors.items()})
+
+    def commit_checked(self, changes: dict[str, tuple[Cursor, Cursor]]) -> set[str]:
+        """Move each cursor from its read-time start to its new value, only where the file still has that start (#701 C-R13).
+
+        Runs under the identity lock, non-blocking: when another writer holds it, nothing
+        is written and the empty set comes back (the messages are then read again later).
+        Under the lock the file is re-read; a key whose stored cursor differs from the
+        start this read began from was moved by someone else and is left alone. Returns
+        the keys that were written, so the caller confirms only their validators.
+        """
+        with _flock(_lock_path_for(self.path), blocking=False) as held:
+            if not held:
+                return set()
+            current = self._load()
+            accepted = {
+                key: new
+                for key, (start, new) in changes.items()
+                if _entry_to_json(current.get(key, Cursor())) == _entry_to_json(start)
+            }
+            if accepted:
+                self._write_all(current | accepted)
+            return set(accepted)
+
+    def _write_all(self, current: dict[str, Cursor]) -> None:
         payload: dict[str, Any] = {key: _entry_to_json(c) for key, c in current.items()}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # L6: a unique temp file in the same directory, so two processes
