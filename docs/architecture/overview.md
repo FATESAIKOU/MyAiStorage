@@ -323,6 +323,18 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 `cli → {inbox, local_send, exit_codes, sidecar_link}`；兩個新協調模組依賴 `exit_codes`／`protocol`／`spool`，不反向 import CLI；`spool → protocol`，`exit_codes` 是退出碼的單一來源。PR 2 完成後 CLI 已不直接 import `protocol`／`spool`。CLI 持有解析、遠端後援和既有共用叫醒，以窄 port 注入；inbox 管雙來源收件及 wait，local_send 管本機選路與發布。兩個實作 PR 依序處理 inbox、local_send；持久格式與行為沿用 #653。契約、測試接縫及風險見 `docs/design-notes/663-aicomm-split.md`；尚未實作。
 
+## #704 aicomm 的 sidecar 共用層（設計提案 v1.1，待非作者審查）
+
+`cli` 與 `direct` 的 sidecar 答案解析與跨機分類抽到新模組 `sidecar_api.py`。模組與職責：
+
+| 模組 | 職責 |
+|---|---|
+| `sidecar_api.py`（新） | sidecar 兩個端點（`GET /agents/<id>`、`POST /agents/<id>/poke`）的共用字彙與答案讀法：`answer_fields`、`error_code`、`agent_state`、`state_reason`、`poke_payload`、`classify_lookup`、`classify_poke`；純函式、只依賴標準庫；不含傳輸、timeout、exit code、outbox。 |
+| `cli.py`（改） | 保留組裝、`_request`／`urllib` 傳輸、本機／跨機流程、`wake:` 行、exit code；解析與分類改用共用層；保留測試接縫。 |
+| `direct.py`（改） | 保留 `http.client` 傳輸（先 `connect()` 再寫）、outbox、`Result`、exit 5／6；解析與分類改用共用層；不 import `cli`。 |
+
+依賴方向：`sidecar_api → 標準庫`；`cli → sidecar_api`、`direct → sidecar_api`；沒有環。C-8 的 AST 守門補上 `sidecar_api`（兩條斷言：`_aicomm_modules("sidecar_api.py") == set()`、`_outside_the_standard_library(_imports_in(_tree("sidecar_api.py"))) == set()`；不被反向 import）。direct 與 cli 的分類表刻意不同（#701 D4）：以 `PokePolicy`（direct：未知 409／5xx 是 `UNKNOWN`；cli：所有非 200 是 `WAKE_NOT_WOKEN`）與 `classify_lookup(unreadable=…)`（direct：`UNREACHABLE`；cli：`UNREADABLE`）注入，不複製。傳輸、timeout 常數、`wake:` 行、outbox、exit code 留在 caller；`poke_id` 留在 cli。peer 路徑對齊 `sidecar remote` 簽章不在本單（#701 B1 未驗，另開後續 d #714）。完整契約、轉紅對照與 tasks 見 `docs/design-notes/704-aicomm-sidecar-shared.md`；尚未實作。
+
 ## PMO 收信設計提案 #661
 
 `pmo tick`／`pmo inbox read` 將以 PMO 專用佇列持久接收 spool 與遠端信；已提交的 Angareion 游標快照與遠端批次同交易，spool 用 #653 共用鎖與已讀格式。佇列保留各階段進度與 unknown，人工解決結果不明的送信。PMO 身分的遠端讀者限於這兩條路徑；直送信使用首次觀察時間，延遲與舊信風險、重建和復原詳見 [#661 設計](../design-notes/661-pmo-local-inbox.md)。提案待非作者審查，尚未實作。
