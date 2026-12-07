@@ -1,6 +1,6 @@
-# #704 aicomm direct／cli 的 sidecar 共用層（設計 v1）
+# #704 aicomm direct／cli 的 sidecar 共用層（設計 v1.1）
 
-狀態：設計提案 v1。核准者模式（預設）的設計作者：專案架構師；**待非作者審查**（架構師自審不算核准；見 §0 最後一條與 §11）。
+狀態：設計提案 v1.1。核准者模式（預設）的設計作者：專案架構師；**待非作者審查**（架構師自審不算核准；見 §0 最後一條與 §11）。v1.1 依 `REPORT-704-rev.md` 中1～3 修正（C-8 兩條斷言、§7.7 的 direct 紅燈依據、未知 409 的負對照）；中4 由 PM 處理：本單只抽共用，peer 簽章另開 #714（§6）。
 基準：main `f5eae55a`（#713 之後）。下面引用的行號都是這個基準的；實作時以符號名為準。
 範圍：只設計，不改 `src/`、`tests/`。實作建議 1 個 PR。工單是 #704（d 單；改模組界線，必經架構師）。
 
@@ -11,7 +11,7 @@
 - 抽走的是重複的**解析**與**分類骨架**：`answer_fields`／`error_code`／`agent_state`／`state_reason`／`poke_payload`／`classify_lookup`／`classify_poke`。
 - direct 與 cli 的分類表**刻意不同**（#701 設計 §7.2 D4），差異用 `PokePolicy`（五個結果槽）與 `classify_lookup(unreadable=…)` 注入；不複製、不抹平、不把 unknown 409 當明確失敗。
 - 傳輸（direct 的 `http.client` 先 `connect()` 再寫；cli 的 `urllib`＋停用 proxy）與 timeout 常數留在原處：它們是各自的行為契約與測試接縫，統一會改變行為（§6）。
-- peer 路徑對齊 `sidecar remote` 簽章**不在本單**：那是 #701 B1 的未驗項，會改變 wire／認證／部署假設，另開後續單（§6）。
+- peer 路徑對齊 `sidecar remote` 簽章**不在本單**：那是 #701 B1 的未驗項，會改變 wire／認證／部署假設，另開後續單 #714（§6）。
 - 契約 C-1～C-7；每個共用函式都有「改壞共用函式，direct 與 cli 兩邊的對應測試都轉紅」的對照（§7.7）；既有 aicomm 測試的斷言不改。
 
 ### 0.1 設計判斷點（架構師）
@@ -19,14 +19,14 @@
 - 模組名 `sidecar_api`：與 `sidecar_link`（link 檔格式）分開，也不叫 `sidecar`（容易被讀成 sidecar 本體）。
 - 共用的是**解析與分類骨架**，不是兩張分類表；表用 `PokePolicy`（五槽）與 `classify_lookup(unreadable=…)` 注入。這是保住 #701 D4 的最小切法。
 - transport、timeout、`wake:` 行、outbox、exit code 留在 caller；不為了消行數搬它們（§10）。
-- 新測試只補 direct 側缺的三個行為（§7.6）；cli 側既有測試已覆蓋同一個共用層。
+- 新測試只補 direct 側缺的行為：§7.6 的三個查詢案例，加上 `test_d5`／`test_d6` parametrize 的平面 `code`、字串 `error`、深層 JSON 三個 409 形狀；cli 側既有測試已覆蓋同一個共用層。
 - C-8 只**加**新斷言，既有的五碼與模組方向測試不動（§5）。
 
 PM 未指示、由我提議（PM 可改）：
 
 - 1 個 PR（建議；§8）。
 - n1 的 C-8 五碼以外單一來源硬化（§5 第 4 點，可選）。
-- 後續 peer 簽章 d 單由 PM 開（§6）。
+- 後續 peer 簽章 d 單 #714 由 PM 開（§6）。
 
 ## 1. 現況與問題
 
@@ -190,14 +190,22 @@ direct      → sidecar_api（＋exit_codes, protocol, sidecar_link）
 
 C-8 的更新（既有斷言不改，只加新的）：
 
-1. `tests/unit/test_aicomm_exit_codes.py` 新增 `test_c8_the_sidecar_api_module_is_standard_library_only`：`_aicomm_modules("sidecar_api.py") == set()`。
+1. `tests/unit/test_aicomm_exit_codes.py` 新增 `test_c8_the_sidecar_api_module_is_standard_library_only`：
+
+   ```python
+   assert _aicomm_modules("sidecar_api.py") == set()
+   assert _outside_the_standard_library(_imports_in(_tree("sidecar_api.py"))) == set()
+   ```
+
+   兩個 helper 都已在同一檔案（`tests/unit/test_aicomm_exit_codes.py:31-82`）。`_aicomm_modules` 只挑 `aicomm.*` 子模組，單獨用它會放過 `import requests`；第二條才是「只依賴標準庫」的守門（REPORT-704-rev 中1）。
+
 2. 同檔新增 `test_c8_direct_takes_the_codes_from_exit_codes_and_does_not_import_cli`：`exit_codes` 在、`cli` 不在、`sidecar_api` 在，且 `modules <= {"exit_codes", "protocol", "sidecar_link", "sidecar_api"}`。
 3. `tests/unit/test_aicomm_direct_review.py::test_c8_direct_uses_shared_exit_codes` 的 import 斷言加上 `sidecar_api`（它已經斷言 `cli` 不在）。
 4. n1 的順手硬化（可選，不阻擋）：新增一個測試，用既有的 `_module_level_names` 掃 `EXIT_REFUSED`／`EXIT_UNKNOWN`／`EXIT_BACKFILL_MANUAL` 的單一定義；既有五碼測試不動。
 
 ## 6. 不做
 
-- **peer 路徑對齊 `sidecar remote` 簽章**：這是 #701 B1 的未驗項（REPORT-701-rev-b1 §6：跨機簽章與可達性未驗；direct 目前是未簽章的 loopback HTTP）。本單只抽共用、**不改變行為**；簽章會改 wire、認證、部署前提與測試替身，另開後續 d 單（由 PM 開；設計與實作都不在本單）。
+- **peer 路徑對齊 `sidecar remote` 簽章**：這是 #701 B1 的未驗項（REPORT-701-rev-b1 §6：跨機簽章與可達性未驗；direct 目前是未簽章的 loopback HTTP）。本單只抽共用、**不改變行為**；簽章會改 wire、認證、部署前提與測試替身，另開後續 d 單 **#714**（PM 已開；設計與實作都不在本單）。
 - **不統一 transport**：direct 的 `connect()` 先於寫是 D5／D6 的 refused／unknown 分界；cli 的 `_request` 停用 proxy、把 `HTTPError` 的 body 讀出來、把 `URLError` 分 refused／timeout，是既有 `wake:` 分類的依據。抽成一個 transport 會改變至少一邊的行為或測試接縫（§10）。
 - **不搬 timeout 常數**：理由同上（測試 monkeypatch、兩邊政策不同）；共用層一律收參數。
 - **不改 exit code、outbox 格式、`wake:` 文法、`--direct` 旗標矩陣、使用者文件（`docs/aicomm.md`、`skills/aicomm/SKILL.md`）、主 spec、#653 的 spool 契約。**
@@ -240,15 +248,24 @@ C-8 的更新（既有斷言不改，只加新的）：
 - 既有 monkeypatch／直接呼叫的名字仍有效：`cli._request`、`cli._poke_answer`、`cli._agent_state`、`cli._poke_body`、`cli.POKE_TIMEOUT`、`cli.GET_TIMEOUT`、`cli.PEER_GET_TIMEOUT`、`cli.PEER_LOOKUP_BUDGET`、`cli.POKE_VIA_LOCAL`／`POKE_VIA_PEER`、`direct._poke`、`direct._rename`、`direct.poke_payload`、`direct.fits_limits`、`direct.VIA_PEER`。
 - C-8 見 §5；`sidecar_api` 只依賴標準庫，`direct` 不 import `cli`。
 
-### 7.6 要補的兩三個測試（direct 側；cli 側既有）
+### 7.6 要補的 direct 測試（cli 側既有）
 
-放 `tests/unit/test_aicomm_direct_review.py` 或新的 `tests/unit/test_aicomm_sidecar_shared_704.py`（用既有的 `world`／`outbox` 夾具；不連真 sidecar）：
+查詢類的三個測試放 `tests/unit/test_aicomm_direct_review.py` 或新的 `tests/unit/test_aicomm_sidecar_shared_704.py`（用既有的 `world`／`outbox` 夾具；不連真 sidecar）：
 
 1. `test_peer_get_200_unreadable_is_lookup_incomplete`：peer 回 200、body 不是可讀的 `{"state": ...}` → direct exit 5、record `reason == "lookup-incomplete"`、peer 沒有 POST。
 2. `test_every_peer_404_is_not_found`：link 只有一個 peer、peer 對該 id 回 404 → direct exit 5、record `reason == "not-found"`。
 3. `test_peer_state_that_is_not_one_token_is_bad_answer`：peer 回 200 `{"state": "idle\n…"}` → direct exit 5、record `reason == "bad-answer"`、沒有 POST。
 
-（這三個都是**現在**的行為，只是目前沒有 direct 測試；它們讓 §7.7 的 `classify_lookup`／`state_reason` 在 direct 側有紅的依據。）
+另外，在 `tests/unit/test_aicomm_direct.py` 既有的 parametrize **追加案例**（既有案例與斷言不動；併入的是一個新案例，不是改既有斷言）：
+
+4. `test_d5_an_explicit_refusal_is_exit_5_refused_and_one_poke` 追加兩列：
+   - `(409, b'{"code": "agent_not_running"}')`（平面 `code`）
+   - `(409, b'{"error": "agent_awaiting_answer"}')`（字串 `error`）
+
+   兩列都應 exit 5、record `refused`、恰好一次戳。這是 `error_code` 漏讀平面／字串形狀時 direct 側的紅燈依據。
+5. `test_d6_an_unknown_answer_is_exit_6_unknown_and_never_resent` 追加一列：深層 JSON 的 409 body（沿用 cli `test_412_*` 的 `DEEP_NESTED_BODY` 形狀：`b'{"poke_id":' + b"[" * 200000 + b"]" * 200000 + b"}"`），應 exit 6、record `unknown`、恰好一次戳。這是 `answer_fields` 只接 `ValueError`、漏 `RecursionError` 時 direct 側的紅燈依據。
+
+（1～3 都是**現在**的行為，只是目前沒有 direct 測試；4～5 也一樣，現行 `direct._answer`／`_error_code` 已正確，補的是守門。它們讓 §7.7 的 `answer_fields`／`error_code`／`classify_lookup`／`state_reason` 在 direct 側有紅的依據。）
 
 ### 7.7 轉紅對照（每個共用函式在兩邊都要有）
 
@@ -256,13 +273,16 @@ C-8 的更新（既有斷言不改，只加新的）：
 
 | 共用符號 | 改壞 | direct 轉紅 | cli 轉紅 |
 |---|---|---|---|
-| `answer_fields` | 一律回 `None` | `test_d5_an_explicit_refusal_is_exit_5_refused_and_one_poke`（已知 409 變 unknown／6） | `test_406_c15_the_409_error_code_is_read_from_both_shapes`（原因碼變 `http-409`） |
-| `error_code` | 一律回 `None` | 同上 | 同上 |
+| `answer_fields` | 一律回 `None` | `test_d5_an_explicit_refusal_is_exit_5_refused_and_one_poke` 的巢狀 409 列（已知 409 變 unknown／6） | `test_406_c15_the_409_error_code_is_read_from_both_shapes`（全部變 `http-409`） |
+| `answer_fields` | 只接 `ValueError`（漏 `RecursionError`） | 新增 `test_d6_an_unknown_answer_is_exit_6_unknown_and_never_resent` 的深層 JSON 409 列（`RecursionError` 冒出，不是 6；紅） | `test_412_a_409_with_a_body_too_deep_to_read_is_http_409`（既有；`http-409`） |
+| `error_code` | 一律回 `None` | `test_d5_an_explicit_refusal_is_exit_5_refused_and_one_poke`（已知 409 三種形狀都變 unknown／6） | `test_406_c15_the_409_error_code_is_read_from_both_shapes`（全部變 `http-409`） |
+| `error_code` | 只看巢狀 `error.code`（漏平面 `code` 與字串 `error`） | 新增 `test_d5_an_explicit_refusal_is_exit_5_refused_and_one_poke` 的平面 `code`／字串 `error` 列（變 unknown／6，紅） | `test_406_c15_the_409_error_code_is_read_from_both_shapes` 的 `flat-code`／`flat-error` 列（變 `http-409`，紅） |
 | `agent_state` | 一律回 `None` | `test_d4_local_route_pokes_the_local_sidecar_and_never_touches_the_spool`（狀態讀不到→不戳） | `test_c1_an_idle_local_agent_is_woken_locally_and_nobody_else_is_asked`（不戳） |
 | `state_reason` | 不驗 token，直接 `state-`＋原字串 | 新增 `test_peer_state_that_is_not_one_token_is_bad_answer`（原因變 `state-…`） | `test_l1_a_state_that_is_not_one_token_is_bad_answer_on_one_line`／`test_c12_a_peer_state_that_is_not_one_token_is_peer_bad_answer` |
 | `classify_lookup` | 200 讀不到當 `ABSENT` | 新增 `test_peer_get_200_unreadable_is_lookup_incomplete`（變 `not-found`） | `test_c10_a_200_whose_body_cannot_be_read_is_peer_bad_answer`（變 `not-found`） |
 | `classify_lookup` | 404 當 `UNREACHABLE` | 新增 `test_every_peer_404_is_not_found`（變 `lookup-incomplete`） | `test_c10_every_port_says_404_is_not_found` |
 | `classify_poke` | 已知 409 當 `ambiguous_409` | `test_d5_an_explicit_refusal_is_exit_5_refused_and_one_poke`（5→6） | `test_c25_a_local_409_is_read_for_its_reason_and_poked_once`（原因變 `http-409`） |
+| `classify_poke` | 未知 409 當 `refused`（或 `client_error`） | `test_d6_an_unknown_answer_is_exit_6_unknown_and_never_resent`（6→5，紅） | **不應紅（負對照）**：cli 的 `PokePolicy` 四槽同值（`WAKE_NOT_WOKEN`），未知 409 落在哪一槽都仍是 `not-woken`；`test_c12_a_poke_answer_is_read_with_the_local_pokes_table` 的 `unknown-code`／`unreadable-409` 應維持綠 |
 | `poke_payload` | 去掉 `ref` | `test_d1_one_id_in_stdout_outbox_name_content_poke_text_and_ref` | `test_413_c1_local_poke_carries_via_and_ref` |
 | `poke_payload` | 去掉 `via` | `test_d4_local_route_pokes_the_local_sidecar_and_never_touches_the_spool` | `test_413_c2_peer_poke_stdin_is_the_exact_body_with_peer_via` |
 
@@ -276,7 +296,7 @@ C-8 的更新（既有斷言不改，只加新的）：
 - **T-2** `direct.py` 接線：`_answer`／`_error_code`／`_state_reason`／`poke_payload` 的內容改呼叫共用層（`poke_payload` 保留同簽名的薄轉接）；`_look` 用 `answer_fields`＋`classify_lookup(unreadable=UNREACHABLE)`；`_poke` 用 `classify_poke`＋`DIRECT_POKE_POLICY`；常數改成 import／一行指派。跑 `test_aicomm_direct.py`、`test_aicomm_direct_review.py`。
 - **T-3** `cli.py` 接線：`_agent_state`／`_poke_answer`／`_poke_body` 保留薄接縫；`_query_port` 用 `classify_lookup(unreadable=UNREADABLE)`；`_wake_elsewhere`／`_wake_one_inner` 用 `state_reason`；原因碼改成 import；`QUERY_*` 改成共用常數的別名。跑 `test_aicomm_send.py`、`test_aicomm_local_route.py`、`test_aicomm_local_send_ports.py`。
 - **T-4** C-8：§5 的四項（既有斷言不改）。
-- **T-5** 補 §7.6 的三個 direct 測試。
+- **T-5** 補 §7.6 的 direct 測試：三個查詢案例，加上 `test_d5`／`test_d6` 的平面 `code`、字串 `error`、深層 JSON 三個 409 形狀（既有參數與斷言不動）。
 - **T-6** 跑完整 aicomm 回歸（C-1 的清單），再做 §7.7 的改壞，記錄每次轉紅的測試名與輸出；全部還原。
 - **T-7** `git diff --check`、`wc -l`（`sidecar_api.py` 不越 1000 行；`cli.py` 下降）、qmetrics（照 `.github/workflows/quality.yml` 的固定版本；搬移可能被判重複，先查指標再處理）。commit／開 PR；不 merge（PM 做）。
 
@@ -305,17 +325,17 @@ C-8 的更新（既有斷言不改，只加新的）：
 ## 11. 風險與未決
 
 - **接縫走位**：`cli._poke_answer`／`_agent_state`／`_poke_body` 必須留成模組層級的名字，且 `cli` 內部用裸名呼叫，否則 `monkeypatch.setattr(cli, …)` 不會影響實際呼叫（D-12）。實作時逐一跑既有測試確認。
-- **D4 被抹平**：`classify_poke` 的 `ambiguous_409` 槽若被誤接到 `client_error`，direct 的未知 409 會變 exit 5；§7.7 的改壞會抓到。cli 的 policy 把四槽都映到 `not-woken` 是刻意的。
+- **D4 被抹平**：`classify_poke` 的 `ambiguous_409` 槽若被誤接到 `refused`／`client_error`，direct 的未知 409 會變 exit 5；§7.7 的 `classify_poke` 未知 409 列會抓到（direct 紅；cli 的 policy 四槽同值，作為負對照不應紅）。cli 的 policy 把四槽都映到 `not-woken` 是刻意的。
 - **深層 JSON**：`answer_fields` 要同時接 `ValueError` 與 `RecursionError`（#412／#420）；搬移時不能只抄一半。
 - **`poke_id`**：留在 cli；不要因為共用分類而把它搬進 `PokeVerdict`（direct 不用，會讓「兩邊都要紅」的契約失效）。
 - **行數與 qmetrics**：新模組預估 120–180 行；`cli.py` 會下降。搬移可能被 qmetrics 判成重複函式，T-7 先查再處理；不得把既有豁免當自動授權。
 - **未驗**：真 sidecar 的回應形狀、`via`／`ref` 的實際接受度、M4 之後的跨機簽章與可達性（§6，另單）、peer 路徑的實際部署。這些在本單之前就未驗，本單不新增保證。
-- **由 PM 決定**：1 個 PR（建議）或拆分；是否現在開 peer 簽章的後續 d 單；驗收門檻（C-1 全綠＋§7.7 每列兩邊轉紅＋qmetrics）；是否採 n1 的 C-8 硬化。
+- **由 PM 決定**：1 個 PR（建議）或拆分；驗收門檻（C-1 全綠＋§7.7 每列兩邊轉紅＋qmetrics）；是否採 n1 的 C-8 硬化。peer 簽章後續單已由 PM 開為 #714（§6），本單不含。
 
 ## 12. 決策與總圖的改動（同一個 commit／PR）
 
-- `docs/architecture/decisions.md` 新增 **D-64**：aicomm 的 sidecar 共用層、依賴方向、policy 注入、D4 保留、transport／timeout 留在 caller、peer 簽章另單。狀態：設計提案 v1，待非作者審查；作者是架構師（核准者模式）。
-- `docs/architecture/overview.md` 新增一節「aicomm 的 sidecar 共用層（#704；設計提案）」：模組表（`sidecar_api.py` 的職責與不做什麼）、依賴方向（`sidecar_api → 標準庫`；`cli`／`direct → sidecar_api`；無環）、公開介面清單、C-8 守門、D4 的兩個 policy。
+- `docs/architecture/decisions.md` 新增 **D-64**：aicomm 的 sidecar 共用層、依賴方向、policy 注入、D4 保留、transport／timeout 留在 caller、peer 簽章另單 #714。狀態：設計提案 v1.1，待非作者審查；作者是架構師（核准者模式）。
+- `docs/architecture/overview.md` 新增一節「aicomm 的 sidecar 共用層（#704；設計提案 v1.1）」：模組表（`sidecar_api.py` 的職責與不做什麼）、依賴方向（`sidecar_api → 標準庫`；`cli`／`direct → sidecar_api`；無環）、公開介面清單、C-8 守門、D4 的兩個 policy。
 
 ## 13. 測試策略
 
