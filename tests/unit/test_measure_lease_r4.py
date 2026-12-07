@@ -350,6 +350,27 @@ def test_path_guard_rejects_any_remote_but_gdrive():
         FOLDER) is None
 
 
+def test_path_guard_rejects_on_the_fly_backends():
+    # rclone's on-the-fly syntax names a backend instead of an rclone.conf remote,
+    # so it must not slip past the gdrive check for lack of a remote name.
+    assert "on-the-fly" in m.guard_violation(["purge", ":drive:/Real"], FOLDER)
+    assert "on-the-fly" in m.guard_violation(
+        ["purge", ":drive,root_folder_id=X:"], FOLDER)
+    assert "on-the-fly" in m.guard_violation(
+        ["lsjson", ":drive:", "--dirs-only"], FOLDER)
+
+
+def test_path_guard_still_allows_a_local_path_with_a_colon():
+    # The on-the-fly check only looks at the first character; `/tmp/lease:r4.json`
+    # is a local file, not a backend.
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "copyto", "/tmp/lease:r4.json",
+         "gdrive:sessions/X"], FOLDER) is None
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "copyto", "./out:r4", "gdrive:sessions/X"],
+        FOLDER) is None
+
+
 def test_wrapper_records_rc_and_stderr_of_the_real_rclone(tmp_path):
     """The lease layer swallows rclone's words, so the wrapper must keep them."""
     real = tmp_path / "real-rclone"

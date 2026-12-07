@@ -161,7 +161,11 @@ def guard_violation(argv: list[str], folder: str) -> str | None:
     (creating the test folder itself, or a path normalised under it) and the
     ``lsjson gdrive: --dirs-only`` that reads the root to find it (#607's
     folder_id). Anything else is off-target. Every target that names a remote must
-    name ``gdrive`` exactly; another remote name is off-target too.
+    name ``gdrive`` exactly; another remote name is off-target too. A target that
+    starts with ``:`` names an rclone on-the-fly backend (``:drive:``,
+    ``:drive,opt=…:``) instead of a ``rclone.conf`` remote, so it is off-target
+    even though it carries no remote name; local paths keep the colon after a
+    ``/`` (``/tmp/a:b``) and stay allowed.
     """
     root = None
     words: list[str] = []
@@ -186,6 +190,8 @@ def guard_violation(argv: list[str], folder: str) -> str | None:
         return "empty rclone command"
     cmd, params = words[0], words[1:]
     for target in params:
+        if target.startswith(":"):
+            return f"target {target!r} 是 rclone on-the-fly backend，不是 gdrive:"
         remote = _remote_of(target)
         if remote is None:
             continue
