@@ -478,9 +478,11 @@ def test_c3_b_exceeding_max_retries_fails_with_exit_2_and_leaves_no_fork(env, tm
 # ---------------------------------------------------------------------------
 
 def test_c4_refuses_unknown_and_cloud_missing(env, capsys):
-    # Unknown id
-    code, out, _ = _run(capsys, "fork", "session", "agora:01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    # Unknown id: #706 - the same whole line `show` gives, not "deleted elsewhere"
+    code, out, err = _run(capsys, "fork", "session", "agora:01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert code == cli.EXIT_INPUT and out == ""
+    assert "[agora] 找不到 agora:01ARZ3NDEKTSV4RRFFQ69G5FAV" in err.splitlines()
+    assert "雲端沒有" not in err
 
     # Deleted on Drive (cloud_missing)
     sid_a = _stage_session(agent="claude")
