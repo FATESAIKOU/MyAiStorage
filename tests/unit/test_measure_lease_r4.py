@@ -313,3 +313,198 @@ def test_synthetic_document_is_minimal_and_valid():
     assert header["id"] == f"agora:{ulid}"
     assert header["agora"]["source"]["agent"] == "synthetic"
     assert body == "synthetic lease-r4 session 0\n"
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (#711): the folder name, every remote, the wrapper's own records,
+# and the abort protocol for setup/residue failures
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("folder", ["agora-test-r4/../Work", "agora-test-r4/..",
+                                    "agora-test-r4/Work", "agora-test-r4 x"])
+def test_start_guard_rejects_traversal_and_whitespace_in_the_folder(folder):
+    with pytest.raises(m.Refused):
+        m.check_start(folder, dry_run=True, authorized=True)
+
+
+def test_start_guard_still_accepts_safe_suffixes():
+    for folder in ("agora-test-r4", "agora-test-r4-2", "agora-test-r4_ok", "agora-test-r4X"):
+        m.check_start(folder, dry_run=True, authorized=True)
+
+
+def test_mkdir_must_normalise_under_the_folder():
+    assert m.guard_violation(["mkdir", "gdrive:agora-test-r4/../Work"], FOLDER)
+    assert m.guard_violation(["mkdir", "gdrive:agora-test-r4/../../Work"], FOLDER)
+    assert m.guard_violation(["mkdir", "gdrive:agora-test-r4-other"], FOLDER)
+    assert m.guard_violation(["mkdir", "gdrive:agora-test-r4"], FOLDER) is None
+    assert m.guard_violation(["mkdir", "gdrive:agora-test-r4/sessions"], FOLDER) is None
+
+
+def test_path_guard_rejects_any_remote_but_gdrive():
+    assert "not gdrive" in m.guard_violation(["purge", "work:/Real"], FOLDER)
+    assert "not gdrive" in m.guard_violation(
+        ["copyto", "/tmp/x", "gdrive2:agora-test-r4/../../Real/x"], FOLDER)
+    # A colon in a local path is not a remote prefix.
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "copyto", "/tmp/a:b", "gdrive:sessions/X"],
+        FOLDER) is None
+
+
+def test_wrapper_records_rc_and_stderr_of_the_real_rclone(tmp_path):
+    """The lease layer swallows rclone's words, so the wrapper must keep them."""
+    real = tmp_path / "real-rclone"
+    real.write_text("#!/bin/sh\necho 'googleapi: Error 403: nope (403)' >&2\nexit 1\n",
+                    encoding="utf-8")
+    real.chmod(0o755)
+    marker, calls, results = tmp_path / "violation.log", tmp_path / "calls.log", \
+        tmp_path / "results.log"
+    wrapper = tmp_path / "wrapper"
+    m.write_wrapper(wrapper, calls_log=calls, marker=marker)
+    env = {**os.environ, "MEASURE_R4_FOLDER": FOLDER,
+           "MEASURE_R4_CALLS": str(calls), "MEASURE_R4_MARKER": str(marker),
+           "MEASURE_R4_RESULTS": str(results), "MEASURE_R4_REAL_RCLONE": str(real)}
+    proc = subprocess.run([str(wrapper), "--drive-root-folder-id", "ID",
+                           "lsjson", "gdrive:sessions/X"],
+                          env=env, capture_output=True, text=True)
+    assert proc.returncode == 1
+    assert "403" in proc.stderr
+    record = json.loads(results.read_text(encoding="utf-8").splitlines()[0])
+    assert record["rc"] == 1 and "403" in record["stderr"]
+
+
+def test_drive_watch_names_each_stop_from_the_wrapper_records(tmp_path):
+    marker, results = tmp_path / "marker.log", tmp_path / "results.log"
+    results.write_text(json.dumps({"argv": [], "rc": 0, "stderr": ""}) + "\n",
+                       encoding="utf-8")
+    watch = m.DriveWatch(marker, results)
+    assert watch.check() is None
+    with results.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"argv": [], "rc": 1, "stderr": "Error 429"}) + "\n")
+    assert "403/429" in watch.check()
+    marker.write_text('{"argv": [], "why": "off target"}\n', encoding="utf-8")
+    assert "path stop loss" in m.DriveWatch(marker, results).check()
+
+
+def _drive_driver(tmp_path, name, body):
+    driver = tmp_path / f"{name}.py"
+    driver.write_text(
+        f'import sys\nsys.path.insert(0, {str(REPO / "tests" / "perf")!r})\n'
+        f'import measure_lease_r4 as m\n{body}\n', encoding="utf-8")
+    return subprocess.run([sys.executable, str(driver)], env={**os.environ},
+                          capture_output=True, text=True, timeout=110)
+
+
+def test_end_to_end_path_stop_loss_stops_at_once(tmp_path):
+    """An off-target argv through the wrapper stops after the first measured call."""
+    proc = _drive_driver(tmp_path, "path_driver", f'''
+import subprocess
+from pathlib import Path
+real = m.run_lease
+state = {{"done": False, "calls": -1}}
+def first_off_target(env, action, ulid):
+    if not state["done"]:
+        state["done"] = True
+        subprocess.run([env["AGORA_RCLONE"], "--drive-root-folder-id", "ID",
+                        "purge", "gdrive:/elsewhere"], env=env, capture_output=True)
+        with open(env["MEASURE_R4_CALLS"], encoding="utf-8") as f:
+            state["calls"] = sum(1 for _ in f)
+        return 8, "agora-lease-unverified", 0.001
+    return real(env, action, ulid)
+m.run_lease = first_off_target
+code = m.main(["--dry-run", "--rounds", "3"])
+Path(__file__).with_name("calls.txt").write_text(str(state["calls"]), encoding="utf-8")
+raise SystemExit(code)
+''')
+    assert proc.returncode == 1, proc.stderr
+    assert "Traceback" not in proc.stderr
+    result = json.loads(proc.stdout)
+    assert sum(len(rows) for rows in result["samples"].values()) == 1
+    assert "path stop loss" in result["aborted"]
+    assert result["cleanup"]["release"] == "skipped: path stop loss"
+    assert result["cleanup"]["delete"] == "skipped: path stop loss"
+    assert result["residue"]["drive_sessions"] == "skipped: path stop loss"
+    # No rclone call after the off-target one: cleanup and residue touched nothing.
+    assert int((tmp_path / "calls.txt").read_text(encoding="utf-8")) == \
+        result["drive"]["rclone_calls"]
+
+
+@pytest.mark.parametrize("message,needle", [
+    ("googleapi: Error 403: The user rate limit exceeded (403)", "403/429"),
+    ("429 Too Many Requests", "403/429"),
+])
+def test_end_to_end_403_429_stops_at_once(tmp_path, message, needle):
+    """rclone's own words reach the stop loss through the wrapper's record, not agora."""
+    proc = _drive_driver(tmp_path, "drive_error_driver", f'''
+import os
+real_make_env = m.make_env
+def make_env(*args, **kwargs):
+    config = real_make_env(*args, **kwargs)
+    os.environ["FAKE_RCLONE_FAIL"] = "lease.json"
+    os.environ["FAKE_RCLONE_FAIL_RC"] = "1"
+    os.environ["FAKE_RCLONE_FAIL_MESSAGE"] = {message!r}
+    return config
+m.make_env = make_env
+raise SystemExit(m.main(["--dry-run", "--rounds", "3"]))
+''')
+    assert proc.returncode == 1, proc.stderr
+    assert "Traceback" not in proc.stderr
+    result = json.loads(proc.stdout)
+    assert needle in result["aborted"]
+    # The first measured action (acquire) hit it: no Q/D/release was measured.
+    assert len(result["samples"]["W"]) == 1
+    assert len(result["samples"]["Q"]) == 0
+    assert len(result["samples"]["D"]) == 0
+    assert result["cleanup"]["delete"]["rc"] == 0
+    assert result["residue"]["drive_sessions"] == []
+
+
+def test_setup_failure_still_prints_json_and_cleans_up(tmp_path):
+    """A 403 on the second upload: release and delete what was created, still print."""
+    proc = _drive_driver(tmp_path, "setup_driver", '''
+from agora import store
+real_upload = store.Drive.upload
+state = {"n": 0}
+def failing_upload(self, local, ulid, name):
+    state["n"] += 1
+    if state["n"] == 2:
+        raise store.StoreError("rclone copyto 失敗（rc=1）：403 Forbidden", returncode=1)
+    return real_upload(self, local, ulid, name)
+store.Drive.upload = failing_upload
+raise SystemExit(m.main(["--dry-run", "--rounds", "2"]))
+''')
+    assert proc.returncode == 1, proc.stderr
+    assert "Traceback" not in proc.stderr
+    result = json.loads(proc.stdout)
+    assert result["error"].startswith("setup failed")
+    assert len(result["sessions"]) == 1, "the session that did upload is named"
+    assert [row["session"] for row in result["cleanup"]["released"]] == result["sessions"]
+    assert result["cleanup"]["delete"]["rc"] == 0
+    assert result["residue"]["drive_sessions"] == []
+    assert result["residue"]["drive_trash"]["checked"] is False
+    assert "垃圾桶未清點" in result["residue"]["drive_trash"]["note"]
+
+
+def test_residue_failure_is_a_field_not_an_exception(tmp_path):
+    """A 429 on the residue listing: the measured JSON is still printed, exit is nonzero."""
+    proc = _drive_driver(tmp_path, "residue_driver", '''
+from agora import store
+real_list = store.Drive.list_sessions
+state = {"n": 0}
+def failing_list(self):
+    state["n"] += 1
+    if state["n"] == 2:
+        raise store.StoreError("rclone lsjson 失敗（rc=1）：429 Too Many Requests", returncode=1)
+    return real_list(self)
+store.Drive.list_sessions = failing_list
+raise SystemExit(m.main(["--dry-run", "--rounds", "1"]))
+''')
+    assert proc.returncode == 1, proc.stderr
+    assert "Traceback" not in proc.stderr
+    result = json.loads(proc.stdout)
+    assert "429" in result["residue"]["drive_error"]
+    assert result["aborted"] and "residue" in result["aborted"]
+    assert sum(len(rows) for rows in result["samples"].values()) == 4
+    assert result["cleanup"]["delete"]["rc"] == 0
+    assert result["residue"]["drive_trash"]["checked"] is False
+    assert result["residue"]["drive_trash"]["maybe_trashed"] == result["sessions"]
+

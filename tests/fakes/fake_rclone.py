@@ -7,7 +7,9 @@ ID when it is *created* - `<name>#<serial>`, kept in $FAKE_REMOTE/../folder-ids.
 so the same path purged and created again carries a new ID, as on the real Drive
 (K.1 probe, #164).
 Every call is appended to $FAKE_REMOTE/../calls.log. FAKE_RCLONE_FAIL=<text>
-makes any call whose arguments contain <text> fail with rc=1.
+makes any call whose arguments contain <text> fail with rc=1. FAKE_RCLONE_FAIL_RC
+and FAKE_RCLONE_FAIL_MESSAGE change that exit code and the message on stderr (a test
+that needs rclone's own words, e.g. a 403/429, instead of "injected failure").
 
 FAKE_RCLONE_RECORD_STDIN=1 also appends what stdin was to
 $FAKE_REMOTE/../stdin.log: `/dev/null` when the caller opened it on the void,
@@ -187,7 +189,8 @@ def _should_fail(needle: str) -> bool:
 
 
 if os.environ.get("FAKE_RCLONE_FAIL") and _should_fail(os.environ["FAKE_RCLONE_FAIL"]):
-    fail("injected failure")
+    fail(os.environ.get("FAKE_RCLONE_FAIL_MESSAGE", "injected failure"),
+         int(os.environ.get("FAKE_RCLONE_FAIL_RC", "1")))
 
 
 ids_file = remote.parent / "folder-ids.json"

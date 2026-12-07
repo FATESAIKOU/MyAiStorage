@@ -25,20 +25,28 @@ sample (seconds, exit code, cold) and p50/p95/max, split cold/hot and overall.
 Stop losses (all of them are covered by tests/unit/test_measure_lease_r4.py):
 
 1. rclone target outside the test folder: a wrapper around rclone checks each
-   argv and exits 97 (writing a marker) when a ``gdrive:`` target is not under
-   ``AGORA_FOLDER_NAME``; the run stops at once.
-2. three unexpected exit codes in a row, or any 403/429: stop.
+   argv and exits 97 (writing a marker) when a target names a remote other than
+   ``gdrive`` or is not under ``AGORA_FOLDER_NAME``; the run stops at once and
+   does not release/delete through Drive.
+2. any 403/429, or three rclone failures in a row: stop. The wrapper writes each
+   real rclone run's rc and stderr to a record, because the lease CLI turns them
+   into exit 8 and drops rclone's words; the run reads that record, not agora's
+   output.
 3. 55 minutes total: stop.
 
-On a stop it still prints what it measured and tries to release the leases. At
-the end it releases, deletes its sessions with ``agora delete session``, and
-prints what is left on Drive under the test folder and in cache/state. It never
-prints session content or credentials.
+On a stop it still prints what it measured and tries to release the leases; a
+failure while setting up, measuring, cleaning up, or listing the residue is
+recorded in the JSON (never a traceback that hides what was measured) and still
+runs the cleanup for the sessions it created. At the end it releases, deletes its
+sessions with ``agora delete session``, and prints what is left on Drive under the
+test folder and in cache/state. Drive's trash is not listed (the JSON says so
+explicitly); it never prints session content or credentials.
 
-The folder must be ``AGORA_FOLDER_NAME=agora-test-r4`` (or a name starting with
-that). ``--dry-run`` routes rclone to ``tests/fakes/fake_rclone.py`` and needs
-no authorization; a real run takes ``--i-have-authorization``. A real run needs
-its own empty cache/state directories (the cold round wipes them).
+The folder must be ``AGORA_FOLDER_NAME=agora-test-r4`` (or that prefix followed by
+letters, digits, ``_`` or ``-``). ``--dry-run`` routes rclone to
+``tests/fakes/fake_rclone.py`` and needs no authorization; a real run takes
+``--i-have-authorization``. A real run needs its own empty cache/state directories
+(the cold round wipes them).
 
 Cost and the call limit: one round is about 15 rclone calls (D 2, W 4, Q 5,
 release 4), so the default 20 rounds plus setup/cleanup is about 315 calls. R-4
@@ -53,6 +61,7 @@ import argparse
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -70,6 +79,8 @@ PERF_DIR = Path(__file__).resolve().parent
 
 #: The test folder's name prefix; anything else is refused before touching Drive.
 FOLDER_PREFIX = "agora-test-r4"
+#: A folder name that is exactly the prefix plus safe characters: no "/", "..", or space.
+FOLDER_RE = re.compile(r"agora-test-r4[A-Za-z0-9_-]*")
 #: 20 rounds per action, as R-4 asks.
 ROUNDS = 20
 #: Sessions in the playground (R-4 says at most 4).
@@ -92,7 +103,8 @@ CALL_TIMEOUT = 180
 ISOLATION_VARS = ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                   "CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "CODEX_HOME")
 #: Injected failure switches that must not ride into the run from the caller's shell.
-FAKE_VARS = ("FAKE_RCLONE_FAIL", "FAKE_RCLONE_DELAY", "FAKE_RCLONE_HOLD", "FAKE_RCLONE_GATE",
+FAKE_VARS = ("FAKE_RCLONE_FAIL", "FAKE_RCLONE_FAIL_RC", "FAKE_RCLONE_FAIL_MESSAGE",
+             "FAKE_RCLONE_DELAY", "FAKE_RCLONE_HOLD", "FAKE_RCLONE_GATE",
              "FAKE_RCLONE_VIEW", "FAKE_RCLONE_OMIT", "FAKE_RCLONE_OMIT_FROM",
              "FAKE_RCLONE_OMIT_FILES", "FAKE_RCLONE_OMIT_FILES_FROM", "FAKE_RCLONE_DUP",
              "FAKE_RCLONE_NOT_FOUND_RC", "FAKE_RCLONE_NO_DIR_ID",
@@ -111,11 +123,33 @@ class Refused(RuntimeError):
 
 def check_start(folder: str, *, dry_run: bool, authorized: bool) -> None:
     """Refuse anything that is not the isolated test folder, or a real run without authorization."""
-    if not folder.startswith(FOLDER_PREFIX):
-        raise Refused(f"AGORA_FOLDER_NAME={folder!r} 不以 {FOLDER_PREFIX!r} 開頭；"
+    if not isinstance(folder, str) or not FOLDER_RE.fullmatch(folder):
+        raise Refused(f"AGORA_FOLDER_NAME={folder!r} 不是 {FOLDER_PREFIX!r} 加上安全字元；"
                       "這支腳本只對自己的測試資料夾操作")
     if not dry_run and not authorized:
         raise Refused("對真 Drive 量測要帶 --i-have-authorization（或先用 --dry-run）")
+
+
+def _remote_of(token: str) -> str | None:
+    """The remote name a target names (`gdrive:` in `gdrive:path`), or None for a local path/flag.
+
+    `work:/Real` is a remote named `work`; `/tmp/a:b` is a local path. Anything with a
+    remote prefix is checked, so a different remote name cannot slip past the guard.
+    """
+    if token.startswith("-"):
+        return None
+    head, sep, _rest = token.partition(":")
+    if not sep or not head or "/" in head:
+        return None
+    return head
+
+
+def _under_folder(rel: str, folder: str) -> bool:
+    """True when `rel`, normalised, stays inside `folder` (no absolute path, no `..` escape)."""
+    norm = posixpath.normpath(rel)
+    if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        return False
+    return norm == folder or norm.startswith(folder + "/")
 
 
 def guard_violation(argv: list[str], folder: str) -> str | None:
@@ -124,8 +158,10 @@ def guard_violation(argv: list[str], folder: str) -> str | None:
     With ``--drive-root-folder-id`` every relative ``gdrive:`` path is under that
     root: what must not happen is an absolute path or ``..`` inside it. Without a
     root id the only two calls allowed are the bootstrap ``mkdir gdrive:<folder>``
-    (creating the test folder itself) and the ``lsjson gdrive: --dirs-only`` that
-    reads the root to find it (#607's folder_id). Anything else is off-target.
+    (creating the test folder itself, or a path normalised under it) and the
+    ``lsjson gdrive: --dirs-only`` that reads the root to find it (#607's
+    folder_id). Anything else is off-target. Every target that names a remote must
+    name ``gdrive`` exactly; another remote name is off-target too.
     """
     root = None
     words: list[str] = []
@@ -150,14 +186,17 @@ def guard_violation(argv: list[str], folder: str) -> str | None:
         return "empty rclone command"
     cmd, params = words[0], words[1:]
     for target in params:
-        if not target.startswith("gdrive:"):
+        remote = _remote_of(target)
+        if remote is None:
             continue
+        if remote != "gdrive":
+            return f"remote {remote!r} in {target!r} is not gdrive"
         rel = target[len("gdrive:"):]
         if root is not None:
             if not root or rel.startswith("/") or ".." in rel.split("/"):
                 return f"target {target!r} escapes the folder root {root!r}"
             continue
-        if cmd == "mkdir" and rel == folder:
+        if cmd == "mkdir" and _under_folder(rel, folder):
             continue
         if cmd == "lsjson" and rel == "" and "--dirs-only" in argv:
             continue
@@ -166,9 +205,15 @@ def guard_violation(argv: list[str], folder: str) -> str | None:
 
 
 def write_wrapper(path: Path, *, calls_log: Path, marker: Path) -> None:
-    """Write the rclone guard: same check as `guard_violation`, then exec the real rclone."""
+    """Write the rclone guard: same check as `guard_violation`, then run the real rclone.
+
+    On an off-target argv it writes `marker` and exits 97 without calling Drive. On
+    every real call it appends `{"argv", "rc", "stderr"}` to ``MEASURE_R4_RESULTS``
+    (when set) - the lease CLI turns every rclone failure into exit 8 and drops
+    rclone's words, so this record is the only place 403/429 stays readable.
+    """
     source = f'''#!{sys.executable}
-import json, os, sys
+import json, os, subprocess, sys
 sys.path.insert(0, {str(PERF_DIR)!r})
 from measure_lease_r4 import GUARD_RC, guard_violation
 
@@ -182,7 +227,22 @@ if bad:
         log.write(json.dumps({{"argv": argv, "why": bad}}) + "\\n")
     sys.exit(GUARD_RC)
 real = os.environ.get("MEASURE_R4_REAL_RCLONE", "rclone")
-os.execv(real, [real] + argv)
+try:
+    proc = subprocess.run([real] + argv, capture_output=True)
+    rc, out, err = proc.returncode, proc.stdout, proc.stderr
+except OSError as e:
+    rc, out = 127, b""
+    err = ("wrapper could not start %s: %s\\n" % (real, e)).encode("utf-8")
+sys.stdout.buffer.write(out)
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(err)
+sys.stderr.buffer.flush()
+results = os.environ.get("MEASURE_R4_RESULTS")
+if results:
+    with open(results, "a", encoding="utf-8") as log:
+        log.write(json.dumps({{"argv": argv, "rc": rc,
+                               "stderr": err.decode("utf-8", "replace")}}) + "\\n")
+sys.exit(rc)
 '''
     path.write_text(source, encoding="utf-8")
     path.chmod(0o755)
@@ -267,6 +327,7 @@ def make_env(home_root: Path, *, dry_run: bool, cache: Path, state: Path,
         "MEASURE_R4_FOLDER": folder,
         "MEASURE_R4_CALLS": str(home_root / "rclone-calls.log"),
         "MEASURE_R4_MARKER": str(home_root / "path-violation.log"),
+        "MEASURE_R4_RESULTS": str(home_root / "rclone-results.log"),
         "MEASURE_R4_REAL_RCLONE": str(fake_exec) if dry_run else before,
         "PYTHONPATH": pythonpath,
         "PYTHONUNBUFFERED": "1",
@@ -339,6 +400,66 @@ class Stopper:
         return self.reason
 
 
+class DriveWatch:
+    """What the guard wrapper itself saw: the path marker and each real rclone result.
+
+    The lease CLI turns every rclone failure into exit 8 and drops rclone's words
+    (``lease_cli``'s ``unverified``), so the measured command's stderr cannot say
+    403/429 and its rc cannot say "off-target". The wrapper writes the marker for
+    an off-target call and one ``{argv, rc, stderr}`` record per real rclone run;
+    this reads them after every measured command, so the stop losses act on the
+    real chain instead of on what the lease layer chose to repeat.
+    """
+
+    def __init__(self, marker: Path, results: Path | None, *,
+                 streak_limit: int = STREAK_LIMIT):
+        self.marker = marker
+        self.results = results
+        self.streak_limit = streak_limit
+        self.seen = 0
+        self.streak = 0
+
+    def marker_hit(self) -> bool:
+        """True once the wrapper has recorded an off-target argv (the path stop loss)."""
+        try:
+            return bool(self.marker.read_text(encoding="utf-8").strip())
+        except OSError:
+            return False
+
+    def new_records(self) -> list[dict]:
+        """The records appended since the last call (never raises on a missing/broken file)."""
+        if self.results is None:
+            return []
+        try:
+            lines = self.results.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        fresh, self.seen = lines[self.seen:], len(lines)
+        out = []
+        for line in fresh:
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+        return out
+
+    def check(self) -> str | None:
+        """The stop reason the wrapper's own records show, or None."""
+        if self.marker_hit():
+            return "rclone target outside the test folder (path stop loss)"
+        for record in self.new_records():
+            if re.search(r"\b(403|429)\b", record.get("stderr") or ""):
+                return "Drive answered 403/429; stopping instead of hammering it"
+            if record.get("rc") == 0:
+                self.streak = 0
+            else:
+                self.streak += 1
+                if self.streak >= self.streak_limit:
+                    return (f"{self.streak} rclone failures in a row "
+                            f"(last exit {record.get('rc')})")
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Measurement
 # ---------------------------------------------------------------------------
@@ -381,15 +502,19 @@ def summarize(samples: list[Sample], action: str) -> dict:
 
 
 def measure(*, rounds: int, sessions: list[str], run, clock=time.monotonic,
-            stop: Stopper, cold_start, calls=None) -> tuple[list[Sample], str | None]:
+            stop: Stopper, cold_start, calls=None, watch: "DriveWatch | None" = None,
+            samples: list[Sample] | None = None) -> tuple[list[Sample], str | None]:
     """One measured W/Q/D/release per round on a rotating session; round 1 is cold.
 
     `run(action, ulid)` returns `(rc, stderr, seconds)`; `cold_start()` wipes
     cache/state once; `stop` decides when to give up; `calls()` (optional) is the
-    rclone call counter for the call-budget stop loss. Returns the samples taken
-    and the stop reason (None when every round finished).
+    rclone call counter for the call-budget stop loss; `watch` (optional) reads the
+    guard wrapper's own marker/results after every command, so an off-target call
+    or a 403/429 stops at once even when the lease layer swallowed it; `samples`
+    (optional) is filled in place so partial results survive an exception. Returns
+    the samples taken and the stop reason (None when every round finished).
     """
-    samples: list[Sample] = []
+    samples = [] if samples is None else samples
     for round_no in range(1, rounds + 1):
         if (reason := stop.time_reason()) is not None:
             return samples, reason
@@ -404,6 +529,9 @@ def measure(*, rounds: int, sessions: list[str], run, clock=time.monotonic,
                 return samples, reason
             rc, stderr, seconds = run(action, target)
             samples.append(Sample(action, seconds, rc, cold))
+            if watch is not None and (reason := watch.check()) is not None:
+                stop.reason = reason
+                return samples, reason
             if (reason := stop.observe(rc, stderr)) is not None:
                 return samples, reason
             if calls is not None and (reason := stop.check_calls(calls())) is not None:
@@ -444,8 +572,13 @@ def synthetic_document(ulid: str, index: int) -> str:
     return h.dump_document(header, f"synthetic lease-r4 session {index}\n")
 
 
-def create_sessions(paths, home_root: Path, count: int, *, allow_existing: bool) -> list[str]:
-    """Upload `count` synthetic session folders; refuse a test folder that already has sessions."""
+def create_sessions(paths, home_root: Path, count: int, *, allow_existing: bool,
+                    created: list[str] | None = None) -> list[str]:
+    """Upload `count` synthetic session folders; refuse a test folder that already has sessions.
+
+    `created` (optional) is appended to as soon as each upload succeeds, so a failure
+    halfway still names the sessions that are on Drive and must be cleaned up.
+    """
     from agora import header as h, store
     drive = store.Drive(paths)
     drive.folder_id()
@@ -453,7 +586,7 @@ def create_sessions(paths, home_root: Path, count: int, *, allow_existing: bool)
     if existing and not allow_existing:
         raise Refused(f"測試資料夾裡已經有 {len(existing)} 個 session；"
                       "這是獨立新資料夾的要求，要沿用請加 --allow-existing")
-    ids = []
+    ids = [] if created is None else created
     for i in range(count):
         ulid = h.new_ulid()
         local = home_root / f"session-{i}.md"
@@ -568,15 +701,21 @@ def main(argv: list[str] | None = None) -> int:
     cache = args.cache_dir.resolve() if args.cache_dir else home_root / "cache"
     state = args.state_dir.resolve() if args.state_dir else home_root / "state"
     try:
-        if args.cache_dir is not None:
-            ensure_empty_dir(cache, "AGORA_CACHE_DIR")
-        if args.state_dir is not None:
-            ensure_empty_dir(state, "AGORA_STATE_DIR")
-        config = make_env(home_root, dry_run=args.dry_run, cache=cache, state=state, folder=folder)
-        from agora import store
-        assert_isolated(home_root, cache, state, config,
-                        dirs_must_be_inside=args.cache_dir is None,
-                        config_must_be_inside=args.dry_run)
+        try:
+            if args.cache_dir is not None:
+                ensure_empty_dir(cache, "AGORA_CACHE_DIR")
+            if args.state_dir is not None:
+                ensure_empty_dir(state, "AGORA_STATE_DIR")
+            config = make_env(home_root, dry_run=args.dry_run, cache=cache, state=state,
+                              folder=folder)
+            from agora import store
+            assert_isolated(home_root, cache, state, config,
+                            dirs_must_be_inside=args.cache_dir is None,
+                            config_must_be_inside=args.dry_run)
+        except Refused as e:
+            print(f"[probe] 拒絕：{e}", file=sys.stderr)
+            return 2
+
         paths = store.Paths.from_env()
         print(f"[probe] agora from {store.__file__}", file=sys.stderr, flush=True)
         print(f"[probe] folder={folder} cache={cache} state={state} "
@@ -584,37 +723,92 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr, flush=True)
         env = dict(os.environ)
         calls_log = Path(os.environ["MEASURE_R4_CALLS"])
+        marker_path = Path(os.environ["MEASURE_R4_MARKER"])
+        results_path = Path(os.environ["MEASURE_R4_RESULTS"])
         estimated_calls = args.rounds * CALLS_PER_ROUND + 15
         print(f"[probe] estimated rclone calls: {estimated_calls} "
               f"({args.rounds} rounds x ~{CALLS_PER_ROUND} + ~15 setup/cleanup); "
               f"stop loss --max-calls {args.max_calls}", file=sys.stderr, flush=True)
-        sessions = create_sessions(paths, home_root, args.sessions,
-                                   allow_existing=args.allow_existing)
-        stopper = Stopper(max_calls=args.max_calls)
-        samples, aborted = measure(
-            rounds=args.rounds, sessions=sessions,
-            run=lambda action, ulid: run_lease(env, action, ulid),
-            stop=stopper, cold_start=lambda: _cold_start(cache, state),
-            calls=lambda: count_calls(calls_log))
+
+        # Any failure below walks one abort protocol: release/delete what was created,
+        # put the residue (and any failure reading it) in the JSON, and print it.
+        samples: list[Sample] = []
+        sessions: list[str] = []
+        aborted: str | None = None
+        error: str | None = None
+        watch = DriveWatch(marker_path, results_path)
+        try:
+            create_sessions(paths, home_root, args.sessions,
+                            allow_existing=args.allow_existing, created=sessions)
+        except Refused as e:
+            print(f"[probe] 拒絕：{e}", file=sys.stderr)
+            return 2
+        except Exception as e:      # noqa: BLE001 - the abort protocol wants every failure
+            error = f"setup failed: {type(e).__name__}: {e}"
+            aborted = error
+            print(f"[probe] {error}", file=sys.stderr, flush=True)
+        if aborted is None:
+            try:
+                samples, aborted = measure(
+                    rounds=args.rounds, sessions=sessions,
+                    run=lambda action, ulid: run_lease(env, action, ulid),
+                    stop=Stopper(max_calls=args.max_calls),
+                    cold_start=lambda: _cold_start(cache, state),
+                    calls=lambda: count_calls(calls_log), watch=watch, samples=samples)
+            except Exception as e:      # noqa: BLE001
+                error = f"measure failed: {type(e).__name__}: {e}"
+                aborted = aborted or error
+                print(f"[probe] {error}", file=sys.stderr, flush=True)
+        if watch.marker_hit() and "path stop loss" not in (aborted or ""):
+            # an off-target call during setup is still the path stop loss
+            marker_reason = "rclone target outside the test folder (path stop loss)"
+            aborted = marker_reason if aborted is None else f"{aborted}; {marker_reason}"
         print(f"[probe] measured {len(samples)} samples, aborted={aborted!r}",
               file=sys.stderr, flush=True)
 
         path_stopped = aborted is not None and "path stop loss" in aborted
-        cleanup = {"aborted": aborted is not None}
+        cleanup: dict = {}
+        try:
+            if path_stopped:
+                # A path stop loss means Drive is off-limits until a human looks: do not
+                # touch it, and say so, rather than trying release/delete through it.
+                cleanup["release"] = "skipped: path stop loss"
+                cleanup["delete"] = "skipped: path stop loss"
+            elif not sessions:
+                cleanup["release"] = "no sessions created"
+                cleanup["delete"] = "no sessions created"
+            else:
+                if aborted is not None:
+                    cleanup["released"] = best_effort_release(
+                        lambda action, ulid: run_lease(env, action, ulid), sessions)
+                cleanup["delete"] = delete_sessions(env, sessions)
+        except Exception as e:      # noqa: BLE001 - cleanup must never hide the JSON
+            error = error or f"cleanup failed: {type(e).__name__}: {e}"
+            cleanup["error"] = error
+            aborted = aborted or error
+            print(f"[probe] {error}", file=sys.stderr, flush=True)
+
+        residue: dict = {"drive_sessions": None, "local": local_residue(cache, state)}
         if path_stopped:
-            # A path stop loss means Drive is off-limits until a human looks: do not
-            # touch it, and say so, rather than trying release/delete through it.
-            cleanup["release"] = "skipped: path stop loss"
-            cleanup["delete"] = "skipped: path stop loss"
+            residue["drive_sessions"] = "skipped: path stop loss"
         else:
-            if aborted is not None:
-                cleanup["released"] = best_effort_release(
-                    lambda action, ulid: run_lease(env, action, ulid), sessions)
-            cleanup["delete"] = delete_sessions(env, sessions)
-        residue = {
-            "drive_sessions": None if path_stopped else drive_residue(paths),
-            "local": local_residue(cache, state),
+            try:
+                residue["drive_sessions"] = drive_residue(paths)
+            except Exception as e:  # noqa: BLE001 - a failed residue check is a field, not a raise
+                residue["drive_error"] = f"{type(e).__name__}: {e}"
+                if aborted is None:
+                    aborted = f"drive residue check failed: {e}"
+                print(f"[probe] residue check failed: {e}", file=sys.stderr, flush=True)
+        deleted = cleanup.get("delete")
+        residue["drive_trash"] = {
+            "checked": False,
+            "note": "垃圾桶未清點：這支腳本不列 Drive 垃圾桶；delete 的語意是移到垃圾桶，"
+                    "請到 Drive 垃圾桶確認這些測試 session",
+            "maybe_trashed": list(sessions)
+            if isinstance(deleted, dict) and deleted.get("rc") == 0 else [],
         }
+        cleanup["aborted"] = aborted is not None
+
         result = {
             "issue": 711,
             "mode": "dry-run" if args.dry_run else "real",
@@ -624,6 +818,7 @@ def main(argv: list[str] | None = None) -> int:
             "rounds": args.rounds,
             "max_calls": args.max_calls,
             "sessions": sessions,
+            "error": error,
             "samples": {action: [asdict(s) for s in samples if s.action == action]
                         for action in ("D", "W", "Q", "release")},
             "summary": {action: summarize(samples, action)
@@ -643,9 +838,6 @@ def main(argv: list[str] | None = None) -> int:
               f"rclone calls={result['drive']['rclone_calls']}; drive residue="
               f"{residue['drive_sessions']}", file=sys.stderr, flush=True)
         return 1 if aborted else 0
-    except Refused as e:
-        print(f"[probe] 拒絕：{e}", file=sys.stderr)
-        return 2
     finally:
         if args.keep:
             print(f"[probe] kept {home_root}", file=sys.stderr, flush=True)
