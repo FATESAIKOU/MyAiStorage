@@ -67,7 +67,7 @@ def test_path_guard_allows_the_bootstrap_and_rooted_targets():
     assert m.guard_violation(["mkdir", f"gdrive:{FOLDER}"], FOLDER) is None
     assert m.guard_violation(
         ["--config", "c", "--drive-root-folder-id", "ID", "lsjson", "gdrive:", "--dirs-only"],
-        FOLDER) is None
+        FOLDER, config="c") is None
     assert m.guard_violation(
         ["--drive-root-folder-id", "ID", "lsjson", "gdrive:sessions/X", "--files-only"],
         FOLDER) is None
@@ -362,14 +362,7 @@ def test_path_guard_rejects_on_the_fly_backends():
 
 
 @pytest.mark.parametrize("argv,needle", [
-    # `--flag=value`: the value after '=' is checked, not just the whole token.
-    (["--drive-root-folder-id", "ID", "copy", "--backup-dir=gdrive:/Real",
-      "gdrive:sessions/X"], "escapes the folder root"),
-    (["--drive-root-folder-id", "ID", "copy", "--backup-dir=:drive:/Real",
-      "gdrive:sessions/X"], "on-the-fly"),
-    (["--drive-root-folder-id", "ID", "copy", "--files-from=/Real:x",
-      "gdrive:sessions/X"], "本地路徑"),
-    # Remote connection string whose option value contains '/'.
+    # A remote connection string whose option value contains '/'.
     (["--drive-root-folder-id", "ID", "purge", "gdrive,opt=a/b:/Real"], "本地路徑"),
     # On-the-fly backend.
     (["purge", ":drive:/Real"], "on-the-fly"),
@@ -396,14 +389,164 @@ def test_path_guard_allows_gdrive_under_folder_and_colon_free_local_paths():
     assert m.guard_violation(
         ["--drive-root-folder-id", "ID", "copyto", "./out-r4", "gdrive:sessions/X"],
         FOLDER) is None
-    # A flag value that is a plain value (no colon) stays allowed.
+    # A whitelisted flag whose value is a plain integer stays allowed.
     assert m.guard_violation(
-        ["--drive-root-folder-id", "ID", "copy", "--timeout=10s",
+        ["--drive-root-folder-id", "ID", "copy", "--transfers=4",
          "gdrive:sessions/X"], FOLDER) is None
-    # A flag whose value is a rooted gdrive path is allowed once split.
-    assert m.guard_violation(
-        ["--drive-root-folder-id", "ID", "copy", "--backup-dir=gdrive:sessions/bak",
-         "gdrive:sessions/X"], FOLDER) is None
+
+
+# ---------------------------------------------------------------------------
+# Allowlist (review 4): only the rclone shapes agora sends get through at all
+# ---------------------------------------------------------------------------
+
+CONF = "/tmp/measure-r4/config/rclone.conf"
+TMP = "/tmp/measure-r4"
+
+
+def guarded(argv, *, config=CONF, tmp_roots=(TMP,)):
+    return m.guard_violation(argv, FOLDER, config=config, tmp_roots=tmp_roots)
+
+
+def test_allowlist_accepts_every_shape_agora_sends():
+    # The calls store.py / cache.py / lease.py actually make (grep, 2026-12-07).
+    assert guarded(["--config", CONF, "--ask-password=false", "mkdir",
+                    f"gdrive:{FOLDER}"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "lsjson", "gdrive:",
+                    "--dirs-only"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "--drive-root-folder-id",
+                    "ID", "lsjson", "gdrive:sessions", "-R", "--fast-list", "--hash",
+                    "--files-only"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "--drive-root-folder-id",
+                    "ID", "lsjson", "gdrive:sessions/X", "--hash", "--files-only"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "--drive-root-folder-id",
+                    "ID", "copyto", "/tmp/lease.json",
+                    "gdrive:sessions/X/lease.json"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "--drive-root-folder-id",
+                    "ID", "copy", "gdrive:sessions", f"{TMP}/cache/sessions",
+                    "--no-traverse", "--files-from",
+                    f"{TMP}/cache/sessions/.files-from-1-4.txt"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "--drive-root-folder-id",
+                    "ID", "copy", f"{TMP}/outbox", "gdrive:sessions",
+                    "--no-traverse", "--ignore-times"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "--drive-root-folder-id",
+                    "ID", "copy", "gdrive:sessions", f"{TMP}/staging",
+                    "--include", "*/session.md", "--fast-list", "--checksum",
+                    "--transfers", "4", "--checkers", "8"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "--drive-root-folder-id",
+                    "ID", "delete", "gdrive:sessions", "--no-traverse",
+                    "--ignore-times", "--files-from", f"{TMP}/plan.txt"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "--drive-root-folder-id",
+                    "ID", "purge", "gdrive:sessions/X"]) is None
+    assert guarded(["--config", CONF, "--ask-password=false", "--drive-root-folder-id",
+                    "ID", "deletefile", "gdrive:sessions/X/lease.json"]) is None
+
+
+def test_config_must_be_exactly_the_measured_file():
+    assert guarded(["--config", CONF, "mkdir", f"gdrive:{FOLDER}"]) is None
+    assert guarded([f"--config={CONF}", "mkdir", f"gdrive:{FOLDER}"]) is None
+    other = "/tmp/measure-r4/config/other.conf"
+    assert "不是 make_env" in guarded(["--config", other, "mkdir",
+                                       f"gdrive:{FOLDER}"])
+    assert "不是 make_env" in guarded([f"--config={other}", "mkdir",
+                                       f"gdrive:{FOLDER}"])
+    assert "不是 make_env" in guarded(["--config", other + "x", "--drive-root-folder-id",
+                                       "ID", "purge", "gdrive:sessions/X"])
+    # No expected config at all (MEASURE_R4_CONF unset) is fail-closed, not open.
+    assert "MEASURE_R4_CONF" in m.guard_violation(
+        ["--config", CONF, "mkdir", f"gdrive:{FOLDER}"], FOLDER)
+
+
+def test_drive_root_folder_id_value_must_be_an_id():
+    assert guarded(["--drive-root-folder-id", "ID-1_x", "lsjson",
+                    "gdrive:sessions/X"]) is None
+    assert guarded(["--drive-root-folder-id=ID-1_x", "lsjson",
+                    "gdrive:sessions/X"]) is None
+    for bad, sep in (("gdrive:x", ""), ("../x", ""), ("a/b", ""), ("", "="),
+                     ("gdrive:x", "="), ("a b", "=")):
+        argv = ["--drive-root-folder-id", bad, "lsjson", "gdrive:sessions/X"] if not sep \
+            else [f"--drive-root-folder-id={bad}", "lsjson", "gdrive:sessions/X"]
+        assert "不是 [A-Za-z0-9_-]+" in guarded(argv), argv
+
+
+@pytest.mark.parametrize("argv", [
+    # The four argv review 4 (中2) got past the old guard because their values had no ':'.
+    ["mkdir", "--drive-team-drive=0AXX", f"gdrive:{FOLDER}/x"],
+    ["mkdir", "--drive-team-drive", "0AXX", f"gdrive:{FOLDER}/x"],
+    ["mkdir", "--drive-impersonate=a@b.c", f"gdrive:{FOLDER}/x"],
+    ["mkdir", "--drive-shared-with-me", f"gdrive:{FOLDER}/x"],
+    # Any other flag agora does not send is off-target too.
+    ["--drive-root-folder-id", "ID", "copy", "--backup-dir=gdrive:sessions/bak",
+     "gdrive:sessions/X"],
+    ["--drive-root-folder-id", "ID", "copy", "--timeout=10s", "gdrive:sessions/X"],
+    # A boolean flag may not smuggle a value.
+    ["--drive-root-folder-id", "ID", "copy", "--hash=1", "gdrive:sessions/X"],
+    ["--drive-root-folder-id", "ID", "copy", "--no-traverse=1", "gdrive:sessions/X"],
+    # Unknown short flag and the '--' terminator.
+    ["--drive-root-folder-id", "ID", "copy", "-v", "gdrive:sessions/X"],
+    ["--drive-root-folder-id", "ID", "copy", "--", "gdrive:sessions/X"],
+])
+def test_flags_outside_the_allowlist_are_refused(argv):
+    assert guarded(argv) is not None, argv
+
+
+def test_subcommand_allowlist_only_agora_subcommands():
+    allowed = [
+        ("mkdir", [f"gdrive:{FOLDER}"]),
+        ("lsjson", ["gdrive:", "--dirs-only"]),
+        ("copy", ["gdrive:sessions/X"]),
+        ("copyto", ["gdrive:sessions/X"]),
+        ("delete", ["gdrive:sessions/X"]),
+        ("purge", ["gdrive:sessions/X"]),
+        ("deletefile", ["gdrive:sessions/X"]),
+    ]
+    for cmd, params in allowed:
+        prefix = [] if cmd in ("mkdir", "lsjson") else ["--drive-root-folder-id", "ID"]
+        assert guarded([*prefix, cmd, *params]) is None, cmd
+    for cmd in ("sync", "move", "cat", "size", "touch", "rmdir"):
+        assert "不在白名單" in guarded([cmd, "gdrive:sessions/X"]), cmd
+
+
+def test_numeric_include_and_files_from_value_rules():
+    assert guarded(["--drive-root-folder-id", "ID", "copy", "--transfers", "4",
+                    "gdrive:sessions/X"]) is None
+    assert guarded(["--drive-root-folder-id", "ID", "copy", "--checkers=8",
+                    "gdrive:sessions/X"]) is None
+    assert "不是整數" in guarded(["--drive-root-folder-id", "ID", "copy",
+                                 "--transfers", "many", "gdrive:sessions/X"])
+    assert "不是整數" in guarded(["--drive-root-folder-id", "ID", "copy",
+                                 "--checkers=-1", "gdrive:sessions/X"])
+    assert "不得含 ':'" in guarded(["--drive-root-folder-id", "ID", "copy",
+                                    "--include", "a:b", "gdrive:sessions/X"])
+    assert guarded(["--drive-root-folder-id", "ID", "copy", "--include", "*/session.md",
+                    "gdrive:sessions/X"]) is None
+    assert "不得含 ':'" in guarded(["--drive-root-folder-id", "ID", "copy",
+                                    "--files-from=/Real:x", "gdrive:sessions/X"])
+    assert "不是絕對路徑" in guarded(["--drive-root-folder-id", "ID", "copy",
+                                     "--files-from", "list.txt", "gdrive:sessions/X"])
+    assert "不在腳本暫存目錄下" in guarded(["--drive-root-folder-id", "ID", "copy",
+                                          "--files-from", "/elsewhere/list.txt",
+                                          "gdrive:sessions/X"])
+    assert "MEASURE_R4_TMP" in m.guard_violation(
+        ["--drive-root-folder-id", "ID", "copy", "--files-from", f"{TMP}/list.txt",
+         "gdrive:sessions/X"], FOLDER, config=CONF)
+
+
+def test_ask_password_is_only_ever_false():
+    assert guarded(["--config", CONF, "--ask-password=false", "mkdir",
+                    f"gdrive:{FOLDER}"]) is None
+    assert guarded(["--config", CONF, "--ask-password", "false", "mkdir",
+                    f"gdrive:{FOLDER}"]) is None
+    assert "不是 false" in guarded(["--config", CONF, "--ask-password=true", "mkdir",
+                                    f"gdrive:{FOLDER}"])
+    assert "不是 false" in guarded(["--config", CONF, "--ask-password", "true", "mkdir",
+                                    f"gdrive:{FOLDER}"])
+
+
+def test_missing_flag_value_is_refused():
+    assert "沒有值" in guarded(["--drive-root-folder-id"])
+    assert "沒有值" in guarded(["--config"])
+    assert "沒有值" in guarded(["--drive-root-folder-id", "ID", "copy",
+                                "--files-from"])
 
 
 def test_wrapper_records_rc_and_stderr_of_the_real_rclone(tmp_path):

@@ -24,12 +24,14 @@ sample (seconds, exit code, cold) and p50/p95/max, split cold/hot and overall.
 
 Stop losses (all of them are covered by tests/unit/test_measure_lease_r4.py):
 
-1. rclone target outside the test folder: a wrapper around rclone checks each argv
-   token (a ``--flag=value`` token is split and its value checked too) and exits 97
-   (writing a marker) when any token that contains ``:`` is not ``gdrive:`` plus a
-   path under ``AGORA_FOLDER_NAME``; that refuses another remote, an on-the-fly
-   backend, a connection string, and a local path with a colon in one rule. The run
-   stops at once and does not release/delete through Drive.
+1. rclone target outside the test folder: a wrapper around rclone only lets through the
+   calls agora itself sends (a subcommand and flag allowlist, each flag's value checked:
+   ``--config`` is the very file this run chose, ``--files-from`` is this run's own
+   listing under its temp dirs) and exits 97 (writing a marker) for anything else - an
+   unknown flag such as ``--drive-team-drive``, a boolean flag carrying a value, another
+   remote or an on-the-fly backend, a target token that contains ``:`` but is not
+   ``gdrive:`` plus a path under ``AGORA_FOLDER_NAME``. The run stops at once and does
+   not release/delete through Drive.
 2. any 403/429, or three rclone failures in a row: stop. The wrapper writes each
    real rclone run's rc and stderr to a record, because the lease CLI turns them
    into exit 8 and drops rclone's words; the run reads that record, not agora's
@@ -99,6 +101,22 @@ CALLS_BUDGET_ROUNDS = 12
 MAX_CALLS = 350
 #: The wrapper's exit code for "target outside the test folder".
 GUARD_RC = 97
+#: The only rclone subcommands agora sends on the measured paths (grep of
+#: src/agora/store.py, cache.py and lease.py, 2026-12-07). Anything else is off-target.
+RCLONE_SUBCOMMANDS = frozenset({
+    "lsjson", "copy", "copyto", "delete", "mkdir", "purge", "deletefile",
+})
+#: The flags agora sends and that carry a value; each has its own rule
+#: (`_flag_value_violation`). Anything else that starts with ``-`` is refused.
+RCLONE_VALUE_FLAGS = frozenset({
+    "--config", "--ask-password", "--drive-root-folder-id",
+    "--transfers", "--checkers", "--include", "--files-from",
+})
+#: The flags agora sends that take no value; ``--flag=value`` is refused.
+RCLONE_BOOLEAN_FLAGS = frozenset({
+    "-R", "--no-traverse", "--hash", "--fast-list", "--files-only",
+    "--dirs-only", "--ignore-times", "--checksum",
+})
 #: One lease command may legitimately sit in acquire's 30 s settle plus the read-back.
 CALL_TIMEOUT = 180
 #: AGENTS.md「測試隔離」: every agent store must point inside the playground.
@@ -173,63 +191,117 @@ def _target_violation(target: str, folder: str, root: str | None, cmd: str,
     return f"target {target!r} is not under {folder!r}"
 
 
-def guard_violation(argv: list[str], folder: str) -> str | None:
+def _is_under(path: Path, root: Path) -> bool:
+    """True when `path` (resolved) stays inside `root` (resolved); a symlink that leaves it is not."""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _flag_value_violation(flag: str, value: str, *, config: str | None,
+                          tmp_roots: tuple[str, ...]) -> str | None:
+    """Why one whitelisted flag's value is off-target, or None.
+
+    Each value rule is the one agora's own calls need (grep of src/agora/store.py and
+    the lease path, 2026-12-07): ``--config`` must be exactly the file ``make_env``
+    chose, ``--drive-root-folder-id`` an rclone folder id, ``--transfers`` /
+    ``--checkers`` integers, ``--include`` / ``--files-from`` colon-free (the
+    fail-closed colon rule is about targets, not just positionals), and
+    ``--files-from`` a listing the script itself wrote under its own temp dirs.
+    """
+    if flag == "--config":
+        if config is None:
+            return f"--config {value!r} 沒有 MEASURE_R4_CONF 可比對（fail-closed）"
+        if value != config:
+            return f"--config {value!r} 不是 make_env 指定的 {config!r}"
+        return None
+    if flag == "--ask-password":
+        # agora always turns the prompt off; letting it prompt would fight the agent for
+        # the terminal, and any other value is not a shape agora sends.
+        return None if value == "false" else f"--ask-password={value!r} 不是 false"
+    if flag == "--drive-root-folder-id":
+        return None if re.fullmatch(r"[A-Za-z0-9_-]+", value) else \
+            f"--drive-root-folder-id {value!r} 不是 [A-Za-z0-9_-]+"
+    if flag in ("--transfers", "--checkers"):
+        return None if re.fullmatch(r"[0-9]+", value) else f"{flag} {value!r} 不是整數"
+    if flag == "--include":
+        return None if value and ":" not in value else f"--include {value!r} 不得含 ':'"
+    if flag == "--files-from":
+        if not value or ":" in value:
+            return f"--files-from {value!r} 不得含 ':'"
+        listing = Path(value)
+        if not listing.is_absolute():
+            return f"--files-from {value!r} 不是絕對路徑"
+        if not tmp_roots:
+            return f"--files-from {value!r} 沒有 MEASURE_R4_TMP 可比對（fail-closed）"
+        if not any(_is_under(listing, Path(root)) for root in tmp_roots):
+            return f"--files-from {value!r} 不在腳本暫存目錄下"
+        return None
+    return f"flag {flag!r} 不在白名單"
+
+
+def guard_violation(argv: list[str], folder: str, *, config: str | None = None,
+                    tmp_roots: tuple[str, ...] = ()) -> str | None:
     """The reason this rclone argv would leave the test folder, or None.
 
-    Fail-closed over every token (review 3 on MAS#711). A ``--flag=value`` token is
-    split and its value is checked as well; any token, or split-out value, that
-    contains ``:`` must be ``gdrive:`` plus a path under the test folder
-    (``_target_violation``), otherwise the whole call is off-target. A token
-    without ``:`` is a flag or a plain local path and keeps the old rules.
+    Fail-closed over the *shape* of the call (review 4 on MAS#711). Before this the
+    guard listed what it refused and missed a flag it did not know
+    (``--drive-team-drive``, ``--config`` pointing at another file); now only the
+    calls agora itself sends are allowed at all:
 
-    With ``--drive-root-folder-id`` every relative ``gdrive:`` path is under that
-    root: what must not happen is an absolute path or ``..`` inside it. Without a
-    root id the only two calls allowed are the bootstrap ``mkdir gdrive:<folder>``
-    (creating the test folder itself, or a path normalised under it) and the
-    ``lsjson gdrive: --dirs-only`` that reads the root to find it (#607's
-    folder_id).
+    * the subcommand (the first token that is neither a flag nor a flag's value) must
+      be one agora sends (``RCLONE_SUBCOMMANDS``);
+    * every flag must be in ``RCLONE_VALUE_FLAGS`` / ``RCLONE_BOOLEAN_FLAGS`` - an
+      unknown flag, a boolean flag carrying ``=value``, or ``--`` is off-target;
+    * each value flag follows ``_flag_value_violation`` (``--config`` is the very file
+      ``make_env`` chose, ``--files-from`` is this script's own listing, ...);
+    * every positional value keeps the fail-closed colon rule (``_target_violation``):
+      a value that contains ``:`` must be ``gdrive:`` under the test folder.
+
+    The subcommand is found by parsing, not by skipping a fixed set of words, so the
+    non-root ``mkdir`` / ``lsjson`` exemptions no longer depend on flag order. With
+    ``--drive-root-folder-id`` every relative ``gdrive:`` path is under that root;
+    without one the only two calls allowed are the bootstrap ``mkdir gdrive:<folder>``
+    and the ``lsjson gdrive: --dirs-only`` that reads the root to find it.
     """
     root = None
     words: list[str] = []
     i = 0
     while i < len(argv):
         word = argv[i]
-        if word == "--config":
-            i += 2
-            continue
-        if word.startswith("--config="):
+        if not word.startswith("-"):
+            words.append(word)
             i += 1
             continue
-        if word == "--drive-root-folder-id":
-            if i + 1 >= len(argv):
-                return "rclone --drive-root-folder-id has no value"
-            root = argv[i + 1]
-            if (reason := _target_violation(root, folder, None, "", argv)) is not None:
+        if word == "--":
+            return "argv 含 '--' 終止符，不在白名單"
+        flag, equals, inline = word.partition("=")
+        if flag in RCLONE_VALUE_FLAGS:
+            if equals:
+                value = inline
+                i += 1
+            else:
+                if i + 1 >= len(argv):
+                    return f"rclone {flag} 沒有值"
+                value = argv[i + 1]
+                i += 2
+            if (reason := _flag_value_violation(flag, value, config=config,
+                                                tmp_roots=tmp_roots)) is not None:
                 return reason
-            i += 2
+            if flag == "--drive-root-folder-id":
+                root = value
             continue
-        if word.startswith("--drive-root-folder-id="):
-            root = word.partition("=")[2]
-            if (reason := _target_violation(root, folder, None, "", argv)) is not None:
-                return reason
+        if word in RCLONE_BOOLEAN_FLAGS:
             i += 1
             continue
-        if word.startswith("--ask-password="):
-            i += 1
-            continue
-        words.append(word)
-        i += 1
+        return f"flag {word!r} 不在白名單"
     if not words:
         return "empty rclone command"
     cmd, params = words[0], words[1:]
+    if cmd not in RCLONE_SUBCOMMANDS:
+        return f"rclone 子指令 {cmd!r} 不在白名單"
     for target in params:
-        if target.startswith("-") and "=" in target:
-            flag, _, value = target.partition("=")
-            if ":" in flag:
-                return f"flag {flag!r} 含有 ':'，一律視為越界"
-            if (reason := _target_violation(value, folder, root, cmd, argv)) is not None:
-                return reason
-            continue
         if (reason := _target_violation(target, folder, root, cmd, argv)) is not None:
             return reason
     return None
@@ -248,11 +320,13 @@ import json, os, subprocess, sys
 sys.path.insert(0, {str(PERF_DIR)!r})
 from measure_lease_r4 import GUARD_RC, guard_violation
 
-folder = os.environ["MEASURE_R4_FOLDER"]
+folder_dir = os.environ["MEASURE_R4_FOLDER"]
+config = os.environ.get("MEASURE_R4_CONF")
+tmp_roots = tuple(p for p in os.environ.get("MEASURE_R4_TMP", "").split(os.pathsep) if p)
 argv = sys.argv[1:]
 with open(os.environ["MEASURE_R4_CALLS"], "a", encoding="utf-8") as log:
     log.write(json.dumps(argv) + "\\n")
-bad = guard_violation(argv, folder)
+bad = guard_violation(argv, folder_dir, config=config, tmp_roots=tmp_roots)
 if bad:
     with open(os.environ["MEASURE_R4_MARKER"], "a", encoding="utf-8") as log:
         log.write(json.dumps({{"argv": argv, "why": bad}}) + "\\n")
@@ -356,6 +430,8 @@ def make_env(home_root: Path, *, dry_run: bool, cache: Path, state: Path,
         "AGORA_AGY_CMD": "/nonexistent/agy",
         "AGORA_RCLONE": str(wrapper),
         "MEASURE_R4_FOLDER": folder,
+        "MEASURE_R4_CONF": str(config / "rclone.conf"),
+        "MEASURE_R4_TMP": os.pathsep.join(str(p) for p in (home_root, cache, state, config)),
         "MEASURE_R4_CALLS": str(home_root / "rclone-calls.log"),
         "MEASURE_R4_MARKER": str(home_root / "path-violation.log"),
         "MEASURE_R4_RESULTS": str(home_root / "rclone-results.log"),
