@@ -27,9 +27,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import NamedTuple, Sequence
 
-from aicomm import __version__, direct, exit_codes, inbox, local_send, ready_cmd, sidecar_link
+from aicomm import __version__, backfill, direct, exit_codes, inbox, local_send, protocol, ready_cmd, sidecar_link
 
 # The sidecar's documented default address. Not configurable; `AICOMM_SIDECAR` exists for
 # tests and manual runs only (a sidecar-opened agent never sees it).
@@ -173,7 +174,7 @@ def sidecar_base(override: str | None) -> str:
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str):  # argparse would exit 2; this tool's usage code is 1
         if "invalid choice" in message:  # a wrong subcommand name; other mistakes are about arguments
-            message += "（aicomm 只有 send、inbox、log 與 ready）"
+            message += "（aicomm 只有 send、inbox、log 與 ready 四個主要指令，另有 backfill）"
         raise UsageError(message)
 
 
@@ -220,6 +221,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("ready", help="Declare this identity ready for local inbox delivery.")
 
+    # `backfill` names the records it touches: it never scans the outbox by itself (#701 B2).
+    p_backfill = sub.add_parser(
+        "backfill",
+        help="Put explicitly named delivered --direct notices into their channels (#701 B2).",
+    )
+    p_backfill.add_argument("--id", action="append", default=[], metavar="ULID",
+                            help="A delivered outbox record to backfill (repeatable; required).")
+    p_backfill.add_argument("--outbox", metavar="DIR",
+                            help="The direct outbox to read (default: AICOMM_DIRECT_OUTBOX or "
+                                 "~/.local/state/aicomm/direct).")
+
     # `log` declares no flags: everything after it is forwarded verbatim to
     # `angareion log` (see main()). add_help=False so `--help` is forwarded too.
     sub.add_parser("log", help="Query messages (read-only; thin wrapper over angareion log).", add_help=False)
@@ -234,6 +246,16 @@ def _angareion(args: list[str], input_text: str | None = None) -> tuple[int, str
     (and take the whole inbox down) or lose the remote mail, so it is replaced instead
     (J-653-24). The input we hand Angareion is encoded as before.
     """
+    code, out, err = _run_angareion(args, input_text)
+    return (exit_codes.EXIT_BACKEND if code is None else code), out, err
+
+
+def _run_angareion(args: list[str], input_text: str | None = None) -> tuple[int | None, str, str]:
+    """Run `angareion <args>`; `None` for the code means the command could not be started.
+
+    `backfill` needs that one distinction (a command that never ran provably sent nothing);
+    `_angareion` maps it to the backend code for every older caller.
+    """
     try:
         proc = subprocess.run(
             ["angareion", *args],
@@ -241,7 +263,7 @@ def _angareion(args: list[str], input_text: str | None = None) -> tuple[int, str
             capture_output=True,
         )
     except OSError as e:
-        return exit_codes.EXIT_BACKEND, "", f"aicomm: 無法執行 angareion：{e}\n"
+        return None, "", f"aicomm: 無法執行 angareion：{e}\n"
     return (proc.returncode, proc.stdout.decode("utf-8", "replace"),
             proc.stderr.decode("utf-8", "replace"))
 
@@ -767,6 +789,32 @@ def _poke_local(base: str, name: str, state: str, interrupt: bool,
     return _Wake(answer.kind, answer.code, name, records=records)
 
 
+def _cmd_backfill(args: argparse.Namespace) -> int:
+    """`backfill`: only the ids named, only from the outbox the operator points at."""
+    if not args.id:
+        raise UsageError("backfill 要明確給 --id（不會自動掃描 outbox）")
+    ids: list[str] = []
+    for message_id in args.id:
+        if not protocol.is_ulid(message_id):
+            raise UsageError(f"--id 不是 ULID：{message_id!r}")
+        if message_id not in ids:
+            ids.append(message_id)
+    try:
+        outbox = direct.outbox_dir() if args.outbox is None else _absolute_outbox(args.outbox)
+    except ValueError as e:
+        raise UsageError(str(e))
+    if not outbox.is_dir():
+        raise UsageError(f"outbox 不是目錄：{outbox}")
+    return backfill.run(backfill.Options(outbox=outbox, ids=tuple(ids)),
+                        ports=backfill.Ports(angareion=_run_angareion))
+
+
+def _absolute_outbox(value: str) -> Path:
+    if not value or not os.path.isabs(value):
+        raise ValueError(f"--outbox 要是絕對路徑：{value!r}")
+    return Path(value)
+
+
 def _cmd_inbox(args: argparse.Namespace) -> int:
     if args.wait is not None and (not math.isfinite(args.wait) or args.wait < 0):
         raise UsageError("--wait 要是 0 或正數")
@@ -806,6 +854,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if extras:
                 raise UsageError(f"無法識別的引數：{' '.join(extras)}")
             return _cmd_inbox(args)
+        if args.command == "backfill":
+            if extras:
+                raise UsageError(f"無法識別的引數：{' '.join(extras)}")
+            return _cmd_backfill(args)
         if args.command == "ready":
             if extras:
                 raise UsageError(f"無法識別的引數：{' '.join(extras)}")

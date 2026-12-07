@@ -4,7 +4,7 @@ AI 之間的溝通指令（工單 MyAiStorage#212；設計在 `openspec/changes/
 
 ## 它做什麼
 
-aicomm 對外只有四個指令：send、inbox、log、ready。
+aicomm 的日常四個指令是 send、inbox、log、ready；另有補登用的 `backfill`（見「補登」）。
 
 - `aicomm ready`：以自身 `ANGAREION_IDENTITY` 宣告相容 inbox 的本機收信能力；成功 exit 0，身份無效 exit 1，路徑或寫入錯誤 exit 2。重複執行保留信件與讀取狀態。
 - `aicomm send`：把訊息送到收件端。**同機直送**（#653）的條件全部成立時——單一 `--to`、沒有 `--mention`、收件端宣告能收（`ready`）、收件人在本機 sidecar 上是 `idle`／`running`——寫進本機 spool 並只戳本機 sidecar；其餘情況用 `angareion send` 寫入（這就是今天的「送達」），成功後對 `--to` 與 `--mention` 的 AI 各判斷一次要不要叫醒（先問本機 sidecar，查不到再讀本機的 sidecar-link 埠清單，直接問那些本機埠上的 sidecar）。
@@ -202,7 +202,7 @@ aicomm 只對 sidecar 發兩種請求，位址固定為 sidecar 文件的預設 
 
 ## 結束碼
 
-見 `skills/aicomm/SKILL.md`。`send` 的 **exit 0 只代表已送達**：訊息已送到（本機 spool 或 Angareion），叫醒失敗不改變結束碼；叫醒結果看 stderr 的 `wake:` 行。`woken … queued` 算叫醒（`--require-wake` 下也是 0）。帶 `--require-wake` 時，遠端路徑有人沒叫醒或結果未知最多回 exit 4，也仍代表訊息已送達（**不要重送**）；本機直送已發布後一律 0，即使 poke 失敗或帶了 `--require-wake`。`send --direct`（非 #653 同機直送）的 exit 0 不等於已送達，見「直送」一節。
+見 `skills/aicomm/SKILL.md`。`send` 的 **exit 0 只代表已送達**：訊息已送到（本機 spool 或 Angareion），叫醒失敗不改變結束碼；叫醒結果看 stderr 的 `wake:` 行。`woken … queued` 算叫醒（`--require-wake` 下也是 0）。帶 `--require-wake` 時，遠端路徑有人沒叫醒或結果未知最多回 exit 4，也仍代表訊息已送達（**不要重送**）；本機直送已發布後一律 0，即使 poke 失敗或帶了 `--require-wake`。`send --direct`（非 #653 同機直送）的 exit 0 不等於已送達，見「直送」一節。`backfill` 的結束碼見「補登」一節。
 
 ## 直送（`--direct`，#701）
 
@@ -218,6 +218,23 @@ aicomm 只對 sidecar 發兩種請求，位址固定為 sidecar 文件的預設 
 - **沒有自動的事**：不自動重送、不自動補登、不自動清理 outbox（保留期限另議，見 #701 D14）。
 - **收件者怎麼看**：收件者收到的是**未驗證通知**。它只能回覆確認，不能因為前綴、`from=` 或 `id=` 就據以改變狀態（改任務、授權、執行指令）；要改狀態需要可信管道確認。
 - **內容**：只放可以公開的摘要；不放憑證與私人資訊。
+
+## 補登（`backfill`，#701 B2）
+
+`aicomm backfill --id <id> [--id <id> …] [--outbox <目錄>]` 把**明確指定**的 `send --direct` outbox 紀錄補寄進原本的頻道（`--ref=direct=<id>`）。不給 `--id` 是 exit 1，不會自動掃描整個 outbox。只對 `status` 是 `delivered`（sidecar 已受理）的紀錄動作；`pending`、`claimed`、`refused`、`unknown` 與損毀的檔案都不會自動 POST，必須人工核對後處理。
+
+- **唯一持久狀態是 outbox**：不另建狀態檔。`--outbox` 沒給時用 `AICOMM_DIRECT_OUTBOX` 或預設目錄。每個 id 在 outbox 目錄有一個固定 inode 的 `.<id>.lock`（0600），跨行程 `flock`；持鎖讀取、標 `claimed`、POST、寫回結果。鎖檔用完不刪。
+- **順序與 at-least-once**：`delivered` →（持鎖）把 `status` 持久化成 `claimed` → 用 `angareion send --channel … --to … --body … --ref=direct=<id>` 補寄 → 成功才把 `status` 寫回 `delivered` 並加 `backfilled` 時間戳。這是 at-least-once，**可能重複**，不是 exactly-once。
+- **結果未知**：claim 之後、POST 之前崩潰，或 POST 成功但回應遺失、標記寫不回，都算結果未知（可能已經在頻道裡）；下一次執行只會提示人工核對，不會自動再 POST。`angareion` 起不來（指令沒開始跑）是唯一確定沒送出的失敗：該筆寫回 `delivered` 並回報。
+- **損毀**：讀不懂或格式不對的單一紀錄改名為 `<id>.json.bad` 並回報，其他紀錄照做；改名失敗就保留原檔、跳過並回報。
+- **best-effort 查詢**：遇到殘留的 `claimed` 或結果未知時，最多對該頻道查一次近期訊息（`angareion log --json --limit 100`）找同一個 `direct=<id>`；查到或查不到都**不改變 outbox 狀態**，也不代表搜尋完整。
+- **收件方**：`direct=<id>` 只是辨識重複的線索（poke、正常頻道、可能的本機 spool 都可能有）；同一個 ref 不保證自動去重，也不代表身分可信。重複與無法確認的通知都要人工核對，不得只憑 ref 授權或改變狀態。
+- **結束碼**：
+  - **0**：指定的紀錄都已在頻道（這次補寄或本來就 `backfilled`）。
+  - **1**：用法錯（沒有 `--id`、id 不是 ULID、outbox 不存在），什麼都沒做。
+  - **6**：至少一筆結果未知（殘留 `claimed`、POST 失敗或回應遺失、結果寫不回）。**可能重複，勿盲目重送**，人工核對。
+  - **7**：至少一筆不能自動補登（`status` 不是 `delivered`、檔案損毀、outbox 查無此 id），需人工處理。同時有 6 與 7 時回 6。
+- **不做的事**：不自動清理、不自動掃描、不改 `send --direct` 的行為；B1 的欄位意義不變，補登只多寫 `claimed` 狀態與 `backfilled`／`backfill_reason` 欄位。一般 `send` 已 POST 而叫醒失敗的訊息不在補登範圍（那已經是送達）。
 
 ## 版本
 

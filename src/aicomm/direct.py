@@ -182,10 +182,11 @@ def _rename(source: str, target: Path) -> None:
     os.replace(source, target)
 
 
-def _write_record(directory: Path, name: str, record: dict) -> None:
+def write_record(directory: Path, name: str, record: dict) -> None:
     """Write one outbox file atomically: a 0600 temp file, fsynced, then renamed over the name.
 
     A failure at any step removes the temp file and leaves an existing `name` untouched.
+    `send --direct` and `backfill` share this one writer, so both publish the same format.
     """
     data = (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd, temp = tempfile.mkstemp(dir=directory, prefix=f".{name}.", suffix=".tmp")
@@ -389,8 +390,8 @@ def send(*, channel: str, to: str | None, body: str, identity: str | None,
     try:
         directory = outbox_dir()
         _ensure_dir(directory)
-        _write_record(directory, f"{message_id}.json",
-                      _record(message, to, channel, STATUS_PENDING, "-", ""))
+        write_record(directory, f"{message_id}.json",
+                     _record(message, to, channel, STATUS_PENDING, "-", ""))
     except ValueError as e:
         return _usage(str(e))
     except (OSError, RuntimeError) as e:
@@ -402,9 +403,9 @@ def send(*, channel: str, to: str | None, body: str, identity: str | None,
     result = deliver(local_base, to, message_id, text, wakeable)
     code = _EXIT_OF[result.outcome]
     try:
-        _write_record(directory, f"{message_id}.json",
-                      _record(message, to, channel, _STATUS_OF[result.outcome],
-                              result.route, result.reason))
+        write_record(directory, f"{message_id}.json",
+                     _record(message, to, channel, _STATUS_OF[result.outcome],
+                             result.route, result.reason))
     except (OSError, RuntimeError):
         # The poke's answer is not on disk: the sidecar may have taken it, so this is unknown.
         sys.stderr.write(f"direct: {message_id} unknown - {REASON_RECORD}；未知，勿重送\n")
