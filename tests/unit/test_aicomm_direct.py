@@ -279,6 +279,9 @@ def test_d5_a_200_with_missing_or_unexpected_fields_is_still_accepted_exit_0(wor
 @pytest.mark.parametrize("status, payload", [
     (409, b'{"error": {"code": "agent_not_running"}}'),
     (409, b'{"error": {"code": "agent_awaiting_answer"}}'),
+    # The flat shapes (`code`, a string `error`) are the same refusal (#704 §7.6).
+    (409, b'{"code": "agent_not_running"}'),
+    (409, b'{"error": "agent_awaiting_answer"}'),
     (400, b'{"error": {"code": "bad_request"}}'),
     (403, b'{"error": "forbidden"}'),
     (404, b'{"error": "agent_not_found"}'),
@@ -312,11 +315,17 @@ def test_d5_no_sidecar_and_no_link_is_exit_5_and_says_peer_unavailable(world, ou
 # ---------------------------------------------------------------- D6: unknown, never resent
 
 
+# A 409 whose body is nested too deeply to decode is still an unknown answer, not a crash:
+# `json.loads` gives up with RecursionError, which `sidecar_api.answer_fields` catches.
+DEEP_JSON_409 = b'{"poke_id":' + b"[" * 200000 + b"]" * 200000 + b"}"
+
+
 @pytest.mark.parametrize("status, payload", [
     (409, b'{"error": {"code": "poke_timeout"}}'),
     (409, b'{"error": {"code": "something_new"}}'),
     (500, b'{"error": "boom"}'),
     (503, b""),
+    pytest.param(409, DEEP_JSON_409, id="deep-json"),
 ])
 def test_d6_an_unknown_answer_is_exit_6_unknown_and_never_resent(world, outbox, monkeypatch, capsys, status, payload):
     local_agent(world)

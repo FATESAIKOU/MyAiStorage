@@ -151,6 +151,33 @@ def test_c8_the_new_modules_take_the_codes_from_exit_codes_and_do_not_import_cli
     assert modules <= {"exit_codes", "protocol", "spool"}, modules
 
 
+def test_c8_the_sidecar_api_module_is_standard_library_only():
+    """#704: the shared sidecar reading is pure, and imports no `aicomm` module at all."""
+    assert _aicomm_modules("sidecar_api.py") == set()
+    assert _outside_the_standard_library(_imports_in(_tree("sidecar_api.py"))) == set()
+
+
+def test_c8_direct_takes_the_codes_from_exit_codes_and_does_not_import_cli():
+    """#704: `direct` now also reads `sidecar_api`; the reverse import is still refused."""
+    modules = _aicomm_modules("direct.py")
+    assert "exit_codes" in modules
+    assert "cli" not in modules
+    assert "sidecar_api" in modules
+    assert modules <= {"exit_codes", "protocol", "sidecar_link", "sidecar_api"}, modules
+
+
+@pytest.mark.parametrize("code", ["EXIT_REFUSED", "EXIT_UNKNOWN", "EXIT_BACKFILL_MANUAL"])
+def test_c8_the_other_exit_codes_are_defined_once_too(code):
+    """The hardening for the codes the five-code test does not cover (#704 n1)."""
+    bound = []
+    for path in sorted(SRC.glob("*.py")):
+        if path.name == "exit_codes.py":
+            continue
+        names = _module_level_names(ast.parse(path.read_text(encoding="utf-8")))
+        bound.extend(f"{path.name}:{name}" for name in sorted(names & {code}))
+    assert bound == []
+
+
 def test_c8_cli_takes_the_codes_from_exit_codes():
     assert "exit_codes" in _aicomm_modules("cli.py")
 
