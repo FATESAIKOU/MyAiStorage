@@ -153,7 +153,8 @@ aicomm 沒有名單、角色或權限的硬控制；每一次成功的戳都是�
 
 - **at-least-once，可能重複**：`delivered` → 標 `claimed` → `angareion send … --ref=direct=<id>` → 成功才寫回 `delivered`＋`backfilled`。claim 後崩潰、回應遺失或標記失敗都算未知（可能已補寄），下次只提示、不自動重送。`angareion` 起不來是確定沒送出，該筆寫回 `delivered`。
 - **每 id 一個固定 inode 鎖檔**：outbox 目錄的 `.<id>.lock`（0600），跨行程 `flock`；持鎖 claim／POST／寫回。鎖檔不刪。
-- **損毀檔**改名 `<id>.json.bad` 並回報，其他照做；改名失敗就保留、跳過、回報。
+- **損毀檔**改名 `<id>.json.bad`（同名已存在就 `.bad.1`、`.bad.2`…，不覆蓋舊證據）並回報，其他照做；改名失敗或讀不到（I/O、權限）就保留原檔、跳過、回報。
+- **兩種 `unknown`**：`send --direct` 的是 sidecar 戳可能已被受理；補登的是補登 POST 結果不明並帶 `backfill_reason`。兩者都用 `status=unknown`，看 `backfill_reason` 分；殘留 `claimed` 一律視為補登未知。
 - **best-effort 查詢**：`claimed` 或結果未知時最多查一次近期同 `direct=<id>`；查到與否都不改狀態、不代表搜尋完整。
 - **收件方**：`direct=<id>` 只是重複辨識線索；不自動去重、不據此授權或改狀態，重複與無法確認要人工核對。
 

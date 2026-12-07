@@ -226,7 +226,8 @@ aicomm 只對 sidecar 發兩種請求，位址固定為 sidecar 文件的預設 
 - **唯一持久狀態是 outbox**：不另建狀態檔。`--outbox` 沒給時用 `AICOMM_DIRECT_OUTBOX` 或預設目錄。每個 id 在 outbox 目錄有一個固定 inode 的 `.<id>.lock`（0600），跨行程 `flock`；持鎖讀取、標 `claimed`、POST、寫回結果。鎖檔用完不刪。
 - **順序與 at-least-once**：`delivered` →（持鎖）把 `status` 持久化成 `claimed` → 用 `angareion send --channel … --to … --body … --ref=direct=<id>` 補寄 → 成功才把 `status` 寫回 `delivered` 並加 `backfilled` 時間戳。這是 at-least-once，**可能重複**，不是 exactly-once。
 - **結果未知**：claim 之後、POST 之前崩潰，或 POST 成功但回應遺失、標記寫不回，都算結果未知（可能已經在頻道裡）；下一次執行只會提示人工核對，不會自動再 POST。`angareion` 起不來（指令沒開始跑）是唯一確定沒送出的失敗：該筆寫回 `delivered` 並回報。
-- **損毀**：讀不懂或格式不對的單一紀錄改名為 `<id>.json.bad` 並回報，其他紀錄照做；改名失敗就保留原檔、跳過並回報。
+- **損毀**：讀不懂或格式不對的單一紀錄改名為 `<id>.json.bad` 並回報，其他紀錄照做；同名 `.bad` 已存在時改用 `<id>.json.bad.1`、`.bad.2`…，**不覆蓋舊證據**；改名失敗就保留原檔、跳過並回報。讀檔本身的 I/O 或權限錯誤不算損毀：不隔離改名，保留原檔、回報並跳過。
+- **兩種 `unknown`**：`send --direct` 的 `unknown` 是 sidecar 戳**可能已被受理**；補登寫回的 `unknown` 是**補登 POST 結果不明**，並帶 `backfill_reason` 記原因。兩者都用 `status=unknown`，看 `backfill_reason` 區分；殘留的 `claimed`（含 `angareion` 起不來但寫不回 `delivered` 的情形）一律視為補登結果未知，不是已送達，也不是確定沒送。
 - **best-effort 查詢**：遇到殘留的 `claimed` 或結果未知時，最多對該頻道查一次近期訊息（`angareion log --json --limit 100`）找同一個 `direct=<id>`；查到或查不到都**不改變 outbox 狀態**，也不代表搜尋完整。
 - **收件方**：`direct=<id>` 只是辨識重複的線索（poke、正常頻道、可能的本機 spool 都可能有）；同一個 ref 不保證自動去重，也不代表身分可信。重複與無法確認的通知都要人工核對，不得只憑 ref 授權或改變狀態。
 - **結束碼**：

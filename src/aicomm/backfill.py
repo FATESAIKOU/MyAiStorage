@@ -150,9 +150,19 @@ def _record_problem(record: object, message_id: str) -> str | None:
     return None
 
 
-def _quarantine(outbox: Path, path: Path, message_id: str, why: str) -> Outcome:
-    """Rename a corrupt record to `<name>.bad`; if that fails, keep it and skip it."""
+def _bad_name(path: Path) -> Path:
+    """The first unused `<name>.bad`, then `.bad.1`, `.bad.2` …: old evidence is never lost."""
     target = path.with_name(path.name + BAD_SUFFIX)
+    number = 0
+    while os.path.lexists(target):
+        number += 1
+        target = path.with_name(f"{path.name}{BAD_SUFFIX}.{number}")
+    return target
+
+
+def _quarantine(outbox: Path, path: Path, message_id: str, why: str) -> Outcome:
+    """Set a corrupt record aside under a free `<name>.bad[.N]`; if that fails, keep it."""
+    target = _bad_name(path)
     try:
         _move_bad(path, target)
     except OSError as e:
@@ -186,7 +196,8 @@ def _under_lock(outbox: Path, message_id: str, ports: Ports,
     except FileNotFoundError:
         return _manual(message_id, "outbox 沒有這筆（查無此 id）")
     except OSError as e:
-        return _quarantine(outbox, path, message_id, f"讀不到（{_error(e)}）")
+        # A read error (EIO, permissions) says nothing about the file: keep it, report it.
+        return _manual(message_id, f"讀不到（{_error(e)}），原檔保留")
     except ValueError:
         return _quarantine(outbox, path, message_id, "讀不懂")
     problem = _record_problem(record, message_id)
@@ -225,7 +236,13 @@ def _post(outbox: Path, path: Path, record: dict, message_id: str, ports: Ports,
         try:
             direct.write_record(outbox, path.name, record)
         except (OSError, RuntimeError) as e:
-            return _manual(message_id, f"angareion 起不來（{e}）且寫不回 delivered，未送出")
+            # The claim stays on disk, so the next run reads it as `claimed` and reports
+            # unknown; report the same thing now instead of a `manual` that says it is settled.
+            hint = _query(ports, queries, record.get("channel"), message_id)
+            return _unknown(
+                message_id,
+                f"angareion 起不來（當次確定沒送出）但寫不回 delivered（{e}），紀錄留在 claimed",
+                hint)
         return _manual(message_id, "angareion 起不來，確定沒送出")
     if code != 0:
         return _finish_unknown(outbox, path, record, message_id, ports, queries,
