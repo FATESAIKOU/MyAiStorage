@@ -61,6 +61,7 @@ def test_c8_direct_uses_shared_exit_codes():
     tree = ast.parse(Path(direct.__file__).read_text())
     imports = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and (n.level == 1 or n.module == "aicomm")]
     assert any(a.name == "exit_codes" for n in imports for a in n.names)
+    assert any(a.name == "sidecar_api" for n in imports for a in n.names)
     assert not any(a.name == "cli" for n in imports for a in n.names)
     used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
             and isinstance(n.value, ast.Name) and n.value.id == "exit_codes"}

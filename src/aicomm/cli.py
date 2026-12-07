@@ -30,7 +30,8 @@ import urllib.request
 from pathlib import Path
 from typing import NamedTuple, Sequence
 
-from aicomm import __version__, backfill, direct, exit_codes, inbox, local_send, protocol, ready_cmd, sidecar_link
+from aicomm import (__version__, backfill, direct, exit_codes, inbox, local_send, protocol,
+                    ready_cmd, sidecar_api, sidecar_link)
 
 # The sidecar's documented default address. Not configurable; `AICOMM_SIDECAR` exists for
 # tests and manual runs only (a sidecar-opened agent never sees it).
@@ -54,8 +55,9 @@ PEER_POKE_TIMEOUT = 5.0
 # record, never pasted into the recipient's input.
 WAKE_TEXT = "有新訊息：請執行 aicomm inbox。"
 # `via` is who poked (self-declared, a hint and not proof); both fit `^[a-z][a-z0-9-]{0,31}$`.
-POKE_VIA_LOCAL = "aicomm"
-POKE_VIA_PEER = "aicomm-peer"
+# The values themselves live in `sidecar_api`, which `direct` reads too.
+POKE_VIA_LOCAL = sidecar_api.VIA_LOCAL
+POKE_VIA_PEER = sidecar_api.VIA_PEER
 # `ref` is the message id; the sidecar answers 400 to any other shape, so check before sending.
 # Kept apart from RECORD_ID_RE below although the shape is the same today.
 POKE_REF_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -63,18 +65,20 @@ POKE_REF_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # The reason codes of the `wake:` line (design of MyAiStorage#368 §3.7). The docs list
 # exactly these two groups; `state-` and `http-` are prefixes (`state-<state>`,
 # `http-<code>`). A new code means changing the design first, then these and the docs.
-REASON_NOT_FOUND = "not-found"
-REASON_PEER_UNAVAILABLE = "peer-unavailable"
-REASON_LOOKUP_INCOMPLETE = "lookup-incomplete"
+# The codes `direct` also writes come from `sidecar_api` (one value, two readers); the ones
+# only this module writes stay here.
+REASON_NOT_FOUND = sidecar_api.REASON_NOT_FOUND
+REASON_PEER_UNAVAILABLE = sidecar_api.REASON_PEER_UNAVAILABLE
+REASON_LOOKUP_INCOMPLETE = sidecar_api.REASON_LOOKUP_INCOMPLETE
 REASON_PEER_PORT_OUT_OF_RANGE = "peer-port-out-of-range"
 REASON_PEER_BAD_ANSWER = "peer-bad-answer"
-REASON_BAD_ANSWER = "bad-answer"
+REASON_BAD_ANSWER = sidecar_api.REASON_BAD_ANSWER
 REASON_BAD_NAME = "bad-name"
-REASON_AGENT_NOT_RUNNING = "agent-not-running"
-REASON_AWAITING_ANSWER = "awaiting-answer"
-REASON_STATE = "state-"  # `state-<state>`
-REASON_HTTP = "http-"    # `http-<code>`
-REASON_POKE_TIMEOUT = "poke-timeout"
+REASON_AGENT_NOT_RUNNING = sidecar_api.REASON_AGENT_NOT_RUNNING
+REASON_AWAITING_ANSWER = sidecar_api.REASON_AWAITING_ANSWER
+REASON_STATE = sidecar_api.REASON_STATE  # `state-<state>`
+REASON_HTTP = sidecar_api.REASON_HTTP    # `http-<code>`
+REASON_POKE_TIMEOUT = sidecar_api.REASON_POKE_TIMEOUT
 REASON_POKE_ERROR = "poke-error"
 REASON_INTERNAL_ERROR = "internal-error"
 
@@ -110,11 +114,12 @@ LINK_REASONS = {
 
 # What one port said when the recipient was looked up there (#457 design §3.3). A port that
 # answers, or answers something unreadable, is part of the answer; a 404 or a port that
-# could not be asked is not part of it.
-QUERY_ABSENT = "absent"
-QUERY_ANSWERED = "answered"
-QUERY_UNREADABLE = "unreadable"
-QUERY_UNREACHABLE = "unreachable"
+# could not be asked is not part of it. The values are `sidecar_api`'s; `direct` reads the
+# same lookup classes with its own name for the unreadable-200 case.
+QUERY_ABSENT = sidecar_api.ABSENT
+QUERY_ANSWERED = sidecar_api.FOUND
+QUERY_UNREADABLE = sidecar_api.UNREADABLE
+QUERY_UNREACHABLE = sidecar_api.UNREACHABLE
 
 # The three kinds of a `wake:` line, and the woken code of the local sidecar. A woken code
 # is `local` or `peer:<port>[,<port>…]` (the ports of the sidecars on other machines).
@@ -125,17 +130,21 @@ WAKE_LOCAL = "local"
 # `queued` modifies `woken` (the recipient was busy, so the poke waits for its next turn).
 # It is never a reason code: `not-woken`/`unknown` keep the codes of `REASON_*`.
 WAKE_QUEUED = "queued"
+# The wake table: the message is already delivered, so a poke that failed is only
+# `not-woken` - every refusal slot is the same code on purpose (never `unknown`, #701 D4).
+WAKE_POKE_POLICY = sidecar_api.PokePolicy(WAKE_WOKEN, WAKE_NOT_WOKEN, WAKE_NOT_WOKEN,
+                                          WAKE_NOT_WOKEN, WAKE_NOT_WOKEN)
 
 # The optional fields of a poke answer (MyLinuxPool#786, poke-records-v1): the sidecar's
 # record id and whether the poke was queued. A record id is used only when it is exactly
 # one token of this shape, so no answer can turn one `wake:` line into two or forge a field.
 RECORD_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-POKE_OUTCOME_QUEUED = "queued"
+POKE_OUTCOME_QUEUED = sidecar_api.QUEUED
 
 TICKET_RE = re.compile(r"^[A-Za-z0-9._-]+#[0-9]+$")
 # One recipient gets exactly one `wake:` line, so a reason code is one token: a `state`
 # with a blank or a newline cannot be spelled as `state-<state>` and is a `bad-answer`.
-STATE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
+# That rule lives in `sidecar_api.state_reason` (with the `malformed` code each path passes).
 WAKEABLE_STATES = ("idle", "running")
 
 
@@ -352,23 +361,7 @@ def _unknown(name: str, code: str, *, records: tuple[str, ...] = ()) -> _Wake:
 
 def _agent_state(body: bytes) -> str | None:
     """The `state` of a `GET /agents/<id>` answer; None when the answer cannot be read."""
-    try:
-        answer = json.loads(body)
-    except (ValueError, RecursionError):  # too deep is unreadable too (#420)
-        return None
-    state = answer.get("state") if isinstance(answer, dict) else None
-    return state if isinstance(state, str) else None
-
-
-def _answer_fields(body: bytes) -> dict | None:
-    """The top-level JSON object of a poke answer, or None when the body cannot be read."""
-    try:
-        answer = json.loads(body)
-    except (ValueError, RecursionError):
-        # A body nested too deeply is as unreadable as one that is not JSON: the decoder
-        # gives up with RecursionError instead of ValueError (#412).
-        return None
-    return answer if isinstance(answer, dict) else None
+    return sidecar_api.agent_state(sidecar_api.answer_fields(body))
 
 
 def _record_id(answer: dict | None) -> str | None:
@@ -377,41 +370,6 @@ def _record_id(answer: dict | None) -> str | None:
     if isinstance(value, str) and RECORD_ID_RE.fullmatch(value):
         return value
     return None
-
-
-def _error_code(answer: dict | None) -> str | None:
-    """The first error code an answer spells: nested `error.code`, `code`, string `error`.
-
-    One body is one error, so the first of those that is a string settles it - a code we do
-    not know does not fall through to a second shape (design D-7 / L-4).
-    """
-    if answer is None:
-        return None
-    nested = answer.get("error")
-    if isinstance(nested, dict):
-        value = nested.get("code")
-        if isinstance(value, str):
-            return value
-    for field in ("code", "error"):
-        value = answer.get(field)
-        if isinstance(value, str):
-            return value
-    return None
-
-
-def _refusal_code(answer: dict | None) -> str:
-    """Why a poke got 409: `agent-not-running`, `awaiting-answer`, or plain `http-409`.
-
-    The sidecar's error body is nested (`{"error": {"code": …}}`); the flat shapes
-    (`{"code": …}`, `{"error": "<string>"}`) stay readable. Anything else - unreadable
-    body, no string code, a code we do not know - is just the HTTP status.
-    """
-    value = _error_code(answer)
-    if value == "agent_not_running":
-        return REASON_AGENT_NOT_RUNNING
-    if value == "agent_awaiting_answer":
-        return REASON_AWAITING_ANSWER
-    return f"{REASON_HTTP}409"
 
 
 class _PokeAnswer(NamedTuple):
@@ -426,20 +384,17 @@ class _PokeAnswer(NamedTuple):
 def _poke_answer(status: int, body: bytes) -> _PokeAnswer:
     """Read a poke answer - the table the local poke and every peer poke share.
 
-    200 is `woken local`; 409 carries its reason in the body (`_refusal_code`); anything
-    else is `http-<status>`. Any answer may carry a usable `poke_id`; only a 200 may say
-    the poke was queued (`poke_outcome`, and only the exact value `queued`). Neither
-    changes kind or reason. Only this table is shared: the transport-level outcomes (a
-    timeout, a broken connection) stay with each side's caller.
+    200 is `woken local`; 409 carries its reason in the body; anything else is
+    `http-<status>`. Any answer may carry a usable `poke_id`; only a 200 may say the poke
+    was queued (`poke_outcome`, and only the exact value `queued`). Neither changes kind or
+    reason. Only this table is shared: the transport-level outcomes (a timeout, a broken
+    connection) stay with each side's caller. The classes are `sidecar_api.classify_poke`
+    with this path's policy (`WAKE_POKE_POLICY`); `local` is how `wake:` says 200.
     """
-    answer = _answer_fields(body)
-    poke_id = _record_id(answer)
-    if status == 200:
-        outcome = answer.get("poke_outcome") if answer is not None else None
-        return _PokeAnswer(WAKE_WOKEN, WAKE_LOCAL, poke_id, outcome == POKE_OUTCOME_QUEUED)
-    if status == 409:
-        return _PokeAnswer(WAKE_NOT_WOKEN, _refusal_code(answer), poke_id)
-    return _PokeAnswer(WAKE_NOT_WOKEN, f"{REASON_HTTP}{status}", poke_id)
+    answer = sidecar_api.answer_fields(body)
+    verdict = sidecar_api.classify_poke(status, answer, WAKE_POKE_POLICY)
+    code = WAKE_LOCAL if verdict.kind == WAKE_WOKEN else verdict.reason
+    return _PokeAnswer(verdict.kind, code, _record_id(answer), verdict.queued)
 
 
 def _poke_ref(out: str) -> str | None:
@@ -450,10 +405,7 @@ def _poke_ref(out: str) -> str | None:
 
 def _poke_body(interrupt: bool, via: str, message_id: str | None) -> dict:
     """The one poke body, local and cross-machine alike; no `ref` key without a valid id."""
-    body: dict = {"text": WAKE_TEXT, "interrupt": interrupt, "via": via}
-    if message_id is not None:
-        body["ref"] = message_id
-    return body
+    return sidecar_api.poke_payload(WAKE_TEXT, interrupt=interrupt, via=via, ref=message_id)
 
 
 def _local_port(base: str) -> int:
@@ -476,14 +428,9 @@ def _query_port(quoted: str, port: int, timeout: float) -> tuple[str, str | None
         status, body = _request("GET", url, None, timeout)
     except (OSError, urllib.error.URLError, http.client.HTTPException):
         return QUERY_UNREACHABLE, None
-    if status == 404:
-        return QUERY_ABSENT, None
-    if status != 200:
-        return QUERY_UNREACHABLE, None
-    state = _agent_state(body)
-    if state is None:
-        return QUERY_UNREADABLE, None
-    return QUERY_ANSWERED, state
+    lookup = sidecar_api.classify_lookup(status, sidecar_api.answer_fields(body),
+                                         unreadable=QUERY_UNREADABLE)
+    return lookup.kind, lookup.state
 
 
 def _is_refused(error: BaseException) -> bool:
@@ -573,8 +520,8 @@ def _wake_elsewhere(base: str, name: str, interrupt: bool, message_id: str | Non
             continue
         if state not in WAKEABLE_STATES:
             # `state-<state>` must stay one token on the one line this recipient gets.
-            code = f"{REASON_STATE}{state}" if STATE_TOKEN_RE.fullmatch(state) else REASON_PEER_BAD_ANSWER
-            answers.append((port, _not_woken(name, code)))
+            reason = sidecar_api.state_reason(state, malformed=REASON_PEER_BAD_ANSWER)
+            answers.append((port, _not_woken(name, reason)))
             continue
         answers.append((port, _poke_port(name, quoted, port, state, interrupt, message_id)))
     if not answers:
@@ -617,9 +564,7 @@ def _wake_one_inner(base: str, name: str, interrupt: bool, message_id: str | Non
     if state is None:
         return _not_woken(name, REASON_BAD_ANSWER)
     if state not in WAKEABLE_STATES:
-        if not STATE_TOKEN_RE.fullmatch(state):
-            return _not_woken(name, REASON_BAD_ANSWER)
-        return _not_woken(name, f"{REASON_STATE}{state}")
+        return _not_woken(name, sidecar_api.state_reason(state, malformed=REASON_BAD_ANSWER))
     payload = _poke_body(bool(interrupt and state == "running"), POKE_VIA_LOCAL, message_id)
     try:
         status, body = _request("POST", f"{base}/agents/{quoted}/poke", payload, POKE_TIMEOUT)

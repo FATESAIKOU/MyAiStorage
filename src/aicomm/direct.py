@@ -25,7 +25,6 @@ import contextlib
 import http.client
 import json
 import os
-import re
 import stat
 import sys
 import tempfile
@@ -35,7 +34,7 @@ import urllib.parse
 from pathlib import Path
 from typing import NamedTuple
 
-from aicomm import exit_codes, protocol, sidecar_link
+from aicomm import exit_codes, protocol, sidecar_api, sidecar_link
 
 # The outbox: `AICOMM_DIRECT_OUTBOX` (an absolute path; tests and manual runs) or the default
 # under home. Nothing is ever deleted from it by this module (design D14).
@@ -55,8 +54,8 @@ POKE_TEXT_MAX_BYTES = 1000
 POKE_JSON_MAX_BYTES = 4096
 
 # Via values: the same two the other poke paths use, so the sidecar sees no new value.
-VIA_LOCAL = "aicomm"
-VIA_PEER = "aicomm-peer"
+VIA_LOCAL = sidecar_api.VIA_LOCAL
+VIA_PEER = sidecar_api.VIA_PEER
 
 GET_TIMEOUT = 3.0
 POKE_TIMEOUT = 5.0
@@ -79,26 +78,29 @@ _EXIT_OF = {
 }
 
 # Reasons: a reason code is one token, the same vocabulary `aicomm send` uses where they overlap.
-REASON_NOT_FOUND = "not-found"
-REASON_PEER_UNAVAILABLE = "peer-unavailable"
-REASON_LOOKUP_INCOMPLETE = "lookup-incomplete"
-REASON_BAD_ANSWER = "bad-answer"
+REASON_NOT_FOUND = sidecar_api.REASON_NOT_FOUND
+REASON_PEER_UNAVAILABLE = sidecar_api.REASON_PEER_UNAVAILABLE
+REASON_LOOKUP_INCOMPLETE = sidecar_api.REASON_LOOKUP_INCOMPLETE
+REASON_BAD_ANSWER = sidecar_api.REASON_BAD_ANSWER
 REASON_CONNECT = "connect-failed"
 REASON_NO_ANSWER = "no-answer"
-REASON_POKE_TIMEOUT = "poke-timeout"
-REASON_NOT_RUNNING = "agent-not-running"
-REASON_AWAITING_ANSWER = "awaiting-answer"
+REASON_POKE_TIMEOUT = sidecar_api.REASON_POKE_TIMEOUT
+REASON_NOT_RUNNING = sidecar_api.REASON_AGENT_NOT_RUNNING
+REASON_AWAITING_ANSWER = sidecar_api.REASON_AWAITING_ANSWER
 REASON_QUEUED = "queued"
-REASON_STATE = "state-"      # `state-<state>`
-REASON_HTTP = "http-"        # `http-<code>`
+REASON_STATE = sidecar_api.REASON_STATE      # `state-<state>`
+REASON_HTTP = sidecar_api.REASON_HTTP        # `http-<code>`
 REASON_OUTBOX = "outbox-write-failed"
 REASON_RECORD = "outbox-record-failed"
-STATE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 # What one port said when the recipient was looked up there.
-FOUND = "found"
-ABSENT = "absent"
-UNREACHABLE = "unreachable"
+FOUND = sidecar_api.FOUND
+ABSENT = sidecar_api.ABSENT
+UNREACHABLE = sidecar_api.UNREACHABLE
+
+# The two tables stay apart (#701 D4): only a known 409 refusal proves nothing was sent.
+DIRECT_POKE_POLICY = sidecar_api.PokePolicy(ACCEPTED, REFUSED, UNKNOWN, REFUSED, UNKNOWN)
+
 
 # Zero-width and line separators are not control characters, but a terminal breaks a line on
 # them: a notice must stay one line for every reader, so they are refused too (design D2).
@@ -143,7 +145,7 @@ def poke_text(message_id: str, identity: str, channel: str, body: str) -> str:
 
 def poke_payload(text: str, message_id: str, via: str) -> dict:
     """The poke body: no `interrupt` (design D9), `ref` is the message id."""
-    return {"text": text, "interrupt": False, "via": via, "ref": message_id}
+    return sidecar_api.poke_payload(text, interrupt=False, via=via, ref=message_id)
 
 
 def fits_limits(text: str, message_id: str, payload_via: tuple[str, ...]) -> bool:
@@ -215,47 +217,20 @@ def _record(message: dict, to: str, channel: str, status: str, route: str, reaso
     }
 
 
-def _answer(body: bytes) -> dict | None:
-    try:
-        answer = json.loads(body)
-    except (ValueError, RecursionError):  # too deep is unreadable too
-        return None
-    return answer if isinstance(answer, dict) else None
-
-
-def _error_code(answer: dict | None) -> str | None:
-    """The sidecar's error code: nested `error.code`, else `code`, else a string `error`."""
-    if answer is None:
-        return None
-    nested = answer.get("error")
-    if isinstance(nested, dict) and isinstance(nested.get("code"), str):
-        return nested["code"]
-    for field in ("code", "error"):
-        if isinstance(answer.get(field), str):
-            return answer[field]
-    return None
-
-
-def _look(host: str, port: int, quoted: str, timeout: float) -> tuple[str, str | None]:
-    """Ask one sidecar about one agent: (FOUND, state), (ABSENT, None) or (UNREACHABLE, None)."""
+def _look(host: str, port: int, quoted: str, timeout: float) -> sidecar_api.Lookup:
+    """Ask one sidecar about one agent: found with its state, absent, or unreachable."""
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         conn.request("GET", f"/agents/{quoted}")
         response = conn.getresponse()
         status, body = response.status, response.read()
     except (OSError, http.client.HTTPException):
-        return UNREACHABLE, None
+        return sidecar_api.Lookup(UNREACHABLE, None)
     finally:
         conn.close()
-    if status == 404:
-        return ABSENT, None
-    if status != 200:
-        return UNREACHABLE, None
-    answer = _answer(body)
-    state = answer.get("state") if answer is not None else None
-    if not isinstance(state, str):
-        return UNREACHABLE, None
-    return FOUND, state
+    # A 200 we cannot read is "as good as not there" on this route (design §3.1).
+    return sidecar_api.classify_lookup(status, sidecar_api.answer_fields(body),
+                                       unreadable=UNREACHABLE)
 
 
 def _poke(host: str, port: int, path: str, data: bytes, timeout: float) -> Result:
@@ -283,25 +258,12 @@ def _poke(host: str, port: int, path: str, data: bytes, timeout: float) -> Resul
             return Result(UNKNOWN, "-", REASON_NO_ANSWER)
     finally:
         conn.close()
-    answer = _answer(body)
-    if status == 200:
-        queued = answer is not None and answer.get("poke_outcome") == "queued"
-        return Result(ACCEPTED, "-", REASON_QUEUED if queued else "", queued)
-    code = _error_code(answer)
-    if status == 409:
-        if code == "agent_not_running":
-            return Result(REFUSED, "-", REASON_NOT_RUNNING)
-        if code == "agent_awaiting_answer":
-            return Result(REFUSED, "-", REASON_AWAITING_ANSWER)
-        # poke_timeout and any 409 we do not know: not provably unsent (design D6)
-        return Result(UNKNOWN, "-", f"{REASON_HTTP}409")
-    if 400 <= status < 500:
-        return Result(REFUSED, "-", f"{REASON_HTTP}{status}")
-    return Result(UNKNOWN, "-", f"{REASON_HTTP}{status}")
-
-
-def _state_reason(state: str) -> str:
-    return f"{REASON_STATE}{state}" if STATE_TOKEN_RE.fullmatch(state) else REASON_BAD_ANSWER
+    verdict = sidecar_api.classify_poke(status, sidecar_api.answer_fields(body),
+                                        DIRECT_POKE_POLICY)
+    if verdict.kind == ACCEPTED:
+        # `queued` is how `direct` says the poke is waiting, not the sidecar's word for it.
+        return Result(ACCEPTED, "-", REASON_QUEUED if verdict.queued else "", verdict.queued)
+    return Result(verdict.kind, "-", verdict.reason)
 
 
 def _route(base: str, quoted: str, wakeable: tuple[str, ...]):
@@ -318,7 +280,8 @@ def _route(base: str, quoted: str, wakeable: tuple[str, ...]):
     if kind == FOUND:
         if state in wakeable:
             return host, local_port, VIA_LOCAL, state, "local"
-        return Result(REFUSED, "-", _state_reason(state))
+        return Result(REFUSED, "-",
+                      sidecar_api.state_reason(state, malformed=REASON_BAD_ANSWER))
     found = sidecar_link.read(local_port=local_port)
     if isinstance(found, sidecar_link.Unusable):
         return Result(REFUSED, "-", REASON_PEER_UNAVAILABLE)
@@ -340,7 +303,8 @@ def _route(base: str, quoted: str, wakeable: tuple[str, ...]):
             return "127.0.0.1", port, VIA_PEER, state, f"peer:{port}"
         other_state = state
     if other_state is not None:
-        return Result(REFUSED, "-", _state_reason(other_state))
+        return Result(REFUSED, "-",
+                      sidecar_api.state_reason(other_state, malformed=REASON_BAD_ANSWER))
     if incomplete:
         return Result(REFUSED, "-", REASON_LOOKUP_INCOMPLETE)
     return Result(REFUSED, "-", REASON_NOT_FOUND)
