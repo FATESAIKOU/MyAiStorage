@@ -1,0 +1,315 @@
+import _guard
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests" / "perf"))
+import measure_lease_r4 as m   # noqa: E402
+
+FOLDER = "agora-test-r4"
+
+
+# ---------------------------------------------------------------------------
+# Startup guards: only the isolated test folder, and authorization for real Drive
+# ---------------------------------------------------------------------------
+
+def test_start_guard_refuses_a_folder_outside_the_test_prefix():
+    with pytest.raises(m.Refused):
+        m.check_start("agora", dry_run=True, authorized=True)
+    with pytest.raises(m.Refused):
+        m.check_start("my-real-folder", dry_run=False, authorized=True)
+
+
+def test_start_guard_needs_authorization_only_for_real_drive():
+    m.check_start(FOLDER, dry_run=True, authorized=False)
+    m.check_start(FOLDER + "-2", dry_run=True, authorized=False)
+    with pytest.raises(m.Refused):
+        m.check_start(FOLDER, dry_run=False, authorized=False)
+    m.check_start(FOLDER, dry_run=False, authorized=True)
+
+
+def test_main_refuses_bad_folder_before_creating_anything(monkeypatch):
+    monkeypatch.setenv("AGORA_FOLDER_NAME", "agora")
+    assert m.main(["--dry-run"]) == 2
+
+
+def test_main_refuses_real_run_without_authorization(monkeypatch):
+    monkeypatch.setenv("AGORA_FOLDER_NAME", FOLDER)
+    assert m.main([]) == 2
+
+
+def test_main_refuses_real_run_without_empty_cache_and_state(monkeypatch):
+    monkeypatch.setenv("AGORA_FOLDER_NAME", FOLDER)
+    assert m.main(["--i-have-authorization"]) == 2
+
+
+def test_cold_round_dirs_must_be_empty(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "keep-me").write_text("x", encoding="utf-8")
+    with pytest.raises(m.Refused):
+        m.ensure_empty_dir(cache, "AGORA_CACHE_DIR")
+    m.ensure_empty_dir(tmp_path / "missing", "AGORA_CACHE_DIR")
+
+
+# ---------------------------------------------------------------------------
+# Stop loss 1: rclone target outside the test folder (argv wrapper)
+# ---------------------------------------------------------------------------
+
+def test_path_guard_allows_the_bootstrap_and_rooted_targets():
+    assert m.guard_violation(["mkdir", f"gdrive:{FOLDER}"], FOLDER) is None
+    assert m.guard_violation(
+        ["--config", "c", "--drive-root-folder-id", "ID", "lsjson", "gdrive:", "--dirs-only"],
+        FOLDER) is None
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "lsjson", "gdrive:sessions/X", "--files-only"],
+        FOLDER) is None
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "copyto", "/tmp/lease.json",
+         "gdrive:sessions/X/lease.json"], FOLDER) is None
+
+
+def test_path_guard_rejects_targets_outside_the_folder():
+    assert "not under" in m.guard_violation(["lsjson", "gdrive:agora"], FOLDER)
+    # A relative path under an explicit root id is under the folder by definition.
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "purge", "gdrive:other-folder"], FOLDER) is None
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "lsjson", "gdrive:/etc/passwd"], FOLDER)
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "copyto", "/tmp/x", "gdrive:../outside"], FOLDER)
+    assert m.guard_violation(["--drive-root-folder-id"], FOLDER)
+
+
+def test_wrapper_refuses_off_target_without_running_the_real_rclone(tmp_path):
+    real = tmp_path / "real-rclone"
+    real.write_text("#!/bin/sh\necho ran\n", encoding="utf-8")
+    real.chmod(0o755)
+    marker, calls = tmp_path / "violation.log", tmp_path / "calls.log"
+    wrapper = tmp_path / "wrapper"
+    m.write_wrapper(wrapper, calls_log=calls, marker=marker)
+    env = {**os.environ, "MEASURE_R4_FOLDER": FOLDER,
+           "MEASURE_R4_CALLS": str(calls), "MEASURE_R4_MARKER": str(marker),
+           "MEASURE_R4_REAL_RCLONE": str(real)}
+
+    bad = subprocess.run([str(wrapper), "--drive-root-folder-id", "ID",
+                          "purge", "gdrive:/elsewhere"],
+                         env=env, capture_output=True, text=True)
+    assert bad.returncode == m.GUARD_RC
+    assert bad.stdout == ""
+    record = json.loads(marker.read_text(encoding="utf-8").splitlines()[0])
+    assert record["why"]
+    assert record["argv"][-1] == "gdrive:/elsewhere"
+
+    good = subprocess.run([str(wrapper), "--drive-root-folder-id", "ID",
+                           "lsjson", "gdrive:sessions/X"],
+                          env=env, capture_output=True, text=True)
+    assert good.returncode == 0 and good.stdout.strip() == "ran"
+    assert len(calls.read_text(encoding="utf-8").splitlines()) == 2
+
+
+# ---------------------------------------------------------------------------
+# Stop losses 2 and 3: unexpected results / 403 / 429 / total time
+# ---------------------------------------------------------------------------
+
+def test_three_consecutive_unexpected_results_stop():
+    stop = m.Stopper(lambda: 0.0, budget_s=10_000)
+    assert stop.observe(2, "boom") is None
+    assert stop.observe(8, "boom") is None
+    assert "unexpected results in a row" in stop.observe(7, "conflict")
+
+
+def test_a_success_breaks_the_unexpected_streak():
+    stop = m.Stopper(lambda: 0.0, budget_s=10_000)
+    stop.observe(2, "boom")
+    stop.observe(0, "")
+    assert stop.observe(2, "boom") is None
+    assert stop.observe(2, "boom") is None
+    assert stop.observe(2, "boom")
+
+
+@pytest.mark.parametrize("stderr", ["rclone copyto failed（rc=1）：403 Forbidden",
+                                    "429 Too Many Requests"])
+def test_403_and_429_stop_at_once(stderr):
+    stop = m.Stopper(lambda: 0.0, budget_s=10_000)
+    assert "403/429" in stop.observe(2, stderr)
+
+
+def test_path_stop_loss_stops_at_once():
+    assert "path stop loss" in m.Stopper(lambda: 0.0).observe(m.GUARD_RC, "")
+    assert "path stop loss" in m.Stopper(lambda: 0.0).observe(0, "", guard=True)
+
+
+def test_time_budget_stop():
+    now = [0.0]
+    stop = m.Stopper(lambda: now[0], budget_s=10)
+    assert stop.time_reason() is None
+    now[0] = 10.0
+    assert "time budget" in stop.time_reason()
+
+
+def test_call_budget_stop():
+    counter = [0]
+
+    def run(action, ulid):
+        counter[0] += 5
+        return 0, "", 0.01
+
+    stop = m.Stopper(lambda: 0.0, budget_s=10_000, max_calls=10)
+    samples, aborted = m.measure(rounds=3, sessions=["a"], run=run, clock=lambda: 0.0,
+                                 stop=stop, cold_start=lambda: None,
+                                 calls=lambda: counter[0])
+    assert len(samples) == 3, "W=5, Q=10 (not over), D=15 > 10 stops"
+    assert "call budget 10 exceeded" in aborted
+    assert "--rounds 12" in aborted
+
+
+def test_call_budget_default_is_350():
+    assert m.build_parser().parse_args([]).max_calls == 350
+    assert m.build_parser().parse_args(["--max-calls", "20"]).max_calls == 20
+
+
+# ---------------------------------------------------------------------------
+# Measurement: cold first round, one sample per action, partial results on a stop
+# ---------------------------------------------------------------------------
+
+def _successful_run():
+    calls = []
+
+    def run(action, ulid):
+        calls.append((action, ulid))
+        return 0, "", 0.01
+
+    return run, calls
+
+
+def test_measure_first_round_is_cold_and_wipes_cache_state_once():
+    run, calls = _successful_run()
+    wipes = []
+    samples, aborted = m.measure(
+        rounds=2, sessions=["a", "b"], run=run, clock=lambda: 0.0,
+        stop=m.Stopper(lambda: 0.0, budget_s=10_000), cold_start=lambda: wipes.append(1))
+    assert aborted is None
+    assert wipes == [1], "cold_start runs once, before round 1 only"
+    assert len(samples) == 8
+    assert [s.action for s in samples] == ["W", "Q", "D", "release"] * 2
+    assert [s.cold for s in samples] == [True] * 4 + [False] * 4
+    assert [ulid for _, ulid in calls] == ["a"] * 4 + ["b"] * 4
+
+
+def test_measure_stops_after_three_unexpected_results():
+    samples, aborted = m.measure(
+        rounds=5, sessions=["a"], run=lambda a, u: (2, "boom", 0.1),
+        clock=lambda: 0.0, stop=m.Stopper(lambda: 0.0, budget_s=10_000),
+        cold_start=lambda: None)
+    assert len(samples) == 3
+    assert "unexpected results in a row" in aborted
+
+
+def test_measure_stops_when_the_time_budget_is_reached():
+    now = [0.0]
+
+    def run(action, ulid):
+        now[0] += 4
+        return 0, "", 0.1
+
+    stop = m.Stopper(lambda: now[0], budget_s=10)
+    samples, aborted = m.measure(rounds=5, sessions=["a"], run=run,
+                                 clock=lambda: now[0], stop=stop, cold_start=lambda: None)
+    assert 0 < len(samples) < 20
+    assert "time budget" in aborted
+
+
+def test_abort_cleanup_tries_release_for_every_session():
+    seen = []
+
+    def run(action, ulid):
+        seen.append((action, ulid))
+        return 2, "", 0.01
+
+    out = m.best_effort_release(run, ["a", "b", "c"])
+    assert [row["session"] for row in out] == ["a", "b", "c"]
+    assert [action for action, _ in seen] == ["release"] * 3
+
+
+def test_main_prints_partial_results_and_releases_on_abort(tmp_path):
+    """End to end in a child process: three failures stop it, and cleanup still runs."""
+    driver = tmp_path / "abort_driver.py"
+    driver.write_text(f'''
+import sys
+sys.path.insert(0, {str(REPO / "tests" / "perf")!r})
+import measure_lease_r4 as m
+real = m.run_lease
+state = {{"n": 0}}
+def failing(env, action, ulid):
+    state["n"] += 1
+    if state["n"] <= 3:
+        return 2, "injected failure", 0.001
+    return real(env, action, ulid)
+m.run_lease = failing
+raise SystemExit(m.main(["--dry-run", "--rounds", "2"]))
+''', encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(driver)], env={**os.environ},
+                          capture_output=True, text=True, timeout=110)
+    assert proc.returncode == 1, proc.stderr
+    result = json.loads(proc.stdout)
+    assert "unexpected results in a row" in result["aborted"]
+    assert sum(len(rows) for rows in result["samples"].values()) == 3
+    assert len(result["cleanup"]["released"]) == 4
+    assert result["cleanup"]["delete"]["rc"] == 0
+    assert result["residue"]["drive_sessions"] == []
+
+
+def test_main_stops_at_the_fake_rclone_call_budget(tmp_path):
+    """The wrapper's own call count stops a run: --max-calls 20 is over after round 1."""
+    driver = tmp_path / "calls_driver.py"
+    driver.write_text(f'''
+import sys
+sys.path.insert(0, {str(REPO / "tests" / "perf")!r})
+import measure_lease_r4 as m
+raise SystemExit(m.main(["--dry-run", "--rounds", "20", "--max-calls", "20"]))
+''', encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(driver)], env={**os.environ},
+                          capture_output=True, text=True, timeout=110)
+    assert proc.returncode == 1, proc.stderr
+    result = json.loads(proc.stdout)
+    assert "call budget 20 exceeded" in result["aborted"]
+    assert result["drive"]["rclone_calls"] > 20
+    assert 0 < sum(len(rows) for rows in result["samples"].values()) < 80
+    assert result["cleanup"]["delete"]["rc"] == 0
+    assert result["residue"]["drive_sessions"] == []
+
+
+# ---------------------------------------------------------------------------
+# Output shape: p50/p95/max and no session content or credentials
+# ---------------------------------------------------------------------------
+
+def test_summary_uses_nearest_rank_percentiles():
+    samples = [m.Sample("D", float(i), 0, i == 1) for i in range(1, 21)]
+    summary = m.summarize(samples, "D")
+    assert (summary["n"], summary["p50"], summary["p95"], summary["max"]) == (20, 10.0, 19.0, 20.0)
+    assert summary["cold"] == {"seconds": 1.0, "rc": 0}
+    assert summary["hot"]["n"] == 19
+    assert summary["errors"] == 0
+
+
+def test_sample_carries_only_action_time_exit_code_and_cold():
+    fields = set(asdict(m.Sample("W", 1.0, 0, True)))
+    assert fields == {"action", "seconds", "rc", "cold"}
+
+
+def test_synthetic_document_is_minimal_and_valid():
+    from agora import header as h
+    ulid = h.new_ulid()
+    document = m.synthetic_document(ulid, 0)
+    header, body = h.split_document(document)
+    assert header["id"] == f"agora:{ulid}"
+    assert header["agora"]["source"]["agent"] == "synthetic"
+    assert body == "synthetic lease-r4 session 0\n"
