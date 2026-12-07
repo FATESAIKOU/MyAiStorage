@@ -757,7 +757,6 @@ class GitHubIssuesBackend:
 
             complete = all(self._comment_meta(comment) is not None for comment in listing.comments)
             entries: list[tuple[int, str]] = []
-            matched_before = len(matched)
             for comment in listing.comments:
                 parsed = parse_message(comment.get("body", ""))
                 if parsed is None:
@@ -784,13 +783,13 @@ class GitHubIssuesBackend:
                 matched.append((comment_id, parsed))
             entries_by_page[page.issue] = entries
 
-            # C-R2: a candidate only when the response was fully consumed and nothing
-            # was delivered from it and the page's cursor did not move (C-R4, C-R12).
+            # C-R2: a candidate only when the response was fully consumed and the page's cursor
+            # did not move (C-R4, C-R12). A delivered message always moves the cursor (it is new
+            # by position or by a seen-set change), so this also rules out a delivery.
             if (
                 key is not None
                 and listing.single_etag is not None
                 and complete
-                and len(matched) == matched_before
                 and self._same_cursor(advance_cursor(base, entries), base)
             ):
                 validators.append(ReadValidator(key, ETagRecord(url=url, cursor=base, etag=listing.single_etag)))
