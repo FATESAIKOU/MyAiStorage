@@ -325,8 +325,8 @@ def test_the_marker_is_in_the_entry_before_it_is_swapped_in(remote, monkeypatch)
     seen = []
     real = store.mark_update
 
-    def spy(folder, kind=""):
-        written = real(folder, kind)          # what the entry looks like once it is written
+    def spy(folder, kind="", base_md5=None):
+        written = real(folder, kind, base_md5)  # what the entry looks like once it is written
         seen.append({"folder": folder.name, "entries": sorted(p.name for p in folder.iterdir()),
                      "published": (paths.outbox / ulid).exists()})
         return written

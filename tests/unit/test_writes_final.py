@@ -62,16 +62,17 @@ def _marks(monkeypatch) -> list[str]:
     marked: list[str] = []
     real = store.mark_update
 
-    def spy(folder, kind=""):
+    def spy(folder, kind="", base_md5=None):
         # `kind` is the write's sort, added for G2: it only matters if the session is
-        # gone by the time it is sent (a continue's rescue is a continue).
+        # gone by the time it is sent (a continue's rescue is a continue). The base
+        # comes with it in the same write (#695 C-7, #719).
         # Since the one-step stage, the mark lands on the tmp folder that is about to
         # go in, not the one already there - the ULID is what the decision is about.
         name = folder.name
         if name.startswith(".tmp-"):
             name = name[len(".tmp-"):]
         marked.append(name)
-        return real(folder, kind)
+        return real(folder, kind, base_md5)
     monkeypatch.setattr(store, "mark_update", spy)
     return marked
 

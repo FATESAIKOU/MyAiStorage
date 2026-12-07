@@ -760,6 +760,11 @@ class Drive:
         local.parent.mkdir(parents=True, exist_ok=True)
         self._run("copyto", f"gdrive:sessions/{ulid}/{name}", str(local))
 
+    def delete_file(self, path: str) -> None:
+        """Delete one file on Drive (`rclone deletefile`), a `gdrive:` path as the other
+        narrow methods name it. No caller has to reach for `_run` (#719)."""
+        self._run("deletefile", path)
+
     def download_many(self, ulids: list[str], mirror: Path,
                       md5s: dict[str, str]) -> None:
         """Fetch several session.md files without one rclone call per file.
@@ -1138,8 +1143,9 @@ def stage(paths: Paths, header: dict, body: str,
                     pass                    # claimed by an uploader meanwhile: nothing to keep
         _write_file(tmp / "session.md", h.dump_document(header, body).encode("utf-8"))
         if update:
-            mark_update(tmp, kind)          # into the folder that is about to go in, not the one that is there
-            _write_marker(tmp, kind, base)  # the base goes with it (#695 C-7), before the swap
+            # The base goes with the kind, in one write (#695 C-7): the folder that is
+            # about to go in, not the one that is there, and before the swap.
+            mark_update(tmp, kind, base)
         _fsync_dir(tmp)                    # the files and the names pointing at them
         # Swap in whole, so a crash never leaves an outbox entry without session.md
         # (C4): the old entry is renamed aside, the new one moved in, then the old removed (R6).
