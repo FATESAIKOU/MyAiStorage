@@ -344,10 +344,11 @@ def test_path_guard_rejects_any_remote_but_gdrive():
     assert "not gdrive" in m.guard_violation(["purge", "work:/Real"], FOLDER)
     assert "not gdrive" in m.guard_violation(
         ["copyto", "/tmp/x", "gdrive2:agora-test-r4/../../Real/x"], FOLDER)
-    # A colon in a local path is not a remote prefix.
+    # Superseded by review 3's fail-closed rule: a colon is no longer allowed in a
+    # local path (`/tmp/a:b`), so the old "local, not a remote" allowance is gone.
     assert m.guard_violation(
         ["--drive-root-folder-id", "ID", "copyto", "/tmp/a:b", "gdrive:sessions/X"],
-        FOLDER) is None
+        FOLDER) is not None
 
 
 def test_path_guard_rejects_on_the_fly_backends():
@@ -360,15 +361,49 @@ def test_path_guard_rejects_on_the_fly_backends():
         ["lsjson", ":drive:", "--dirs-only"], FOLDER)
 
 
-def test_path_guard_still_allows_a_local_path_with_a_colon():
-    # The on-the-fly check only looks at the first character; `/tmp/lease:r4.json`
-    # is a local file, not a backend.
+@pytest.mark.parametrize("argv,needle", [
+    # `--flag=value`: the value after '=' is checked, not just the whole token.
+    (["--drive-root-folder-id", "ID", "copy", "--backup-dir=gdrive:/Real",
+      "gdrive:sessions/X"], "escapes the folder root"),
+    (["--drive-root-folder-id", "ID", "copy", "--backup-dir=:drive:/Real",
+      "gdrive:sessions/X"], "on-the-fly"),
+    (["--drive-root-folder-id", "ID", "copy", "--files-from=/Real:x",
+      "gdrive:sessions/X"], "本地路徑"),
+    # Remote connection string whose option value contains '/'.
+    (["--drive-root-folder-id", "ID", "purge", "gdrive,opt=a/b:/Real"], "本地路徑"),
+    # On-the-fly backend.
+    (["purge", ":drive:/Real"], "on-the-fly"),
+    # Local path with a colon is now off-target too.
+    (["--drive-root-folder-id", "ID", "copyto", "/tmp/a:b", "gdrive:sessions/X"],
+     "本地路徑"),
+    # A different remote, even the same name in another case.
+    (["--drive-root-folder-id", "ID", "purge", "GDRIVE:x"], "not gdrive"),
+    # Leading whitespace or quotes do not turn a target into a local path.
+    (["--drive-root-folder-id", "ID", "purge", " :drive:/Real"], "not gdrive"),
+    (["--drive-root-folder-id", "ID", "purge", '":drive:/Real"'], "not gdrive"),
+])
+def test_path_guard_fails_closed_on_every_colon_target(argv, needle):
+    reason = m.guard_violation(argv, FOLDER)
+    assert reason is not None, argv
+    assert needle in reason, (argv, reason)
+
+
+def test_path_guard_allows_gdrive_under_folder_and_colon_free_local_paths():
+    assert m.guard_violation(["mkdir", f"gdrive:{FOLDER}/sessions"], FOLDER) is None
     assert m.guard_violation(
-        ["--drive-root-folder-id", "ID", "copyto", "/tmp/lease:r4.json",
+        ["--drive-root-folder-id", "ID", "copyto", "/tmp/lease-r4.json",
          "gdrive:sessions/X"], FOLDER) is None
     assert m.guard_violation(
-        ["--drive-root-folder-id", "ID", "copyto", "./out:r4", "gdrive:sessions/X"],
+        ["--drive-root-folder-id", "ID", "copyto", "./out-r4", "gdrive:sessions/X"],
         FOLDER) is None
+    # A flag value that is a plain value (no colon) stays allowed.
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "copy", "--timeout=10s",
+         "gdrive:sessions/X"], FOLDER) is None
+    # A flag whose value is a rooted gdrive path is allowed once split.
+    assert m.guard_violation(
+        ["--drive-root-folder-id", "ID", "copy", "--backup-dir=gdrive:sessions/bak",
+         "gdrive:sessions/X"], FOLDER) is None
 
 
 def test_wrapper_records_rc_and_stderr_of_the_real_rclone(tmp_path):

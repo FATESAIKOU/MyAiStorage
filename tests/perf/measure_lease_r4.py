@@ -24,10 +24,12 @@ sample (seconds, exit code, cold) and p50/p95/max, split cold/hot and overall.
 
 Stop losses (all of them are covered by tests/unit/test_measure_lease_r4.py):
 
-1. rclone target outside the test folder: a wrapper around rclone checks each
-   argv and exits 97 (writing a marker) when a target names a remote other than
-   ``gdrive`` or is not under ``AGORA_FOLDER_NAME``; the run stops at once and
-   does not release/delete through Drive.
+1. rclone target outside the test folder: a wrapper around rclone checks each argv
+   token (a ``--flag=value`` token is split and its value checked too) and exits 97
+   (writing a marker) when any token that contains ``:`` is not ``gdrive:`` plus a
+   path under ``AGORA_FOLDER_NAME``; that refuses another remote, an on-the-fly
+   backend, a connection string, and a local path with a colon in one rule. The run
+   stops at once and does not release/delete through Drive.
 2. any 403/429, or three rclone failures in a row: stop. The wrapper writes each
    real rclone run's rc and stderr to a record, because the lease CLI turns them
    into exit 8 and drops rclone's words; the run reads that record, not agora's
@@ -130,20 +132,6 @@ def check_start(folder: str, *, dry_run: bool, authorized: bool) -> None:
         raise Refused("對真 Drive 量測要帶 --i-have-authorization（或先用 --dry-run）")
 
 
-def _remote_of(token: str) -> str | None:
-    """The remote name a target names (`gdrive:` in `gdrive:path`), or None for a local path/flag.
-
-    `work:/Real` is a remote named `work`; `/tmp/a:b` is a local path. Anything with a
-    remote prefix is checked, so a different remote name cannot slip past the guard.
-    """
-    if token.startswith("-"):
-        return None
-    head, sep, _rest = token.partition(":")
-    if not sep or not head or "/" in head:
-        return None
-    return head
-
-
 def _under_folder(rel: str, folder: str) -> bool:
     """True when `rel`, normalised, stays inside `folder` (no absolute path, no `..` escape)."""
     norm = posixpath.normpath(rel)
@@ -152,20 +140,54 @@ def _under_folder(rel: str, folder: str) -> bool:
     return norm == folder or norm.startswith(folder + "/")
 
 
+def _target_violation(target: str, folder: str, root: str | None, cmd: str,
+                      argv: list[str]) -> str | None:
+    """Why one argv value that carries ``:`` is off-target, or None.
+
+    Fail-closed, one rule for every spelling (review 3 on MAS#711): a value that
+    contains ``:`` is only ever allowed as ``gdrive:`` plus a path that stays under
+    the test folder. That refuses, without listing them one by one, a local path
+    with a colon (``/tmp/a:b``), another remote (``work:``, ``GDRIVE:``,
+    ``gdrive2:``), an rclone on-the-fly backend (``:drive:``), and a connection
+    string that overrides a remote option (``gdrive,opt=x:``). A value without
+    ``:`` is a flag or a plain local path; the existing rules allow it.
+    """
+    if ":" not in target:
+        return None
+    if target.startswith(":"):
+        return f"target {target!r} 是 rclone on-the-fly backend，不是 gdrive:"
+    if not target.startswith("gdrive:"):
+        head = target.partition(":")[0]
+        if not head or "/" in head:
+            return f"target {target!r} 是含 ':' 的本地路徑，一律視為越界（只允許 gdrive:…）"
+        return f"remote {head!r} in {target!r} is not gdrive（含 ':' 的值只允許 gdrive:…）"
+    rel = target[len("gdrive:"):]
+    if root is not None:
+        if not root or rel.startswith("/") or ".." in rel.split("/"):
+            return f"target {target!r} escapes the folder root {root!r}"
+        return None
+    if cmd == "mkdir" and _under_folder(rel, folder):
+        return None
+    if cmd == "lsjson" and rel == "" and "--dirs-only" in argv:
+        return None
+    return f"target {target!r} is not under {folder!r}"
+
+
 def guard_violation(argv: list[str], folder: str) -> str | None:
     """The reason this rclone argv would leave the test folder, or None.
+
+    Fail-closed over every token (review 3 on MAS#711). A ``--flag=value`` token is
+    split and its value is checked as well; any token, or split-out value, that
+    contains ``:`` must be ``gdrive:`` plus a path under the test folder
+    (``_target_violation``), otherwise the whole call is off-target. A token
+    without ``:`` is a flag or a plain local path and keeps the old rules.
 
     With ``--drive-root-folder-id`` every relative ``gdrive:`` path is under that
     root: what must not happen is an absolute path or ``..`` inside it. Without a
     root id the only two calls allowed are the bootstrap ``mkdir gdrive:<folder>``
     (creating the test folder itself, or a path normalised under it) and the
     ``lsjson gdrive: --dirs-only`` that reads the root to find it (#607's
-    folder_id). Anything else is off-target. Every target that names a remote must
-    name ``gdrive`` exactly; another remote name is off-target too. A target that
-    starts with ``:`` names an rclone on-the-fly backend (``:drive:``,
-    ``:drive,opt=…:``) instead of a ``rclone.conf`` remote, so it is off-target
-    even though it carries no remote name; local paths keep the colon after a
-    ``/`` (``/tmp/a:b``) and stay allowed.
+    folder_id).
     """
     root = None
     words: list[str] = []
@@ -175,11 +197,22 @@ def guard_violation(argv: list[str], folder: str) -> str | None:
         if word == "--config":
             i += 2
             continue
+        if word.startswith("--config="):
+            i += 1
+            continue
         if word == "--drive-root-folder-id":
             if i + 1 >= len(argv):
                 return "rclone --drive-root-folder-id has no value"
             root = argv[i + 1]
+            if (reason := _target_violation(root, folder, None, "", argv)) is not None:
+                return reason
             i += 2
+            continue
+        if word.startswith("--drive-root-folder-id="):
+            root = word.partition("=")[2]
+            if (reason := _target_violation(root, folder, None, "", argv)) is not None:
+                return reason
+            i += 1
             continue
         if word.startswith("--ask-password="):
             i += 1
@@ -190,23 +223,15 @@ def guard_violation(argv: list[str], folder: str) -> str | None:
         return "empty rclone command"
     cmd, params = words[0], words[1:]
     for target in params:
-        if target.startswith(":"):
-            return f"target {target!r} 是 rclone on-the-fly backend，不是 gdrive:"
-        remote = _remote_of(target)
-        if remote is None:
+        if target.startswith("-") and "=" in target:
+            flag, _, value = target.partition("=")
+            if ":" in flag:
+                return f"flag {flag!r} 含有 ':'，一律視為越界"
+            if (reason := _target_violation(value, folder, root, cmd, argv)) is not None:
+                return reason
             continue
-        if remote != "gdrive":
-            return f"remote {remote!r} in {target!r} is not gdrive"
-        rel = target[len("gdrive:"):]
-        if root is not None:
-            if not root or rel.startswith("/") or ".." in rel.split("/"):
-                return f"target {target!r} escapes the folder root {root!r}"
-            continue
-        if cmd == "mkdir" and _under_folder(rel, folder):
-            continue
-        if cmd == "lsjson" and rel == "" and "--dirs-only" in argv:
-            continue
-        return f"target {target!r} is not under {folder!r}"
+        if (reason := _target_violation(target, folder, root, cmd, argv)) is not None:
+            return reason
     return None
 
 
