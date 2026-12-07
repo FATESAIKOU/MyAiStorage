@@ -206,11 +206,11 @@ aicomm 只對 sidecar 發兩種請求，位址固定為 sidecar 文件的預設 
 
 ## 直送（`--direct`，#701）
 
-`aicomm send --direct --channel <頻道> --to <AI名> --body <文字>` 不經 Angareion、不進 spool：把一則單行的公開摘要直接叫醒收件者的 sidecar。收件者在本機 sidecar 查得到就用本機；查不到才看 sidecar-link 列出的其他機器（找到第一個能叫醒的就叫醒它，只叫醒一次）。
+`aicomm send --direct --channel <頻道> --to <AI名> --body <文字>` 不經 Angareion、不進 spool：把一則單行的公開摘要直接叫醒收件者的 sidecar。收件者在本機 sidecar 查得到就用本機；查不到才看 sidecar-link 列出的其他機器（找到第一個能叫醒的就叫醒它，只叫醒一次）。只戳狀態為 `idle` 或 `running` 的收件者。
 
 - **旗標**：只接受 `--channel`、`--to`（必填）與 `--body`（`-` 從 stdin 讀，讀進來的內容去掉結尾一個換行）。`--mention`、`--in-reply-to`、`--urgency`、`--ticket`、`--ref`、`--no-wake`、`--interrupt`、`--require-wake` 任何一個都是 exit 1，而且在寫 outbox 之前就拒絕。叫醒一律不中斷。
 - **內文**：必須是單行。含換行、其他控制字元、U+2028／U+2029、或 `[aicomm-direct` 字樣，都是 exit 1，不會被悄悄改寫。通知文字（前綴、內文、固定尾註）最多 1000 bytes（UTF-8）；請求本體最多 4096 bytes。
-- **先寫 outbox，再送**：本機 outbox 是 `AICOMM_DIRECT_OUTBOX`（絕對路徑），預設 `~/.local/state/aicomm/direct/`；目錄 0700、檔 0600。每則一個 `<id>.json`，裡面有完整訊息、收件者、頻道、路由與 `status`（`pending`、`delivered`、`refused`、`unknown`）。寫不進 outbox 就不送。
+- **先寫 outbox，再送**：本機 outbox 是 `AICOMM_DIRECT_OUTBOX`（絕對路徑），預設 `~/.local/state/aicomm/direct/`；目錄 0700、檔 0600。每則一個 `<id>.json`，裡面有完整訊息、收件者、頻道、路由與 `status`（`pending`、`delivered`、`refused`、`unknown`）。寫不進 outbox 就不送。崩潰留下的 `pending` 視為 unknown，須人工核對，不得自動重送。
 - **結束碼**：
   - **0**：outbox 已落盤且 sidecar 受理（200；`queued` 也算受理）。這只代表 sidecar 收下了，不代表已讀或執行，也不等於已送達。
   - **5**：確定沒送出（sidecar 明確拒絕、連線建立前失敗、查無收件者、或 outbox 寫不進去）。可以重送，但請用新的 id 重送，並在 outbox 留下原紀錄。

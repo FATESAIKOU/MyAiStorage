@@ -1,7 +1,7 @@
 """The exit codes of the `aicomm` command: one definition, shared by its modules.
 
 The codes are the command's contract (docs/aicomm.md), so they live in one small module
-of their own instead of inside the spool data format. Nothing here but the five numbers;
+of their own instead of inside the spool data format. Nothing here but the seven numbers;
 the standard library is the only thing this module may depend on.
 """
 
