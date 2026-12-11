@@ -181,7 +181,7 @@ Mac:
 - Drive 上已經不存在的 Session，從鏡像和索引刪掉（outbox、pending 不動）。但 Drive 上**找不到 `sessions/`**（folder ID 或 token 出問題）時不刪，只警告（N12）。
 - continue 時抓不到某個段（另一台機器寫了新版、清掉了舊的段），先重抓那一份 session.md 再試一次（N8）；已驗過的段不重抓。
 - 上傳一律用 `rclone copyto`：`rclone copy` 目的地寫成檔名時會靜默建成同名資料夾（spike V4）。
-- search 前的 sync 有節流：距離上次成功 sync 不到 5 分鐘就跳過；`--no-sync` 直接跳過；網路不通時查本機，印一行警告（exit 0）。`--strict`（#441）：不走節流、一定連 Drive；Drive 列舉失敗或找不到 `sessions/` 就 exit 2（不退回本機索引）；單筆 Session 讀不到不算失敗（仍 exit 0，其餘結果照常）；不能和 `--no-sync` 同用（exit 1），其他動作不吃 `--strict`（exit 1）。已知殘餘風險（#439 U-13）：最新那筆剛好讀不到、或對方 raw 還沒寫完時，結果仍可能缺那一筆。
+- search 前的 sync 有節流：距離上次成功 sync 不到 5 分鐘就跳過；`--no-sync` 直接跳過；網路不通時查本機，印一行警告（exit 0）。`--strict`（#441）：不走節流、一定連 Drive；Drive 列舉失敗或找不到 `sessions/` 就 exit 2（不退回本機索引）；單筆 Session 讀不到不算失敗（仍 exit 0，其餘結果照常）；不能和 `--no-sync` 同用（exit 1），其他動作不吃 `--strict`（exit 1）。**空結果的判讀**（#722）：只有 exit 0 而且 stdout 能解析成 JSON 陣列時，空陣列 `[]` 才代表「沒有候選」；失敗是 exit 2、stdout 空、stderr 有訊息（例如「連不上 Drive」「找不到 `sessions/`」），呼叫方不能把失敗當成沒有候選。已知殘餘風險（#439 U-13）：最新那筆剛好讀不到、或對方 raw 還沒寫完時，結果仍可能缺那一筆。
 - import 前一律做一次不節流的 sync（S6）。
 
 ### 4.4 閱讀版（D6、L1）
@@ -216,7 +216,7 @@ agora import   session --external-session-id <id>[,<id>...] [--external-session-
 agora merge    session <id> ... --agent opencode|claude [--header-file F] [--header K=V]...
 agora continue session <id> --agent opencode|claude [--dir <專案目錄>] [--fork] [--sync-period <分鐘>] [--headless [--headless-port <埠>]] [--harness-file <檔>] [--agent-arg=<參數>]... [--header-file F] [--header K=V]... [--add-tag T]... [-- <參數>...]
 agora delete   session <id>, <id>, ... --yes [--force]
-agora edit     session <id> [--header-file F] [--header K=V]... [--add-tag T]...
+agora edit     session <id> [--header-file F] [--header K=V]... [--add-tag T]... [--expect-tags JSON] [--expect-updated-at STR]
 agora show     session <id> [--raw]
 agora pull     session <id>, <id>, ... [--not-exist-delete]
 agora push     session <id>, <id>, ... [--not-exist-upload]
@@ -432,6 +432,7 @@ Claude 用過 `/clear` 時，照常存 `/clear` 之前的部分，並印出之�
 
 - 只改標頭，不動 raw 與閱讀版；改完存成同一個 agora id 的新版本 session.md。
 - 有給 `--header`／`--header-file`／`--add-tag` 就照 3.5 疊加（#153）：`--add-tag` 附加到 `tags`，不覆蓋原有的、不重複；和 `--header` 併用時先套 `--header` 再附加；有給任何一個就**不開編輯器**。`--add-tag` 只有 `import`、`continue`、`edit` 吃，其他動作收到會報錯（exit 1）而不是悄悄忽略；`--add-tag` 的值是空字串或只有空白，同樣 exit 1、什麼都不做（#303）。**都沒給就用 `$EDITOR` 打開標頭的 YAML**，存檔關掉之後驗證並上傳，驗證不過就不存並印出原因。
+- **CAS（#684）**：`--expect-tags`（YAML／JSON 字串列表）與 `--expect-updated-at`（RFC 3339 字串）只有 `edit` 吃，而且要和 `--header`／`--header-file`／`--add-tag` 一起用（單獨給是 exit 1）。期望不符就 exit 6、stderr 第一行 `agora-cas-conflict <id>`、什麼都不寫（stdout 空、不進 outbox）。**重送不冪等**：第一次成功後 `tags`／`updated_at` 已經變了，用同一組期望值再送一次就是 exit 6；呼叫方要重送前先重讀目前值（例如 `agora show session <id>` 的標頭，或 `agora search session --json` 的 `tags`）判斷是否已套用，不可盲目重送。期望成立、但目標值與現況相同時 exit 0，`updated_at` 不變、不寫（#722）。
 - `id`、`agora` 區塊同樣不能改。`verified` 由本人在這裡加。
 
 ### 5.8 show

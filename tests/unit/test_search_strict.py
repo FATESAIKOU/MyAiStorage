@@ -7,6 +7,7 @@
   S4 不走 throttle（stamp 新鮮時仍連 Drive）
   S5 不加 --strict 行為不變（連不上／找不到 sessions/ 仍 exit 0）
   S6 沒有新介面以外的副作用：--strict 與 --no-sync 互斥、其他動作不吃 --strict
+  S7 #722: 成功但沒有候選時 exit 0，stdout 恰為 `[]`（不是失敗）
 """
 
 from __future__ import annotations
@@ -192,3 +193,17 @@ def test_S6_strict_and_no_sync_are_mutually_exclusive(remote, capsys):
 def test_S6_other_actions_refuse_strict(remote, capsys):
     code, _, err = _run(capsys, "show", "session", "x", "--strict")
     assert code == 1 and "不吃 --strict" in err
+
+
+def test_S7_success_with_no_candidates_is_exactly_an_empty_json_array(remote, capsys):
+    """#722: only exit 0 with a parseable JSON array makes `[]` mean "no candidates" (#439, #441).
+
+    test_role_recall.py:57 test_role_first_session_recorded_and_found also reads an empty
+    strict search as `[]`; this one pins the bytes, so anything else printed on stdout (or a
+    failure that still exits 0) would not pass for "nothing found".
+    """
+    (remote / "agora" / "sessions").mkdir(parents=True, exist_ok=True)   # an empty Drive still has sessions/
+    code, out, err = _run(capsys, "search", "session", "--strict", "--json")
+    assert code == 0, err
+    assert out == "[]"
+
