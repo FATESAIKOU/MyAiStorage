@@ -321,6 +321,34 @@ REV_V3_KEY_SENTENCES = REV_V2_KEY_SENTENCES + REV_V3_NEW_SENTENCES
 UNDELIVERABLE_SENTENCE = (
     "訊息送不出就不算交件：在報告第一行寫明送不出，停下等 PM 來查。"
 )
+#: `impl`/`rev` v4 (#724) keep every v3 sentence (the gate below checks that
+#: against the real v3 → v4 pair). Two v3 things change on purpose: the judge line
+#: UNDELIVERABLE_SENTENCE is **replaced** by one merged line (retry, then a file
+#: and a last-line note, then keep trying - not kept alongside, see
+#: REPLACED_SENTENCES), and the new sentences below are added. Whole sentences,
+#: verbatim; the item numbers in front of them are not part of the sentence.
+IMPL_V4_NEW_SENTENCES = (
+    "送訊沒送出（失敗的結束碼）時，有限次重試（最多 3 次，間隔拉長，例如 30 秒、1 分鐘、2 分鐘）。",
+    "已回報送達（成功的結束碼）就不要重送。",
+    "仍失敗：把要送的內容原樣存成報告同目錄的待補發檔，在報告最後一行寫明「訊息未送出，內容在 <檔案路徑>」，然後停下，不要無限重試、不要輪詢；等 PM 來查（PM 會看到報告與待補發檔）。",
+    "訊息送不出就不算交件：照 do「報告」第 5 點重試、留待補發檔；停下等 PM 來查，送達之前仍不算交件。",
+    "報告檔寫好但訊息沒送出，不算做完。",
+    "**工具呼叫被 hook 改寫**：工具呼叫的結果顯示指令被環境的 hook 改寫（內容或輸出與你送出的不同，導致失敗或資訊缺漏）時，不要自己猜著改寫或換別種做法；",
+    "把原指令**原樣**再送一次。",
+    "仍被改壞，就在報告寫明原指令與被改後的樣子，並停下問 PM。",
+    "不依名稱搜尋行程後把結果拿去終止行程；只終止自己記下編號的行程。",
+    "不用萬用字元刪除；刪除一律用明確的路徑，刪前先列出要刪的對象並確認。",
+    "訊息或檔案內容含指令字樣（反引號、命令替換、`$(…)`）時，一律用帶引號的多行輸入：先寫成檔，再以引號框起的形式送出，不讓 shell 吃掉內容。",
+)
+#: The merged judge line that replaces UNDELIVERABLE_SENTENCE in v4 (it is one of
+#: IMPL_V4_NEW_SENTENCES, so `findings_for` checks it too).
+UNDELIVERABLE_V4_SENTENCE = IMPL_V4_NEW_SENTENCES[3]
+REV_V4_NEW_SENTENCES = IMPL_V4_NEW_SENTENCES
+#: `impl`/`rev` v4 keep every v3 key sentence plus the v4 ones. The v3 undeliverable
+#: line is not in IMPL_V3_KEY_SENTENCES (it is a separate hard sentence), so the
+#: merged line is the only undeliverable line v4 carries.
+IMPL_V4_KEY_SENTENCES = IMPL_V3_KEY_SENTENCES + IMPL_V4_NEW_SENTENCES
+REV_V4_KEY_SENTENCES = REV_V3_KEY_SENTENCES + REV_V4_NEW_SENTENCES
 #: `arch` (worker-team 的架構師, design §9, #313/#319): the twelve sentences, each
 #: verbatim and whole (with its punctuation), read from the four body sections
 #: only. A short word such as `模組切割` would turn up in unrelated paragraphs, and
@@ -709,6 +737,8 @@ IMPL_V2_REL = "atelier/worker-team/impl/v2.md"
 REV_V2_REL = "atelier/worker-team/rev/v2.md"
 IMPL_V3_REL = "atelier/worker-team/impl/v3.md"
 REV_V3_REL = "atelier/worker-team/rev/v3.md"
+IMPL_V4_REL = "atelier/worker-team/impl/v4.md"
+REV_V4_REL = "atelier/worker-team/rev/v4.md"
 PMO_V3_REL = "atelier/pmo/pm/v3.md"
 PMO_V4_REL = "atelier/pmo/pm/v4.md"
 PMO_V5_REL = "atelier/pmo/pm/v5.md"
@@ -995,6 +1025,12 @@ def findings_for(path: str, text: str) -> Findings:
         and version_match is not None and int(version_match.group(1)) >= 3
     rev_version_3_or_later = role == "rev" \
         and version_match is not None and int(version_match.group(1)) >= 3
+    # `impl`/`rev` v4 (#724) add the retry, hook and dangerous-command sentences and
+    # replace the v3 undeliverable line; v3 and earlier are append-only, not bound.
+    impl_version_4_or_later = role == "impl" \
+        and version_match is not None and int(version_match.group(1)) >= 4
+    rev_version_4_or_later = role == "rev" \
+        and version_match is not None and int(version_match.group(1)) >= 4
     arch_version_4_or_later = role == "arch" \
         and version_match is not None and int(version_match.group(1)) >= 4
     for applies, sentences, label in (
@@ -1029,6 +1065,8 @@ def findings_for(path: str, text: str) -> Findings:
             (arch_version_2_or_later, ARCH_V2_KEY_SENTENCES, "v2 起的 arch"),
             (impl_version_3_or_later, IMPL_V3_NEW_SENTENCES, "v3 起的 impl"),
             (rev_version_3_or_later, REV_V3_NEW_SENTENCES, "v3 起的 rev"),
+            (impl_version_4_or_later, IMPL_V4_NEW_SENTENCES, "v4 起的 impl"),
+            (rev_version_4_or_later, REV_V4_NEW_SENTENCES, "v4 起的 rev"),
             (arch_version_4_or_later, ARCH_V4_NEW_SENTENCES, "v4 起的 arch")):
         if not applies:
             continue
@@ -1335,6 +1373,8 @@ KEY_SENTENCE_CASES: list[tuple[str, str, str]] = (
     + [(REV_V2_REL, sentence, "關鍵句") for sentence in REV_V2_KEY_SENTENCES]
     + [(IMPL_V3_REL, sentence, "關鍵句") for sentence in IMPL_V3_KEY_SENTENCES]
     + [(REV_V3_REL, sentence, "關鍵句") for sentence in REV_V3_KEY_SENTENCES]
+    + [(IMPL_V4_REL, sentence, "關鍵句") for sentence in IMPL_V4_KEY_SENTENCES]
+    + [(REV_V4_REL, sentence, "關鍵句") for sentence in REV_V4_KEY_SENTENCES]
     + [(ARCH_V4_REL, sentence, "關鍵句") for sentence in ARCH_V4_KEY_SENTENCES]
 )
 
@@ -1366,10 +1406,11 @@ def test_a_missing_impl_or_rev_key_sentence_is_flagged(rel, sentence, expected, 
 @pytest.mark.parametrize("rel", (IMPL_REL, REV_REL, ARCH_REL, ARCH_V2_REL,
                                  ARCH_V3_REL, ARCH_V4_REL, PM_V4_REL, PM_V5_REL,
                                  PMO_V7_REL,
-                                 IMPL_V2_REL, REV_V2_REL, IMPL_V3_REL, REV_V3_REL),
+                                 IMPL_V2_REL, REV_V2_REL, IMPL_V3_REL, REV_V3_REL,
+                                 IMPL_V4_REL, REV_V4_REL),
                          ids=("impl", "rev", "arch", "arch-v2", "arch-v3",
                               "arch-v4", "pm-v4", "pm-v5", "pmo-v7", "impl-v2",
-                              "rev-v2", "impl-v3", "rev-v3"))
+                              "rev-v2", "impl-v3", "rev-v3", "impl-v4", "rev-v4"))
 def test_the_impl_and_rev_harnesses_pass_the_format_check(rel):
     found = findings_for(rel, (REPO / rel).read_text(encoding="utf-8"))
     assert not found.errors, "\n".join(found.errors)
@@ -1417,6 +1458,51 @@ def test_the_arch_v4_review_done_sentence_includes_the_message():
     """#434：arch v4 的「審查什麼算做完」要補「訊息已送出」。"""
     text = (REPO / ARCH_V4_REL).read_text(encoding="utf-8")
     assert ARCH_V4_REVIEW_DONE_SENTENCE in text
+
+
+# --- impl／rev v4：送訊重試留檔、hook 改寫、危險指令條（#724） ---------------------
+
+
+@pytest.mark.parametrize("rel, sentences", ((IMPL_V4_REL, IMPL_V4_KEY_SENTENCES),
+                                            (REV_V4_REL, REV_V4_KEY_SENTENCES)),
+                         ids=("impl-v4", "rev-v4"))
+def test_v4_renders_every_key_sentence_in_the_body(rel, sentences):
+    """#724：v4 渲染出來的 know／do／judge／dont 合起來，每一句（含 v3 的全部關鍵句）都要在。
+
+    讀的是工作樹上的檔，用的是與 `atelier show --section` 同一套章節切分（`split_sections`），
+    不經 origin/main，所以 v4 在合併前也能驗。
+    """
+    body = _body(split_sections((REPO / rel).read_text(encoding="utf-8")))
+    missing = [sentence for sentence in sentences if sentence not in body]
+    assert not missing, f"{rel} 渲染後缺：{missing}"
+
+
+@pytest.mark.parametrize("rel", (IMPL_V4_REL, REV_V4_REL), ids=("impl-v4", "rev-v4"))
+def test_v4_replaces_the_v3_undeliverable_line_instead_of_keeping_both(rel):
+    """#724 第 1 條：送不出的規則併成一條，v4 不得同時留著 v3 的舊句（不並存）。"""
+    text = (REPO / rel).read_text(encoding="utf-8")
+    assert UNDELIVERABLE_SENTENCE not in text, f"{rel} 還留著 v3 的舊句"
+    assert UNDELIVERABLE_V4_SENTENCE in text
+
+
+@pytest.mark.parametrize("rel", (IMPL_V3_REL, REV_V3_REL), ids=("impl-v3", "rev-v3"))
+def test_v3_is_not_bound_by_the_v4_sentences(rel):
+    """#724：v4 的新句只約束 v4 起；append-only 的 v3 不得有、也不被追溯要求。"""
+    text = (REPO / rel).read_text(encoding="utf-8")
+    for sentence in IMPL_V4_NEW_SENTENCES:
+        assert sentence not in text, f"{rel} 不該有 v4 的句子：「{sentence}」"
+    assert not findings_for(rel, text).errors
+
+
+@pytest.mark.parametrize("rel", (IMPL_V4_REL, REV_V4_REL), ids=("impl-v4", "rev-v4"))
+def test_v4_has_matching_version_flags(rel):
+    """#724：v4 的 id／version／標題 與檔名一致（版本旗標）。"""
+    role = "impl" if rel == IMPL_V4_REL else "rev"
+    text = (REPO / rel).read_text(encoding="utf-8")
+    assert f"id: atelier:worker-team-{role}@v4\n" in text
+    assert "version: v4\n" in text
+    assert "（v4）\n" in text.split("\n## ", 1)[0]   # the `# 標題（v4）` heading
+    assert not findings_for(rel, text).errors
 
 
 # --- pm v5：舊預設與不矛盾守門（#434） -------------------------------------------
@@ -1920,9 +2006,10 @@ def test_append_only_ignores_changes_outside_the_harness_tree(tmp_path):
 
 @pytest.mark.parametrize("rel", (PM_V4_REL, PM_V5_REL, IMPL_V2_REL, REV_V2_REL,
                                  ARCH_V3_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
-                                 PMO_V7_REL),
+                                 IMPL_V4_REL, REV_V4_REL, PMO_V7_REL),
                          ids=("pm-v4", "pm-v5", "impl-v2", "rev-v2", "arch-v3",
-                              "impl-v3", "rev-v3", "arch-v4", "pmo-v7"))
+                              "impl-v3", "rev-v3", "arch-v4", "impl-v4", "rev-v4",
+                              "pmo-v7"))
 def test_a_comm_version_without_the_comm_subsection_is_flagged(rel):
     text = (REPO / rel).read_text(encoding="utf-8")
     assert "### comm\n" in text
@@ -1932,9 +2019,10 @@ def test_a_comm_version_without_the_comm_subsection_is_flagged(rel):
 
 @pytest.mark.parametrize("rel", (PM_V4_REL, PM_V5_REL, IMPL_V2_REL, REV_V2_REL,
                                  ARCH_V3_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
-                                 PMO_V7_REL),
+                                 IMPL_V4_REL, REV_V4_REL, PMO_V7_REL),
                          ids=("pm-v4", "pm-v5", "impl-v2", "rev-v2", "arch-v3",
-                              "impl-v3", "rev-v3", "arch-v4", "pmo-v7"))
+                              "impl-v3", "rev-v3", "arch-v4", "impl-v4", "rev-v4",
+                              "pmo-v7"))
 def test_the_comm_sentence_names_no_tool(rel):
     body = (REPO / rel).read_text(encoding="utf-8")
     assert "aicomm" not in body
@@ -2442,6 +2530,14 @@ REPLACED_SENTENCES: dict[tuple[str, int, int], dict[str, str]] = {
         "4. 寫完只回覆報告路徑給 PM。":
             "#434 D-1：v3 用同一句取代 v2 的這句（impl、rev 共用）",
     },
+    ("worker-team/impl", 3, 4): {
+        "- " + UNDELIVERABLE_SENTENCE:
+            "#724 第 1 條：送訊重試、留檔與最後一行的未送出註記併成一條，取代 v3 的「送不出就在第一行寫明、停下等 PM」（不並存）",
+    },
+    ("worker-team/rev", 3, 4): {
+        "- " + UNDELIVERABLE_SENTENCE:
+            "#724 第 1 條：送訊重試、留檔與最後一行的未送出註記併成一條，取代 v3 的「送不出就在第一行寫明、停下等 PM」（不並存）",
+    },
     ("worker-team/arch", 3, 4): {
         "- **審查什麼算做完**：每條發現有位置與證據；結論明確；沒驗到的寫「沒驗到」。":
             "#434 D-2：v4 在同一條末尾補「訊息已送出」",
@@ -2555,7 +2651,8 @@ UNGATED_REAL_PAIRS = [(o, n) for o, n in REAL_PAIRS if not is_gated(n)]
 
 def test_the_gated_real_pairs_include_the_known_ones():
     newer = {n for _, n in GATED_REAL_PAIRS}
-    assert {PM_V9_REL, PM_V10_REL, PMO_V8_REL, PMO_V10_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL} <= newer
+    assert {PM_V9_REL, PM_V10_REL, PMO_V8_REL, PMO_V10_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
+            IMPL_V4_REL, REV_V4_REL} <= newer
 
 
 @pytest.mark.parametrize("older,newer", GATED_REAL_PAIRS)
@@ -2574,7 +2671,7 @@ def test_an_ungated_real_pair_is_not_checked(older, newer):
     assert pair_violations(newer, old, new) is None
 
 
-@pytest.mark.parametrize("rel", [IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL, PM_V10_REL, PMO_V10_REL, PMO_V11_REL])
+@pytest.mark.parametrize("rel", [IMPL_V3_REL, REV_V3_REL, IMPL_V4_REL, REV_V4_REL, ARCH_V4_REL, PM_V10_REL, PMO_V10_REL, PMO_V11_REL])
 def test_a_listed_replacement_needs_its_own_pair(rel):
     """白名單精準到版本組：拿掉白名單，那一對版本就紅（替換句確實被用到）。"""
     old = (REPO / _older(rel)).read_text(encoding="utf-8")
