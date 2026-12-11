@@ -330,15 +330,16 @@ UNDELIVERABLE_SENTENCE = (
 IMPL_V4_NEW_SENTENCES = (
     "送訊沒送出（失敗的結束碼）時，有限次重試（最多 3 次，間隔拉長，例如 30 秒、1 分鐘、2 分鐘）。",
     "已回報送達（成功的結束碼）就不要重送。",
-    "仍失敗：把要送的內容原樣存成報告同目錄的待補發檔，在報告最後一行寫明「訊息未送出，內容在 <檔案路徑>」，然後停下，不要無限重試、不要輪詢；等 PM 來查（PM 會看到報告與待補發檔）。",
+    "仍失敗：把要送的內容原樣存成報告同目錄的待補發檔，檔名 UNSENT-<時刻>.md（時刻用 UTC 的年月日-時分，例如 UNSENT-20261211-1730.md），在報告最後一行寫明「訊息未送出，內容在 <檔案路徑>」，然後停下，不要無限重試、不要輪詢；等 PM 來查（PM 會看到報告與待補發檔）。",
     "訊息送不出就不算交件：照 do「報告」第 5 點重試、留待補發檔；停下等 PM 來查，送達之前仍不算交件。",
     "報告檔寫好但訊息沒送出，不算做完。",
     "**工具呼叫被 hook 改寫**：工具呼叫的結果顯示指令被環境的 hook 改寫（內容或輸出與你送出的不同，導致失敗或資訊缺漏）時，不要自己猜著改寫或換別種做法；",
     "把原指令**原樣**再送一次。",
     "仍被改壞，就在報告寫明原指令與被改後的樣子，並停下問 PM。",
     "不依名稱搜尋行程後把結果拿去終止行程；只終止自己記下編號的行程。",
-    "不用萬用字元刪除；刪除一律用明確的路徑，刪前先列出要刪的對象並確認。",
+    "不用萬用字元刪除；刪除一律用明確的路徑，刪前先列出要刪的對象，自己逐項核對清單、只含工單範圍內的路徑。",
     "訊息或檔案內容含指令字樣（反引號、命令替換、`$(…)`）時，一律用帶引號的多行輸入：先寫成檔，再以引號框起的形式送出，不讓 shell 吃掉內容。",
+    "報告檔本身也寫不出時，把「訊息未送出」與內容原樣印在回覆最後並停下。",
 )
 #: The merged judge line that replaces UNDELIVERABLE_SENTENCE in v4 (it is one of
 #: IMPL_V4_NEW_SENTENCES, so `findings_for` checks it too).
@@ -1485,6 +1486,14 @@ def test_v4_replaces_the_v3_undeliverable_line_instead_of_keeping_both(rel):
     assert UNDELIVERABLE_V4_SENTENCE in text
 
 
+@pytest.mark.parametrize("rel", (IMPL_V4_REL, REV_V4_REL), ids=("impl-v4", "rev-v4"))
+def test_v4_has_no_unbounded_retry_wording(rel):
+    """#724 修正二：送訊重試是有限次、不輪詢；v4 不得留「一直重試」「直到成功」這類無限重試的字樣。"""
+    text = (REPO / rel).read_text(encoding="utf-8")
+    for phrase in ("一直重試", "直到成功"):
+        assert phrase not in text, f"{rel} 有無限重試的字樣：「{phrase}」"
+
+
 @pytest.mark.parametrize("rel", (IMPL_V3_REL, REV_V3_REL), ids=("impl-v3", "rev-v3"))
 def test_v3_is_not_bound_by_the_v4_sentences(rel):
     """#724：v4 的新句只約束 v4 起；append-only 的 v3 不得有、也不被追溯要求。"""
@@ -2537,6 +2546,10 @@ REPLACED_SENTENCES: dict[tuple[str, int, int], dict[str, str]] = {
     ("worker-team/rev", 3, 4): {
         "- " + UNDELIVERABLE_SENTENCE:
             "#724 第 1 條：送訊重試、留檔與最後一行的未送出註記併成一條，取代 v3 的「送不出就在第一行寫明、停下等 PM」（不並存）",
+        "- 你**只讀不改**：不修程式、不改測試、不動 git；唯一可寫的檔案是 PM 指定的那份報告（改壞驗證用的副本與暫存除外，驗完刪掉）。":
+            "#724 修正二第 1 條：可寫檔加上送不出訊息時的待補發檔（與 dont 那一行同步）",
+        "- 不改程式、不改測試、不 commit、不 push、不 stash、不 switch／checkout；唯一可寫的檔是指定的報告。":
+            "#724 修正二第 1 條：同上，改成「PM 指定的報告，以及送不出訊息時的待補發檔」",
     },
     ("worker-team/arch", 3, 4): {
         "- **審查什麼算做完**：每條發現有位置與證據；結論明確；沒驗到的寫「沒驗到」。":
