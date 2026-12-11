@@ -11,7 +11,7 @@ ROLE = {"role": "impl", "data": "public", "task_length": "long", "issue": ISSUE}
 
 
 def test_role_impl_review_and_reassignment():
-    for fields in (ROLE, {**ROLE, "role": "rev", "exclude_family": ["anthropic"]},
+    for fields in (ROLE, {**ROLE, "role": "rev", "exclude_family": ["claude-haiku"]},
                    {**ROLE, "supersedes": "old", "supersede_reason": "quota"}):
         assert build_open_body("n13a", **fields) == fields
 
