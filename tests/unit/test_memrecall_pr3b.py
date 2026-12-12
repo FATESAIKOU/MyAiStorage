@@ -7,6 +7,7 @@ import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve
 import hashlib
 import json
 import os
+import select
 import sqlite3
 import subprocess
 import sys
@@ -128,19 +129,36 @@ HOLDER = ("import sys\nfrom pathlib import Path\nfrom memrecall.store import Ind
           "Path(sys.argv[2]).write_text('ready')\nprint('ready', flush=True)\nsys.stdin.read()\n")
 
 
+def _start_holder(state, ready):
+    holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(state), str(ready)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    if not select.select([holder.stdout], [], [], 30)[0]:       # handshake with a hard limit
+        holder.kill()
+        holder.wait()
+        pytest.fail("lock holder never became ready")
+    assert holder.stdout.readline().strip() == "ready" and ready.exists()
+    return holder
+
+
+def _index_subprocess(tmp_path, timeout=60):
+    """`memrecall index` in its own process: a lock regression that blocks fails fast, not hangs."""
+    try:
+        return subprocess.run([sys.executable, "-c", f"import sys; from memrecall import cli, store; store.FORBIDDEN_ROOTS = ({str(tmp_path / 'forbidden')!r},); sys.exit(cli.main(['index']))"],
+                              capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"second index blocked for {timeout}s instead of returning at once (C-28)")
+
+
 def test_c28_second_index_does_nothing_while_the_lock_is_held(world, env, tmp_path):
     world.put(U(1), "body\n")
     world.run()
     path = world.state / store.DB_NAME
     before = path.read_bytes()
     argv_calls = len(world.calls())
-    ready = tmp_path / "ready"
-    holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(world.state), str(ready)],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    holder = _start_holder(world.state, tmp_path / "ready")
     try:
-        assert holder.stdout.readline().strip() == "ready" and ready.exists()      # handshake, no sleeping
-        code, out, err = env("index")
-        assert code == 0 and "another index run is in progress" in err and out == ""
+        r = _index_subprocess(tmp_path)
+        assert r.returncode == 0 and "another index run is in progress" in r.stderr and r.stdout == ""
         assert len(world.calls()) == argv_calls and path.read_bytes() == before
         assert env("status")[0] == 0 and env("find", "body")[0] == 0              # readers take no lock
     finally:
@@ -148,6 +166,34 @@ def test_c28_second_index_does_nothing_while_the_lock_is_held(world, env, tmp_pa
         holder.wait(timeout=30)
     assert oct((world.state / store.LOCK_NAME).stat().st_mode & 0o777) == "0o600"
     assert env("index")[0] == 0 and len(world.calls()) > argv_calls              # released: runs again
+
+
+def test_c28_lock_is_released_when_the_holder_is_killed(world, env, tmp_path):
+    world.put(U(1), "body\n")
+    world.run()
+    holder = _start_holder(world.state, tmp_path / "ready")
+    holder.kill()                                                                 # our own child's pid
+    holder.wait(timeout=30)
+    assert _index_subprocess(tmp_path).returncode == 0
+    assert env("index")[0] == 0
+
+
+# --- C-26 (error path): the swap-in fails ------------------------------------------------------
+
+def test_c26_swap_failure_is_exit_3_and_leaves_the_old_file(world, env, monkeypatch):
+    path = stale_version(world)
+    world.put(U(2), "new body\n")
+    before = sha(path)
+    real_replace = os.replace
+
+    def boom(src, dst):
+        raise OSError(30, "read-only file system")
+    monkeypatch.setattr(store.os, "replace", boom)
+    code, out, err = env("index")
+    assert code == 3 and "unavailable" in err and len(err.strip().splitlines()) == 1 and out == ""
+    assert sha(path) == before
+    monkeypatch.setattr(store.os, "replace", real_replace)
+    assert env("index")[0] == 0 and sha(path) != before                           # a leftover `.new` is overwritten
 
 
 # --- C-29: one transaction ---------------------------------------------------------------------
@@ -161,6 +207,26 @@ def test_c29_apply_derived_is_all_or_nothing(world):
         world.store.apply_derived([], [("r", U(1), U(2), None)], 6)
     assert (world.store.edge_rows("cites"), world.store.dropped_rows()) == good
     assert not world.store.db.in_transaction
+
+
+def test_c29_a_reader_mid_apply_derived_sees_the_state_before_the_transaction(world, env):
+    world.put(U(1), "alpha\n")
+    world.put(U(2), "beta\n")
+    world.run()
+    world.store.apply_derived([(U(1), U(2), "cites", "ev")], [], 5)
+    seen = {}
+
+    def dropped_rows():
+        # the transaction is open and the old edge already deleted: read through another connection
+        assert world.store.db.in_transaction
+        seen["mid"] = env("neighbors", U(1), "--kinds", "cites", "--json")
+        yield ("r", U(1), U(2), "dropped:cycle")
+
+    world.store.apply_derived([], dropped_rows(), 6)
+    code, out, _err = seen["mid"]
+    assert code == 0 and U(2) in out                              # the full pre-transaction state
+    code, out, _err = env("neighbors", U(1), "--kinds", "cites", "--json")
+    assert code == 0 and U(2) not in out                          # after COMMIT the new state shows
 
 
 def _hold_open_reader(world, monkeypatch, method):
