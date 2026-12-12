@@ -4049,6 +4049,8 @@ def _ensure_segmented(paths: Paths, drive: Drive, ulid: str, raw: dict, *,
             try:
                 if missing:
                     drive.download_segments(ulid, missing, segdir)
+            except DeadlineExceeded:
+                raise                   # #744 C-5: out of budget is not "the download failed, retry on a newer manifest"
             except StoreError as e:
                 failure = e
             # What arrived is checked either way: after a failed call the segments that
@@ -4086,6 +4088,8 @@ def _segments_gone(drive: Drive, ulid: str, names: list[str]) -> bool:
     """
     try:
         files = drive.list_one(ulid)
+    except DeadlineExceeded:
+        raise
     except StoreError:
         return False
     return any(name not in files for name in names)

@@ -192,7 +192,10 @@ def _look(drive: store.Drive, paths: store.Paths, ulid: str,
         raise LeaseError("unverified") from None
     if listed is not None and not seen and LEASE_FILE not in listed:
         return False, listed.get("session.md"), False
-    look = store._directed_look(drive, ulid)
+    try:
+        look = store._directed_look(drive, ulid)
+    except store.DeadlineExceeded:
+        raise LeaseError("unverified") from None     # #744 C-17: out of budget never answers "free"
     if look.there is None:
         # A failed look: unknown if the session is managed, otherwise the existing path answers.
         if seen or (listed is not None and LEASE_FILE in listed):
@@ -282,6 +285,8 @@ class Leases:
                     path = Path(tmp) / "lease.json"
                     self.drive.download(ulid, "lease.json", path)
                     holder = validate(json.loads(path.read_text(encoding="utf-8")), ulid)
+            except store.DeadlineExceeded:
+                raise                           # #744 C-17: the caller maps it to exit 11, never "unknown row"
             except (store.StoreError, OSError, ValueError, TypeError,
                     OverflowError, RecursionError):
                 return row                      # unreadable/ill-formed lease: unknown
