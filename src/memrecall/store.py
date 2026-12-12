@@ -71,12 +71,18 @@ class Store:
         self.path = self.state_dir / DB_NAME
         if _under_forbidden(Path(os.path.realpath(self.state_dir))):
             raise StateDirError(f"state directory must not be under /tmp: {self.state_dir}")
+        if _under_forbidden(Path(os.path.realpath(self.path))):   # an index symlinked into /tmp
+            raise StateDirError(f"index file must not resolve under /tmp: {self.path}")
         if not self.path.exists():
             if not create:
                 raise StateDirError("no index yet: run `memrecall index`")
             self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
-        os.chmod(self.path, 0o600)
+        try:
+            os.chmod(self.state_dir, 0o700)
+            os.chmod(self.path, 0o600)
+        except OSError as exc:
+            raise StateDirError(f"cannot tighten permissions: {type(exc).__name__}") from None
         try:
             self.db = sqlite3.connect(self.path, isolation_level=None)
             self.db.row_factory = sqlite3.Row

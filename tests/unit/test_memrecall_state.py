@@ -49,6 +49,30 @@ def test_c14_index_file_is_0600_and_dir_0700_even_if_it_pre_existed_loose(world)
     world.store = store.Store(world.state)
 
 
+def test_c14_index_file_symlinked_into_forbidden_root_is_refused(world, tmp_path, monkeypatch):
+    forbidden = tmp_path / "forbidden"
+    forbidden.mkdir()
+    for dangling in (False, True):
+        state = tmp_path / f"s{dangling}"
+        state.mkdir()
+        target = forbidden / f"idx{dangling}.sqlite3"
+        if not dangling:
+            target.touch()
+        (state / store.DB_NAME).symlink_to(target)
+        with pytest.raises(store.StateDirError):
+            store.Store(state)
+        assert dangling is False or not target.exists()       # a refused open creates nothing
+
+
+def test_c14_existing_loose_state_dir_is_tightened_to_0700(world):
+    world.store.close()
+    os.chmod(world.state, 0o755)
+    reopened = store.Store(world.state)
+    assert stat.S_IMODE(os.stat(world.state).st_mode) == 0o700
+    reopened.close()
+    world.store = store.Store(world.state)
+
+
 def test_c14_scratch_file_for_credscan_is_private(world):
     world.put(ULID_A, "x\n")
     world.run()
