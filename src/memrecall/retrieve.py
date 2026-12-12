@@ -141,7 +141,8 @@ def cut_line(n: int) -> str:
 
 
 def render_text(found: Found, *, what: str = "結果") -> str:
-    out = ([from_missing_line(found.from_missing)] if found.from_missing else []) + header_lines(found.incomplete)
+    head = header_lines(found.incomplete)
+    out = head[:-1] + ([from_missing_line(found.from_missing)] if found.from_missing else []) + head[-1:]
     if not found.hits:
         out.append(f"沒有相關{what}（索引可用，查詢沒有命中；這不是記憶層故障）")
     for n, hit in enumerate(found.hits, 1):

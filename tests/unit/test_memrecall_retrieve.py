@@ -322,6 +322,16 @@ def test_c19_short_query_is_exit_2_and_names_agora_search(world, q):
     assert q("find", "needle", "--from", "not-a-ulid")[0] == 2
 
 
+def test_c10_incomplete_index_stays_first_line_even_with_from_not_indexed(world, q, monkeypatch):
+    world.put(U(1), "needle\n")
+    world.put(U(2), "needle too\n")
+    monkeypatch.setenv("MEMRECALL_MAX_SHOW_PER_RUN", "1")
+    world.run()
+    code, out, _ = q("find", "needle", "--from", U(77))
+    lines = out.splitlines()
+    assert code == 0 and lines[0] == "索引不完整" and lines[1].startswith(f"from-not-indexed {U(77)}")
+
+
 def test_from_that_is_well_formed_but_not_indexed_is_exit_0_empty_and_says_so(world, q):
     world.put(U(1), "needle here\n")
     world.run()
