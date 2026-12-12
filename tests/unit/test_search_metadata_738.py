@@ -64,6 +64,8 @@ def test_pr0_created_at_is_normalised_to_utc_z(remote, capsys):
         'dt-offset': (dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.timezone(dt.timedelta(hours=9))),
                       '2026-01-01T18:04:05Z'),
         'quoted': ('2026-01-02T03:04:05Z', '2026-01-02T03:04:05Z'),
+        'quoted-offset': ('2026-01-01T09:00:00+09:00', '2026-01-01T00:00:00Z'),
+        'quoted-garbage': ('not-a-Tdate', 'not-a-Tdate'),
     }
     headers = {k: _header(session_id=k, created_at=v[0]) for k, v in cases.items()}
     rows = _search_headers(capsys, list(headers.values()))
