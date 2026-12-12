@@ -587,15 +587,13 @@ def _created_at_utc(value):
     """`created_at` as `YYYY-MM-DDTHH:MM:SSZ`. A quoted string already ending in
     `Z`, or one that cannot be parsed, passes through; an unquoted YAML timestamp
     (a datetime, or its `str()` after the index's JSON round trip) or a quoted
-    string with a UTC offset is converted to UTC (naive datetime = UTC), as in
+    string, with a UTC offset or naive, is converted to UTC (naive = UTC), as in
     #738 PR-1b C-24."""
     import datetime as dt
     if isinstance(value, str) and "T" in value and not value.endswith("Z"):
         try:
             parsed = dt.datetime.fromisoformat(value.strip())
         except ValueError:
-            return value
-        if parsed.tzinfo is None:
             return value
         value = parsed
     if isinstance(value, str) and " " in value.strip() and "T" not in value:

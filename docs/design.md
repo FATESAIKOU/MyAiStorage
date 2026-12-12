@@ -270,7 +270,7 @@ agora push     session <id>, <id>, ... [--not-exist-upload]
   | `in_outbox` | bool | 還在 outbox（與 `(未上傳)` 同） |
   | `missing_in_cloud` | bool | Drive 沒有這筆（與 `(雲端沒有)` 同） |
   | `parents` | array | `agora.parents` **原樣透傳**（元素形狀同 header）；沒有是 `[]` |
-  | `created_at` | string \| null | `agora.created_at`，datetime 與帶 offset 的字串正規化為 UTC `YYYY-MM-DDTHH:MM:SSZ`（已是 `…Z` 或無法解析的字串原樣）；沒有是 `null` |
+  | `created_at` | string \| null | `agora.created_at`，datetime 與帶 offset 或無時區（視為 UTC）的字串正規化為 UTC `YYYY-MM-DDTHH:MM:SSZ`（已是 `…Z` 或無法解析的字串原樣）；沒有是 `null` |
 
   ```console
   $ agora search session --filter tags=ai:claude-work --json --no-sync
