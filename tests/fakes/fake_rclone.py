@@ -103,6 +103,7 @@ grandchild that sleeps for minutes and writes both pids to <path> (`<pid> <child
 FAKE_RCLONE_IGNORE_TERM=1 makes the call ignore SIGTERM, so only KILL stops it.
 FAKE_RCLONE_PARTIAL_HANG=<text>: a `copyto`/`copy` whose arguments contain <text> writes half
 of the file to its destination and then hangs (what a killed transfer leaves behind).
+FAKE_RCLONE_BULK_PARTIAL_HANG=1 makes FAKE_RCLONE_BULK_PARTIAL hang instead of exiting 1.
 
 FAKE_RCLONE_VIEW=<dir>: a per-client read view (#695). Reads (`lsjson`, and the source
 of a `copyto`) come from the view instead of the shared remote, so one client keeps
@@ -523,6 +524,11 @@ elif cmd == "copy" and "--files-from" in params:
                 continue
             fail(f"source not found: {rel}")
         make_dirs((dst / rel).parent)
+        if os.environ.get("FAKE_RCLONE_PARTIAL_HANG") and os.environ["FAKE_RCLONE_PARTIAL_HANG"] in " ".join(args):
+            import time
+            data = (src / rel).read_bytes()
+            (dst / rel).write_bytes(data[: max(1, len(data) // 2)])   # half a file, then never ends
+            time.sleep(600)
         shutil.copy2(src / rel, dst / rel)
 elif cmd == "delete" and "--files-from" in params:
     # the superseded raws, gone in one call
@@ -566,6 +572,9 @@ elif (cmd == "copy" and len(positionals(params)) >= 2
                 continue          # rclone's default comparison: size and modtime
         if limit and len(copied) >= limit:
             log_copies(src, copied)
+            if os.environ.get("FAKE_RCLONE_BULK_PARTIAL_HANG"):    # #744: stops, but never exits
+                import time
+                time.sleep(600)
             fail(f"bulk copy stopped after {limit} files")
         make_dirs(target.parent)
         shutil.copy2(path, target)

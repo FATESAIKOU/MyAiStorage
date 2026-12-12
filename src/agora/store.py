@@ -3799,6 +3799,7 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
             still_unfinished[u] = seen
             continue
         changed.append(u)
+    out_of_budget: DeadlineExceeded | None = None
     if len(changed) > 1:
         # One rclone run for all of them: each call costs seconds (docs/perf.md). The
         # threshold is on `need`, not `changed`: what the mirror already holds is not
@@ -3807,8 +3808,11 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         try:
             drive.download_many(need, paths.mirror,
                                 {u: remote[u]["session.md"] for u in need})
-        except DeadlineExceeded:
-            raise                      # #744 C-5 (2): no per-file fallback after the budget is gone
+        except DeadlineExceeded as e:
+            # #744 C-5 (2): no per-file fallback after the budget is gone. What a bulk run's staging
+            # copy already had right is in the mirror by now (C-6 (c)): the loop below indexes
+            # exactly those - it fetches nothing - and the round raises once it has.
+            out_of_budget = e
         except StoreError as e:
             say(f"批次下載失敗，改成逐一下載：{e}")
     for ulid in changed:
@@ -3816,6 +3820,8 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         local = paths.mirror / ulid / "session.md"
         try:
             if not (local.exists() and md5_file(local) == md5):
+                if out_of_budget is not None:
+                    continue            # not fetched, so nothing of it changes (C-6)
                 drive.download(ulid, "session.md", local)
             hdr, body = h.split_document(local.read_text(encoding="utf-8"))
             for warning in h.validate(hdr, strict_refs=False):
@@ -3853,6 +3859,8 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
             still_unfinished[ulid] = {"session_md5": md5, "raw_manifest": [],
                                       "legacy": True, "raw_fingerprint": ""}
         index.put(ulid, md5, hdr, body)
+    if out_of_budget is not None:
+        raise out_of_budget            # markers, the unfinished record and `last-sync` stay as they were
     if missing:
         say("Drive 上找不到 sessions/，可能是 folder ID 或 token 有問題，標記不動")
     else:

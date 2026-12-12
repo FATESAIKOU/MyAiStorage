@@ -17,11 +17,13 @@ import subprocess
 import sys
 
 from agora import publish_results, store
+from agora.deadline import Deadline
 
 LOG_MAX = 1 << 20            # above this the log starts again when the next one starts
 
 STARTED = "background"       # handed to a detached uploader
 FINISHED = "foreground"      # ran right here, and there is nothing left
+DEADLINE = "deadline"        # (inline) the caller's deadline ran out before the outbox was empty (#744 C-22)
 FAILED = "failed"            # could not start, or (inline) did not get through
 OWNER_MISMATCH = "owner-mismatch"   # #728 C-5: a running uploader holds the lease as another owner
 OWNER_PREFIX = "agora-uploader-owner/1"
@@ -109,18 +111,25 @@ def process_trash_queue(paths: store.Paths, drive: store.Drive) -> None:
         try:
             store.delete_session(paths, drive, ulid,
                                  never_confirmed=store.queue_never_confirmed(paths, ulid))
+        except store.DeadlineExceeded:
+            raise                       # #744 C-22: only a drive with a deadline can raise this
         except store.StoreError as e:
             store.warn(f"{ulid} 移到 Drive 垃圾桶失敗，還在佇列裡等下一個指令：{e}")
             continue
         (paths.trash_queue / ulid).unlink(missing_ok=True)
 
 
-def run(paths: store.Paths | None = None, *, notices: bool = False) -> int:
+def run(paths: store.Paths | None = None, *, notices: bool = False,
+        deadline: Deadline | None = None) -> int:
     """Upload and delete until there is nothing left, then look once more.
 
     `notices` says who is watching: the detached process writes its own words to
     upload.log, so the lines a person needs are left for the next command instead
     (review G3). Inline and `push` are watched, so they only say it once.
+
+    `deadline` (#744 C-22) is the foreground caller's budget for an inline run: it is handed to
+    the `Drive`, and when it runs out `DeadlineExceeded` leaves `run` with the lock let go and
+    every unfinished entry still in the outbox. The detached uploader never passes one.
     """
     paths = paths or store.Paths.from_env()
     print("[agora] 背景上傳開始", file=sys.stderr, flush=True)
@@ -140,7 +149,7 @@ def run(paths: store.Paths | None = None, *, notices: bool = False) -> int:
             seen = None
             while (waiting := _waiting(paths)) and waiting != seen:
                 seen = waiting  # nothing new since the last round: it is failing, stop
-                drive = store.Drive(paths)
+                drive = store.Drive(paths, deadline=deadline)
                 store.push_outbox(drive, paths, notices=notices)   # outbox first, then
                 process_trash_queue(paths, drive)   # the trash queue
         finally:
@@ -167,8 +176,9 @@ def _owner_differs(paths: store.Paths) -> bool:
         return False
 
 
-def start(paths: store.Paths | None = None) -> str:
-    """Hand the outbox to a detached uploader: STARTED, FINISHED, FAILED or OWNER_MISMATCH (#728).
+def start(paths: store.Paths | None = None, *, deadline: Deadline | None = None) -> str:
+    """Hand the outbox to a detached uploader: STARTED, FINISHED, FAILED, OWNER_MISMATCH (#728)
+    or DEADLINE (#744 C-22: an inline run's `deadline` ran out; the entries are still waiting).
 
     `AGORA_UPLOAD=inline` runs the very same code in the foreground instead, which is
     what the unit tests use: they assume Drive already has the session when the command
@@ -178,7 +188,12 @@ def start(paths: store.Paths | None = None) -> str:
     """
     paths = paths or store.Paths.from_env()
     if os.environ.get("AGORA_UPLOAD") == "inline":
-        run(paths)
+        try:
+            run(paths, deadline=deadline)
+        except store.DeadlineExceeded:
+            return DEADLINE
+        if deadline is not None and deadline.expired() and _waiting(paths):
+            return DEADLINE         # a swallowed per-call timeout left entries behind: same answer
         return FINISHED if not _waiting(paths) else FAILED
     paths.state.mkdir(parents=True, exist_ok=True)
     if not store.uploader_is_running(paths):
