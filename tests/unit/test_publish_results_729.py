@@ -296,6 +296,12 @@ def test_c5_stderr_outbox_state_and_return_equal_the_golden_made_before_the_reco
     assert gen.run_case(name, tmp_path / name) == golden
 
 
+def test_c5_the_golden_does_not_depend_on_the_machines_hostname(tmp_path, monkeypatch):
+    monkeypatch.setattr(socket, "gethostname", lambda: "some-other-box")
+    golden = json.loads((GOLDEN / "refused_occupied.json").read_text(encoding="utf-8"))
+    assert gen.run_case("refused_occupied", tmp_path / "x") == golden
+
+
 # --- C-6: roll-over and the reader ------------------------------------------------------------------
 
 

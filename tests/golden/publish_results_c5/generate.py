@@ -42,7 +42,7 @@ _CLEAR = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"
 def isolated(root: Path):
     """HOME, AGORA_* and TMPDIR inside `root`, pinned clock and ids; everything restored after."""
     saved = dict(os.environ)
-    real_ulid, real_hex = h.new_ulid, secrets.token_hex
+    real_ulid, real_hex, real_host = h.new_ulid, secrets.token_hex, socket.gethostname
     counter = iter(range(1, 10_000))
     try:
         for name in _CLEAR:
@@ -62,9 +62,10 @@ def isolated(root: Path):
             assert Path(where).resolve().is_relative_to(root.resolve()), f"NOT ISOLATED: {where}"
         h.new_ulid = lambda: "01ARZ3NDEKTSV4RRFFQ69G" + f"{next(counter):04d}"
         secrets.token_hex = lambda n=None: "00" * (n or 32)
+        socket.gethostname = lambda: "golden-host"
         yield paths
     finally:
-        h.new_ulid, secrets.token_hex = real_ulid, real_hex
+        h.new_ulid, secrets.token_hex, socket.gethostname = real_ulid, real_hex, real_host
         os.environ.clear()
         os.environ.update(saved)
 
