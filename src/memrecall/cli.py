@@ -28,6 +28,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = _parser().parse_args(argv)
     except SystemExit as exc:
         return int(exc.code or 0) if exc.code in (0, None) else EXIT_USAGE
+    if args.cmd == "index":
+        try:
+            max_show = indexer.show_limit()
+        except ValueError as exc:
+            print(f"memrecall: {exc}", file=sys.stderr)
+            return EXIT_USAGE
     try:
         state_dir = store.resolve_state_dir()
         st = store.Store(state_dir, create=args.cmd == "index")
@@ -36,16 +42,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_UNAVAILABLE
     try:
         if args.cmd == "index":
-            res = indexer.run_index(st, AgoraCli())
+            res = indexer.run_index(st, AgoraCli(), max_show=max_show)
             if not res.listed:
                 print(f"memrecall: agora unavailable: {res.error}", file=sys.stderr)
                 return EXIT_UNAVAILABLE
             print(f"fetched: {res.fetched}\nunindexed: {len(res.unindexed)}\n"
-                  f"blocked: {len(res.blocked)}\ndeleted: {len(res.deleted)}")
+                  f"deferred: {res.deferred}\nblocked: {len(res.blocked)}\ndeleted: {len(res.deleted)}")
             return EXIT_OK
         c = st.counts()
         incomplete = c["unindexed"] > 0
-        print(f"{'索引不完整' if incomplete else '索引完整'}\n"
+        print(f"{store.INDEX_INCOMPLETE if incomplete else store.INDEX_COMPLETE}\n"
               f"nodes: {c['nodes']}\nunindexed_count: {c['unindexed']}\n"
               f"blocked_count: {c['blocked']}\ndeleted_count: {c['deleted']}\n"
               f"last_run_at: {st.get_meta('last_run_at') or 'never'}\n"
