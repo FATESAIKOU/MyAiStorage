@@ -269,6 +269,8 @@ agora push     session <id>, <id>, ... [--not-exist-upload]
   | `locked_by` | object \| null | `{"agent", "dir", "started_at"}`，拿鎖的那份 pending 記錄；沒人拿是 `null`。鎖有人拿、但 pending 記錄讀不出來時是 `{"agent": null, "dir": null, "started_at": null}`，`locked` 仍是 `true`（人在用，只是說不出是誰） |
   | `in_outbox` | bool | 還在 outbox（與 `(未上傳)` 同） |
   | `missing_in_cloud` | bool | Drive 沒有這筆（與 `(雲端沒有)` 同） |
+  | `parents` | array | `agora.parents` **原樣透傳**（元素形狀同 header）；沒有是 `[]` |
+  | `created_at` | string \| null | `agora.created_at`，datetime 與帶 offset 或無時區（視為 UTC）的字串正規化為 UTC `YYYY-MM-DDTHH:MM:SSZ`（已是 `…Z` 或無法解析的字串原樣）；沒有是 `null` |
 
   ```console
   $ agora search session --filter tags=ai:claude-work --json --no-sync

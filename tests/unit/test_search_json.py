@@ -92,7 +92,8 @@ def test_json_has_every_field_with_the_right_type(remote, capsys):
     row = doc[0]
     assert set(row) == {"id", "agent", "relation", "tags", "updated_at", "conversation_date",
                         "title", "description", "locked", "locked_by", "in_outbox",
-                        "missing_in_cloud", "lock_authority", "checked_at"}   # #695 C-9
+                        "missing_in_cloud", "lock_authority", "checked_at",
+                        "parents", "created_at"}   # #695 C-9, #738 PR-0
     assert row["id"] == now_id and row["id"].startswith("agora:")
     assert row["agent"] == "opencode"
     assert row["relation"] == "import"
