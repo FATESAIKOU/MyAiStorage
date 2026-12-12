@@ -590,6 +590,9 @@ def run_receive_round(ctx, *, team_lock_timeout: float = 10.0, lock_skipped: set
                 collect_sources(queue, ctx.deps.angareion, identity, iso_utc(ctx.deps.now()),
                                 work_parent=ctx.state_dir, spool_root=spool_reader.spool_root(), log=ctx.log)
             except PortError as error:
+                if error.returncode == 8:
+                    from .errors import ReadIdentityMissing
+                    raise ReadIdentityMissing(ReadIdentityMissing.MESSAGE) from error
                 from .inbox import one_line_for_event
                 ctx.log(f'[warn] angareion read：{one_line_for_event(error)}')
             process_queue(ctx, queue, team_lock_timeout=team_lock_timeout, emit=output,
