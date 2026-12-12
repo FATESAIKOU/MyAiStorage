@@ -350,3 +350,13 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 ## #695 跨機 session 租約（設計提案）
 
 本人接受 best_effort，PM J-695-1～13 提議發布前定向檢查已有租約的 session；`upload_batch`／`push_mirror` 以函式內 import 接入 `lease.py`，沿用本機寫鎖和 outbox。受管更新比對既有 md5，無租約走既有路徑，離線依本機曾見記號分流。無原子保證；同身分重用、不同身分共用 outbox、租約釋放後舊 outbox 仍可覆寫，與 MLP 現行 C-5／C-26 不等價，接線前須協調。新 session 先租約未支援；完整契約、反例、測試與回退見 `docs/design-notes/695-cross-machine-lease.md`、D-62；尚未實作，待非作者審查。
+
+## #738 session 記憶層 `memrecall`（設計提案 v1，待非作者審查）
+
+新增獨立套件 `src/memrecall`（與 `pmo`、`aicomm` 同類），**不 import `agora`，只以子行程呼叫其 CLI**；`agora`、`aicomm`、`pmo`、sidecar 不依賴它。完整設計與契約 C-1～C-18、C-D1～C-D6 見 `docs/design-notes/738-memrecall.md`。
+
+- **依賴方向**：`cli → {retrieve, indexer, store, graph}`；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；`agora_cli` 只用標準庫。無環。
+- **模組**：`agora_cli`（唯讀子行程包裝、`--no-sync`）、`store`（SQLite 單檔：`nodes`／`edges`／`chunks`＋FTS5，0600、不放 `/tmp`）、`indexer`（版本鍵增量、刪除標記、credscan 閘）、`graph`（E1～E4 派生、無環保證、角色樹）、`retrieve`（`Retriever` Protocol＋`FtsGraph`）、`cli`。
+- **公開介面**：指令 `memrecall = "memrecall.cli:main"`：`find`、`neighbors`、`index`、`status`；退出碼 0（含空陣列）／2 用法錯／3 記憶層不可用（fail-open）。技能 `skills/session-recall/SKILL.md`。
+- **邊界**：圖索引是派生資料，可由 agora 內容完整重建，單向 agora→索引，永不回寫、不寫任何 session、不加任何 tag。agora 本身不新增指令與 header 欄位（可選 d 單：`search --json` 加 `parents`）。
+- 範圍：以上尚未實作；模組行數待 PR-1 之後補。
