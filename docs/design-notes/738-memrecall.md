@@ -22,7 +22,7 @@
 4. 無環由演算法建構保證，不依賴時鐘。
 5. 圖層採用用**數字門檻**＋**凍結流程**判，不用目測。
 
-PM 未指示、由我提議（PM 可改）：第 5 節的門檻數字（c＝0.5、題數 30、bootstrap 下界、點估計 0.15）與題數擴充；PR 切分的 PR-0（agora `parents` 與 `created_at`）是否做。
+專案決策者未指示、由我提議（可改）：第 5 節的門檻數字（c＝0.5、題數 30、bootstrap 下界、點估計 0.15）與題數擴充；PR 切分的 PR-0（agora `parents` 與 `created_at`）是否做。
 
 ## 1. 模組切割
 
@@ -105,17 +105,17 @@ agora_cli → 標準庫（subprocess、json）
   - **預篩讀 outbox、`show` 讀 mirror 的差異**：`row_fingerprint` 經 `read_session_document` 先讀 outbox 再讀 mirror（`fingerprint.py:70-82`），`show` 的 body 只讀 mirror（`_body_for`，`cli.py:402`）。session 還在 outbox（列的 `in_outbox: true`）時，fingerprint 可能比 mirror 的 body 新（讀碼推論；mirror 何時追上沒驗）。處理：`in_outbox` 為 true 的列**不記 `list_fp`**（存 null），每輪都再抓，直到 `in_outbox` 變 false 才記；`show` 讀不到 mirror 時照 C-D2 標未索引、下一輪再試。這樣不會出現「`list_fp` 是新的、body 是舊的」而永遠跳過的陳舊索引。
   - **另一條捷徑**：`agora show session <id> --fingerprint` 直接印 `content_fingerprint`（`cli.py:3214-3216`），但仍要 `_sync_for`，且只能預篩、不能取內容，所以不採（被捨棄）。
   - `content_fingerprint` 為 null 的情況（`fingerprint.py:50-59` `is_supported_header`、`:62-67`）：header 版本不是 2，或**非 merge 的列且 `source.agent` 不在支援清單**（merge 一律支援；null 的是無 `source.agent` 的 fork 之類）。此時改比對該列 `updated_at` 與節點記的 `updated_at`：相同跳過；不同才 `show`、切 body、自算 `body_sha256`。首次索引一律取內容。
-  - tags 變動不改指紋 → 另比對 tag 集合，不同時只更新 role 與其連動（title、E2、E4、FTS），不重切 chunk。
+  - tags 變動不改指紋 → 另比對 tag 集合，不同時只更新 role 與其連動（title、E2、E4、FTS），不重切 chunk；若節點因此新含 `role:R` 且 `nodes.created_at` 為空，在該次索引補取一次（取得方式與降級同下方 C-21）。
   - E1 只在節點首見時讀。
   - **旗標組合（已驗，讀碼）**：`search --strict` 與 `--no-sync` 互斥（`cli.py:494-495` 拒絕，`InputError`）；`--fingerprint` 必須與 `--json` 同用（`cli.py:3658`），可與 `--no-sync` 併用（路徑獨立，`cli.py:499` 之後才讀 `args.fingerprint`）。所以索引器對 `search` 的完整 argv 固定為 `agora search session --json --fingerprint --no-sync`（不用 `--strict`；不連 Drive）。`show` 沒有 `--no-sync`，每次呼叫都是節流同步（R-11）。
-  - **E2 排序鍵 `agora.created_at` 的來源**：`search --json` 的列**沒有** `created_at`（`cli.py:586-616` 的列鍵，已讀；只有 `updated_at` 與 `conversation_date`），它在 header 裡（`show` 輸出的 `agora.created_at`）。(i) **建議（PR-0 一併加）**：`search --json` 加唯讀欄位 `parents` 與 `created_at`（兩者都只增欄位），索引器不需為此另打 `show`。(ii) **不做 PR-0 的退路**：只對**帶 `role:` tag** 的節點（只有它們進 E2）在**首見**時 `show` 取 header 的 `agora.created_at`，存進 `nodes.created_at`；之後不再取（`created_at` 是建立當下寫入、不隨更新變，推論）；`show` 失敗或 header 缺該欄時，該節點標未索引（C-D2）、**不進 E2 候選**，其餘節點照常；下一輪重試，取得後依 C-8 重算 E2 與角色樹。建議 (i)；(ii) 也完整可用。這是 C-21。
+  - **E2 排序鍵 `agora.created_at` 的來源**：`search --json` 的列**沒有** `created_at`（`cli.py:586-616` 的列鍵，已讀；只有 `updated_at` 與 `conversation_date`），它在 header 裡（`show` 輸出的 `agora.created_at`）。(i) **建議（PR-0 一併加）**：`search --json` 加唯讀欄位 `parents` 與 `created_at`（兩者都只增欄位），索引器不需為此另打 `show`。(ii) **不做 PR-0 的退路**：只對**帶 `role:` tag** 的節點（只有它們進 E2）在**首次含 `role:R` 且 `nodes.created_at` 為空**時（首見即帶 role，或先無 role、之後 tag 集合變動才加 role，兩條路徑都算）`show` 取 header 的 `agora.created_at`，存進 `nodes.created_at`；之後不再取（`created_at` 是建立當下寫入、不隨更新變，推論）；`show` 失敗或 header 缺該欄時，該節點標未索引（C-D2）、**不進 E2 候選**，其餘節點照常；下一輪重試，取得後依 C-8 重算 E2 與角色樹。若採 (i) 而列上的 `created_at` 為 null（舊 session 的 header 無該欄），同樣降級：標未索引、不進 E2。建議 (i)；(ii) 也完整可用。這是 C-21。
   - **測試用語料的 `created_at`**：agora 的 `agora.created_at` 是建立當下 `h.now_iso()`（`cli.py:162-180`），CLI 沒有指定旗標。所以 E2 的單元測試與試驗語料**不經 agora CLI 寫入**：測試夾具（假 agora CLI）直接回傳預先指派 `created_at` 的列表與 `show` 輸出；試驗語料同理，由產生器把凍結表的 `created_at` 寫進假 agora CLI 的固定輸出（索引器只讀 CLI 輸出，不讀 mirror）。這與 T0a (4) 一致，且不需任何 agora 寫入路徑。
 
 ### 3.4 與既有機制的關係；角色樹
 
 | 既有 | 關係 |
 |---|---|
-| fork／孿生 | S→T 是 E1（`relation: fork`、`parents=[S]`）；兩份內容相同各一份文件（C-D1），讀取端依 `body_sha256` 折疊，**圖上保留兩個節點與邊**。T 從 tagging 階段起就帶 `role:<pm>`（先加並 push 才 opening；verifying 時已帶，回滾才拿掉；陳述：`twin_runner.py`，**repo 內無此檔，無法驗**）；因同 pm 的 S、T 已由 E1 連通，**不產生 E2**。成功切換後 S、T 都帶同一 `role:<pm>`，靠「E1 已連通、不產生 E2」處理；**成功段未驗**（只驗了回滾路徑） |
+| fork／孿生 | S→T 是 E1（`relation: fork`、`parents=[S]`）；兩份內容相同各一份文件（C-D1），讀取端依 `body_sha256` 折疊，**圖上保留兩個節點與邊**。T 從 tagging 階段起就帶 `role:<完整 id>`（先加並 push 才 opening；verifying 時已帶，回滾才拿掉；陳述：派工端規則，**本 repo 內無對應實作，無法驗**）；因同 pm 的 S、T 已由 E1 連通，**不產生 E2**。成功切換後 S、T 都帶同一 `role:<完整 id>`，靠「E1 已連通、不產生 E2」處理；**成功段未驗**（只驗了回滾路徑） |
 | 內容指紋 | 仍是版本鍵與預篩 |
 | tags | `role:<完整 id>` 只用來派生 E2 與角色範圍；`kind:`、`state:` 只在圖索引；**不新增 agora tag** |
 | 重開召回（`role:R`） | 層 1，一行不改。實際 argv 為 `--filter tags=role:<id> --no-sync --sort updated --json`：讀本機索引，節流窗為 300 秒（`store.py:40`），與 `memrecall` 的「剛寫完就找得到」不同，**兩者不互當驗證** |
@@ -123,7 +123,7 @@ agora_cli → 標準庫（subprocess、json）
 
 **角色樹（view，不存）**：鍵＝`role:<完整 id>`（與重開召回一致，id 不去序號）。角色樹＝該 id 的席位鏈（E2）＋以 E1（雙向）與其連通的節點（例如回滾後被拿掉 role 的孿生 T）。**連通規則：E1 路徑上的每個節點必須是「無任何 role tag」或「帶 `role:<該 id>`」，路徑不得穿過帶其他 role tag 的節點**；一個無 tag 節點若經合規路徑同時連到兩個不同 id 的席位，同時屬兩棵樹（不互斥）。根＝最早的節點；多個斷鏈的根在查詢時掛在虛擬根 `role:<id>` 之下。
 
-- id 規則（陳述：`ainame` 模組）：`<專案>-<角色>-<team>[-<序號>]`，序號 1–99。pm 無序號＝單一 id＝單鏈；arch／impl／rev 帶序號，**席位 id 會換號、也會重用**（重用時接回上一位持有者的 session），所以這些角色的鏈是**多條不相交的鏈**，同一個「架構師席位」在記憶層看來是多棵樹。這是已知限制；跨序號共享要另定去序號規則與跨 team 語意（待決 MR-D3 (b)，預設不做）。
+- id 規則（陳述：命名規則由外部決定，本 repo 內無對應實作）：`<專案>-<角色>-<team>[-<序號>]`，序號 1–99。pm 無序號＝單一 id＝單鏈；arch／impl／rev 帶序號，**席位 id 會換號、也會重用**（重用時接回上一位持有者的 session），所以這些角色的鏈是**多條不相交的鏈**，同一個「架構師席位」在記憶層看來是多棵樹。這是已知限制；跨序號共享要另定去序號規則與跨 team 語意（待決 MR-D3 (b)，預設不做）。
 - 只為長期角色（pm、arch）；隊員（impl／rev）不建。
 - 這同時解決「孿生 T 驗證前無 role」的問題：`--from <S>` 的圖擴展經 E1 就帶到 T，不靠 role 標籤。明指 ULID 的驗收規矩仍保留。
 
@@ -198,10 +198,10 @@ memrecall --version
 1. **預設走 P。**
 2. **H 只在有數字時才採用**：同一組探針、同一批凍結的合成資料，H 臂在 (a) 類（事實取回）答對題數**超過** P 臂（(b) 類只有 2 題、P 結構上做不了，只列參考，不單獨構成勝出），且差距大於同臂 run-to-run 變異（先量變異），且估的月成本不超過額度，且 (c) 類（虛構）不多於 P 臂——四條都成立才採用。**n 不足以估變異（例如 (a) 只有 6 題）→「不足以判定→維持現狀（不採 H）」**。任一不成立就留在 P，不是試用失敗。
 3. **P 本身何時停**：P 臂在 (a) 類不多於 A1（現況 `agora show` 全能力）→ 整個記憶層沒有增量價值，停；P 在 (a) 類不多於 B0，同；(c) 類 P 答出具體內容多於 A0，同。**停整個記憶層只由這幾條觸發。**
-4. **P 的圖層採用門檻**（關聯題 R-edge 組；數字為作者提議，待 PM／專案決策者確認）。對同一批題做配對計算，**(i)(ii)(iii) 全成立才採用圖層**：
+4. **P 的圖層採用門檻**（關聯題 R-edge 組；數字為作者提議，待專案決策者確認）。對同一批題做配對計算，**(i)(ii)(iii) 全成立才採用圖層**：
    - (i) P 對 B0：recall@5 差的配對 bootstrap 95% 下界 > 0，且點估計 ≥ 0.15（絕對值）；
    - (ii) P 的 precision@5 ≥ B0 的 precision@5 − 0.05（precision@5＝前 5 筆中屬同線者的比例，分母固定 5，不足 5 筆的空位算不中）；
-   - (iii) P 對 A1：R-edge recall@5 差的配對 bootstrap 95% 下界 > 0（A1 在關聯題的得分＝現況 `text~=` 輸出前 5 筆，依日期，以題目句為查詢；若改為 agent 自主探索，recall 定義須在 T0b 凍結，PM 決定）。
+   - (iii) P 對 A1：R-edge recall@5 差的配對 bootstrap 95% 下界 > 0（A1 在關聯題的得分＝現況 `text~=` 輸出前 5 筆，依日期，以題目句為查詢；若改為 agent 自主探索，recall 定義須在 T0b 凍結，專案決策者決定）。
    - **c 固定＝0.5**；判決只看凍結的 c。P 無 LLM、結果可重現，不確定性來自題目抽樣，區間因此用題目重抽。
    - R-edge 題數 < **30** → 「不足以判定→**圖層不採用**，只保留 FTS」（**不算停損**）；30 題是否湊得出題源屬待決，湊不出就維持不足以判定，不降門檻。
    - 判定力（推論，**不是量測**；`sim730` 合成模擬，假設：每題 4 個同線相關、各以 0.5 抽成 R-edge、B0 每項命中率 0.4、P 與 B0 相關 0.5、題目獨立；假設都沒驗）。每題 R-edge 項數固定 2、c＝1 時過閘機率：
@@ -243,12 +243,12 @@ memrecall --version
 
 | 項目 | 決定者 | 何時 |
 |---|---|---|
-| 形式清單內容、樣本字串、可抓／不可抓標記 | T0a 作者（PM 指派，非 E2～E4 作者） | T0a |
+| 形式清單內容、樣本字串、可抓／不可抓標記 | T0a 作者（專案決策者指派，非 E2～E4 作者） | T0a |
 | role 與 created_at 具體配置 | T0a 作者 | T0a |
-| N_pre、r̂ | PM | T0b（試產後） |
-| A1 關聯題得分定義（預設：`text~=` 前 5 筆依日期） | PM | T0b |
-| 第三方驗證者與稽核者 | PM 指派 | T0a 前 |
-| 重產上限（3）、版本嘗試上限 | PM（專案決策者可否決） | T0a 前 |
+| N_pre、r̂ | 專案決策者 | T0b（試產後） |
+| A1 關聯題得分定義（預設：`text~=` 前 5 筆依日期） | 專案決策者 | T0b |
+| 第三方驗證者與稽核者 | 專案決策者指派 | T0a 前 |
+| 重產上限（3）、版本嘗試上限 | 專案決策者 | T0a 前 |
 
 ## 6. LLM 路徑（D；只留與實作有關的）
 
@@ -289,7 +289,7 @@ memrecall --version
 | C-18 | `memrecall` 自己不發任何網路連線：測試把 socket 連線關掉後，index／find 仍成功（agora CLI 以假替身） |
 | C-D2～C-D5 | 見 §3.5；各自轉紅測試：失敗→標未索引且首行標不完整；列表讀取失敗→不標刪不硬刪；`missing_in_cloud` 標 `state:deleted` 並保留 30 天；憑證樣式命中整份不存、只記名稱與數量 |
 | C-19 | 短查詢：`memrecall find "ab"`（< 3 字）→ exit 2、訊息含 `agora search`；不回空陣列 |
-| C-21 | E2 排序鍵：含 `role:R` 的節點首見時取 `agora.created_at` 一次並存入 `nodes.created_at`，再輪不再呼叫 `show`（以呼叫次數斷言）；取不到（`show` 失敗或 header 缺欄）→ 該節點標未索引、不出現在 E2 邊，其餘節點的 E2 不受影響；下一輪取得後 E2 與角色樹重算（等同 C-8）；若採 PR-0 的 `created_at` 欄位，則整段零次 `show` |
+| C-21 | E2 排序鍵：節點帶 `role:R` 且 `nodes.created_at` 為空時取 `agora.created_at` 一次並存入 `nodes.created_at`（首見即帶 role，或先無 role、之後 tag 集合變動才加 role，皆適用；後者在加 role 的那次索引補取），再輪不再呼叫 `show`（以呼叫次數斷言）；測試：無 role 首見（`show` 次數 0）→ 加 `role:R`（次數 1、E2 用到該值）→ 再輪（次數仍為 1）；取不到（`show` 失敗或 header 缺欄）→ 該節點標未索引、不出現在 E2 邊，其餘節點的 E2 不受影響；下一輪取得後 E2 與角色樹重算（等同 C-8）；若採 PR-0 的 `created_at` 欄位，則整段零次 `show`，列上 `created_at` 為 null 時同上降級 |
 
 ## 8. 風險與未決
 
@@ -302,20 +302,20 @@ memrecall --version
 | R-14 | 索引器常駐 | 誰常駐索引器由部署端的常駐／重啟機制決定，啟動管理程式不啟動它（依賴方向）；索引器對 agora 的 `search` 一律 `--no-sync`，`show` 須節流 |
 
 **未決（要誰決定）**：
-- 圖層採用門檻數字（c＝0.5、30 題、bootstrap 下界、點估計 0.15）、題數擴充、A1 的關聯題得分定義：PM／專案決策者。
-- 30 題題源是否湊得出：PM。
+- 圖層採用門檻數字（c＝0.5、30 題、bootstrap 下界、點估計 0.15）、題數擴充、A1 的關聯題得分定義：專案決策者。
+- 30 題題源是否湊得出：專案決策者。
 - 採用圖層是否要一次真資料小驗（單次授權）：專案決策者。
 - 跨序號共享角色（MR-D3 (b)）：預設不做；專案決策者要才定。
 - 三個決定項（建議；MR-D 編號對照）：**MR-D1** 同意「可由 agora 完整重建的派生索引」（限期試用、可拔）；**MR-D3** 角色粒度 (a) 完整 id／(b) 去序號（建議 (a)）；**MR-D5** (a) E2～E4 不寫進 header／(b) 寫進 header（建議 (a)）；**MR-D6** 試用順序 P→（有數字再）H。
 - 外部來源條款：專案決策者，H 之前。
 - 技能進入 agent 的方式：`session-recall` 的安裝與分發由另案處理（不在本 repo，陳述）。**獨立 d 單**，P 通過 §5.2 前不做；試驗期可手動放置（未驗）。該 d 單驗收：安裝後 `session-recall/SKILL.md` 存在、`memrecall --version` 與 `memrecall status` 在 claude／opencode 隊員的環境內可跑（agy／codex 不保證）。
-- harness（atelier）：長期角色引用 `session-recall`；改前先確認 pm／arch 各自的 agent 種類。
+- 角色規矩文件：長期角色引用 `session-recall`；改前先確認 pm／arch 各自的 agent 種類。
 
 **仍未驗**：E3／E4 regex 的精確度與召回（沒拿任何真資料試）；FTS5 trigram chunk 索引的規模與延遲（SQLite 版本是否支援 trigram 也未驗）；「兩台機器各算一份結果相同」；hindsight 的圖是否僅為實體圖；codex／agy 的 skill 可見性；孿生成功切換段的 role 終態；`twin_runner.py`（repo 內無此檔）；**本單沒有跑任何程式、沒有量任何數字**（§5.2 的模擬是無真資料、有假設的推論）。
 
 ## 9. PR 切分（tasks）
 
-排序由 PM 定；以下是邊界與依賴。每個 PR 完成時，既有測試不得變紅，且該 PR 單獨 merge 到 main 不改變任何既有指令的行為。**每個含測試的 PR 的共同完成判準（`AGENTS.md`「測試隔離」）**：新測試模組第一行 `import _guard`，放 `tests/` 底下，用 `uv run pytest`；測試用 `isolated_home` 夾具（HOME、`AGORA_CONFIG`、`AGORA_CACHE_DIR`、`AGORA_CODEX_HOME`、`AGORA_STATE_DIR` 指暫存），不讀寫真的家目錄與 agora 目錄；不連真的 Drive（`AGORA_RCLONE` 指 `tests/fakes/fake_rclone.py`、`AGORA_UPLOAD=inline`）；假 agora CLI 放 `tests/fakes/`；夾具內的 git 只碰暫存 repo；假憑證（C-D5 測試）在執行時拆前綴組字串（例 `"sk" + "-ant-" + rnd(40)`），檔案裡不留完整樣式；`experiments/memrecall/` 的手動腳本自建暫存目錄、指好 HOME／`AGORA_*`／`TMPDIR`、清 `XDG_*` 等，並在同一行程 assert `Paths.from_env()` 與 HOME、TMPDIR 都在暫存底下（範例：`tests/perf/measure_continue_mem.py` 的 `NOT ISOLATED` 檢查），不符就中止。
+排序由專案決策者定；以下是邊界與依賴。每個 PR 完成時，既有測試不得變紅，且該 PR 單獨 merge 到 main 不改變任何既有指令的行為。**每個含測試的 PR 的共同完成判準（`AGENTS.md`「測試隔離」）**：新測試模組第一行 `import _guard`，放 `tests/` 底下，用 `uv run pytest`；測試用 `isolated_home` 夾具（HOME、`AGORA_CONFIG`、`AGORA_CACHE_DIR`、`AGORA_CODEX_HOME`、`AGORA_STATE_DIR` 指暫存），不讀寫真的家目錄與 agora 目錄；不連真的 Drive（`AGORA_RCLONE` 指 `tests/fakes/fake_rclone.py`、`AGORA_UPLOAD=inline`）；假 agora CLI 放 `tests/fakes/`；夾具內的 git 只碰暫存 repo；假憑證（C-D5 測試）在執行時拆前綴組字串（例 `"sk" + "-ant-" + rnd(40)`），檔案裡不留完整樣式；`experiments/memrecall/` 的手動腳本自建暫存目錄、指好 HOME／`AGORA_*`／`TMPDIR`、清 `XDG_*` 等，並在同一行程 assert `Paths.from_env()` 與 HOME、TMPDIR 都在暫存底下（範例：`tests/perf/measure_continue_mem.py` 的 `NOT ISOLATED` 檢查），不符就中止。
 
 | PR | 內容 | 完成判準 | 依賴 | main 只合這一步會不會更糟 |
 |---|---|---|---|---|
@@ -347,4 +347,4 @@ memrecall --version
 
 - 理由：agora 是「session 的檔案與同步」，索引與檢索是派生層，生命週期、依賴（SQLite FTS5、日後可能的向量）與風險（索引壞了不可影響 agora）都不同；子行程邊界讓 agora 的 CLI 契約（#683 的 C-6～C-8、#722 的 exit code）成為唯一介面，agora 內部重構不會牽動它。與 `aicomm` 同類，部署一個 wheel。
 - 反方意見（作者承認的代價）：(1) 子行程每次呼叫有啟動成本，且 `show` 每次做節流同步、未知 id 時整份同步，O(n) 次呼叫昂貴（所以 PR-0 值得做）；(2) credscan 與 `parents` 這類資料要繞 CLI 才拿得到，可能逼出 agora 的 CLI 小改（PR-0、credscan stdin）；(3) 重複存一份全文。
-- 若 PR-1 實測發現子行程成本或資料缺口讓 P 無法達到可用的延遲，才重提「改為 agora 的子模組、直接讀它的索引」；那會改依賴方向與總圖，須先回報 PM，不自行改。
+- 若 PR-1 實測發現子行程成本或資料缺口讓 P 無法達到可用的延遲，才重提「改為 agora 的子模組、直接讀它的索引」；那會改依賴方向與總圖，須先回報專案決策者，不自行改。
