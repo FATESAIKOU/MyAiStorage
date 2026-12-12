@@ -131,12 +131,36 @@ def test_c2_both_forms_accepted(guarded, capsys, arg):
 
 @pytest.mark.parametrize("bad", [
     "01ARZ3NDEKTSV4RRFFQ69G5FA", "01ARZ3NDEKTSV4RRFFQ69G5FAVV", "01arz3ndektsv4rrffq69g5fav",
-    "01ARZ3NDEKTSV4RRFFQ69G5FAU", "81ARZ3NDEKTSV4RRFFQ69G5FAV", "../../etc/passwd",
+    "01ARZ3NDEKTSV4RRFFQ69G5FAU", "../../etc/passwd",
+    f"{ID},", f"{ULID},", f"{ULID}\n", f"{ID}\n", "agora:agora:" + ULID,
     "foo:01ARZ3NDEKTSV4RRFFQ69G5FAV", "a/b", "",
 ])
 def test_c2_bad_ids_exit_1_not_miss(guarded, capsys, bad):
     code, out, err = _run(capsys, "show", "session", bad, "--local-only")
     assert code == cli.EXIT_INPUT and out == "" and "agora-local-miss" not in err
+
+
+def test_c2_first_char_above_7_is_a_valid_ulid_name(guarded, capsys):
+    ulid = "81ARZ3NDEKTSV4RRFFQ69G5FAV"        # store._ULID_NAME accepts it; no 0-7 limit
+    _put_mirror(hdr=_header(ulid), ulid=ulid)
+    code, out, err = _run(capsys, "show", "session", ulid, "--local-only")
+    assert code == 0 and out
+
+
+def test_c2_trailing_comma_touches_nothing(guarded, capsys, monkeypatch):
+    paths, _, _ = _put_mirror()
+    before = _all_state(paths)
+    monkeypatch.setattr(store.Paths, "from_env", _boom("Paths.from_env"))
+    code, out, err = _run(capsys, "show", "session", ID + ",", "--local-only")
+    assert code == cli.EXIT_INPUT and out == "" and "agora-local-miss" not in err
+    assert _all_state(paths) == before
+
+
+def test_exit_codes_are_in_numeric_order():
+    import inspect, re as _re
+    src = inspect.getsource(cli).split("\n")
+    nums = [int(m.group(1)) for l in src if (m := _re.match(r"EXIT_[A-Z_]+ = (\d+)\b", l))]
+    assert nums == sorted(nums)
 
 
 def test_c2_missing_and_multiple_ids(guarded, capsys):
@@ -287,9 +311,13 @@ def test_c7_outbox_yes_with_mirror_missing_exit_9(guarded, capsys):
 def test_c7_remnants_count_and_nothing_is_renamed(guarded, capsys, name):
     paths, hdr, body = _put_mirror()
     (paths.outbox / name).mkdir(parents=True)
+    if name.startswith(".tmp-"):    # F1 shape (store.outbox_folders): .old- folder plus .tmp-/session.md
+        (paths.outbox / name / "session.md").write_text("x", encoding="utf-8")
+        (paths.outbox / f".old-{ULID}").mkdir()
+        name = None
     code, out, err = _run(capsys, "show", "session", ID, "--local-only")
     assert code == 0 and "in_outbox=yes" in _status(err) and "未上傳" in err
-    assert sorted(p.name for p in paths.outbox.iterdir()) == [name]
+    assert sorted(p.name for p in paths.outbox.iterdir()) == ([f".old-{ULID}", f".tmp-{ULID}"] if name is None else [name])
     assert "未上傳" not in out
 
 
@@ -298,9 +326,9 @@ def test_c7_no_and_unknown(guarded, capsys, monkeypatch):
     (paths.outbox).mkdir(parents=True)
     (paths.outbox / "01ARZ3NDEKTSV4RRFFQ69G5FAW").mkdir()
     assert "in_outbox=no" in _status(_run(capsys, "show", "session", ID, "--local-only")[2])
-    def bad(path):
+    def bad(p):
         raise PermissionError("denied")
-    monkeypatch.setattr(os, "listdir", bad)
+    monkeypatch.setattr(store, "outbox_folders", bad)
     code, _, err = _run(capsys, "show", "session", ID, "--local-only")
     assert code == 0 and "in_outbox=unknown" in _status(err) and "未上傳" in err
 
@@ -359,3 +387,14 @@ def test_c10_capabilities(capsys):
     assert code == 0 and data["cli"]["show_local_only_flag"] is True
     assert data["capabilities"]["version"] >= 8 and data["schema_version"] == 1
     assert fingerprint.CAPABILITIES_PAYLOAD["capabilities"]["version"] > 7
+
+
+@pytest.mark.parametrize("make", ["tmp_alone", "plain_file"])
+def test_c7_uses_outbox_folders_shape(guarded, capsys, make):
+    paths, _, _ = _put_mirror()
+    paths.outbox.mkdir(parents=True)
+    if make == "tmp_alone":
+        (paths.outbox / f".tmp-{ULID}").mkdir()
+    else:
+        (paths.outbox / ULID).write_text("x", encoding="utf-8")
+    assert "in_outbox=no" in _status(_run(capsys, "show", "session", ID, "--local-only")[2])
