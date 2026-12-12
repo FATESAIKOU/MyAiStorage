@@ -25,6 +25,7 @@ import math
 import re
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -36,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agora import header as h
+from agora.deadline import Deadline
 
 SYNC_THROTTLE_S = 300
 #: The words sync's offline line starts with; the interactive mode tells "offline" by them (#491).
@@ -69,6 +71,21 @@ class StoreError(RuntimeError):
     def __init__(self, message: str, *, returncode: int | None = None):
         super().__init__(message)
         self.returncode = returncode
+
+
+class DeadlineExceeded(StoreError):
+    """The command's single remote deadline ran out (#744 PR-B, C-5).
+
+    A `StoreError`, so unaware callers still see "Drive failed" - which is exactly the
+    danger: every `except StoreError` that falls back or carries on must let this one
+    through first. `op` is an internal label only (never printed as a marker line).
+    """
+
+    def __init__(self, message: str, *, op: str = "", budget: float = 0.0, elapsed: float = 0.0):
+        super().__init__(message)
+        self.op = op
+        self.budget = budget
+        self.elapsed = elapsed
 
 
 def _env_path(var: str, default: str) -> Path:
@@ -543,18 +560,42 @@ def raw_orphan_grace() -> int:
     return _env_positive_int("AGORA_RAW_ORPHAN_GRACE", 3600)
 
 
+LOCK_POLL_SECONDS = 0.2
+
+
+def _deadline_error(deadline: Deadline, op: str) -> DeadlineExceeded:
+    return DeadlineExceeded(f"遠端期限用完（{op}，預算 {deadline.budget():g} 秒）",
+                            op=op, budget=deadline.budget(), elapsed=deadline.elapsed())
+
+
+def _flock(lock, deadline: Deadline | None) -> None:
+    """Take the exclusive lock; with a deadline poll `LOCK_NB` and give up when it is gone
+    (C-4: waiting on another process's lock is part of the command's budget)."""
+    if deadline is None:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+    while True:
+        if deadline.expired():
+            raise _deadline_error(deadline, "lock")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            time.sleep(min(LOCK_POLL_SECONDS, max(deadline.remaining(), 0.0)))
+
+
 @contextlib.contextmanager
-def _config_lock(paths: Paths):
+def _config_lock(paths: Paths, *, deadline: Deadline | None = None):
     """Held around every read-merge-write of config.json (and the first-time folder
     lookup it guards), so processes on this machine never race on it."""
     paths.config.mkdir(parents=True, exist_ok=True)
     with open(paths.config / "config.json.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _flock(lock, deadline)
         yield
 
 
 @contextlib.contextmanager
-def _staging_lock(paths: Paths, *, wait: bool = True):
+def _staging_lock(paths: Paths, *, wait: bool = True, deadline: Deadline | None = None):
     """Held while a bulk download writes the staging copy (#364, C-12, C-15).
 
     `wait=True` queues: the process ahead leaves a warm staging copy behind, so the one
@@ -565,7 +606,7 @@ def _staging_lock(paths: Paths, *, wait: bool = True):
     paths.cache.mkdir(parents=True, exist_ok=True)
     with open(paths.staging_lock, "a") as lock:
         if wait:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            _flock(lock, deadline)
             yield True
             return
         try:
@@ -576,11 +617,77 @@ def _staging_lock(paths: Paths, *, wait: bool = True):
         yield True
 
 
+TERM_GRACE_SECONDS = 2.0
+
+
+def _communicate(cmd: list[str], timeout: float | None) -> "subprocess.CompletedProcess[bytes]":
+    """`subprocess.run` that, on timeout, stops the whole process tree it started (C-4).
+
+    rclone runs in its own session, so its process group is ours alone to signal: TERM,
+    a short grace, then KILL, then reap. Only the pid we just started is touched - never
+    a name match, never the caller's own group. Raises `TimeoutExpired` after cleaning up.
+    """
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:                  # a timeout, or the caller being interrupted
+        _stop_group(proc)
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def _stop_group(proc: "subprocess.Popen[bytes]") -> None:
+    pgid = proc.pid                       # start_new_session: the group id is the pid we started
+    for sig, grace in ((signal.SIGTERM, TERM_GRACE_SECONDS), (signal.SIGKILL, TERM_GRACE_SECONDS)):
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            break
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            continue
+        # the leader is gone; a grandchild may still hold the group, so signal once more below
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        break
+    try:
+        proc.communicate(timeout=1)
+    except Exception:
+        pass
+    proc.wait()
+
+
+#: C-11: stderr words that say the network itself is unreachable (U-4: unverified against a
+#: real rclone; a word not here classifies as "other" rather than being guessed). Rate-limit
+#: words are deliberately absent: they stay "other" until PR-C.
+OFFLINE_WORDS = ("no such host", "network is unreachable", "connection refused", "dial tcp",
+                 "i/o timeout", "tls handshake timeout")
+
+
+def classify(err: StoreError) -> str:
+    """"deadline" | "offline" | "not-found" | "other" - what a failed rclone run means."""
+    if isinstance(err, DeadlineExceeded):
+        return "deadline"
+    text = str(err)
+    if err.returncode == 3 or "directory not found" in text:
+        return "not-found"
+    if err.returncode not in (None, 0):
+        low = text.lower()
+        if any(word in low for word in OFFLINE_WORDS):
+            return "offline"
+    return "other"
+
+
 class Drive:
     """Thin wrapper over rclone. Never reads the token; rclone refreshes it."""
 
-    def __init__(self, paths: Paths):
+    def __init__(self, paths: Paths, *, deadline: Deadline | None = None):
         self.paths = paths
+        self.deadline = deadline
         self.rclone = os.environ.get("AGORA_RCLONE", "rclone")
         self.conf = paths.config / "rclone.conf"
         self.settings_file = paths.config / "config.json"
@@ -598,17 +705,26 @@ class Drive:
         return root if isinstance(root, str) and root else None
 
     def _run(self, *args: str, root: bool = True, timeout: float | None = None) -> str:
+        deadline = self.deadline
+        if deadline is not None and deadline.expired():     # C-3: before anything, rclone not started
+            raise _deadline_error(deadline, args[0] if args else "rclone")
         cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false"]
         if root:
             cmd += ["--drive-root-folder-id", self.folder_id()]
+        limit = timeout
+        if deadline is not None:
+            limit = deadline.remaining() if limit is None else min(limit, deadline.remaining())
+            if limit <= 0:
+                raise _deadline_error(deadline, args[0] if args else "rclone")
         try:
             # DEVNULL, and never a prompt: a periodic write-back runs while the agent
             # owns the terminal, and rclone waiting for a password to be typed would
             # fight the agent for the keyboard - or hang until the write-back's own
             # timeout, holding the session back (design「不弄亂 agent 的畫面」, P9/P15).
-            proc = subprocess.run(cmd + list(args), capture_output=True,
-                                  stdin=subprocess.DEVNULL, timeout=timeout)
+            proc = _communicate(cmd + list(args), limit)
         except subprocess.TimeoutExpired:   # a look that took too long says nothing either way (#600)
+            if deadline is not None and deadline.expired():
+                raise _deadline_error(deadline, args[0]) from None
             raise StoreError(f"rclone {args[0]} 超過 {timeout} 秒沒有回應") from None
         except OSError as e:   # rclone missing or not executable: a Drive problem, not a bad file (R1)
             raise StoreError(f"叫不起 rclone（{self.rclone}）：{e}") from None
@@ -645,7 +761,7 @@ class Drive:
         if folders.get(name):
             return folders[name]
 
-        with _config_lock(self.paths):
+        with _config_lock(self.paths, deadline=self.deadline):
             disk_settings: dict = (
                 json.loads(self.settings_file.read_text())
                 if self.settings_file.exists()
@@ -756,9 +872,17 @@ class Drive:
         self._run("copyto", str(local), f"gdrive:sessions/{ulid}/{name}")
 
     def download(self, ulid: str, name: str, local: Path) -> None:
+        """Fetch one file. It is written next to `local` and renamed in only once rclone
+        has finished, so a run that is aborted (#744 C-6 (a)) never leaves half a file at
+        the final path. md5 is not checked here; the caller reads and checks what it needs."""
         self.fetched += 1
         local.parent.mkdir(parents=True, exist_ok=True)
-        self._run("copyto", f"gdrive:sessions/{ulid}/{name}", str(local))
+        part = local.with_name(f".{local.name}.part-{os.getpid()}")
+        try:
+            self._run("copyto", f"gdrive:sessions/{ulid}/{name}", str(part))
+            os.replace(part, local)
+        finally:
+            part.unlink(missing_ok=True)
 
     def delete_file(self, path: str) -> None:
         """Delete one file on Drive (`rclone deletefile`), a `gdrive:` path as the other
@@ -791,11 +915,33 @@ class Drive:
             return                       # the caller already removed what the mirror has
         if len(ulids) < BULK_DOWNLOAD_MIN:
             mirror.mkdir(parents=True, exist_ok=True)
-            _with_files_from(self, [f"{u}/session.md" for u in ulids], mirror,
-                             "copy", "gdrive:sessions", str(mirror), "--no-traverse")
+            # #744 C-6 (b): into a private incoming dir first, then renamed into the mirror, so an
+            # aborted run leaves no half-written session.md at a final path. No md5 is checked
+            # here (the caller reads each header, as before).
+            incoming = self.paths.cache / f".incoming-{os.getpid()}"
+            shutil.rmtree(incoming, ignore_errors=True)
+            incoming.mkdir(parents=True, exist_ok=True)
+            failure: StoreError | None = None
+            try:
+                try:
+                    _with_files_from(self, [f"{u}/session.md" for u in ulids], incoming,
+                                     "copy", "gdrive:sessions", str(incoming), "--no-traverse")
+                except DeadlineExceeded:
+                    raise                # killed mid-transfer: nothing in here can be trusted
+                except StoreError as e:
+                    failure = e          # rclone ended on its own: what it finished is whole
+                for ulid in ulids:
+                    got = incoming / ulid / "session.md"
+                    if got.is_file():
+                        (mirror / ulid).mkdir(parents=True, exist_ok=True)
+                        os.replace(got, mirror / ulid / "session.md")
+            finally:
+                shutil.rmtree(incoming, ignore_errors=True)
+            if failure is not None:
+                raise failure
             return
         self.paths.staging.mkdir(parents=True, exist_ok=True)
-        with _staging_lock(self.paths):
+        with _staging_lock(self.paths, deadline=self.deadline):
             try:
                 self._run("copy", "gdrive:sessions", str(self.paths.staging),
                           "--include", "*/session.md", "--fast-list",
@@ -1758,6 +1904,8 @@ def _ids_of(drive: Drive, listing: "_Listing", ulids, say) -> dict[str, str]:
     if missing:
         try:
             extra = drive.folder_ids()
+        except DeadlineExceeded:
+            raise
         except StoreError as e:
             say(f"補查資料夾 ID 失敗：{e}")
             extra = {}
@@ -1774,6 +1922,8 @@ def _listing_with_md5(drive: Drive):
     """
     try:
         return drive.list_sessions_with_ids()
+    except DeadlineExceeded:
+        raise                  # the budget is not "Drive cannot be listed": never hand it back as a value
     except StoreError as e:
         return e
 
@@ -1833,6 +1983,8 @@ def _directed_look(drive: Drive, ulid: str) -> _Look:
     timeout = look_timeout()  # a bad value is a setting error: raise, never "not seen"
     try:
         return _Look(True, drive.list_one(ulid, timeout=timeout))
+    except DeadlineExceeded:
+        raise                       # #744 C-5: the command's budget is gone - not "failed", never "gone"
     except StoreError as e:
         # The fake says the same words with rc=1; a real rclone can answer either way.
         if e.returncode == 3 or "directory not found" in str(e):
@@ -2006,7 +2158,14 @@ def _confirm_missing(paths: Paths, drive: Drive, index: Index, pending: list[str
             if asked >= limit or (asked and _tick() - started >= budget):
                 break
             asked += 1
-            if really_gone(drive, ulid, say):
+            try:
+                is_gone = really_gone(drive, ulid, say)
+            except DeadlineExceeded:
+                # #744 C-5: a look that ran out of budget is a failed look (`there` None), never
+                # "not there": unmarked, the cursor stays, the next round asks again.
+                say(f"存在檢查 {ulid}：期限用完，當成看不到，留到下一輪")
+                break
+            if is_gone:
                 index.add_missing([ulid])      # on disk before the next look; then the cursor
                 gone += 1
             write_atomic(cursor, ulid)
@@ -2149,6 +2308,8 @@ def _delete_batch(drive: Drive, paths: Paths, names: list[str]) -> None:
     """The segments this upload made obsolete, gone in one call (design B.5.5)."""
     try:
         _with_files_from(drive, names, paths.state, "delete", "gdrive:sessions")
+    except DeadlineExceeded:
+        raise
     except StoreError as e:
         warn(f"清掉舊的段失敗，下次再說：{e}")
 
@@ -2647,6 +2808,8 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
                     say(f"{ulid} 上一輪送到一半時資料夾被別台刪掉又被我們重建，剛寫回去的資料夾已清掉")
                     try:
                         drive._run("purge", f"gdrive:sessions/{ulid}")
+                    except DeadlineExceeded:
+                        raise
                     except StoreError as e:
                         # The old folder may still be there: rescuing now would leave X alive
                         # on Drive AND save the work as Y. Keep the record and the entry; the
@@ -2702,6 +2865,8 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         if segment_files:
             try:
                 _copy_batch(drive, paths, segment_files, source=batch_dir)
+            except DeadlineExceeded:
+                raise                  # #744 C-22: inline upload out of budget; entries stay in the outbox
             except StoreError as e:
                 say(f"段沒傳好，這一輪不傳 session.md：{e}")
                 return sorted(set(entries) | set(left))
@@ -2715,6 +2880,8 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
             try:
                 _copy_batch(drive, paths, [f"{u}/session.md" for u in sessions],
                             source=batch_dir)
+            except DeadlineExceeded:
+                raise
             except StoreError as e:
                 say(f"session.md 沒傳好：{e}")
                 return sorted(set(entries) | set(left))
@@ -2783,6 +2950,8 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
                 say(f"{ulid} copy 期間被別台刪掉，剛寫回去的資料夾已清掉")
                 try:
                     drive._run("purge", f"gdrive:sessions/{ulid}")
+                except DeadlineExceeded:
+                    raise
                 except StoreError as e:
                     # Same rule as the cross-round path: no purge, no rescue.
                     say(f"{ulid} 清掉剛寫回去的資料夾失敗，不另存，留在 outbox 下一輪再判斷：{e}")
@@ -3059,6 +3228,9 @@ _INDEX_TABLES = {"sessions", "fts", "cloud_missing"}
 
 
 class Index:
+    #: set by `sync` when the listing failed and it fell back to this local index (#744 C-7)
+    offline_error: StoreError | None = None
+
     def __init__(self, paths: Paths):
         paths.cache.mkdir(parents=True, exist_ok=True)
         path = paths.cache / "index.sqlite"
@@ -3535,7 +3707,7 @@ def _local_ahead(paths: Paths, index: "Index", ulid: str, guard: set[str], befor
 
 def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
          kick: bool = True, strict: bool = False, strict_missing: bool = False,
-         warn=warn) -> Index:
+         warn=warn, deadline: Deadline | None = None) -> Index:
     """Start the uploader if anything is waiting, then pull the session.md files whose md5 changed.
 
     `kick=False` is for a command that is about to take an entry out of the outbox
@@ -3554,6 +3726,11 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
     than a side effect of running any command. Markers move only when the listing
     came back whole (Q4).
 
+    `deadline` (#744 C-5/C-6) bounds every Drive call of this round: when it runs out the
+    round raises `DeadlineExceeded` instead of falling back to the local index, carrying on
+    file by file, or moving any marker; `last-sync` does not advance. What was fully
+    downloaded and indexed before that stays. Without one nothing changes.
+
     `strict=True` raises when the listing fails instead of falling back to the local
     index. `strict_missing=True` (search --strict, #441) also raises when Drive has no
     `sessions/` at all; a session whose own files cannot be read is never an error.
@@ -3565,6 +3742,8 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
     if throttle and not sync_due(paths):
         return index
     drive = drive or Drive(paths)
+    if deadline is not None and drive.deadline is None:
+        drive.deadline = deadline
     if kick:
         kick_uploader(paths)
     # #610: what this round is allowed to take from Drive. The index is read before the
@@ -3574,10 +3753,13 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
     guard = waiting_ulids(paths)
     try:
         remote = drive.list_sessions()
+    except DeadlineExceeded:
+        raise                          # #744 C-5 (1): not "offline", no fallback to the local index
     except StoreError as e:
         say(f"{OFFLINE_NOTE}，改查本機索引：{e}")
         if strict:
             raise
+        index.offline_error = e        # C-7: the caller can tell "done" from "fell back"
         return index
     if kick and (waiting := waiting_ulids(paths)):
         # L5 / review P5: "someone is uploading" while the lock is held; if nothing holds
@@ -3627,6 +3809,7 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
             still_unfinished[u] = seen
             continue
         changed.append(u)
+    out_of_budget: DeadlineExceeded | None = None
     if len(changed) > 1:
         # One rclone run for all of them: each call costs seconds (docs/perf.md). The
         # threshold is on `need`, not `changed`: what the mirror already holds is not
@@ -3635,6 +3818,11 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         try:
             drive.download_many(need, paths.mirror,
                                 {u: remote[u]["session.md"] for u in need})
+        except DeadlineExceeded as e:
+            # #744 C-5 (2): no per-file fallback after the budget is gone. What a bulk run's staging
+            # copy already had right is in the mirror by now (C-6 (c)): the loop below indexes
+            # exactly those - it fetches nothing - and the round raises once it has.
+            out_of_budget = e
         except StoreError as e:
             say(f"批次下載失敗，改成逐一下載：{e}")
     for ulid in changed:
@@ -3642,10 +3830,14 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         local = paths.mirror / ulid / "session.md"
         try:
             if not (local.exists() and md5_file(local) == md5):
+                if out_of_budget is not None:
+                    continue            # not fetched, so nothing of it changes (C-6)
                 drive.download(ulid, "session.md", local)
             hdr, body = h.split_document(local.read_text(encoding="utf-8"))
             for warning in h.validate(hdr, strict_refs=False):
                 say(f"{ulid}：{warning}")
+        except DeadlineExceeded:
+            raise                      # #744 C-5 (3): not "unreadable, skip it"
         except (StoreError, h.HeaderError, UnicodeDecodeError) as e:
             say(f"{ulid} 讀不到，先跳過：{e}")
             continue
@@ -3677,6 +3869,8 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
             still_unfinished[ulid] = {"session_md5": md5, "raw_manifest": [],
                                       "legacy": True, "raw_fingerprint": ""}
         index.put(ulid, md5, hdr, body)
+    if out_of_budget is not None:
+        raise out_of_budget            # markers, the unfinished record and `last-sync` stay as they were
     if missing:
         say("Drive 上找不到 sessions/，可能是 folder ID 或 token 有問題，標記不動")
     else:
@@ -3785,9 +3979,13 @@ def delete_session(paths: Paths, drive: Drive, ulid: str, *, never_confirmed: bo
     # rclone purge on Drive honours drive.use_trash, which defaults to true.
     try:
         drive._run("purge", f"gdrive:sessions/{ulid}")
+    except DeadlineExceeded:
+        raise
     except StoreError as purge_error:
         try:
             remote = drive.list_sessions()
+        except DeadlineExceeded:
+            raise
         except StoreError as list_error:
             raise StoreError(f"{ulid}：purge 失敗（{purge_error}）；列表也失敗（{list_error}），"
                              f"不能確定它是否還在，留在佇列之後再試",
@@ -3865,6 +4063,8 @@ def _ensure_segmented(paths: Paths, drive: Drive, ulid: str, raw: dict, *,
             try:
                 if missing:
                     drive.download_segments(ulid, missing, segdir)
+            except DeadlineExceeded:
+                raise                   # #744 C-5: out of budget is not "the download failed, retry on a newer manifest"
             except StoreError as e:
                 failure = e
             # What arrived is checked either way: after a failed call the segments that
@@ -3902,6 +4102,8 @@ def _segments_gone(drive: Drive, ulid: str, names: list[str]) -> bool:
     """
     try:
         files = drive.list_one(ulid)
+    except DeadlineExceeded:
+        raise
     except StoreError:
         return False
     return any(name not in files for name in names)

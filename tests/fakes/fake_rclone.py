@@ -95,6 +95,16 @@ the child environment a two-process test has to see inherited. It then waits wit
 shared remote, `refresh` first refreshes the view below and then runs it. The test
 control directory is not snapshotted.
 
+FAKE_RCLONE_DELAY_MATCH=<text> with FAKE_RCLONE_DELAY_SECONDS=<n> (#744 PR-B): only a call
+whose arguments contain <text> (or any of several, comma-separated) sleeps <n> seconds (the whole word list is searched, like
+FAKE_RCLONE_FAIL). FAKE_RCLONE_DELAY_AFTER=<k> lets the first k matching calls through
+first (counted in $FAKE_REMOTE/../delay.count); FAKE_RCLONE_DELAY_COUNT=<n> delays only n calls. FAKE_RCLONE_SPAWN_CHILD=<path> starts a
+grandchild that sleeps for minutes and writes both pids to <path> (`<pid> <child pid>`);
+FAKE_RCLONE_IGNORE_TERM=1 makes the call ignore SIGTERM, so only KILL stops it.
+FAKE_RCLONE_PARTIAL_HANG=<text>: a `copyto`/`copy` whose arguments contain <text> writes half
+of the file to its destination and then hangs (what a killed transfer leaves behind).
+FAKE_RCLONE_BULK_PARTIAL_HANG=1 makes FAKE_RCLONE_BULK_PARTIAL hang instead of exiting 1.
+
 FAKE_RCLONE_VIEW=<dir>: a per-client read view (#695). Reads (`lsjson`, and the source
 of a `copyto`) come from the view instead of the shared remote, so one client keeps
 seeing an old snapshot until a call is released with `refresh`; writes still go to the
@@ -140,6 +150,28 @@ if os.environ.get("FAKE_RCLONE_DELAY"):     # let a test watch a slow upload hap
                 break
     time.sleep(float(os.environ["FAKE_RCLONE_DELAY"]))
 
+def _pre_call_hooks(argv):
+    """The #744 PR-B delay / grandchild / ignore-TERM switches; they act after the call is
+    logged (below), so a test sees a call that never finishes."""
+    import signal
+    import subprocess
+    import time
+    if os.environ.get("FAKE_RCLONE_IGNORE_TERM"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    pid_file = os.environ.get("FAKE_RCLONE_SPAWN_CHILD")
+    if pid_file:
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        Path(pid_file).write_text(f"{os.getpid()} {child.pid}\n", encoding="utf-8")
+    needle = os.environ.get("FAKE_RCLONE_DELAY_MATCH")
+    if needle and any(part in " ".join(argv) for part in needle.split(",") if part):
+        counter = Path(os.environ["FAKE_REMOTE"]).parent / "delay.count"
+        seen = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(seen + 1))
+        first = int(os.environ.get("FAKE_RCLONE_DELAY_AFTER", "0"))
+        count = int(os.environ.get("FAKE_RCLONE_DELAY_COUNT", "0"))      # 0: every matching call from `first` on
+        if seen >= first and (not count or seen < first + count):
+            time.sleep(float(os.environ.get("FAKE_RCLONE_DELAY_SECONDS", "0")))
+
 if os.environ.get("FAKE_RCLONE_HOLD") and "lsjson" in sys.argv[1:] and "-R" in sys.argv[1:]:
     import time
     _gate = Path(os.environ["FAKE_RCLONE_HOLD"])
@@ -153,6 +185,7 @@ if os.environ.get("FAKE_RCLONE_HOLD") and "lsjson" in sys.argv[1:] and "-R" in s
 args = sys.argv[1:]
 with open(log, "a") as f:
     f.write(json.dumps(args) + "\n")
+_pre_call_hooks(args)
 
 
 def stdin_kind():
@@ -458,6 +491,11 @@ elif cmd == "copyto":
     if not src_p.exists():
         fail("source not found")
     make_dirs(dst_p.parent)
+    if os.environ.get("FAKE_RCLONE_PARTIAL_HANG") and os.environ["FAKE_RCLONE_PARTIAL_HANG"] in " ".join(args):
+        import time
+        data = src_p.read_bytes()
+        dst_p.write_bytes(data[: max(1, len(data) // 2)])     # half a file, then a transfer that never ends
+        time.sleep(600)
     if resolve(dst) is not None and os.environ.get("FAKE_RCLONE_GATE"):
         import tempfile
         fd, tmp = tempfile.mkstemp(dir=dst_p.parent)
@@ -488,6 +526,11 @@ elif cmd == "copy" and "--files-from" in params:
                 continue
             fail(f"source not found: {rel}")
         make_dirs((dst / rel).parent)
+        if os.environ.get("FAKE_RCLONE_PARTIAL_HANG") and os.environ["FAKE_RCLONE_PARTIAL_HANG"] in " ".join(args):
+            import time
+            data = (src / rel).read_bytes()
+            (dst / rel).write_bytes(data[: max(1, len(data) // 2)])   # half a file, then never ends
+            time.sleep(600)
         shutil.copy2(src / rel, dst / rel)
 elif cmd == "delete" and "--files-from" in params:
     # the superseded raws, gone in one call
@@ -531,6 +574,9 @@ elif (cmd == "copy" and len(positionals(params)) >= 2
                 continue          # rclone's default comparison: size and modtime
         if limit and len(copied) >= limit:
             log_copies(src, copied)
+            if os.environ.get("FAKE_RCLONE_BULK_PARTIAL_HANG"):    # #744: stops, but never exits
+                import time
+                time.sleep(600)
             fail(f"bulk copy stopped after {limit} files")
         make_dirs(target.parent)
         shutil.copy2(path, target)

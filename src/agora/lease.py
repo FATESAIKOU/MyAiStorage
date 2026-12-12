@@ -192,7 +192,11 @@ def _look(drive: store.Drive, paths: store.Paths, ulid: str,
         raise LeaseError("unverified") from None
     if listed is not None and not seen and LEASE_FILE not in listed:
         return False, listed.get("session.md"), False
-    look = store._directed_look(drive, ulid)
+    try:
+        look = store._directed_look(drive, ulid)
+    except store.DeadlineExceeded:
+        # #744 C-17: out of budget -> unverified (write-path lease gate; never answers free)
+        raise LeaseError("unverified") from None
     if look.there is None:
         # A failed look: unknown if the session is managed, otherwise the existing path answers.
         if seen or (listed is not None and LEASE_FILE in listed):
@@ -282,6 +286,8 @@ class Leases:
                     path = Path(tmp) / "lease.json"
                     self.drive.download(ulid, "lease.json", path)
                     holder = validate(json.loads(path.read_text(encoding="utf-8")), ulid)
+            except store.DeadlineExceeded:
+                raise                           # #744 C-17: the caller maps it to exit 11, never "unknown row"
             except (store.StoreError, OSError, ValueError, TypeError,
                     OverflowError, RecursionError):
                 return row                      # unreadable/ill-formed lease: unknown
@@ -323,6 +329,7 @@ class Leases:
                 self.drive.delete_file(f"gdrive:sessions/{ulid}/lease.json")
                 self.waiter(self.settle)
                 after = self.inspect(ulid)
+            # #744 F4: the CLI gives no budget today; a Drive with one would mean the same as C-17 here.
             except (store.StoreError, OSError):
                 raise LeaseError("unverified") from None
             # `missing` means the lease is not there either, which is what release wants.
@@ -363,6 +370,7 @@ class Leases:
             self._write(ulid, data)
             self.waiter(self.settle)
             check = self.inspect(ulid)
+        # #744 F4: the CLI gives no budget today; a Drive with one would mean the same as C-17 here.
         except (store.StoreError, OSError):
             raise LeaseError("unverified") from None
         if (self.monotonic() - start_tick >= ttl or check["state"] != "held"
@@ -416,6 +424,7 @@ class Leases:
         for ulid, data in writes.items():
             try:
                 self._write(ulid, data)
+            # #744 C-17: out of budget -> unverified (write-path lease gate; never answers free)
             except (store.StoreError, OSError):
                 result[ulid] = "unverified"
         if any(u not in result for u in writes):
@@ -426,6 +435,7 @@ class Leases:
                 continue
             try:
                 check = self.inspect(ulid)
+            # #744 C-17: out of budget -> unverified (write-path lease gate; never answers free)
             except (store.StoreError, OSError):
                 result[ulid] = "unverified"
                 continue

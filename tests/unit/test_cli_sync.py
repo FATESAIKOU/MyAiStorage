@@ -962,7 +962,7 @@ def test_a_crashed_holder_times_out_and_still_lands_once(env, capsys, monkeypatc
     (paths().outbox / ulid).rename(paths().outbox / f".done-{ulid}")
     monkeypatch.setattr(cli, "RESCUE_CLAIM_WAIT", 0.3)   # exercise the timeout, not the value
     from agora import background
-    monkeypatch.setattr(background, "start", lambda paths: background.STARTED)
+    monkeypatch.setattr(background, "start", lambda paths, **kw: background.STARTED)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
               "agent_session_id": "ses_a", "parent": {"id": a}}
     run = cli._Run(paths(), record)
@@ -991,7 +991,7 @@ def test_timeout_mint_clears_only_its_own_claim(env, capsys, monkeypatch):
     (paths().outbox / ulid).rename(paths().outbox / f".done-{ulid}")
     monkeypatch.setattr(cli, "RESCUE_CLAIM_WAIT", 0.3)
     from agora import background
-    monkeypatch.setattr(background, "start", lambda paths: background.STARTED)
+    monkeypatch.setattr(background, "start", lambda paths, **kw: background.STARTED)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
               "agent_session_id": "ses_a", "parent": {"id": a}}
     run = cli._Run(paths(), record)
@@ -2392,7 +2392,7 @@ def test_sync_fails_when_hdr_present_and_cloud_has_true_does_not_mint_or_write_b
     real_lost = cli._lost_in_cloud
     real_sync = store.sync
 
-    monkeypatch.setattr(cli, "_lost_in_cloud", lambda paths_, target_: True)
+    monkeypatch.setattr(cli, "_lost_in_cloud", lambda paths_, target_, **kw: True)
 
     def broken_sync(*args, **kwargs):
         raise store.StoreError("Drive network error")
@@ -2422,7 +2422,7 @@ def test_sync_fails_when_hdr_present_and_cloud_has_true_does_not_mint_or_write_b
     real_final_write = cli._final_write
 
     def fake_final_write(run, ag):
-        monkeypatch.setattr(cli, "_lost_in_cloud", lambda paths_, target_: True)
+        monkeypatch.setattr(cli, "_lost_in_cloud", lambda paths_, target_, **kw: True)
         monkeypatch.setattr(store, "sync", broken_sync)
         return real_final_write(run, ag)
 
@@ -2449,7 +2449,7 @@ def test_write_target_reads_marked_gone_before_sync(env, capsys, monkeypatch):
     assert store.Index(paths()).cloud_has(ulid) is True
 
     # Simulate Drive check finds A gone (_lost_in_cloud is True)
-    monkeypatch.setattr(cli, "_lost_in_cloud", lambda paths_, target_: True)
+    monkeypatch.setattr(cli, "_lost_in_cloud", lambda paths_, target_, **kw: True)
 
     def buggy_sync(*args, **kwargs):
         # Suppose a sync marks A as missing, but fails with StoreError
@@ -2599,8 +2599,8 @@ def test_final_write_sync_fails_via_fake_rclone_keeps_pending_and_exits_error(en
 
     def failing_final_write(run, ag):
         shutil.rmtree(on_drive(a))
-        def lost_and_fail(paths_, target_):
-            res = real_lost(paths_, target_)
+        def lost_and_fail(paths_, target_, **kw):
+            res = real_lost(paths_, target_, **kw)
             monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
             return res
         monkeypatch.setattr(cli, "_lost_in_cloud", lost_and_fail)

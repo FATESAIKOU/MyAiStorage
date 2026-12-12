@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
+from agora import deadline
 from agora import header as h
 from agora import lease
 from agora import publish_results
@@ -15,7 +16,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 9,                       # #728 = 6; #729 publish-results fields = 7; #744 show --local-only = 8; --fingerprint --local-only = 9
+        "version": 10,                      # #728 = 6; #729 publish-results fields = 7; #744 show --local-only = 8; --fingerprint --local-only = 9; remote deadline / --remote = 10
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -27,6 +28,8 @@ CAPABILITIES_PAYLOAD = {
         "lease_owner_env_name": lease.OWNER_ENV,
         "publish_results_jsonl": True,
         "publish_results_file": publish_results.RESULTS_FILE,
+        "remote_deadline_env": deadline.REMOTE_ENV,                       # #744 PR-B C-18
+        "writeback_sync_deadline_env": deadline.WRITEBACK_SYNC_ENV,
     },
     "cli": {
         "fork_command": True,
@@ -36,6 +39,10 @@ CAPABILITIES_PAYLOAD = {
         "cas_conflict_exit_code": 6,
         "show_local_only_flag": True,       # #744
         "show_fingerprint_local_only_flag": True,   # #744 PR-A2
+        "show_remote_flag": True,           # #744 PR-B
+        "deadline_exit_code": 11,
+        "remote_offline_exit_code": 13,
+        "remote_miss_exit_code": 14,
     },
 }
 

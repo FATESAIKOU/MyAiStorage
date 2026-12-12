@@ -265,7 +265,7 @@ def test_c2_fork_returns_exit_3_when_upload_fails(env, capsys, monkeypatch):
     assert _run(capsys, "push", "session", sid_a)[0] == 0
 
     # Make upload fail on fork while keeping local outbox/mirror intact
-    monkeypatch.setattr("agora.background.start", lambda paths: "failed")
+    monkeypatch.setattr("agora.background.start", lambda paths, **kw: "failed")
     code, out, err = _run(capsys, "fork", "session", sid_a)
 
     assert code == cli.EXIT_IN_OUTBOX

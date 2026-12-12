@@ -5,7 +5,9 @@ import argparse
 import json
 import sys
 
+from agora import deadline as dl
 from agora import lease, store
+from agora.errors import InputError
 
 
 def _row(ulid: str, code: str) -> dict:
@@ -33,7 +35,9 @@ def main(argv: list[str]) -> int:
         if not lease.TTL_MIN <= ttl <= lease.TTL_MAX:
             raise ValueError("invalid ttl")
         paths = store.Paths.from_env()
-        service = lease.Leases(store.Drive(paths))
+        # #744 C-17: only the read-only look is bounded; the lease changes keep their own protocol timing.
+        budget = dl.from_env(dl.REMOTE_ENV, dl.REMOTE_DEFAULT) if args.action == "inspect" else None
+        service = lease.Leases(store.Drive(paths, deadline=budget))
         rows = []
         code = 0
         for ulid in ids:
@@ -62,6 +66,15 @@ def main(argv: list[str]) -> int:
         # human- nor machine-readable). `--json` stays accepted so existing callers still parse.
         print(json.dumps(result, ensure_ascii=False))
         return code
+    except InputError as e:                    # a bad deadline setting: before any Drive call
+        print(f"[agora] {e}", file=sys.stderr)
+        return 1
+    except store.DeadlineExceeded as e:
+        who = f"agora:{ids[0]} " if len(ids) == 1 else ""
+        print(f"agora-deadline lease {who}budget_seconds={int(e.budget)} elapsed_seconds={int(e.elapsed)}",
+              file=sys.stderr)
+        print("[agora] 租約的遠端查看超過期限，沒有結果", file=sys.stderr)
+        return 11
     except (ValueError, store.StoreError, OSError) as e:
         print(str(e), file=sys.stderr)
         return 2
