@@ -123,6 +123,7 @@ def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.ti
     rebuild_edges(store, t)
     store.set_meta("last_run_at", str(t))
     store.set_meta("last_run_ok", "1")
+    store.commit_rebuild()
     return result
 
 
@@ -131,14 +132,8 @@ def rebuild_edges(store: Store, now: int) -> None:
     calls into `graph`. Rows that did not change keep their `derived_at`."""
     nodes, e1, refs = store.graph_input()
     derived = graph.derive_all(graph.build_nodes(nodes), [graph.Edge(s, d, graph.DERIVE, e) for s, d, e in e1], refs)
-    store.db.execute("BEGIN")
-    try:
-        store.apply_derived([(e.src, e.dst, e.kind, e.evidence) for e in derived.edges],
-                            [(d.role, d.src, d.dst, d.reason) for d in derived.dropped], now)
-        store.db.execute("COMMIT")
-    except Exception:
-        store.db.execute("ROLLBACK")
-        raise
+    store.apply_derived([(e.src, e.dst, e.kind, e.evidence) for e in derived.edges],
+                        [(d.role, d.src, d.dst, d.reason) for d in derived.dropped], now)
 
 
 def _refresh_title_refs(store: Store, ulid: str) -> None:
