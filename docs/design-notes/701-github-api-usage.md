@@ -107,7 +107,7 @@ sidecar remote POST '/agents/<PMO_ID>/poke' --port <發布埠> --connect-port <�
 | 契約 | 輸入／注入 → 可觀測輸出；紅因 |
 |---|---|
 | R1 | 逐一改 URL、position、at、seen、scope、recipient、mentioned、backend、identity、授權世代 → 不送 ETag；刪任一比較即紅；注入 401／403／異常 → 清理且非 304，刪失效即紅 |
-| R2 | 99 項無 next 可候選；恰 100、Link next、多頁、rollover、解析壞 → 不候選；刪各判斷即紅 |
+| R2 | 每頁分別判定：該頁 99 項無 next 無交付可候選（換頁頻道舊頁＋現頁各自安靜 → 兩頁都候選，見 §6.2 R2）；該頁恰 100、Link next、解析壞、該頁有交付 → 該頁不候選；刪各判斷即紅；舊頁不再因「舊」而無條件 |
 | R3 | `--since` 與首次 recipient 分開測：各自無條件，首次取伺服器 Date；刪條件或誤用本地時鐘即紅 |
 | R4 | 合格 304 無本文、無交付；同 URL 改同秒 seen／scope 外項目導致 cursor 改變 → 無條件；刪完整 cursor／交付檢查即紅 |
 | R5 | 假 stdout 驗真 flush；分別注入 broken pipe、flush 錯、cursor save 錯、commit 後 confirm 前 crash → 無提前 validator，重啟可重取；交換順序即紅 |
@@ -117,7 +117,7 @@ sidecar remote POST '/agents/<PMO_ID>/poke' --port <發布埠> --connect-port <�
 | R9 | 先建 validator，注入 401／403／異常，再恢復並放新信 → 無條件重取且交付；只 drop 不重取即紅 |
 | R10 | 多頻道一邊失敗或輸出失敗 → 不確認未交付候選；漏隔離即紅 |
 | R11 | 授權條件 304 fake 記一次 HTTP，效益僅依官方契約；把 304 算成沒有 HTTP 即紅 |
-| R12 | 非空、滿頁、next、舊頁分別驗無條件，刪任一保守判斷即紅 |
+| R12 | 非空、滿頁、next、該頁有交付分別驗該頁無條件（舊頁／rollover 不再單獨列為無條件）；刪任一保守判斷即紅 |
 | R13 | 兩獨立行程以 FIFO／selectors 卡住第一個 stdout flush，第二個仍能提交 cursor；另在第一個 flush 後讓第二個推進 cursor，驗第一個鎖內比對不符時不提交、不寫 validator。交錯不同頻道及 read／wait、爭鎖、crash，驗無互蓋、wait cache 完整、爭鎖不寫、釋鎖可恢復；移除鎖、比對或把 flush 放鎖內即紅 |
 
 既有回歸候選（實作者逐一核對影響）：`test_angareion_etag.py`、`test_angareion_paged_read.py`、`test_angareion_library.py`、`test_angareion_cli.py`、`test_angareion_backend.py`、`test_angareion_pages.py`、`test_angareion_new_identity.py`。A0 聚合工具 d；A1 上述整套 c，鎖與提交不可拆成不安全的先行 PR；A2 wait 間隔 d。PR 跑 `.github/workflows/quality.yml` 的 MyCodeQuality deterministic diff metrics（超過 1000 行、新函式 AST 重複、解析失敗有 gate），審架構後可依流程用 `quality:arch-ok`；與 mutation 測試不同，實際結果尚未驗。
