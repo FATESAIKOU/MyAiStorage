@@ -16,7 +16,7 @@ import os
 import subprocess
 import sys
 
-from agora import store
+from agora import publish_results, store
 
 LOG_MAX = 1 << 20            # above this the log starts again when the next one starts
 
@@ -134,6 +134,8 @@ def run(paths: store.Paths | None = None, *, notices: bool = False) -> int:
             return 0
         try:
             _record_owner(lock)
+            if notices:                 # #729 C-6: only the detached uploader rolls the results file over
+                publish_results.roll_if_large(paths)
             store.restore_done(paths)   # E3: what a crashed uploader left, now that it is ours
             seen = None
             while (waiting := _waiting(paths)) and waiting != seen:
