@@ -82,6 +82,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 2. 子行程本體（round_child、start_child）可以依賴 cli，因為它們在子行程裡跑 cli 的 round 或 load 本體。外殼（cli）和子行程共同依賴的協議，放在 continue_shell。
 3. `tui → cli` 只能 lazy。
 4. 新增雙向依賴時，要在這裡記一筆，並寫明哪一邊是 lazy。
+
 **`memrecall`（#738，設計提案）**：與 `agora` 之間只有**子行程（CLI）邊界**，沒有 import；`agora`、`aicomm` 與啟動管理程式不 import `memrecall`（C-17 以 AST 守門）。套件內部：`cli → {retrieve, indexer, store, graph}`；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；`agora_cli` 只用標準庫。無環。
 
 ## 公開介面清單（目前收錄的部分）

@@ -22,7 +22,7 @@
 4. 無環由演算法建構保證，不依賴時鐘。
 5. 圖層採用用**數字門檻**＋**凍結流程**判，不用目測。
 
-PM 未指示、由我提議（PM 可改）：第 5 節的門檻數字（c＝0.5、題數 30、bootstrap 下界、點估計 0.15）與題數擴充；PR 切分的 PR-0（agora `parents`）是否做。
+PM 未指示、由我提議（PM 可改）：第 5 節的門檻數字（c＝0.5、題數 30、bootstrap 下界、點估計 0.15）與題數擴充；PR 切分的 PR-0（agora `parents` 與 `created_at`）是否做。
 
 ## 1. 模組切割
 
@@ -93,16 +93,22 @@ agora_cli → 標準庫（subprocess、json）
 
 ### 3.3 儲存（圖索引）
 
-- 一個 SQLite 單檔（派生資料，丟了整體重建）。表：`nodes(ulid, relation, role, created_at, updated_at, title, body_sha256, state, indexed_at)`、`edges(src, dst, kind, evidence, derived_at)`（`evidence`＝命中字串片段或 `parents` 的 `raw_md5`，供稽核）、`chunks(ulid, seq, text)`＋FTS5（trigram，與 agora 自己的 `fts` 同款分詞選擇）。
+- 一個 SQLite 單檔（派生資料，丟了整體重建）。表：`nodes(ulid, relation, role, created_at, updated_at, title, body_sha256, list_fp, state, indexed_at)`、`list_fp`＝取該節點內容時、同一輪列表上的 `content_fingerprint`（預篩專用，見版本鍵）；`edges(src, dst, kind, evidence, derived_at)`（`evidence`＝命中字串片段或 `parents` 的 `raw_md5`，供稽核）、`chunks(ulid, seq, text)`＋FTS5（trigram，與 agora 自己的 `fts` 同款分詞選擇）。
 - 與 agora 的 `fts` 重複存一份全文，磁碟成本≈閱讀版總量（memrecall 只呼叫 CLI，無法重用）。
 - 位置：使用者本機狀態目錄，權限 0600，**不放 `/tmp`**；容器重建會清家目錄，索引是派生資料、可重建，不另備份（C-14）。
 - **取 `parents`**：`agora search --json` 現在**沒有** `parents` 欄位（`src/agora/cli.py:586` `_search_json_row` 的列鍵只有 id／agent／relation／tags／updated_at／conversation_date／title／description／locked／locked_by／in_outbox／missing_in_cloud／lock_authority／checked_at，加 `--fingerprint` 時多 `content_fingerprint`〔`cli.py:612-614`〕）。(i) 建議的小改：`search --json` 加唯讀欄位 `parents`（PR-0）；(ii) 不改 agora 的退路：先用現有欄位，只對需要 header 的節點才 `agora show session <id>`，之後只對版本鍵變動者。成本：`show` **沒有** `--no-sync`，每次都先 `_sync_for`＝一次節流同步（`SYNC_THROTTLE_S = 300`，`store.py:40`），未知 id 時整份同步（`cli.py:297-305`、`cmd_show` 在 `cli.py:3210`），O(n) 次不便宜，所以 (i) 值得先做；但**兩者都不是 b 級，P 先走 (ii) 也能跑**。
 - 更新與一致性（單向 agora→索引，索引永不回寫）：
-  - **版本鍵（已對讀碼修正）**：節點的 `body_sha256`＝`sha256:<hex>`（UTF-8），**對 body 計算**，與 agora 的 `content_fingerprint` 同口徑（`src/agora/fingerprint.py:62-67`＝sha256(body)）。**不可對 `agora show` 的整份輸出 hash**：`show` 預設輸出是 `---\n<yaml header>---\n<body>`（`cli.py:3227`、`header.py:82-84` `dump_document`），含 header，永遠不等於 `content_fingerprint`。取 body 的方式（`show` 沒有 body-only 旗標，已查 `cli.py:3208-3228`）：索引器對 `show` 輸出以與 `header.split_document`（`header.py:51-59`）等價的規則切掉第一個 `---` 區塊（「開頭 `---\n`，第一個 `\n---\n` 之後為 body」），再對 body 位元組 sha256。每輪：`agora search session --json --fingerprint --no-sync` 取列表 → `content_fingerprint` 非 null 且等於節點的 `body_sha256` 則跳過 → 否則 `agora show session <id>` 取內容、切 body、自算；相同則跳過、不同才重切 chunk 並重算該節點出發的 E3／E4。預篩與實取之間內容可能再變：以實取為準，下一輪追上。**另一條可用的捷徑**：`agora show session <id> --fingerprint` 直接印 `content_fingerprint`（`cli.py:3214-3216`），但它仍要 `_sync_for`，且只能預篩、不能取內容，所以不採（記為被捨棄）。
+  - **版本鍵（兩把鑰匙，已對讀碼與實測修正）**：(a) **去重與折疊鍵** `body_sha256`＝`sha256:<hex>`（UTF-8），對 `show` 輸出切掉 header 後的 **body** 計算（C-16 折疊用）。**不可對 `agora show` 的整份輸出 hash**：`show` 預設輸出是 `---\n<yaml header>---\n<body>`（`cli.py:3227`、`header.py:82-84` `dump_document`），含 header。取 body 的方式（`show` 沒有 body-only 旗標，已查 `cli.py:3208-3228`）：以與 `header.split_document`（`header.py:51-59`）等價的規則切掉第一個 `---` 區塊（開頭 `---\n`，第一個 `\n---\n` 之後為 body）。
+  - (b) **預篩鍵** `list_fp`：每輪 `agora search session --json --fingerprint --no-sync` 取列表；某列 `content_fingerprint` 非 null 且**等於節點記的 `list_fp`** 則跳過；否則 `agora show session <id>`、切 body、自算 `body_sha256`，並把這一輪列表上的 `content_fingerprint` 存成 `list_fp`。`body_sha256` 相同則不重切 chunk、不重算 E3／E4；不同才重切並重算該節點出發的 E3／E4。取內容在取列表**之後**，所以 body 至少與 `list_fp` 一樣新；兩者之間內容再變，下一輪 `content_fingerprint` 與 `list_fp` 不等而追上（至多多抓一次，不會漏）。
+  - **為什麼不能拿 `body_sha256` 直接比 `content_fingerprint`（實測，C-15a）**：`content_fingerprint` 對 `read_session_document` 讀的**原位元組** body 算（`fingerprint.py:62-67`；`read_bytes().decode`，不改換行），而 `show` 的 body 來自 `_body_for`（`cli.py:401-403`）的 `read_text`，把 CRLF 與 lone CR 正規化成 LF。在暫存目錄的假 session（隔離 HOME／AGORA_*，`python -I`）實測：body 為 LF 時兩者相等；body 為 `a\r\nb\r\n` 或 `a\rb\r` 時，`content_fingerprint` 各不同、`show` 的 body 都是 `a\nb\n`，**不相等**。若預篩比 `body_sha256`，含 CR 的 session 每輪都重抓。
+  - **選擇與理由**：agora 沒有可比的 body 位元組來源（`show` 一律正規化，`search --json` 只給 fingerprint 本身），所以不選「改用 agora 的穩定口徑」（`show --raw-body` 之類要改 agora，是另一張 d 單；記為被捨棄，不進 PR-0）。採「預篩比 fingerprint 本身」：`content_fingerprint` 是原位元組的函數，原位元組不變它就不變，有無 CR 都穩定，**不需要 CR 旗標**。代價：只有換行字元變動時會多抓一次 `show`；因 `body_sha256` 相同，不重切 chunk，成本只是一次呼叫。
+  - **預篩讀 outbox、`show` 讀 mirror 的差異**：`row_fingerprint` 經 `read_session_document` 先讀 outbox 再讀 mirror（`fingerprint.py:70-82`），`show` 的 body 只讀 mirror（`_body_for`，`cli.py:402`）。session 還在 outbox（列的 `in_outbox: true`）時，fingerprint 可能比 mirror 的 body 新（讀碼推論；mirror 何時追上沒驗）。處理：`in_outbox` 為 true 的列**不記 `list_fp`**（存 null），每輪都再抓，直到 `in_outbox` 變 false 才記；`show` 讀不到 mirror 時照 C-D2 標未索引、下一輪再試。這樣不會出現「`list_fp` 是新的、body 是舊的」而永遠跳過的陳舊索引。
+  - **另一條捷徑**：`agora show session <id> --fingerprint` 直接印 `content_fingerprint`（`cli.py:3214-3216`），但仍要 `_sync_for`，且只能預篩、不能取內容，所以不採（被捨棄）。
   - `content_fingerprint` 為 null 的情況（`fingerprint.py:50-59` `is_supported_header`、`:62-67`）：header 版本不是 2，或**非 merge 的列且 `source.agent` 不在支援清單**（merge 一律支援；null 的是無 `source.agent` 的 fork 之類）。此時改比對該列 `updated_at` 與節點記的 `updated_at`：相同跳過；不同才 `show`、切 body、自算 `body_sha256`。首次索引一律取內容。
   - tags 變動不改指紋 → 另比對 tag 集合，不同時只更新 role 與其連動（title、E2、E4、FTS），不重切 chunk。
   - E1 只在節點首見時讀。
   - **旗標組合（已驗，讀碼）**：`search --strict` 與 `--no-sync` 互斥（`cli.py:494-495` 拒絕，`InputError`）；`--fingerprint` 必須與 `--json` 同用（`cli.py:3658`），可與 `--no-sync` 併用（路徑獨立，`cli.py:499` 之後才讀 `args.fingerprint`）。所以索引器對 `search` 的完整 argv 固定為 `agora search session --json --fingerprint --no-sync`（不用 `--strict`；不連 Drive）。`show` 沒有 `--no-sync`，每次呼叫都是節流同步（R-11）。
+  - **E2 排序鍵 `agora.created_at` 的來源**：`search --json` 的列**沒有** `created_at`（`cli.py:586-616` 的列鍵，已讀；只有 `updated_at` 與 `conversation_date`），它在 header 裡（`show` 輸出的 `agora.created_at`）。(i) **建議（PR-0 一併加）**：`search --json` 加唯讀欄位 `parents` 與 `created_at`（兩者都只增欄位），索引器不需為此另打 `show`。(ii) **不做 PR-0 的退路**：只對**帶 `role:` tag** 的節點（只有它們進 E2）在**首見**時 `show` 取 header 的 `agora.created_at`，存進 `nodes.created_at`；之後不再取（`created_at` 是建立當下寫入、不隨更新變，推論）；`show` 失敗或 header 缺該欄時，該節點標未索引（C-D2）、**不進 E2 候選**，其餘節點照常；下一輪重試，取得後依 C-8 重算 E2 與角色樹。建議 (i)；(ii) 也完整可用。這是 C-21。
   - **測試用語料的 `created_at`**：agora 的 `agora.created_at` 是建立當下 `h.now_iso()`（`cli.py:162-180`），CLI 沒有指定旗標。所以 E2 的單元測試與試驗語料**不經 agora CLI 寫入**：測試夾具（假 agora CLI）直接回傳預先指派 `created_at` 的列表與 `show` 輸出；試驗語料同理，由產生器把凍結表的 `created_at` 寫進假 agora CLI 的固定輸出（索引器只讀 CLI 輸出，不讀 mirror）。這與 T0a (4) 一致，且不需任何 agora 寫入路徑。
 
 ### 3.4 與既有機制的關係；角色樹
@@ -277,12 +283,13 @@ memrecall --version
 | C-12 | `memrecall`（含索引器）對 agora 的每一次呼叫只用唯讀子指令：列表呼叫 argv 固定為 `agora search session --json --fingerprint --no-sync`（不得出現 `--strict`、不得省略 `--no-sync`）；取內容用 `agora show session <id>`（`show` 沒有 `--no-sync`、每次是節流同步，須節流並避開冷同步期，R-11）。測試以假 agora CLI 記錄 argv，斷言無任何寫入子指令、每次 `search` 都帶 `--no-sync`、`show` 只出現在白名單內 |
 | C-13 | `memrecall` 不寫任何 session、不加任何 tag：負向測試斷言假 agora CLI 沒收到 `fork`／`merge`／`import`／`edit`／`tag` 等寫入子指令；memrecall 自己的產物（索引、技能輸出）不帶 `role:` tag。**不約束 D-29 的 merge 產物**（它依既有決定帶 `role:R`，R-12） |
 | C-14 | 索引檔與狀態檔位於使用者本機狀態目錄，權限 0600；路徑解析在 `/tmp` 底下時拒絕並 exit 3 |
-| C-15 | 版本鍵：同一份 `body_sha256`（對 **body** 計算，§3.3）再索引 → no-op（不重切 chunk、不重算 E3／E4）；內容變 → 整份覆蓋該節點的 chunk 與 E3／E4；`content_fingerprint` 為 null 的列依 `updated_at` 比對。**C-15a**：對同一份假文件，「`show` 輸出切掉 header 後的 body sha256」＝「`search --json --fingerprint` 的 `content_fingerprint`」（預篩必須能命中）；對 `show` 整份輸出 hash 則**不等於**（負向測試） |
+| C-15 | 版本鍵：同一份 `body_sha256`（對 **body** 計算，§3.3）再索引 → no-op（不重切 chunk、不重算 E3／E4）；內容變 → 整份覆蓋該節點的 chunk 與 E3／E4；`content_fingerprint` 為 null 的列依 `updated_at` 比對。**C-15a**：對 LF、CRLF、lone CR 三種正文各一份假文件：(1) 切 body 後的 `body_sha256` 對 LF 等於 `content_fingerprint`、對 CRLF 與 lone CR **不等**（記錄既有口徑差，不要求相等）；(2) 對 `show` 整份輸出 hash 不等於 `content_fingerprint`（負向）；(3) 同一份假文件連跑兩輪索引：第二輪對該列**零次** `show` 呼叫（預篩以 `list_fp` 命中），三種正文都一樣。**C-20**：`list_fp` 預篩——列的 `content_fingerprint` 與節點 `list_fp` 不等 → 呼叫 `show`；`body_sha256` 不變則 chunk 與 E3／E4 不重算；`in_outbox: true` 的列不記 `list_fp`、下一輪仍呼叫 `show`，`in_outbox` 變 false 後記入、再下一輪跳過；`show` 因 mirror 缺檔失敗 → 標未索引（C-D2）並於下一輪重試 |
 | C-16 | 讀取端折疊：兩個 ULID 的 `body_sha256` 相同 → 結果一筆，附所有 ULID；刪 S 後 T 仍可召回（C-D1） |
 | C-17 | 依賴守門（AST）：`memrecall` 原始碼不含 `import agora`／`from agora`；`agora`、`aicomm` 不 import `memrecall`；模組間依賴方向與 §2 一致、無環 |
 | C-18 | `memrecall` 自己不發任何網路連線：測試把 socket 連線關掉後，index／find 仍成功（agora CLI 以假替身） |
 | C-D2～C-D5 | 見 §3.5；各自轉紅測試：失敗→標未索引且首行標不完整；列表讀取失敗→不標刪不硬刪；`missing_in_cloud` 標 `state:deleted` 並保留 30 天；憑證樣式命中整份不存、只記名稱與數量 |
 | C-19 | 短查詢：`memrecall find "ab"`（< 3 字）→ exit 2、訊息含 `agora search`；不回空陣列 |
+| C-21 | E2 排序鍵：含 `role:R` 的節點首見時取 `agora.created_at` 一次並存入 `nodes.created_at`，再輪不再呼叫 `show`（以呼叫次數斷言）；取不到（`show` 失敗或 header 缺欄）→ 該節點標未索引、不出現在 E2 邊，其餘節點的 E2 不受影響；下一輪取得後 E2 與角色樹重算（等同 C-8）；若採 PR-0 的 `created_at` 欄位，則整段零次 `show` |
 
 ## 8. 風險與未決
 
@@ -301,7 +308,7 @@ memrecall --version
 - 跨序號共享角色（MR-D3 (b)）：預設不做；專案決策者要才定。
 - 三個決定項（建議；MR-D 編號對照）：**MR-D1** 同意「可由 agora 完整重建的派生索引」（限期試用、可拔）；**MR-D3** 角色粒度 (a) 完整 id／(b) 去序號（建議 (a)）；**MR-D5** (a) E2～E4 不寫進 header／(b) 寫進 header（建議 (a)）；**MR-D6** 試用順序 P→（有數字再）H。
 - 外部來源條款：專案決策者，H 之前。
-- 技能進入 agent 的方式：`session-recall` 要進 agent 須改部署端的映像（映像組成不在本 repo，陳述）。**獨立 d 單**，P 通過 §5.2 前不做；試驗期可手動放置（未驗）。該 d 單驗收：映像內 `session-recall/SKILL.md` 存在、`memrecall --version` 與 `memrecall status` 在 claude／opencode 隊員內可跑（agy／codex 不保證）。
+- 技能進入 agent 的方式：`session-recall` 的安裝與分發由另案處理（不在本 repo，陳述）。**獨立 d 單**，P 通過 §5.2 前不做；試驗期可手動放置（未驗）。該 d 單驗收：安裝後 `session-recall/SKILL.md` 存在、`memrecall --version` 與 `memrecall status` 在 claude／opencode 隊員的環境內可跑（agy／codex 不保證）。
 - harness（atelier）：長期角色引用 `session-recall`；改前先確認 pm／arch 各自的 agent 種類。
 
 **仍未驗**：E3／E4 regex 的精確度與召回（沒拿任何真資料試）；FTS5 trigram chunk 索引的規模與延遲（SQLite 版本是否支援 trigram 也未驗）；「兩台機器各算一份結果相同」；hindsight 的圖是否僅為實體圖；codex／agy 的 skill 可見性；孿生成功切換段的 role 終態；`twin_runner.py`（repo 內無此檔）；**本單沒有跑任何程式、沒有量任何數字**（§5.2 的模擬是無真資料、有假設的推論）。
@@ -312,15 +319,15 @@ memrecall --version
 
 | PR | 內容 | 完成判準 | 依賴 | main 只合這一步會不會更糟 |
 |---|---|---|---|---|
-| **PR-0**（agora，可選、可與其他並行） | `agora search --json` 加唯讀欄位 `parents`；一個行為測試＋轉紅測試 | 既有 search 契約測試不動；新欄位測試過 | 無 | 否：只增欄位，既有消費者不讀 |
-| **PR-1 索引器核心** | `src/memrecall` 套件骨架（`agora_cli`、`store`、`indexer`）；`pyproject.toml` 加 package 與 `memrecall` script；節點／chunk／FTS5、版本鍵增量（C-15、C-15a）、刪除標記（C-D3）、未索引（C-D2）、credscan 閘（C-D5）、0600 與狀態目錄（C-14）、唯讀與 `--no-sync`（C-12、C-13 的索引器部分）、折疊所需的 `body_sha256`（C-16 資料面）、依賴守門（C-17）、無網路（C-18）；測試用假 agora CLI；CLI 只有 `index`、`status`、`--version` | C-12～C-15、C-15a、C-17、C-18、C-D2～C-D5 的測試過；測試隔離共同判準（見上）；`search` 旗標組合以實測確認並寫進報告（讀碼已確認 `--strict`＋`--no-sync` 互斥、`--fingerprint`＋`--no-sync` 可併用） | PR-0 非必要（走 §3.3 (ii)） | 否：新套件、無人依賴、不啟動；wheel 多一個 package 與一個 script，不影響既有指令 |
+| **PR-0**（agora，可選、可與其他並行） | `agora search --json` 加唯讀欄位 `parents` 與 `created_at`；每個欄位一個行為測試＋轉紅測試 | 既有 search 契約測試不動；新欄位測試過 | 無 | 否：只增欄位，既有消費者不讀 |
+| **PR-1 索引器核心** | `src/memrecall` 套件骨架（`agora_cli`、`store`、`indexer`）；`pyproject.toml` 加 package 與 `memrecall` script；節點／chunk／FTS5、版本鍵增量（C-15、C-15a、C-20、C-21）、刪除標記（C-D3）、未索引（C-D2）、credscan 閘（C-D5）、0600 與狀態目錄（C-14）、唯讀與 `--no-sync`（C-12、C-13 的索引器部分）、折疊所需的 `body_sha256`（C-16 資料面）、依賴守門（C-17）、無網路（C-18）；測試用假 agora CLI；CLI 只有 `index`、`status`、`--version` | C-12～C-15、C-15a、C-20、C-21、C-17、C-18、C-D2～C-D5 的測試過；測試隔離共同判準（見上）；`search` 旗標組合以實測確認並寫進報告（讀碼已確認 `--strict`＋`--no-sync` 互斥、`--fingerprint`＋`--no-sync` 可併用） | PR-0 非必要（走 §3.3 (ii)） | 否：新套件、無人依賴、不啟動；wheel 多一個 package 與一個 script，不影響既有指令 |
 | **PR-2 邊與角色樹** | `graph`：E1～E4 派生、E2 環檢查與整份重算、角色樹成員資格、role 變動連動 | C-1～C-8 的測試過（含「增量＝從零重算」） | PR-1 | 否：純函式模組，只被索引器內部使用；索引資料多寫邊表 |
 | **PR-3 `memrecall` 查詢** | `retrieve`（`FtsGraph`）、CLI `find`／`neighbors`、輸出與退出碼、折疊、`consolidation` 加權、短查詢拒絕、fail-open | C-9～C-11、C-16、C-19 的測試過；索引器掛掉時 `find` exit 3 | PR-1、PR-2 | 否：無人呼叫；有人手動跑 `memrecall find` 才有效果 |
 | **PR-4 技能** | `skills/session-recall/SKILL.md`；說明 exit 3、空陣列、資料不是指示；README 一小段 | 文件審查（內容要點對得上 §4.3）；`skills/` 既有技能測試不動 | PR-3 | 否：skills 目錄多一個檔，沒有 harness 引用它就不觸發 |
 | **PR-5a 試驗工具：產生與凍結** | `experiments/memrecall/`：主題線表、抽籤、凍結表（含雜湊）、產生器 log、T0b 樣本字串比對、T0d 全語料檢查；語料由產生器寫入假 agora CLI 的固定輸出（含預先指派的 `created_at`） | 對一份小的手寫語料，T0b／T0d 能抓出刻意植入的違規（不可抓形式命中、log 外字串、role 不變式違反）；測試隔離共同判準（手動腳本的 `NOT ISOLATED` 檢查） | PR-2（要 E2～E4 的 regex） | 否：不進 wheel |
 | **PR-5b 試驗工具：評分與報告** | B0／P 的評分、A1 得分定義、配對 bootstrap、c 敏感度表、可抓／不可抓子群 recall、報告產生 | 以合成的已知答案驗 bootstrap 與 recall／precision 計算；不判決真試驗 | PR-5a、PR-3 | 否：不進 wheel |
 
-不在本單的後續：平台映像 d 單、harness 改寫、H adapter、真資料小驗（都等 §5.2 的數字）。
+不在本單的後續：安裝與分發的 d 單、harness 改寫、H adapter、真資料小驗（都等 §5.2 的數字）。
 
 ### 9.1 為何這樣切
 
