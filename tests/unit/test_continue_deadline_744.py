@@ -13,12 +13,14 @@ from test_cli_sync import _continue, _import, env, on_drive, paths, run  # noqa:
 from _deadline_744_world import DEADLINE_RE, marker_lines, tree
 
 
-def _hang_the_final_write(monkeypatch, match):
+def _hang_the_final_write(monkeypatch, match, *, mark_gone=None):
     """The Drive looks start hanging only when the last write-back begins (the ones before are the
-    command's own opening checks)."""
+    command's own opening checks); `mark_gone` is a ULID this machine "learns" is gone just then."""
     real = cli._final_write
 
     def hang(run_, agent):
+        if mark_gone:
+            store.Index(paths()).add_missing([mark_gone])    # the resolver then goes to the strict sync
         monkeypatch.setenv("FAKE_RCLONE_DELAY_MATCH", match)
         monkeypatch.setenv("FAKE_RCLONE_DELAY_SECONDS", "8")
         return real(run_, agent)
@@ -34,10 +36,8 @@ def test_c14_b_continue_final_write_is_exit_11_and_keeps_the_pending_record(env,
     env.sleep = 0.01
     env.speak_rounds = 1
     env.sessions["ses_a"].append("ZZ 新的一句")
-    if match == "--fast-list":
-        store.Index(paths()).add_missing([ulid])         # marked gone: the resolver goes to the strict sync
     drive_before = tree(on_drive(a).parent.parent)
-    _hang_the_final_write(monkeypatch, match)
+    _hang_the_final_write(monkeypatch, match, mark_gone=ulid if match == "--fast-list" else None)
     monkeypatch.setenv("AGORA_REMOTE_DEADLINE_SECONDS", "1")
     monkeypatch.setattr(cli, "_save", lambda *args, **kw: pytest.fail("a write was attempted"))
     capsys.readouterr()
