@@ -1,0 +1,263 @@
+# #744 第三、四步：限流退避（PR-C）與不觸網的 outbox 狀態介面（PR-D）
+
+狀態：設計提案（作者模式），待非作者審查。接在 `744-deadline-backoff.md`（PR-A／A2／B，已合併；契約 C-1～C-22）之後，契約編號**續編**：PR-C 為 C-23～C-41，PR-D 為 C-42～C-52。本文**取代** `744-deadline-backoff.md` 的「PR-C」「PR-D」兩節（R-1～R-8、S-1～S-5）：檔名（`rate-state.json`）、命令形狀（`agora outbox status`）、標記行格式以本文為準；那兩節已加上取代說明。
+
+證據標記：**確定**＝讀碼可見（附符號名，行號會漂）；**推論**＝由讀碼推得、未實測；**未驗**＝需要真遠端或真 rclone 才知道。本文所有測試都用 repo 隔離 fixture 與 `tests/fakes/fake_rclone.py`，真遠端的配額行為、rclone 的限流輸出格式一律**未驗**。
+
+## 問題與現況（讀碼，main 9183670a 之後）
+
+- **確定**：`classify`（`store.py`）今天只分 `deadline`／`not-found`／`offline`／`other`；限流字樣歸 `other`（`OFFLINE_WORDS` 旁的註解寫明「until PR-C」）。限流時的失敗是 exit 2，且非 strict 的 `sync` 在列表失敗時會把它當離線，印「連不上 Drive」並退回本機索引——訊息是錯的。
+- **確定**：`Drive._run` 沒有任何「現在不該打」的閘門；`kick_uploader`→`background.start` 只看有沒有未送的東西；上傳器 `background.run` 的迴圈在「同一批沒進展」時才停（`seen` 比較），失敗後會立刻再來一輪。多行程各自打，彼此不知道對方剛被限流。
+- **確定**：PR-B 的 `DeadlineExceeded` 要靠十幾處 `except DeadlineExceeded: raise` 才不被 `except StoreError` 吞掉；限流若再各寫一份，就是第二組同樣的洞（PR-B 審查累積的「PR-C 前」清單即此）。
+- **確定**：PR-B 留下三個結構債：例外上的臨時屬性（`cli.py` 的 `e.cli_op, e.cli_id = …`，四處）、全域旗標 `_UPLOAD_BUDGET`、`cmd_show_remote` 與 `_deadline_marker` 在 3800+ 行的 `cli.py` 裡且標記行不是單一出口。
+- **推論**：rclone 內部對 429／403 限流自己會睡著重試（pacer）；不限制它，整個預算會被它吃掉，Agora 只看到 PR-B 的逾時（exit 11），永遠看不到限流字樣。故限制 rclone 內部重試是辨識的前提（C-31）。
+- **配額事實**（診斷報告 `REPORT-agora-slow.md`、`REPORT-gd-client.md`）：Drive 配額 per-project 與 per-user；錯誤形狀有 `rateLimitExceeded`、`userRateLimitExceeded`、HTTP 429；官方建議指數退避；**共用同一 OAuth client 時配額為所有使用者共享**。
+
+## 範圍
+
+做：辨識、持久記錄與閘門、指數退避加抖動、讀取優先、禁止重試風暴、退出碼 12 與標記行、各命令對映、PR-B 結構債的整理（C-25）、`agora outbox status`。
+
+不做（理由）：
+- **跨行程、跨容器的全域公平做不到，本文不宣稱**。服務端限流沒有共用通道：用 Drive 當協調通道本身要耗配額、限流時正好失敗，所以**不設計 Drive 側協調**；也**不做**靜態份額（`--tpslimit` 之類，各機要知道彼此數量，沒有可靠來源）與整庫列表的 single-flight（正常時的重複列表由既有的節流同步處理；本文只管「已知被限流之後」不再放大）。能做的只有：本機持久化、抖動使重試不同步、使用說明建議每個環境用自己的專用 OAuth client（部署設定，不是程式能做的）。capabilities 以 `backoff_scope: "per-state-dir"` 誠實宣告（C-39）。
+- 不改租約與寫入安全語意（C-40）；不改 outbox 格式、`publish-results.jsonl`（#729，有外部讀者）、mirror／index schema。
+- tui 與 `sync_child` 的畫面文字不改（它們照舊把失敗當離線處理，但同樣受閘門約束，不會放大請求）。
+
+## PR-C：限流退避
+
+### 模組切割
+
+- **新增 `src/agora/backoff.py`**（葉模組，只依賴標準庫與 `errors`，**不 import `store`、不依賴 `deadline`**）：`rate-state.json` 的讀、原子寫、鎖；退避時間計算；讀取意圖旗標檔；環境變數解析；以可注入的 `wall`（牆鐘，預設 `time.time`）、`rng`、`sleeper` 達到可測。職責：回答「現在能不能打、下一次什麼時候」與記錄結果。**不做**：不認識 rclone 與 `StoreError`，不決定退出碼，不印訊息。
+- **`store.py`**：新增 `RemoteStop(StoreError)` 為 `DeadlineExceeded` 與新的 `RateLimited` 的共同基底；`classify` 增加 `rate-limited`；`Drive._run` 在啟動 rclone 前問 `backoff` 的閘門、失敗後回報；`Drive` 持有 `Backoff` 物件（`wall` 傳 `store.now`，使 `AGORA_NOW` 在測試中有效）。`kick_uploader`、`upload_batch`、`process_trash_queue`、`sync`、`_directed_look`、`really_gone` 的 `except` 改為讓 `RemoteStop` 穿出。
+- **新增 `src/agora/remote_exit.py`**（`cli` 之下，依賴 `store`、`deadline`、`backoff`）：標記行的**單一出口**與「`RemoteStop`→退出碼」的**唯一對映**（`marker`、`exit_code`、`emit`）。把 PR-B 在 `cli.py` 的 `_deadline_marker` 與其周邊搬進來。
+- **新增 `src/agora/show_remote.py`**：把 `cmd_show_remote` 從 `cli.py` 抽出（依賴 `store`、`remote_exit`、`deadline`）；`cli._main` 的早分派改為呼叫它。只搬移加接線，行為不變（C-8～C-10 的契約不變）。
+- **`background.py`**：上傳器遇到 `RateLimited`：放掉上傳鎖、鎖外睡到 `next_retry_at`、總睡眠受 `AGORA_UPLOAD_BACKOFF_TOTAL_SECONDS` 約束；新增狀態常數 `RATE_LIMITED`；上傳呼叫之間讓出給讀取（C-36）。
+- **`cli.py`**：各命令的對映（C-33）、環境變數驗證（C-38）、capabilities（C-39）；去掉 `_UPLOAD_BUDGET` 全域旗標（C-25）。
+- **不做**：不碰 `lease.py` 的租約判斷邏輯（只依 C-40 處理例外穿出）；不改 `Deadline`。
+
+### 介面（簽名與型別，不含本體）
+
+```python
+# src/agora/backoff.py  (leaf: stdlib + deadline only)
+STATE_FILE = "rate-state.json"; LOCK_FILE = "rate-state.lock"; INTENT_DIR = "read-intent.d"
+
+class BackoffConfig:                       # frozen dataclass
+    base: float                            # AGORA_BACKOFF_BASE_SECONDS, default 5
+    cap: float                             # AGORA_BACKOFF_MAX_SECONDS, default 300
+    yield_seconds: float                   # AGORA_UPLOAD_YIELD_SECONDS, default 5
+    upload_total: float                    # AGORA_UPLOAD_BACKOFF_TOTAL_SECONDS, default 900
+def config_from_env(*, strict: bool) -> BackoffConfig: ...
+    # strict=True（前景命令）：非數字、nan、inf、<=0（yield 可為 0）、超過上限、cap < base → InputError，訊息指名變數
+    # strict=False（背景上傳器）：壞值改用預設，回傳的 config 帶 .warnings（由呼叫端寫進 upload.log 一行）
+
+class Backoff:
+    def __init__(self, state_dir: Path, scope: str, config: BackoffConfig, *,
+                 wall: Callable[[], float] = time.time,
+                 rng: Callable[[], float] = random.random,
+                 sleeper: Callable[[float], None] = time.sleep) -> None: ...
+    def check(self, kind: Literal["read", "write"]) -> "Hold | None": ...      # 唯讀；None＝可以打
+    def failed(self, *, started_at: float, hint_seconds: float | None) -> "Hold": ...   # 記一次限流
+    def succeeded(self, *, started_at: float) -> None: ...                     # 條件式清除（C-28）
+    def wait_until_allowed(self, kind, *, total_budget: float) -> bool: ...    # 只給上傳器；用 sleeper
+    def read_intent(self) -> "ContextManager[None]": ...                       # 讀取意圖（C-36）
+    def reads_pending(self) -> bool: ...                                       # 上傳器用
+
+class Hold:                                 # frozen
+    next_retry_at: float; retry_after: int; consecutive: int; scope: str
+
+def scope_key(conf_path: Path) -> str: ...  # C-27：只取 client_id 行，雜湊前 8 碼；讀不到＝"default"
+def parse_hint(stderr_tail: str) -> float | None: ...   # C-30；解析不到回 None（未驗）
+def read_state(state_dir: Path) -> "StateView | None": ...  # 無鎖、唯讀；PR-D 共用（C-27、C-52）
+
+# src/agora/store.py
+class RemoteStop(StoreError):               # 「遠端工作必須現在停，且不得從中推論任何事」
+    cli_op: str | None = None               # 宣告欄位，取代臨時屬性（C-25）
+    cli_id: str | None = None
+    def tag(self, op: str, agora_id: str | None = None) -> "RemoteStop": ...   # 設欄位並回傳自己
+class DeadlineExceeded(RemoteStop): ...     # 欄位 op／budget／elapsed 不變（PR-B）
+class RateLimited(RemoteStop):
+    hold: Hold                              # next_retry_at／retry_after／consecutive／scope
+def classify(err) -> Literal["deadline", "rate-limited", "offline", "not-found", "other"]: ...
+
+# src/agora/remote_exit.py
+def marker(op: str, err: RemoteStop, agora_id: str | None = None) -> str: ...   # 純函式，回傳那一行
+def exit_code(err: RemoteStop) -> int: ...      # DeadlineExceeded→11、RateLimited→12
+def emit(err: RemoteStop, op: str, agora_id: str | None = None, *, file=sys.stderr) -> int: ...
+    # 印恰一行標記行並回 exit_code(err)；op 與 id 以 err.cli_op／err.cli_id 優先，其次參數
+
+# src/agora/background.py
+RATE_LIMITED = "rate-limited"               # start()：閘門未開，沒有起上傳器（C-35）
+```
+
+### 依賴方向
+
+`deadline`、`backoff`（兩個葉，互不依賴）← `store` ← `remote_exit`、`lease`、`background`、`show_remote`、`cli`；`remote_exit` ← `show_remote`、`cli`。`backoff` 不 import `store`（`StoreError` 的分類在 `store.Drive._run`，`backoff` 只收牆鐘秒數與 hint 數字）。無環，與 `docs/architecture/overview.md` 一致；總圖「#744」一節與 D-66 已隨本設計更新（新增 `remote_exit.py`、`show_remote.py`、`rate-state.json`）。
+
+### SOLID 與該層級的檢查
+
+- **S**：`backoff` 只管狀態與時間；`classify` 只分類；`remote_exit` 只管標記行與退出碼；命令層只決定「這個命令遇到停止時怎麼辦」（C-33）。符合。
+- **O**：`Drive._run` 簽名不變；沒有限流時行為與 PR-B 相同（唯一例外是 rclone 內部重試旗標，C-31，PM 可推翻）。符合。
+- **L**：本 PR 修掉 PR-B 唯一不乾淨處：`DeadlineExceeded` 是 `StoreError` 子類，每個 `except StoreError` 都要先讓它穿出。改為讓共同基底 `RemoteStop` 穿出，新增第三種停止時不必再找一遍 except（C-24）。符合，且把 L 的風險點收斂成一個型別。
+- **I**：`Backoff` 對 `Drive` 只露 `check`／`failed`／`succeeded`；上傳器專用的 `wait_until_allowed`、`reads_pending` 不經 `Drive`。符合。
+- **D**：牆鐘、亂數、睡眠都可注入；`Drive` 仍靠 `AGORA_RCLONE` 注入假 rclone。符合。
+- **不符合項**：(1) `backoff.config_from_env` 前景嚴格、背景寬鬆兩種行為。理由：背景沒有人可回報 exit 1，壞值使上傳器整個不能跑比用預設更糟；壞值一律在 upload.log 留一行。(2) `cli.py` 仍會增加對映程式；新邏輯放 `backoff`／`remote_exit`／`show_remote`，並把 PR-B 已有的 `cmd_show_remote` 搬出，淨行數不增（以 PR 說明列行數）。
+
+### 被捨棄的方案
+
+1. **前景命令在退避中睡到可以打**：卡住呼叫端、使 PR-B 的「期限內明確結果」變成「期限內睡著」，且多個行程同時醒來又是一次風暴。改為**前景快速失敗**（exit 12＋下次時刻），**等待只由上傳器做**（它本來就在背景）。
+2. **每種停止（逾時、限流）各寫一份 `except`**：PR-B 已證明這是審查最耗時的洞。捨棄，改共同基底 `RemoteStop`。
+3. **Drive 側協調檔（跨機共享 next-retry）**：限流時正好寫不進去，且多一個寫入來源。捨棄。
+4. **全域單一檔 `rate-state.json` 內放多個 scope**：配額單位是 OAuth client，一個狀態目錄只對一個 client；多 scope 只增加讀改寫的衝突面。改為單一記錄加 `scope` 欄位，不符就視為無記錄（C-27）。
+5. **scope 含根資料夾 ID**（上一份摘要的寫法）：配額是 per-project／per-user，與資料夾無關；加了反而使同一 client 下的不同資料夾名各自不被擋。捨棄，只用 client 識別。
+6. **讀取與寫入共用同一個 `next_retry_at`**：使「讀取優先」只剩讓出 5 秒的皮毛。改為讀取計時器與寫入計時器相差一個 `base`（C-28、C-36）。
+7. **用 `rclone --tpslimit` 做靜態份額**：需要各機知道彼此數量。捨棄（見範圍）。
+
+### 判斷點與未決（請 PM 逐條決定；預設為作者提議）
+
+- **U-C1（作者提議，PM 未指示）：限制 rclone 內部重試**：`Drive._run` 的每次呼叫加 `--retries 1 --low-level-retries 2`（rclone 預設為 3 與 10）。好處：限流字樣能浮到 Agora 手上、預算不被 pacer 吃光（推論）；代價：對短暫網路抖動的容忍下降（整體命令少重試兩次）。可用 `AGORA_RCLONE_RETRIES`／`AGORA_RCLONE_LOW_LEVEL_RETRIES` 覆寫（設成 3／10 即回到 rclone 預設）。**這是 PR-C 唯一在「沒有限流」時也會改變行為的點**，也**未驗**其與真實限流的互動；若 PM 不同意，C-31 整條拿掉，其餘契約不變，但限流常會以 exit 11 而不是 12 呈現。
+- **U-C2（作者提議）**：foreground 讀取遇到「退避中」一律快速失敗，不設「短等待」選項（理由見被捨棄方案 1）。
+- **U-C3（作者提議）**：`Quota exceeded` 字樣只在**真樣本**證實是「每分鐘每使用者」類限流時才進清單（C-23 預設只收 `quota exceeded for quota metric`）；`storageQuotaExceeded`、`downloadQuotaExceeded`、`dailyLimitExceeded` 是長時間或永久性的，歸 `other`（重試無益，不寫入退避狀態）。未驗。
+- **未決（交 PM）**：`rate-state.json` 手動重設方式只寫進使用說明（刪檔即可），不新增命令。
+
+### 給實作的可驗收介面契約
+
+以下「轉紅測試點」都以 `tests/fakes/fake_rclone.py` 新增的控制為準（測試用，不碰產品碼）：
+`FAKE_RCLONE_RATE_LIMIT=<子字串>`（只對引數含該子字串的呼叫生效；空字串＝全部）；`FAKE_RCLONE_RATE_LIMIT_FIRST=<K>`（前 K 次符合的呼叫回限流，其後成功；計數存 `$FAKE_REMOTE/../ratelimit.count`；未設＝持續限流）；`FAKE_RCLONE_RATE_LIMIT_TEXT=<字串>`（stderr 的限流字樣，預設 `googleapi: Error 429: Rate Limit Exceeded, rateLimitExceeded`）；`FAKE_RCLONE_RATE_LIMIT_HINT=<秒>`（在 stderr 加一行 `Retry-After: <秒>`，格式取自未驗的假設，真樣本取得後以樣本為準）；rc 固定 1。時間：牆鐘用 `AGORA_NOW` 釘住（`store.now`），單元層直接注入 `wall`／`rng`／`sleeper`；**不睡真的、不靠牆鐘**。
+
+| 編號 | 輸入 → 輸出／錯誤 | 轉紅測試點 |
+|---|---|---|
+| C-23 | `classify(err)`：rc≠0 且 stderr 尾（不分大小寫）含下列任一字樣 → `rate-limited`：`ratelimitexceeded`（涵蓋 `userRateLimitExceeded`）、`rate_limit_exceeded`、`rate limit exceeded`、`too many requests`、`error 429`、`http 429`、`status code 429`、`quota exceeded for quota metric`；**但**含 `storagequotaexceeded`、`downloadquotaexceeded`、`dailylimitexceeded` 任一者 → `other`（排除優先）。判定順序：`deadline`→`not-found`（rc=3 或 "directory not found"）→`rate-limited`→`offline`→`other`。裸數字 `429`（沒有 `error`／`http`／`status code` 前綴）**不算**。字樣集中在 `store.py` 的兩個常數（`RATE_WORDS`、`NOT_RATE_WORDS`）。字樣是**未驗**：實作時以真 rclone 輸出取樣，取不到就只保留上列來自 API 錯誤名稱的字樣，其餘維持 `other`，不猜。PR-B 的 C-11 對限流字樣「一律 `other`」改為本條（PR 說明明講這是 exit 2→12 的唯一入口）。 | 表驅動：每個字樣一列→`rate-limited`；含 md5 或 ID 中出現 `429` 的訊息→`other`；排除字樣＋限流字樣並存→`other`；離線字樣＋限流字樣並存→`rate-limited`（順序）；對現況（全歸 `other`）轉紅。 |
+| C-24 | **穿出基底**：`RemoteStop(StoreError)`；`DeadlineExceeded(RemoteStop)`、`RateLimited(RemoteStop)`；`classify(RateLimited)`＝`"rate-limited"`。PR-B 所有 `except DeadlineExceeded: raise` 的位置**一律改為 `except RemoteStop: raise`**（逐點，實作時以 `grep -n "DeadlineExceeded" src/agora` 核對、PR 說明列表）：`sync` 的三處（列表回退、批次回退、逐筆迴圈）、`_directed_look`／`really_gone`、`cli._lost_in_cloud`（兩處）、`cli._write_target`、edit CAS 預檢、`cmd_delete`、`upload_batch` 與 `process_trash_queue` 的逐筆 `except StoreError`、`background.start`。`sync` 的「`there=None`」處理（定向查看失敗不當「不存在」）對 `RateLimited` 同。穿出之後各命令的處理依 C-33；**不得有任何 `except StoreError`（或更寬）在 `RemoteStop` 之前吞掉它而繼續打 Drive 或繼續寫入**。 | **逐點表驅動**：對上列每一個位置，各注入 `DeadlineExceeded` 與 `RateLimited` 一次（monkeypatch 該位置下游的 Drive 呼叫），斷言例外穿出、之後沒有再多一次 rclone 呼叫（calls.log 筆數）、沒有寫入、沒有「連不上 Drive」「讀不到，先跳過」字樣；**改壞驗證**：把任一處的 `RemoteStop` 改回 `DeadlineExceeded`，對應那格的 `RateLimited` 版本轉紅。 |
+| C-25 | **PR-B 結構債整理（行為不變，純結構）**：(a) 臨時屬性 `e.cli_op, e.cli_id = …`（`cli.py` 四處）改為 `RemoteStop` 的宣告欄位與 `tag(op, id)`；(b) `_UPLOAD_BUDGET` 全域旗標移除，改由 `args`（`argparse.Namespace` 上的 `upload_deadline`，`_prepare_deadlines` 設定）傳到 `_uploaded`／命令函式，`_main` 不再重設全域；(c) `cmd_show_remote` 搬到 `show_remote.py`，`_main` 早分派呼叫它；(d) 標記行**單一出口**：所有 `agora-deadline`／`agora-rate-limited` 行只由 `remote_exit.emit`／`marker` 產生，`cli.py` 與 `show_remote.py` 裡不再有組標記字串的程式；(e) `_main` 的 `RemoteStop` 對映只呼叫 `remote_exit.exit_code`，不在別處另寫 11／12 的判斷。 | 既有 PR-B 全部測試不改即過（行為不變的證據）；新增：monkeypatch `remote_exit.emit` 為計數 stub，對每個會出標記行的命令路徑斷言恰呼叫一次；對 `cli.py`／`show_remote.py` 原始碼做字串掃描測試：不含 `agora-deadline`、`agora-rate-limited` 字面（出口只在 `remote_exit.py`），不含 `_UPLOAD_BUDGET`；`RemoteStop` 的 `cli_op`／`cli_id` 以 `typing.get_type_hints` 或 `__annotations__` 斷言為宣告欄位。 |
+| C-26 | **`RateLimited` 的內容**：`hold.next_retry_at`（牆鐘 epoch 秒，float，有限）、`hold.retry_after`（整數秒＝`max(0, ceil(next_retry_at − 現在))`）、`hold.consecutive`（≥1）、`hold.scope`（8 碼十六進位或 `default`）；`str(err)` 為單行 `[agora]` 說明（含時刻、不含 rclone 原文、不含 client 識別以外的設定）。`RateLimited` 有兩種來源：**閘門拒絕**（C-29，零 rclone 呼叫）與**剛被限流**（C-30，已記錄）；兩者型別與欄位相同，命令層不區分。 | 單元：兩種來源各構造一個，斷言欄位型別與 `retry_after` 公式；`str(err)` 不含 `rclone` 原文字樣。 |
+| C-27 | **`<state>/rate-state.json`**（`paths.state` 下，與 `upload.lock`、`publish-results.jsonl` 同目錄）。格式：`{"v": 1, "scope": "<8 hex|default>", "next_retry_at": <epoch 秒 float>, "consecutive": <int ≥1>, "last_at": <epoch 秒>, "last_hint_seconds": <float|null>, "last_kind": "read|write"}`，單一記錄（無陣列）。**寫**：在 `<state>/rate-state.lock`（獨立鎖檔，因為 `os.replace` 會換 inode）以 `flock(LOCK_EX|LOCK_NB)` 加 0.2 秒輪詢，**最長等 1 秒，取不到就放棄這次寫入**（記錄是盡力而為，不得阻塞或使命令失敗）；鎖內「讀→合併（C-28）→ `tempfile.mkstemp` 同目錄暫存檔（權限 0600）→ `os.replace`」。**讀**：無鎖、只 `open`／`read`，因為替換是原子的（PR-D 也用同一個 `read_state`）。**無效即不擋**：檔案不存在、讀不到、不是 JSON、不是物件、`v`≠1、超過 64 KiB、欄位型別不對、`scope` 與現在的 scope 不符、`next_retry_at` 非有限數 → 視為**無記錄**，**不修復、不刪除、不改寫**（直到下一次真的被限流才由寫入覆蓋）。**截斷**：`next_retry_at` 大於 `現在 + 1.5 × cap`（時鐘倒退或被壞值）→ 以 `現在 + 1.5 × cap` 計（讀時截斷，不改檔）。`scope_key(conf_path)`：只讀 `rclone.conf` 的 `[gdrive]` 段的 `client_id` 一行，取 SHA-256 前 8 碼十六進位；沒有該行、讀不到、沒有自訂 client → `"default"`；**不讀、不存、不印 client secret 或 token**，也不印 client_id 原文。 | 單元（`tmp_path`）：寫後 `stat` 權限為 0600、內容符合格式；損壞／空檔／`v:2`／scope 不符／未來太遠，逐格斷言 `check()` 回 None（不擋）且檔案內容與 mtime 不變；兩個行程（`multiprocessing`）同時 `failed()`，檔案始終可解析（不出現半檔）；鎖被另一行程持住 1 秒以上時 `failed()` 不丟例外、回傳仍是 `Hold`、檔案不變；`scope_key` 對含 secret 的假 conf：輸出不含 secret 字串，且假 secret 不符合掃描樣式（執行時拆字串）。 |
+| C-28 | **退避計算與記錄規則**。常數：`base`（預設 5 秒）、`cap`（預設 300 秒）。`failed(started_at, hint)`：讀現有記錄（無效＝無）；`n` ＝ 若現有記錄有效且 **`last_at ≥ started_at`**（限流是在本呼叫啟動之後才被別人記下的，同一波，不升級）→ 沿用 `consecutive`，否則 `consecutive+1`（無記錄＝1）；`d = min(cap, max(hint 或 0, base × 2^(n−1)))`；`wait = d × (1 + 0.5 × rng())`（`rng` ∈ [0,1)）；`next_retry_at' = max(現有有效的 next_retry_at, 現在 + wait)`（只往後延，不縮短）；`last_at = 現在`、`last_hint_seconds = hint`。**寫入計時器**：對寫入類呼叫的閘門（C-29）使用 `next_retry_at + base`（寫入多讓一個 `base`，讀取先於上傳，C-36）；不另存欄位。`succeeded(started_at)`：只有 **`started_at ≥ next_retry_at`**（該呼叫是在退避窗結束之後才啟動、且成功）才**刪除**記錄；窗內啟動的呼叫成功（極早前就在飛的呼叫）不清除。hint 為負、nan、inf → 視為 None；hint 大於 `cap` → 以 `cap` 計。 | 單元（注入 `wall`／`rng`）：`rng=0` 時 n=1,2,3,… 的 `wait`＝5,10,20,40,80,160,300,300（cap）；`rng→1` 時 ≤1.5×；hint=30 且 n=1 → `d=30`；hint=1000 → `d=300`；同波（`last_at ≥ started_at`）不升級；`next_retry_at` 不縮短；`succeeded` 在窗內啟動的不清除、窗後啟動的清除（檔案被刪）；對現況（無此模組）轉紅。 |
+| C-29 | **閘門**：`Drive._run` 在 PR-B 的期限檢查（C-3）**之後**、`folder_id()` 與啟動 rclone **之前**呼叫 `backoff.check(kind)`（`kind` **只由 `_run` 的第一個引數＝rclone 子命令名決定**：`copy copyto move moveto purge delete deletefile mkdir rcat` ＝`write`，其餘＝`read`；單一常數 `WRITE_SUBCOMMANDS` 集中，呼叫者不傳 kind）。`check` 回 `Hold`（現在 < 有效的計時器）→ `_run` **不啟動 rclone**、**不呼叫 `folder_id()`**（它的 `mkdir`、`lsjson` 也是 `_run`，同被擋），直接丟 `RateLimited(hold)`。計時器：讀取＝`next_retry_at`，寫入＝`next_retry_at + base`（C-28）。`check` 是純讀（C-27 的無鎖讀），一次檢查最多一次檔案讀取。**沒有 `Backoff`（例如單元測試直接建的 `Drive`、`state` 不可寫）時不擋**。`check` 在 `deadline` 已用完時由 C-3 先處理（先丟 `DeadlineExceeded`）。 | 預置 `rate-state.json`（`next_retry_at` 在未來）：`Drive._run("lsjson", …)` 丟 `RateLimited`、calls.log 無新增、`folder_id` 未被呼叫；寫入類子命令（`copy`）在 `next_retry_at` 到 `next_retry_at+base` 之間仍被擋、讀取類已放行；`AGORA_NOW` 推進到窗後：兩者都放行；期限已用完＋閘門也關：丟 `DeadlineExceeded`（C-3 優先）。 |
+| C-30 | **回報**：`Drive._run` 的 rclone 以 rc≠0 結束且 `classify`＝`rate-limited` → `backoff.failed(started_at=啟動時牆鐘, hint=parse_hint(stderr 尾))`，然後丟 `RateLimited(hold)`（原 `StoreError` 的 rc 與尾 300 字放在例外的 `__cause__`，不印成標記行）。rc=0 → `backoff.succeeded(started_at)`（stderr 不讀，C-18 of #634）。其他失敗（`other`、`offline`、`not-found`）**不寫、不清**狀態。`parse_hint(text)`：只認兩種形狀並取第一個：`Retry-After: <秒>`（不分大小寫，整數或小數）與 `Sleeping for <秒>s`／`retrying in <秒>s`；**未驗，格式取自 rclone 慣例，實作時以真樣本調整，取不到樣本就只保留 `Retry-After`**；解析不到＝None（寫成 `last_hint_seconds: null`）。不得因 hint 解析失敗而使 `failed` 不記錄。 | 假 rclone 回限流（持續）：第一次呼叫→`RateLimited`、`rate-state.json` 出現且 `consecutive=1`；帶 `FAKE_RCLONE_RATE_LIMIT_HINT=40`：`next_retry_at − now` 落在 [40, 60]；hint 字樣亂碼：仍記錄、`last_hint_seconds` 為 null；`offline`／`other` 失敗：`rate-state.json` 不出現；成功呼叫（窗後）：檔案被刪。 |
+| C-31 | **（U-C1，PM 可推翻）rclone 內部重試上限**：`Drive._run` 在每次呼叫的 rclone 旗標（`--config` 之後）加 `--retries <R> --low-level-retries <L>`，`R`＝`AGORA_RCLONE_RETRIES`（預設 1，整數 1～10）、`L`＝`AGORA_RCLONE_LOW_LEVEL_RETRIES`（預設 2，整數 1～20）；值不合法 → 前景 exit 1、指名變數、在任何 IO 之前（與 C-38 同處驗證）；背景用預設並記一行。**這是唯一在「沒有限流」時也改變行為的點**；PR 說明須明講並附一格「未設變數與 3／10 時的 calls.log 差異」。 | 假 rclone 記錄 argv：所有 Drive 呼叫都帶這兩個旗標（預設 1／2）；設 3／10 時旗標值跟著變；壞值（0、`abc`、11）exit 1 且 calls.log 為空；既有測試中以完整 argv 比對的格要隨之更新（PR 說明列出）。 |
+| C-32 | **退出碼與標記行**：退出碼 `EXIT_RATE_LIMITED = 12`（`cli.py` 已有常數；本 PR 開始輸出）。標記行（stderr，**恰一行**，不含使用者原文與 rclone 原文）：`agora-rate-limited <op> [<id> ]next=<RFC3339 UTC，Z 結尾，秒精度> retry_after_seconds=<N>`。`<op>` 與 `agora-deadline` 同一組（`show`／`show-remote`／`sync`／`presync`／`presync-strict`／`search-strict`／`lease`／`upload`），**由命令層決定、不取自例外內部欄位**（同 C-12）；沒有更細 op 的命令（`pull`、`push`、`migrate` 等）用 `sync`。`next` 的秒向**上**取整（使「現在 ≥ next」必可放行）。正規式：`^agora-rate-limited (show\|show-remote\|sync\|presync\|presync-strict\|search-strict\|lease\|upload) (agora:[0-9A-Z]{26} )?next=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ retry_after_seconds=\d+$`。`PR-B` 的 `744-deadline-backoff.md` 第 12 碼那一列（`<scope> retry_after_seconds=<N\|unknown>`）由本條取代（已改）。所有 `EXIT_*` 值仍互不相同。 | 逐路徑以正規式全行比對；`next` 的時刻與 `rate-state.json` 的 `next_retry_at` 上取整一致；斷言標記行不含 rclone 字樣；斷言 stderr 上標記行恰一條，且為第一條以 `agora-` 開頭的機器行（例外：`agora-agent-failed` 先，同 C-12）；以 `cli.EXIT_*` 反射斷言唯一。 |
+| C-33 | **各命令對 `RateLimited` 的對映**（與 PR-B 的 C-7／C-14／C-17 同構，把「期限用完」換成「被限流」，退出碼 11→12）。**(R) 讀取類**：`show`（非 local-only、非 `--remote`）：本機有此 ID→用本機文件、stdout 文件、exit 0、stderr 印標記行（op `show`）；本機無此 ID→exit 12、stdout 空；不當成「找不到」（exit 1）。`show --raw`、`show --remote`（op `show-remote`，**不退回本機**）、`search --strict`（op `search-strict`，stdout 空、全部緩衝後才輸出，C-17）、`lease inspect`（op `lease`）→ exit 12、stdout 空。**預設 `search` 與其餘非 strict 同步**：照舊退回本機索引、exit 0，stderr 一行 `[agora] 遠端限流中，改用本機索引（下次 <RFC3339>）`（不印「連不上 Drive」，C-34）。**(A) 寫回、有前置同步**（`import`／`merge`／`continue`／`edit` else 分支／`fork`）：前置同步被限流→同 C-14 (A) 的放棄：印標記行 op `presync`、以本機索引繼續、照常存 outbox、退出碼只依既有 0／3／7／8；merge／continue／fork／edit 本機無來源 ID→**exit 12**（op `presync`）。**(B) 寫回、fail-closed**（edit CAS 預檢、`_write_target` 的 check_drive、`delete`、`continue` 最後寫回）：被限流→**不寫入、不入 outbox、不起上傳器**，**exit 12**，op `presync-strict`（delete 多個 ID 整批不動、`<id>` 取第一個）；`recover_pending` 補存遇到→保留 pending、印「補存延後」（同 C-21 ④），命令本身結果不變。**(U) 上傳**：inline 上傳（`AGORA_UPLOAD=inline`）被限流→`background.start` 回 `RATE_LIMITED`，`cli._uploaded` 回 False→exit 3、標記行 op `upload`（同 C-22 的 `DEADLINE`）；非 inline 的 `kick_uploader` 見 C-35。**(D) 其餘會碰 Drive 但沒有期限的命令**（`pull`、`push`、`migrate`、tui、`sync_child`）：`RateLimited` 在 `_main` 被對映為 exit 12、op `sync`（tui 與 `sync_child` 不改畫面，照舊把它當失敗處理，但**不會再打 Drive**）。 | 每個類別至少一格，假 rclone 持續限流（或預置 `rate-state.json`）：(R) 本機有／無 ID 各一、`--remote`、`search --strict`、預設 `search`（exit 0、無「連不上」）；(A) 五個命令各一格：exit 0／3、outbox 有該筆、標記行 op `presync`；本機無來源 ID→12；(B) 三處各一格：exit 12、Drive 側與 outbox 雜湊不變、edit CAS 未呼叫寫入函式、`delete` 的 outbox 項目未移除；`continue` 最後寫回：exit 12、pending 保留；(U) inline：exit 3、outbox 仍有 entry、上傳鎖已放；(D) `pull`／`push`：exit 12、calls.log 無新增；對現況（exit 2）轉紅。 |
+| C-34 | **`store.sync` 的限流**：列表被限流（閘門拒絕或剛被限流）時，非 strict 的 `sync` 與 PR-B 的離線退回同路徑（退回本機索引、不丟錯），但 `Index.offline_error` 帶 `RateLimited`，且**不印 `OFFLINE_NOTE`（「連不上 Drive」）**，改印 C-33 預設 `search` 那行；`strict=True`、`strict_missing=True` 與有 `deadline` 的呼叫照 C-5 讓 `RemoteStop` 穿出（`RateLimited` 同 `DeadlineExceeded`）。C-6 的全部保證對 `RateLimited` 同樣成立（`last-sync` 不前進、outbox／cloud-deleted／missing／unfinished 記錄不變、不得把未取得者標成已刪）。`cmd_show` 在 `index.offline_error` 為 `RateLimited` 且本機無此 ID → exit 12（不是 13，也不是 1）。 | 假 rclone 持續限流、非 strict：stderr 不含「連不上」、含限流一行、exit 0；strict：`RateLimited` 穿出；`show` 本機無 ID：exit 12 不是 13／1；前後雜湊 mirror／index／outbox／`last-sync` 不變。 |
+| C-35 | **上傳器**：(a) `kick_uploader`／`background.start`（非 inline）在 `check("write")` 回 `Hold` 時**不啟動新上傳器**，回 `RATE_LIMITED`；呼叫端的提醒文字依「有東西在等、沒有上傳器、限流到 <時刻>」組（不得說「背景上傳中」）；寫回命令的退出碼不變（已存 outbox→0 或依 C-15 的 3，**不因限流變 12**，標記行只在 inline 路徑或 `outbox status` 呈現）。(b) 已在跑的上傳器（`background.run`）遇到 `RateLimited`：**先放掉上傳鎖**（離開持鎖區間，`finally` 照舊），再於**鎖外**呼叫 `wait_until_allowed("write", total_budget=upload_total)`：睡到有效計時器（以 `sleeper` 分段，每段最長 5 秒，每段之間重讀狀態，因為別的行程可能已成功清除或延後）；累計睡眠超過 `AGORA_UPLOAD_BACKOFF_TOTAL_SECONDS`（預設 900）、或下一個計時器本身就超過剩餘總預算 → 回 False，上傳器**結束**（剩下的原樣留在 outbox，印一行到 upload.log，等下一次 kick）；回 True 則照舊回到迴圈再取鎖重打。**上傳器不得在持鎖期間睡眠**（否則 `push` 的阻塞取鎖會跟著睡，形成新的無期限等待）。(c) `upload_batch` 逐筆的 `except StoreError` 對 `RemoteStop` 先穿出（C-24）；`ResultRecorder.flush` 在 `finally` 照舊（entry 仍在 outbox 的記為 `waiting`，不是 `refused`）。(d) 「同一批沒進展就停」的既有規則（`seen`）不變，限流不算進展。 | 假 rclone 持續限流＋注入 `sleeper`（記錄每次睡眠秒數）：上傳器結束時 outbox 仍有 entry、睡眠總和 ≤ 900、**睡眠期間另一個行程能取得上傳鎖**（`hold_upload_lock` 非阻塞成功）、`push` 不卡；`next_retry_at` 超過剩餘總預算時不睡直接結束；`start` 在窗內回 `RATE_LIMITED` 且 `subprocess.Popen` 未被呼叫（monkeypatch 守門）；窗後第一次 `start` 起上傳器；前 K 次限流後成功（`FAKE_RCLONE_RATE_LIMIT_FIRST=2`）：最終 outbox 清空、`rate-state.json` 被刪；raw 先、header 後、md5 確認的順序不變（對 calls.log 比對）。 |
+| C-36 | **讀取優先**：`Backoff.read_intent()`（context manager）在 `<state>/read-intent.d/` 建立一個以 `O_EXCL` 建立的檔（名稱 `<pid>-<隨機 8 碼>`，權限 0600、內容空）並在離開時刪除（`finally`；行程被殺留下的由 stale 規則處理）；使用者：`show`（非 local-only）、`show --remote`、`search --strict`、`lease inspect`，在**第一次遠端呼叫前**進入、命令結束時離開。每次 `Drive._run`（讀取類）也 `os.utime` 一次自己的檔，使長預算的讀取保持新鮮。`reads_pending()`：目錄下有任何 mtime 距現在 ≤ 120 秒的檔→True（超過 120 秒視為 stale，忽略但不刪、不修復）。**上傳器讓出**：在上傳路徑每次 `Drive._run`（`write` 類）之前，若 `reads_pending()`，以 `sleeper` 分段睡（每段 0.5 秒，每段重查）直到旗標消失或累計滿 `AGORA_UPLOAD_YIELD_SECONDS`（預設 5，0＝不讓出）；累計滿即照常執行（**不飢餓**）。讓出時不持有 `rate-state.lock`、不改任何狀態。上傳**並發固定為 1**（`upload.lock`），本 PR 不新增可調的並發設定。目錄建不起來或不可寫→讀取命令不受影響（盡力而為，不報錯）。 | 注入 `sleeper`／`wall`：有新鮮旗標時上傳呼叫前睡眠總和＝5 秒（分段）後仍執行；旗標消失即停止睡；旗標 mtime 超過 120 秒（用 `os.utime` 製造）→不讓出；`AGORA_UPLOAD_YIELD_SECONDS=0` 不睡；讀取命令離開後旗標檔不存在（含例外離開）；目錄唯讀時 `show` 仍正常；讀取命令的假 rclone 呼叫期間，目錄下恰有一個旗標檔。 |
+| C-37 | **禁止重試風暴**：`rate-state.json` 的有效計時器在未來時，**任何**經 `Drive._run` 的呼叫都不啟動 rclone（C-29）；因此：(a) 同一命令連續執行 N 次，第一次可能打 Drive 並被限流，其後 N−1 次的 calls.log 筆數**增加 0**、各自 exit 12（或 C-33 的對應結果）、只讀一次狀態檔；(b) 多個行程同時啟動（`multiprocessing`、各自假 rclone 持續限流）：全部行程打到 Drive 的總次數 ≤ 「啟動時狀態檔還沒有記錄」的那一小段競爭窗內的行程數（**不要求為 1**，因為跨行程沒有 single-flight，見範圍），且之後的新行程為 0；狀態檔 `consecutive` 不因同一波而被灌大（C-28 的 `last_at ≥ started_at`；斷言 ≤ 行程數）；(c) 窗過後（`AGORA_NOW` 推進）才再放行一個；(d) `rate-state.json` 損壞或讀不到時**不擋**（C-27），這是為了不被壞檔永久擋住，所以不是保證——使用說明須寫明「刪除 `rate-state.json` 即重設；它損壞時 Agora 不會擋你」。 | (a) 迴圈跑 5 次同一個 `show session`：calls.log 在第一次之後不增；(b) 8 個行程同時起：calls.log 總筆數 ≤ 8，且在全部結束後再起 1 個行程：筆數不增；`consecutive` ≤ 8；(c) `AGORA_NOW` 超過 `next_retry_at` 後恰多一次呼叫；(d) 損壞檔：行為同無記錄。 |
+| C-38 | **環境變數**（皆為本機行程設定；預設值寫在使用說明與 capabilities）：`AGORA_BACKOFF_BASE_SECONDS`（5）、`AGORA_BACKOFF_MAX_SECONDS`（300）、`AGORA_UPLOAD_YIELD_SECONDS`（5）、`AGORA_UPLOAD_BACKOFF_TOTAL_SECONDS`（900）、`AGORA_RCLONE_RETRIES`（1）、`AGORA_RCLONE_LOW_LEVEL_RETRIES`（2）。合法範圍：`base`∈(0,3600]、`cap`∈(0,86400] 且 ≥ `base`、`yield`∈[0,60]、`total`∈(0,86400]、重試次數為整數（C-31）。**前景命令**（凡會建 `Drive` 且走 C-29 閘門者）在任何 IO 與 rclone 呼叫之前驗證，不合法→exit 1、`[agora]` 輸入錯誤、stdout 空、指名變數；**不碰 Drive 的命令**（`show --local-only`、`outbox status`、`capabilities`、`status` 類、`--no-sync`）忽略這些變數、不因它們壞掉而失敗（同 C-2「用到才讀」）；**背景上傳器**不 exit，壞值用預設並在 upload.log 留一行（`[agora] 背景退避設定有誤，改用預設：<變數名>`）。 | 逐值測前景 exit 1 與 calls.log 為空；`cap < base` → exit 1；`show --local-only` 設壞值仍 exit 0；背景上傳器設壞值仍完成上傳且 upload.log 有一行（不含變數值以外的內容）。 |
+| C-39 | **capabilities**：`capabilities --json` 遞增 `capabilities.version`（**只比較大於舊值，不寫死數字**）；新增 `cli.rate_limited_exit_code: 12`、`capabilities.backoff_state_file: "rate-state.json"`（相對 state 目錄，與 `publish_results` 的做法一致）、`capabilities.backoff_scope: "per-state-dir"`（誠實宣告：不保證跨行程／跨機器公平）、`capabilities.backoff_env`（上列六個變數名的陣列）。不改 schema 版本。使用說明與 README 加一段：限流行為、exit 12、刪檔重設、**共用同一 OAuth client 時配額為所有使用者共享，Agora 只能在本機節制，建議各環境使用自己的專用 OAuth client**。 | 逐欄斷言；版本做「新值＞舊值」比較；README 含 `rate-state.json` 與上述誠實說明各一行（字串斷言）。 |
+| C-40 | **租約與寫入安全不變**：(a) 退避中的寫入**不繞過**租約閘門：被限流時上傳不發生，entry 留在 outbox，`lease` 的判斷（free／occupied／lost／stale-base／unverified）不受影響；(b) **永不回答 free**：`lease._look` 遇到 `RateLimited` **穿出**（不轉成 `LeaseError`）——這與 C-17 對 `DeadlineExceeded` 的處理（轉 `LeaseError("unverified")`，exit 8）**刻意不同**：期限只在前景 inline 路徑出現、需要給呼叫端一個 8；限流時整批本來就該停（再試無益），把它標成 `unverified` 會在 `publish-results.jsonl` 記成 `refused`，污染 #729 的語意，所以讓整批停止、entry 記為 `waiting`；(c) 等待期間租約過期則照現有 `lost`／`stale-base` 處理（上傳器恢復後第一輪即重新判斷）；(d) raw 先、header 後、md5 確認的順序不變；(e) 退避窗內不新增任何遠端寫入，所以不存在「半個 entry 被當成已送出」的新路徑。 | 假 rclone 在租約 look 的 `lsjson gdrive:sessions/<id>` 限流：`upload_batch` 以 `RateLimited` 停止、publish-results 該 ID 為 `waiting` 且 `code` 為 null（**不是** `refused`／`unverified`）、租約檔與 outbox 不動、絕無 `free`；限流在 raw 上傳之後、header 之前發生：header 未送出、下一輪從 raw 已在處續傳且最終順序正確（對 calls.log）。 |
+| C-41 | **跨行程誠實性（不是行為契約，是文件與測試的限制）**：本 PR **不**宣稱、**不**提供跨機器或跨容器的全域公平；使用說明、README、capabilities（C-39）三處一致寫明；程式與測試不得出現「全域」「公平」「協調」之類的宣稱字樣於輸出或說明（字串掃描）。能保證的僅限同一狀態目錄：C-37。 | 文件字串掃描：README／`--help`／說明文字含「共用同一 OAuth client 時配額為所有使用者共享」，不含「全域公平」「保證不被限流」；capabilities 的 `backoff_scope` 為 `per-state-dir`。 |
+
+### 測試策略
+
+- 層級：`backoff` 純單元（`tmp_path`，注入 `wall`／`rng`／`sleeper`，不睡真的）；`classify`／`parse_hint` 表驅動；`Drive._run` 與 `sync`、上傳器用 `fake_rclone`（`AGORA_RCLONE` 指向包裝腳本，`AGORA_UPLOAD=inline` 讓上傳在前景完成）；命令層用 CLI 入口跑子行程，檢查退出碼、stdout、stderr 標記行、calls.log 筆數與前後雜湊。多行程格用 `multiprocessing`，只停自己的 pid。
+- 時間：命令層子行程以 `AGORA_NOW` 釘住並以不同值推進（不靠牆鐘、不 sleep）；單元層注入。jitter 在命令層以區間斷言（[d, 1.5d]），單元層以 `rng` 固定值斷言精確值。
+- 替身：上列 `FAKE_RCLONE_RATE_LIMIT*` 四個控制（沿用既有 `FAKE_RCLONE_FAIL*` 的比對方式）；既有 `FAKE_RCLONE_DELAY_*` 不動。
+- 轉紅證據：實作前，每條契約至少一個測試對 main 轉紅（特別是 C-24 的逐點表、C-33 的 exit 12、C-35 的鎖外睡眠、C-37 的零呼叫）。**改壞驗證**：C-24（任一 `RemoteStop` 改回 `DeadlineExceeded`）、C-29（閘門移到 `folder_id()` 之後→`mkdir` 仍被呼叫而紅）、C-35（睡眠移回鎖內→「另一行程能取鎖」紅）、C-28（`last_at ≥ started_at` 拿掉→`consecutive` 被灌大而紅）。
+- 驗收門檻由 PM 定；真遠端配額行為、限流字樣與 hint 格式、rclone 重試旗標與限流的互動，一律標「未驗」。
+
+## PR-D：不觸網的 outbox 狀態介面
+
+### 模組切割
+
+- **新增 `src/agora/outbox_status.py`**（`cli` 之下，依賴 `backoff.read_state`、`background.uploader_owner`、`publish_results.read_new`／`latest`、`lease.owner_id`、`store` 的**唯讀**目錄列舉；**不 import `store.Drive`，不呼叫 `sync`、`kick_uploader`、`hold_upload_lock`、`uploader_is_running`、`recover_pending`**）：蒐集資料、判定 stage、組輸出。職責：把幾個既有狀態來源合成一份快照。**不做**：不寫任何檔（唯一的寫入者是 C-49 的 `outbox-errors.json`，它在上傳路徑，不在本模組）、不判租約、不連網、不修復。
+- **`cli.py`**：`_main` 早分派 `outbox`（與 `lease`／`migrate`／`capabilities` 同一個 seam，在 `recover_pending` 之前）；`fingerprint.py`：capabilities。
+- **`store.py`（C-49）**：`ResultRecorder` 旁加一個**同一個 `finally` 出口**的 `outbox-errors.json` 寫入（只在上傳路徑）；`upload_batch` 逐筆 `except` 處登記錯誤種類。此處與 PR-C 改同一批 `except`，所以 **PR-D 合併在 PR-C 之後**。
+
+### 介面
+
+```text
+agora outbox status [--json]          # 早分派；純讀；退出碼見 C-50
+```
+
+```python
+# src/agora/outbox_status.py
+STAGES = ("staged", "uploading", "retry-wait", "lease-refused", "owner-mismatch", "unknown")
+KINDS  = ("deadline", "rate-limited", "offline", "lease-conflict", "lease-unverified", "other")
+def snapshot(paths, *, wall: Callable[[], float] = time.time, proc_locks: Callable[[], str | None] = ...) -> dict: ...
+def render_text(snap: dict) -> str: ...
+def render_json(snap: dict) -> str: ...        # 穩定鍵序、UTF-8、結尾換行
+```
+
+JSON（`v` 為格式版本；新增欄位只能加在末尾且不改 `v`，改名或刪除要升 `v`）：
+
+```json
+{"v": 1, "snapshot_at": "<RFC3339Z>",
+ "uploader": {"lock_holder": "alive|none|unknown", "owner": "<owner 或 null>"},
+ "rate_limit": {"next_retry_at": "<RFC3339Z>", "write_not_before": "<RFC3339Z>", "consecutive": 3, "scope": "<8hex|default>"},
+ "config": {"remote_deadline_seconds": 60, "writeback_sync_deadline_seconds": 15, "backoff_max_seconds": 300},
+ "sources": {"outbox": "ok|unreadable", "publish_results": "ok|missing|unreadable", "rate_state": "ok|missing|invalid", "outbox_errors": "ok|missing|invalid", "lock_probe": "ok|unavailable"},
+ "entries": [
+  {"id": "agora:<ULID>", "form": "outbox|set-aside|partial",
+   "stage": "staged|uploading|retry-wait|lease-refused|owner-mismatch|unknown",
+   "owner": "<最後一筆結果的 owner 或 null>",
+   "last_error": {"kind": "deadline|rate-limited|offline|lease-conflict|lease-unverified|other", "at": "<RFC3339Z>"} ,
+   "last_attempt_at": "<RFC3339Z 或 null>", "staged_at": "<RFC3339Z 或 null>", "next_retry_at": "<RFC3339Z 或 null>"}
+ ]}
+```
+
+`rate_limit` 在沒有有效記錄時為 `null`；`last_error` 沒有已知錯誤時為 `null`；`config` 的某值對應的環境變數不合法時該值為 `null`（本命令**不因此失敗**，C-38）。
+
+### 依賴方向
+
+`backoff`（葉）、`publish_results`、`background`（只讀 `uploader_owner`）、`lease`（只讀 `owner_id`）← `outbox_status` ← `cli`。`outbox_status` 不依賴 `store.Drive`；與總圖一致。無環。
+
+### SOLID 與該層級的檢查
+
+- **S**：快照只合成既有狀態；判定表（C-45）是它唯一的邏輯；寫入錯誤種類的職責在上傳路徑（C-49），不在讀取模組。符合。
+- **O／L**：不改既有命令與 `publish-results.jsonl`（#729 有外部讀者，所以**不加欄位**，錯誤種類放自己的檔）。符合。
+- **I**：`snapshot` 依賴的來源都是各模組已公開的唯讀函式；鎖探測是注入的函式（`proc_locks`），便於測試。符合。
+- **D**：牆鐘、`/proc/locks` 內容都可注入。符合。
+- **不符合項**：「每筆 entry 的最後錯誤」在 `store._upload_batch` 的逐筆 `except` 無法歸屬到單一 ID 時（列表失敗、批次失敗），C-49 把同一種類**記給該批所有仍在等的 ID**（誠實標示：它是批次層級事實，不是該 ID 專屬）；見風險。
+
+### 被捨棄的方案
+
+1. **在 `publish-results.jsonl` 每列加 `err` 欄位**：該檔有外部讀者與已核准的契約（#729），新增欄位要對方確認。改用自己的 `outbox-errors.json`。
+2. **用 `hold_upload_lock`／`uploader_is_running` 探測有沒有上傳器**：**確定**它們會取得鎖，且 `hold_upload_lock` 成功時會 `truncate(0)` 鎖檔（#728 的 owner 記錄會被清掉）——對狀態命令是寫入，違反唯讀。改用 `/proc/locks`（C-48）。
+3. **探測時用 `LOCK_SH|LOCK_NB` 再立刻放掉**：短暫持有共享鎖會使上傳器的 `LOCK_EX|LOCK_NB` 失敗，上傳器誤判「已有別人在跑」而退出（「持有者會在放手前再看一次」的保證被打破）。捨棄。
+4. **讀 outbox 內容（header、`.update`）以得知租約基底**：需要解析 entry，違反「只讀目錄名」。改只用目錄名與狀態檔。
+5. **只給 `--json`**：人（含終端機裡的呼叫者）要能直接看；文字與 JSON 共用同一份 `snapshot`，只在渲染層分叉。
+
+### 判斷點與未決
+
+- **U-D1（作者提議）**：「每筆最後錯誤」是**批次層級**事實（見不符合項）。若 PM 要求逐 ID 精確歸屬，需改動 `_upload_batch` 的失敗處理（超出本 PR）；本提議以「欄位誠實＋文件說明」處理。
+- **U-D2（未驗）**：`/proc/locks` 在容器內是否看得到宿主上同一個 inode 的 flock（跨 pid namespace）。讀碼無法證明；契約以「看不到＝`none`，讀不了＝`unknown`」處理，並在 PR 說明記錄實測結果。**`none` 在 namespace 隔離下可能是假陰性**，所以 stage 判定把 `none` 與 `rate-limit 窗`／`staged` 的關係寫成「依據」而非「保證」（C-45 的說明列）。
+- **U-D3（作者提議）**：`outbox status` 在 entry 為 0 筆時仍輸出完整快照（`entries: []`），exit 0。
+
+### 給實作的可驗收介面契約
+
+| 編號 | 輸入 → 輸出／錯誤 | 轉紅測試點 |
+|---|---|---|
+| C-42 | **命令與分派**：`agora outbox status [--json]`。`_main` 在 `recover_pending`、`store.Paths` 以外的任何 IO（含環境變數驗證）**之前**早分派 `argv[0]=="outbox"`；`outbox` 後必須恰為子命令 `status`，其餘（無子命令、未知子命令、多餘參數、`--json` 以外的旗標）→ exit 1、`[agora]` 用法說明、stdout 空。不吃 `--agent-arg`、`--add-tag` 等其他命令的旗標。與 argparse 的 `<action> <type>` 文法不衝突（早分派不進 argparse，同 `lease`）。`agora --help` 與 README 各有一行說明。 | 逐種壞輸入 exit 1、stdout 空；`recover_pending` 以會失敗的 stub 守門（有 pending 記錄時命令仍不呼叫它）；help 輸出含 `outbox status`。 |
+| C-43 | **只讀、不取鎖、不連網（保證）**：命令全程**不**：啟動 rclone（`AGORA_RCLONE` 指向會失敗並記錄的 stub，calls.log 恆為空）、呼叫 `store.sync`／`kick_uploader`／`recover_pending`／`Drive`、取得 `upload.lock`／`index.lock`／`rate-state.lock`／任何 flock（`fcntl.flock` 以 monkeypatch 守門：任何呼叫即失敗）、`rename`／`unlink`／`truncate`／`utime`／`chmod`／`mkdir`／`write` 任何檔案或目錄、改變任何檔案的內容或 mtime、起子行程（`subprocess.Popen` 守門）。**state 目錄不存在**時也不建立它（回 `entries: []` 與各來源 `missing`）。只用 `open(…,'rb')`、`os.stat`、`os.listdir`／`scandir` 與 `/proc/locks` 的讀取。沿用 PR-A 的 C-8／C-9 守門測試做法。 | 預置各種狀態（有 outbox、有 `.old-`／`.tmp-` 殘留、有 pending、鎖被另一行程持有、`rate-state.json` 損壞）：命令前後對整個 state／cache／outbox 目錄樹做（路徑、型別、大小、mtime_ns、內容雜湊）快照，斷言完全相同；`fcntl.flock`、`os.rename`／`os.replace`／`os.unlink`／`subprocess.Popen` 守門 stub；state 目錄不存在時仍不建立。 |
+| C-44 | **資料來源與優先序**（每項讀不到就把該欄設 `null` 或 `unknown`、並在 `sources` 標狀態，**不猜**）：(1) **outbox 目錄**：只讀目錄名，形狀分 `outbox/<ULID>`（`form: outbox`）、`.old-<ULID>`（`set-aside`）、`.tmp-<ULID>`（`partial`），不開啟任何 entry 內容；`staged_at`＝該目錄自身的 mtime（**推論**：最後一次 stage 的時間）。目錄列舉用與 `store.waiting_ulids` **同一個規則**（實作時若它有任何寫入或修復就另寫唯讀版，並以測試守門其結果與它一致）。(2) **`publish-results.jsonl`（#729）**：用 `publish_results.read_new(state, None)` 取全部行，每個 ID 取最後一列：`ts`→`last_attempt_at`、`owner`→`owner`、`result`／`code`→見 (5)。`lost`（讀者回報的世代遺失）→ 該來源標 `unreadable`，不推論。(3) **`outbox-errors.json`（C-49）**：`{"v":1,"entries":{"<ULID>":{"kind":…,"at":<epoch>}}}`；損壞或 `v`≠1 → `invalid`、視為無。(4) **`rate-state.json`**：只經 `backoff.read_state`（與 C-27 同一套「無效即無記錄」與截斷規則）。(5) **`last_error.kind` 的唯一來源規則**：最後一列為 `result:"refused"` → `code` 為 `occupied`／`lost`／`stale-base` 對應 `lease-conflict`，`unverified` 對應 `lease-unverified`，`at`＝該列 `ts`；否則取 `outbox-errors.json` 該 ID 的 `kind`／`at`（僅當 `at` 不早於該 ID 最後一列的 `ts`，否則視為舊的，忽略）；都沒有→`last_error: null`（**即使 stage 是 `retry-wait`**，不從 `rate-state.json` 反推 kind，避免同一概念兩處說法）。 | 表驅動：每個來源「正常／缺／損壞」各一格，斷言對應欄位與 `sources`；`refused`＋`unverified`→`lease-unverified`；`outbox-errors` 的 `at` 早於 publish-results 的最後一列→忽略；`staged_at` 等於目錄 mtime；`read_new` 回 `lost` 時 `sources.publish_results=unreadable` 且不輸出 `last_attempt_at`。 |
+| C-45 | **`stage` 判定**（依序，第一個成立者勝；**不得把「無資訊」判成進行中**）：(1) `uploader.lock_holder=="alive"` 且上傳器 owner 與本機 `lease.owner_id()` 不同 → `owner-mismatch`；(2) `lock_holder=="alive"` → `uploading`；(3) 該 ID 最後一列為 `refused` → `lease-refused`；(4) `lock_holder=="none"` 且 `rate_limit` 有效且 `now < write_not_before`（＝`next_retry_at + base`）→ `retry-wait`，該筆的 `next_retry_at`＝`write_not_before`（RFC3339）；(5) `lock_holder=="none"` → `staged`；(6) 其餘（`lock_holder=="unknown"`，或 `form` 為 `set-aside`／`partial` 且資訊不足）→ `unknown`。說明：`uploading` 的依據是「有人持鎖」，不代表這一筆正在送；`none` 在 `lock_probe` 為 `ok` 時才是「沒有持鎖者」，`unavailable` 時 `lock_holder` 必為 `unknown`（U-D2）。睡眠中的上傳器不持鎖（C-35），所以顯示 `retry-wait` 而不是 `uploading`，這是正確的。 | 逐列表驅動（鎖狀態×最後結果×rate-state×form）每個 stage 至少一格，另加「鎖探測不可用→不得出現 `uploading`／`staged`」「rate-state 無效→不得出現 `retry-wait`」「持鎖者存在且最後一列 `refused`→`uploading`（不是 `lease-refused`）」。 |
+| C-46 | **`--json` 輸出**：一個 JSON 物件，鍵序固定（如上節範例）、`ensure_ascii=False`、結尾單一換行；時間欄位一律 `YYYY-MM-DDTHH:MM:SSZ`（UTC，秒精度）或 `null`；`entries` 依 ID 字典序；欄位**全部出現**（不省略 `null`）。`v:1`；新增欄位只能加在物件末尾且不改 `v`，改名／刪除／改型別必須升 `v`（PR 說明與測試固定這條）。stdout 只有這個物件；機器行見 C-47。 | 以 `jsonschema` 風格的手寫斷言（欄位集合、型別、列舉值屬於 `STAGES`／`KINDS`）；同一份輸入跑兩次，輸出逐位元相同（除 `snapshot_at`，測試以 `AGORA_NOW` 釘住則整個相同）。 |
+| C-47 | **文字輸出與機器行**：文字（預設）每行一個固定形狀：第一行 `outbox: <N> 筆（快照 <snapshot_at>，可能已過期）`；第二行 `上傳器：<alive\|none\|unknown>[ owner=<…>]`；若 `rate_limit` 有效再一行 `限流：下次 <next_retry_at> 連續 <n> 次`；之後每筆一行：`agora:<ULID> stage=<…> kind=<…\|-> last_attempt=<…\|-> next_retry=<…\|-> owner=<…\|->`（`-` 代表 null，值不含空白）。**stderr** 恰一行機器行（文字與 `--json` 兩種模式都有）：`agora-outbox-status <N> entries snapshot_at=<RFC3339Z>`，正規式 `^agora-outbox-status \d+ entries snapshot_at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$`。 | 正規式全行比對每種行；`--json` 與文字兩模式 stderr 都恰一行；文字中以空白切欄可還原各鍵值。 |
+| C-48 | **鎖探測（不取鎖）**：`lock_holder` 的判定只用：`os.stat(<state>/upload.lock)` 取 inode 與 device，讀 `/proc/locks` 全文（可注入 `proc_locks`），在其中找 `FLOCK` 類、鎖定該 `major:minor:inode` 的列：有→`alive`；`/proc/locks` 可讀但沒有→`none`；`upload.lock` 不存在→`none`；`/proc/locks` 讀不了或格式讀不懂→`unknown`（`sources.lock_probe=unavailable`）。**不得**用 `hold_upload_lock`／`uploader_is_running`／任何 `flock` 嘗試（C-43 守門）。`uploader.owner` 只在 `alive` 時用 `background.uploader_owner` 讀（它只 `read_bytes`，已確認不寫）；`none`／`unknown` 時為 `null`。主機環境（容器 pid namespace）下的可見性**未驗**（U-D2）。 | 注入 `proc_locks` 的三種內容（含目標 inode／不含／亂碼）與 `upload.lock` 不存在，斷言 `alive`／`none`／`unknown`；真實鎖：另一行程持 `upload.lock`（`flock`），斷言本機 `/proc/locks` 可見時為 `alive`（若環境看不到則該格標 xfail 並在 PR 說明記錄，不算通過也不算失敗）；斷言探測前後 `upload.lock` 的內容（owner 行）逐位元不變。 |
+| C-49 | **`outbox-errors.json` 寫入（唯一的寫入者，在上傳路徑）**：位置 `<state>/outbox-errors.json`，格式 `{"v":1,"entries":{"<ULID>":{"kind":"deadline\|rate-limited\|offline\|other","at":<epoch 秒>}}}`，`tempfile.mkstemp` 同目錄暫存檔（0600）加 `os.replace`，**只在持有 `upload.lock` 時寫**（所有送出者都持有它，`store.hold_upload_lock` 說明），因此不需自己的鎖；讀者無鎖（原子替換）。寫入點：`store.ResultRecorder.flush` 的同一個 `finally` 出口（單一出口，與 #729 同層）——該批結束時，對**仍在 outbox** 的每個 ID：本批若有失敗（`upload_batch` 逐筆或批次層級的 `except StoreError`／`RemoteStop` 登記的 `classify(e)`；`classify` 為 `not-found` 的登記為 `other`）→ 寫該種類與 `at`＝現在；本批沒有失敗登記→保留原記錄不動；已離開 outbox（`sent`）或 `quarantined` 的 ID → 刪除其記錄；因此檔案只含仍在等的 ID。租約拒絕**不**寫入此檔（由 publish-results 的 `refused` 表達，C-44 (5)）。寫入失敗只警告一次、不影響上傳結果（同 #729 的旁路規則）。`deadline`：只有 inline 前景路徑才有；`rate-limited`：C-35 的上傳器路徑。**不新增、不修改 `publish-results.jsonl`**。 | 假 rclone 分別讓上傳以 `offline` 字樣、限流、逾時（inline 小預算）、`other` 失敗：各一格斷言檔案內容（ID 集合與 kind）、權限 0600；成功後該 ID 記錄被刪；租約拒絕不寫；寫入失敗（目錄唯讀）不影響 exit 與 outbox；對 `publish-results.jsonl` 前後逐位元比對不變（對 #729 的契約守門）；`outbox status` 讀到後 `last_error.kind` 與之一致（C-44 (5)）。 |
+| C-50 | **退出碼**：產出快照（含 `entries: []`、各來源缺失、各欄 `unknown`）→ **exit 0**；用法錯誤→1（C-42）；未預期的內部錯誤→2、`[agora]` 說明、stdout 空。**不輸出 11／12／13／14**（不碰遠端）。呼叫端須處理 `unknown` 與 `null`：它們代表「這個命令不知道」，不是錯誤也不是「沒事」。 | 各情境斷言 exit 0；注入內部例外→2；斷言任何情境都沒有 11～14。 |
+| C-51 | **capabilities**：`cli.outbox_status_command: true`、`capabilities.outbox_status_json_version: 1`（對應 C-46 的 `v`）、`capabilities.outbox_errors_file: "outbox-errors.json"`；遞增 `capabilities.version`（只比較大於舊值）。 | 逐欄斷言；版本「新值＞舊值」。 |
+| C-52 | **與 PR-C 的關係（單一事實來源）**：`rate-state.json` 的格式、無效規則、截斷規則只由 `backoff.read_state` 定義（C-27）；`outbox_status` **不自己解析該檔**。若 C-27 的 `v` 升級，`read_state` 對不認得的版本回 None，`outbox status` 顯示 `rate_limit: null` 與 `sources.rate_state: invalid`，不報錯。PR-D 可在 PR-C 之前**降級實作**（`backoff` 尚不存在時 `rate_limit: null`、`sources.rate_state: missing`），但**合併順序在 PR-C 之後**（見切分）。 | 以 `read_state` 回 None／有效兩種注入，斷言 `rate_limit` 為 null／有值、不報錯；斷言 `outbox_status.py` 原始碼不含 `rate-state.json` 字面（字串掃描，只經 `backoff`）。 |
+
+### 測試策略
+
+- 層級：`snapshot` 純函式用 `tmp_path` 預置狀態（outbox 目錄名、`publish-results.jsonl`、`rate-state.json`、`outbox-errors.json`、`upload.lock`），注入 `wall`／`proc_locks`；命令層用 CLI 入口跑子行程，斷言 stdout、stderr 機器行、退出碼，並對整個 state／cache／outbox 目錄樹前後做快照比對（C-43）。真鎖的格用 `multiprocessing` 開一個持鎖行程，結束後只停自己的 pid。
+- 替身：`AGORA_RCLONE` 指向「被呼叫即失敗並記錄」的 stub；`fcntl.flock`、`os.rename`、`os.replace`、`os.unlink`、`subprocess.Popen` 守門 stub（只在 `outbox status` 的測試內）。
+- 轉紅證據：每條契約至少一個測試對 main 轉紅（命令不存在即紅；C-43 以「若改用 `uploader_is_running`」的改壞驗證轉紅——它會 truncate 鎖檔）。
+- 驗收門檻由 PM 定；`/proc/locks` 的跨 namespace 可見性、`staged_at` 的語意為**未驗**／**推論**。
+
+## PR 切分與「只合這一步 main 會不會更糟」
+
+兩個 PR，各自單一 PR。
+
+| PR | 內容 | 完成判準 | 依賴 | 只合到這裡 main 會更糟嗎 |
+|---|---|---|---|---|
+| **PR-C** | `backoff.py`、`RemoteStop` 基底與逐點 `except` 改寫（C-24）、`remote_exit.py`／`show_remote.py` 與 PR-B 結構債整理（C-25）、`classify` 與 `Drive._run` 閘門／回報（C-23、C-26～C-30）、rclone 重試旗標（C-31，PM 可推翻）、exit 12 與標記行（C-32）、各命令對映（C-33、C-34）、上傳器（C-35）、讀取優先（C-36）、風暴保護（C-37）、環境變數（C-38）、capabilities 與說明（C-39、C-41）、租約安全（C-40）、假 rclone 控制。內部順序（仍是一個 PR）：①C-25 結構整理（行為不變、PR-B 測試全綠）②C-24 `RemoteStop` 與逐點表③C-23／C-26～C-30 辨識與狀態④C-32～C-34 輸出與對映⑤C-35～C-37 上傳器與讀取優先⑥C-31、C-38、C-39、C-41。 | 全部 C-23～C-41 的測試綠；PR-B 既有測試不改即綠（C-25 證據）；C-24 逐點表與改壞驗證綠；`rate-state.json` 對損壞／缺失不擋（C-27）；去私化；真樣本取得時更新字樣表，取不到的標未驗。 | PR-B（已合併） | **不會更糟，但有要明講的行為改變**：(1) 限流從 exit 2 變 exit 12（以 capabilities 宣告；以「非零」判失敗的呼叫端不受影響，依 exit 2 精確判斷者須改認 12）；(2) 預設 `search` 在限流時不再印「連不上 Drive」，改印限流說明（exit 0 不變）；(3) **C-31 在沒有限流時也會把 rclone 內部重試降低**（唯一的非限流行為改變；PM 不同意則拿掉，其餘不變）；(4) 退避窗內（最長約 `1.5 × cap`，預設 450 秒）所有碰 Drive 的命令快速失敗（今天是照打、照樣被限流）。**風險**：退避狀態誤判擋住工作→C-27 的「無效即不擋」「截斷」與「刪檔重設」處理；`except` 改寫漏一處→C-24 的逐點表與改壞驗證處理。**若審查認為過大**：可在 PM 同意下把步驟①（C-25，行為不變）拆成前置 PR；本文依指示仍規劃為單一 PR。 |
+| **PR-D** | `outbox_status.py`、`agora outbox status` 早分派、C-49 的 `outbox-errors.json` 寫入、capabilities、使用說明。 | 全部 C-42～C-52 的測試綠；C-43 前後快照比對綠；`publish-results.jsonl` 逐位元不變（C-49）；`/proc/locks` 實測結果記在 PR 說明。 | **實作可與 PR-C 並行**（只共用 C-27 的 `read_state` 介面與 C-26 的 `Hold` 型別，兩者已在本文定案；PR-D 先以 `read_state` 回 None 的降級實作）；**合併在 PR-C 之後**，因為 C-49 與 PR-C 改同一批 `upload_batch` 的 `except`，先合 PR-C 可避免衝突與 `RemoteStop` 對應的 kind 判斷重做 | **不會更糟**：新命令純讀；唯一寫入是 C-49 的旁路檔（失敗不影響上傳、只警告一次、`upload.lock` 內寫），並有守門測試。呼叫端須處理 `unknown`／`null`。若 PR-D 單獨合在 PR-C 之前：`rate_limit` 為 `null`、`retry-wait` 不會出現，其餘照常（降級，不錯）。 |
+
+## 範圍外與不確定處
+
+- **未驗（需真 rclone 與真遠端）**：限流時 rclone 的 stderr 實際字樣（C-23 清單、特別是 `Quota exceeded` 類是否為每分鐘限流）；是否存在可解析的 retry 提示、格式為何（C-30）；`--retries`／`--low-level-retries` 與真實限流的互動（C-31）；`mkdir`、`copyto` 等寫入類子命令在限流時是否也回同樣字樣。實作時以真樣本取樣，沒有就保留 `other`，不猜。
+- **未驗**：`/proc/locks` 在容器 pid namespace 內對跨行程 flock 的可見性（U-D2）；`staged_at`＝目錄 mtime 的語意（推論）。
+- 上傳器每次 rclone 呼叫的上限（無前景期限）仍不在範圍（PR-B 的範圍外；本文的上傳器預算只管退避等待）。
+- 匯出本身（大 raw）慢造成的 `import` 逾時，PR-B 與本文都管不到。
+- 跨容器／跨機器全域公平：做不到，已誠實宣告（C-39、C-41）。
+- tui 與 `sync_child` 的畫面文字不改；它們遇到限流時的使用者可見訊息仍是舊的「失敗／離線」說法（但不會放大請求）。若需要，另開 d 單。

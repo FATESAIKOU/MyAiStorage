@@ -35,7 +35,7 @@
 | 碼 | 意義 | 標記行 | 由誰定義 |
 |---|---|---|---|
 | 11 | 遠端讀取或寫回前置檢查超過期限（含子行程已中止；(A) 類寫回命令的前置同步逾時不是 11，見 C-14） | `agora-deadline <op> [<id>] budget_seconds=<N> elapsed_seconds=<N>` | PR-B |
-| 12 | 遠端被限流，退避中或預算內沒等到恢復 | `agora-rate-limited <scope> retry_after_seconds=<N\|unknown>` | PR-C（本 PR 只保留號碼，不輸出） |
+| 12 | 遠端被限流，退避中或預算內沒等到恢復 | `agora-rate-limited <op> [<id>] next=<RFC3339Z> retry_after_seconds=<N>`（以 `744-backoff-status.md` C-32 為準） | PR-C（格式與輸出見 `744-backoff-status.md` C-32；本 PR 只保留號碼，不輸出） |
 | 13 | 遠端連不上（網路層） | `agora-remote-offline [<id>] rc=<n>` | PR-B |
 | 14 | 遠端明確沒有這個 session | `agora-remote-miss <id>` | PR-B |
 
@@ -165,7 +165,7 @@ def _sync_for(paths, ids, *, deadline: Deadline | None = None, kick: bool = True
 - 轉紅證據：實作前，每條契約至少一個測試對 main 轉紅（特別是 C-14 的 import 在假延遲下卡住、C-5 的批次回退吞掉逾時、C-8 的呼叫形狀）。
 - 驗收門檻由 PM 定；真遠端的延遲、離線字樣、配額行為標「未驗」。
 
-## PR-C：限流退避（介面與契約摘要；實作前補完整設計）
+## PR-C：限流退避（介面與契約摘要；**已由 `744-backoff-status.md` 取代**：檔名 `rate-state.json`、標記行格式、scope、閘門與上傳器規則以該文 C-23～C-41 為準，本節保留為歷史）
 
 依賴 PR-B 的 `Deadline` 與 `classify`。
 
@@ -202,7 +202,7 @@ def record(paths, err: StoreError | None, *, hint_seconds: float | None) -> None
 
 假 rclone 增加可控的 429 回應（rc＋stderr 字樣、第 N 次起恢復）；測有界重試、`next_retry_at` 持久與重啟後生效、兩個行程同時打只有一個列表、重複命令零遠端請求、上傳與租約安全語意不變。只合到 C：PR-B 已使讀取有期限，C 增加的是「不再放大」；風險是退避狀態誤判導致工作被擋，所以 R-4 的截斷與「讀不到記錄就不擋」是必要的。**真實配額與 rclone 提示格式未驗。**
 
-## PR-D：不觸網的 outbox 狀態介面（介面與契約摘要）
+## PR-D：不觸網的 outbox 狀態介面（介面與契約摘要；**已由 `744-backoff-status.md` 取代**：命令為 `agora outbox status`，契約 C-42～C-52；本節保留為歷史）
 
 依賴 PR-C 持久化的重試資訊；**也可在 C 之前以「無下次重試資訊」降級先做**（見切分）。
 
@@ -238,7 +238,7 @@ stderr 保持機器行風格：`agora-outbox-status <N> entries snapshot_at=<RFC
 |---|---|---|---|
 | **PR-B** | `deadline.py`；`Drive._run` 可中止子行程；`sync` 的期限與 C-6 保證；普通 `show` 與 `search --strict`、`lease`、C-14 (A) 類寫回命令前置同步套期限；`show --remote`；退出碼 11／13／14 與標記行；capabilities；測試替身擴充。單一 PR 做得完：新增行為集中在一個新模組與 `store.Drive`／`sync` 一處、`cli.py` 的對映與各命令的接線；若審查認為過大，內部順序為①`deadline.py`＋C-1～C-5 ②`sync` 的 C-6 ③`show`／`--remote`（C-7～C-10）④寫回與 lease（C-14～C-17）⑤capabilities／help，**但仍是一個 PR**。 | PR-A（已合併）；不依賴 C、D | **不會更糟，但有下列要明講的行為改變**：普通 `show` 與 `_sync_for` 家族在 60 秒後退回本機（今天是無限等，且本來就有離線退回的先例）；`search --strict` 逾時從 exit 2 變 exit 11（兩者都非零，既有以「非零」判失敗的呼叫端不受影響）。**寫入路徑新增失敗模式（U-5）**：`edit` 的 CAS 預檢、`delete`、`continue` 的最後寫回在 60 秒內問不到遠端時 exit 11 且不寫入（今天是無限等或 exit 2）；以「非零」判失敗者不受影響，依 exit 2 精確判斷者須改認 11。`import` 的前置同步 15 秒後放棄：寫回命令更快返回、本機存檔不受影響，且不改退出碼規則。限流仍是既有的 exit 2。 |
 | **PR-C** | `backoff.py`；限流辨識、退避、持久記錄、讀取優先、single-flight、`AGORA_QUOTA_SHARE`；exit 12。 | B | 不會更糟：新增的是節制；風險是退避狀態誤判擋住工作，以 R-4 的截斷與「讀不到就不擋」處理。一個行為改變：限流從 exit 2 變 12（以 capabilities 宣告）。 |
-| **PR-D** | `agora status outbox`。 | 理想上在 C 之後；可先做降級版（`next_retry_at` 為 null） | 不會更糟：純唯讀新增。 |
+| **PR-D** | `agora outbox status`（細節見 `744-backoff-status.md`）。 | 理想上在 C 之後；可先做降級版（`next_retry_at` 為 null） | 不會更糟：純唯讀新增。 |
 
 ## 範圍外與不確定處
 
