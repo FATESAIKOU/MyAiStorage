@@ -365,3 +365,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **公開介面**：指令 `memrecall = "memrecall.cli:main"`：`find`、`neighbors`、`index`、`status`；退出碼 0（含空陣列）／2 用法錯／3 記憶層不可用（fail-open）。技能 `skills/session-recall/SKILL.md`。
 - **邊界**：圖索引是派生資料，可由 agora 內容完整重建，單向 agora→索引，永不回寫；memrecall 自己不寫任何 session、不加任何 tag（#462／D-29 的 merge 產物依既有決定帶 `role:R`，索引器容受）。agora 本身不新增指令與 header 欄位（可選 d 單：`search --json` 加 `parents`）。
 - 範圍：以上尚未實作；模組行數待 PR-1 之後補。總圖正本三節（模組地圖、依賴方向、公開介面清單）已同步列入 memrecall；本節是摘要。
+
+## #744 遠端讀寫的期限與退避（設計提案，待非作者審查）
+
+新增葉模組 `src/agora/deadline.py`（單一單調期限，只依賴標準庫）；PR-C 預計新增 `src/agora/backoff.py`（限流退避狀態，只依賴標準庫與 `deadline`）。依賴方向：`deadline`／`backoff` ← `store` ← `lease`、`cli`，無環。`DeadlineExceeded` 在 `store.py`。公開介面新增：`show session <id> --remote`（定向唯讀取得）、退出碼 11／13／14（12 保留給 PR-C）、標記行 `agora-deadline`／`agora-remote-*`，PR-D 預計新增 `status outbox`。細節與契約見 `docs/design-notes/744-deadline-backoff.md`；尚未實作，行數待實作後補。
