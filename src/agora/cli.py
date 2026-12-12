@@ -24,6 +24,7 @@ import io
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -64,6 +65,8 @@ EXIT_AGENT_FAILED = 5  # `continue`'s agent child died (#76); stderr has `agora-
 EXIT_CAS_CONFLICT = 6  # `edit --expect-*`: an expectation did not hold, nothing written (#684); stderr `agora-cas-conflict <id>`
 EXIT_LEASE_CONFLICT = 7  # #695 C-8: another machine holds the session, or the write was over a version that is gone; stderr `agora-lease-conflict <id>`
 EXIT_LEASE_UNVERIFIED = 8  # #695 C-8: the lease or the base could not be confirmed; nothing written; stderr `agora-lease-unverified <id>`
+EXIT_LOCAL_MISS = 9    # #744 C-4: `show --local-only`: no mirror document here (says nothing about the cloud); stderr `agora-local-miss <id>`
+EXIT_LOCAL_ERROR = 10  # #744 C-5: `show --local-only`: the local document is unreadable or inconsistent; stderr `agora-local-error <id>`
 SEARCH_LEASE_LIMIT = 100  # #695 C-9: `search --strict` reads at most this many candidate leases
 #: `continue`'s agent child ended this way, but that is a goodbye, not a crash
 #: (#76): 130 is Ctrl-C and 143 is SIGTERM in the shell convention; -2 (SIGINT)
@@ -3228,6 +3231,87 @@ def cmd_show(args, paths: store.Paths) -> int:
     return 0
 
 
+def _local_outbox_state(paths: store.Paths, ulid: str) -> str:
+    """#744 C-7: yes|no|unknown for this ULID in the outbox. No rename, no lock."""
+    try:
+        # Read-only by construction (`outbox_folders` never renames or repairs): glob/iterdir/exists only.
+        if ulid in store.outbox_folders(paths):
+            return "yes"
+        # Conservative (C-7): any recognisable entry/staging/restore/send shape of this ULID counts.
+        if not paths.outbox.exists():
+            return "no"
+        names = {ulid, f".tmp-{ulid}", f".old-{ulid}", f".done-{ulid}"}
+        return "yes" if any(p.name in names for p in paths.outbox.iterdir()) else "no"
+    except OSError:
+        return "unknown"
+
+
+def _local_status_line(paths: store.Paths, agora_id: str, ulid: str) -> str:
+    age = store.sync_age(paths)
+    if age is None:
+        shown = "unknown"
+    elif age < 0:
+        shown = "future"
+    else:
+        shown = str(int(age))
+    in_outbox = _local_outbox_state(paths, ulid)
+    if in_outbox in ("yes", "unknown"):
+        print(f"[agora] 這個 session 可能有未上傳的本機版本（in_outbox={in_outbox}）", file=sys.stderr)
+    return f"agora-local-status {agora_id} sync_age_seconds={shown} in_outbox={in_outbox}"
+
+
+def cmd_show_local_only(args) -> int:
+    """`agora show session <id> --local-only` (#744): the mirror's own document, nothing else.
+
+    No sync, no uploader, no index, no recovery, no lock: it opens one file."""
+    conflicts = [flag for flag, on in (("--raw", args.raw), ("--fingerprint", args.fingerprint),
+                                       ("--json", args.json), ("--strict", args.strict),
+                                       ("--no-sync", args.no_sync)) if on]
+    if args.action != "show" or args.type != "session":
+        print("[agora] --local-only 只和 show session 一起用", file=sys.stderr)
+        return EXIT_INPUT
+    if conflicts:
+        print(f"[agora] --local-only 不能和 {'、'.join(conflicts)} 同用", file=sys.stderr)
+        return EXIT_INPUT
+    if len(args.ids) != 1:
+        print("[agora] show session --local-only 要給恰好一個 session id", file=sys.stderr)
+        return EXIT_INPUT
+    raw_id = args.ids[0]
+    ulid = raw_id[len("agora:"):] if raw_id.startswith("agora:") else raw_id
+    # Private on purpose: design #744 C-2 says to share store's ULID pattern, not copy it.
+    if not store._ULID_NAME.fullmatch(ulid):
+        print("[agora] session id 格式不對（要 26 字元的 ULID，可加 agora: 前綴）", file=sys.stderr)
+        return EXIT_INPUT
+    agora_id = f"agora:{ulid}"
+    paths = store.Paths.from_env()
+    try:
+        raw_bytes = (paths.mirror / ulid / "session.md").read_bytes()
+    except FileNotFoundError:
+        print(f"agora-local-miss {agora_id}", file=sys.stderr)
+        print("[agora] 本機沒有此 session；未查詢雲端", file=sys.stderr)
+        print(_local_status_line(paths, agora_id, ulid), file=sys.stderr)
+        return EXIT_LOCAL_MISS
+    except Exception:
+        return _local_error(paths, agora_id, ulid)
+    try:
+        hdr, body = h.split_document(raw_bytes.decode("utf-8"))
+        text = h.dump_document(hdr, body)
+        if hdr.get("id") != agora_id:
+            raise h.HeaderError("id mismatch")
+    except Exception:         # UnicodeDecodeError, HeaderError, a YAML error: all "unreadable" (C-5)
+        return _local_error(paths, agora_id, ulid)
+    print(_local_status_line(paths, agora_id, ulid), file=sys.stderr)
+    sys.stdout.write(text)
+    return 0
+
+
+def _local_error(paths: store.Paths, agora_id: str, ulid: str) -> int:
+    print(f"agora-local-error {agora_id}", file=sys.stderr)
+    print("[agora] 本機 session 無法讀取或不一致", file=sys.stderr)
+    print(_local_status_line(paths, agora_id, ulid), file=sys.stderr)
+    return EXIT_LOCAL_ERROR
+
+
 def cmd_pull(args, paths: store.Paths) -> int:
     """`agora pull session <id>…`: bring the given sessions here (design 5.10, T1 R5)."""
     return _pull_or_push(args, paths, "pull")
@@ -3486,6 +3570,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="edit：期望的目前 tags（YAML／JSON 列表）；不符則不寫、退出碼 6（#684）")
     p.add_argument("--expect-updated-at", default=None, metavar="STR",
                    help="edit：期望的目前 updated_at（輔助；不符則不寫、退出碼 6）")
+    p.add_argument("--local-only", action="store_true",
+                   help="show：只讀本機 mirror 的 session（header＋body），不連 Drive、不同步、不等鎖；"
+                        "找不到 exit 9、讀不了 exit 10；只和 show session <一個 id> 用")
     p.add_argument("--no-sync", action="store_true", help="search：不連 Drive，只查本機索引")
     p.add_argument("--strict", action="store_true",
                    help="search：Drive 連不上或找不到 sessions/ 就 exit 2，不退回本機索引；不走 5 分鐘節流；"
@@ -3621,6 +3708,10 @@ def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     args.agent_arg = [*args.agent_arg, *agent_arg_dash]
     args.agent_arg_dash = agent_arg_dash
+    if args.local_only:
+        # #744 M2: before everything that recovers, notifies or repairs (the `lease`／`migrate`／
+        # `capabilities` seam): this mode only reads, and waits for nothing.
+        return cmd_show_local_only(args)
     if args.type != "session":
         print(f"[agora] {args.action} 的型態要寫 session，例如 agora {args.action} session", file=sys.stderr)
         return EXIT_INPUT
