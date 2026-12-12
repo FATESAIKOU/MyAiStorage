@@ -343,10 +343,10 @@ def test_background_module_run_uploads_a_staged_session(drive, tmp_path):
 
 # ---- 4. `agora capabilities --json`, current main ----------------------------------------------
 
-#: field -> expected value, as of main at 0a925922 (before #728/#729 change it)
+#: the 14 fields of the v5 conformance, field -> expected value; later versions may add fields,
+#: and `capabilities.version` is checked separately (integer, >= 5)
 EXPECTED_CAPABILITIES = {
     "schema_version": 1,
-    "capabilities.version": 5,
     "capabilities.lease_v1": "best_effort",
     "capabilities.pre_write_check": True,
     "capabilities.min_ttl": 600,
@@ -374,6 +374,8 @@ def test_capabilities_json_matches_the_table_field_by_field(tmp_path, capsys):
     code, out, err = _done(_py(plain, ["capabilities", "--json"]))
     assert code == 0 and err == "", (code, err)
     actual = _flat(json.loads(out))
+    ver = actual.get("capabilities.version")
+    assert type(ver) is int and ver >= 5, ver
     rows = []
     for field, want in EXPECTED_CAPABILITIES.items():
         got = actual.get(field, "<missing>")
@@ -382,8 +384,8 @@ def test_capabilities_json_matches_the_table_field_by_field(tmp_path, capsys):
         print("\nfield | expected | actual | result")
         for r in rows:
             print(" | ".join(map(str, r)))
+        print("extra fields (allowed):", sorted(set(actual) - set(EXPECTED_CAPABILITIES) - {"capabilities.version"}))
     assert [r for r in rows if r[3] != "ok"] == []
-    assert set(actual) == set(EXPECTED_CAPABILITIES), set(actual) ^ set(EXPECTED_CAPABILITIES)   # no extra or missing field
 
 
 # ---- 5. the fake itself: its snapshot numbering when another process took the number -----------
