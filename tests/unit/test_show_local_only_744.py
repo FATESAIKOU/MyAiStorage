@@ -389,12 +389,16 @@ def test_c10_capabilities(capsys):
     assert fingerprint.CAPABILITIES_PAYLOAD["capabilities"]["version"] > 7
 
 
-@pytest.mark.parametrize("make", ["tmp_alone", "plain_file"])
+@pytest.mark.parametrize("make", ["tmp_alone", "plain_file", "old_and_tmp", "none"])
 def test_c7_uses_outbox_folders_shape(guarded, capsys, make):
     paths, _, _ = _put_mirror()
     paths.outbox.mkdir(parents=True)
     if make == "tmp_alone":
         (paths.outbox / f".tmp-{ULID}").mkdir()
-    else:
+    elif make == "plain_file":
         (paths.outbox / ULID).write_text("x", encoding="utf-8")
-    assert "in_outbox=no" in _status(_run(capsys, "show", "session", ID, "--local-only")[2])
+    elif make == "old_and_tmp":
+        (paths.outbox / f".old-{ULID}").mkdir()
+        (paths.outbox / f".tmp-{ULID}").mkdir()
+    want = "no" if make == "none" else "yes"
+    assert f"in_outbox={want}" in _status(_run(capsys, "show", "session", ID, "--local-only")[2])

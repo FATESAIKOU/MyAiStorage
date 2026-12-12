@@ -3235,7 +3235,13 @@ def _local_outbox_state(paths: store.Paths, ulid: str) -> str:
     """#744 C-7: yes|no|unknown for this ULID in the outbox. No rename, no lock."""
     try:
         # Read-only by construction (`outbox_folders` never renames or repairs): glob/iterdir/exists only.
-        return "yes" if ulid in store.outbox_folders(paths) else "no"
+        if ulid in store.outbox_folders(paths):
+            return "yes"
+        # Conservative (C-7): any recognisable entry/staging/restore/send shape of this ULID counts.
+        if not paths.outbox.exists():
+            return "no"
+        names = {ulid, f".tmp-{ulid}", f".old-{ulid}", f".done-{ulid}"}
+        return "yes" if any(p.name in names for p in paths.outbox.iterdir()) else "no"
     except OSError:
         return "unknown"
 
@@ -3272,6 +3278,7 @@ def cmd_show_local_only(args) -> int:
         return EXIT_INPUT
     raw_id = args.ids[0]
     ulid = raw_id[len("agora:"):] if raw_id.startswith("agora:") else raw_id
+    # Private on purpose: design #744 C-2 says to share store's ULID pattern, not copy it.
     if not store._ULID_NAME.fullmatch(ulid):
         print("[agora] session id 格式不對（要 26 字元的 ULID，可加 agora: 前綴）", file=sys.stderr)
         return EXIT_INPUT
