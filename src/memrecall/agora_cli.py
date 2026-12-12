@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
+import sys
+from datetime import datetime, timezone
 from typing import Sequence
 
 import yaml
@@ -19,6 +22,9 @@ AGORA_CMD_ENV = "MEMRECALL_AGORA_CMD"
 LIST_ARGS = ("search", "session", "--json", "--fingerprint", "--no-sync")
 READ_ONLY_SUBCOMMANDS = frozenset({"search", "show"})
 TIMEOUT_S = 120
+CREDSCAN_CMD_ENV = "MEMRECALL_CREDSCAN_CMD"
+_HIT_LINE = re.compile(r"^  ([a-z0-9-]+): (\d+)$")
+_ISO_STAMP = re.compile(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
 
 
 class Unavailable(Exception):
@@ -43,10 +49,39 @@ def split_document(text: str) -> tuple[str, str]:
     return text[4:end], text[end + 5:]
 
 
+def _utc_text(value: datetime) -> str:
+    value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")   # fractions are dropped
+
+
+def _normalize_datetimes(value, strings: bool = False):
+    """Every YAML datetime becomes UTC `YYYY-MM-DDTHH:MM:SSZ` (C-24). With `strings`, a quoted
+    string that is a whole ISO timestamp is turned the same way, so quoting does not matter."""
+    if isinstance(value, datetime):
+        return _utc_text(value)
+    if strings and isinstance(value, str) and _ISO_STAMP.match(value):
+        try:
+            return _utc_text(datetime.fromisoformat(value))
+        except ValueError:
+            return value
+    if isinstance(value, dict):
+        return {k: _normalize_datetimes(v, strings) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_datetimes(v, strings) for v in value]
+    return value
+
+
+def _split_cmd(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        raise Unavailable("command from the environment has unbalanced quotes") from None
+
+
 class AgoraCli:
     def __init__(self, cmd: Sequence[str] | None = None, timeout: float = TIMEOUT_S):
         if cmd is None:
-            cmd = shlex.split(os.environ.get(AGORA_CMD_ENV, "")) or ["agora"]
+            cmd = _split_cmd(os.environ.get(AGORA_CMD_ENV, "")) or ["agora"]
         self.cmd = list(cmd)
         self.timeout = timeout
 
@@ -87,4 +122,55 @@ class AgoraCli:
             raise ShowFailed(str(exc) or "bad show output") from None
         if not isinstance(header, dict):
             raise ShowFailed("show header is not a mapping")
+        header = _normalize_datetimes(header)
+        if isinstance(header.get("agora"), dict):     # created_at / updated_at live here
+            header["agora"] = _normalize_datetimes(header["agora"], strings=True)
         return header, body
+
+
+class CredScan:
+    """Runs `python -m agora.credscan FILE` in a subprocess (no import of agora, C-17).
+
+    The text goes through a file in the index's own 0600 scratch directory, never /tmp.
+    """
+
+    def __init__(self, scratch_dir, cmd: Sequence[str] | None = None):
+        self.scratch = scratch_dir
+        if cmd is None:
+            env = os.environ.get(CREDSCAN_CMD_ENV)
+            cmd = _split_cmd(env) if env else [sys.executable, "-m", "agora.credscan"]
+        self.cmd = list(cmd)
+
+    def scan(self, text: str) -> dict[str, int]:
+        """{pattern name: count}; empty = clean. Anything unusable raises Unavailable."""
+        self.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, name = _private_file(self.scratch)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            try:
+                proc = subprocess.run([*self.cmd, name], capture_output=True, timeout=120)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise Unavailable(f"credscan failed: {type(exc).__name__}") from None
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+        if proc.returncode == 0:
+            return {}
+        if proc.returncode != 1:
+            raise Unavailable(f"credscan exited {proc.returncode}")
+        hits: dict[str, int] = {}
+        for line in proc.stdout.decode("utf-8", "replace").splitlines():
+            m = _HIT_LINE.match(line)
+            if m:
+                hits[m.group(1)] = int(m.group(2))
+        if not hits:
+            raise Unavailable("credscan reported hits it could not read")
+        return hits
+
+
+def _private_file(directory) -> tuple[int, str]:
+    import tempfile
+    return tempfile.mkstemp(prefix="scan-", dir=str(directory))   # mkstemp opens 0600

@@ -13,6 +13,10 @@ from typing import Mapping
 
 STATE_DIR_ENV = "MEMRECALL_STATE_DIR"
 DB_NAME = "index.sqlite3"
+SCHEMA_VERSION = 2
+DEFERRED_NOTE = "deferred"   # unindexed only because the round's show budget ran out (C-22)
+INDEX_INCOMPLETE = "索引不完整"
+INDEX_COMPLETE = "索引完整"
 # Tests replace this to move the rule off the real /tmp (pytest's own directories live there).
 FORBIDDEN_ROOTS: tuple[str, ...] = ("/tmp",)
 
@@ -25,7 +29,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     state TEXT NOT NULL,          -- active | unindexed | deleted
     note TEXT,                    -- why unindexed (a short code)
     block_reason TEXT,            -- credential pattern names and counts, never content
-    deleted_at INTEGER, indexed_at INTEGER
+    deleted_at INTEGER, indexed_at INTEGER,
+    last_try_round INTEGER        -- round number of the last show attempt (C-22 rotation)
 );
 CREATE TABLE IF NOT EXISTS chunks (ulid TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL,
                                    PRIMARY KEY (ulid, seq));
@@ -73,7 +78,8 @@ class Store:
             raise StateDirError(f"state directory must not be under /tmp: {self.state_dir}")
         if _under_forbidden(Path(os.path.realpath(self.path))):   # an index symlinked into /tmp
             raise StateDirError(f"index file must not resolve under /tmp: {self.path}")
-        if not self.path.exists():
+        new = not self.path.exists()
+        if new:
             if not create:
                 raise StateDirError("no index yet: run `memrecall index`")
             self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -86,7 +92,24 @@ class Store:
         try:
             self.db = sqlite3.connect(self.path, isolation_level=None)
             self.db.row_factory = sqlite3.Row
+            if not new:
+                try:
+                    row = self.db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                except sqlite3.Error:
+                    row = None
+                if row is None or row[0] != str(SCHEMA_VERSION):
+                    self.db.close()
+                    if not create:
+                        raise StateDirError("index version mismatch: rerun memrecall index")
+                    for stale in (self.path, self.path.with_name(DB_NAME + "-journal")):
+                        stale.unlink(missing_ok=True)
+                    os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                    self.db = sqlite3.connect(self.path, isolation_level=None)
+                    self.db.row_factory = sqlite3.Row
+                    new = True
             self.db.executescript(SCHEMA)
+            if new:
+                self.set_meta("schema_version", str(SCHEMA_VERSION))
         except sqlite3.Error as exc:
             raise StateDirError(f"index unusable: {type(exc).__name__}") from None
 
