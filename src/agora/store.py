@@ -1220,6 +1220,10 @@ def hold_upload_lock(paths: Paths, blocking: bool = False):
     except OSError:
         lock.close()
         return None
+    try:
+        lock.truncate(0)      # #728 C-5: whatever the previous holder (a crash too) left is not ours
+    except OSError:
+        pass
     return lock          # closing the file lets the flock go, so `with` is the protocol
 
 

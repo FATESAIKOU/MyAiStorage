@@ -13,6 +13,12 @@ from agora import lease, store
 #: The C-8 code of each ID refused in this process; `cli` maps it to exit 7/8 (foreground and inline).
 REFUSED: dict[str, str] = {}
 
+#: #728 C-5: IDs whose uploader runs under another lease owner (not a refusal: no lease code, no
+#: `REFUSED` entry). ID -> the uploader's owner as read once when that ID was recorded ("?" if unreadable;
+#: for the human line only). Insertion-ordered, de-duplicated; `main()` clears it and
+#: `cli._owner_mismatch_exit` reads it.
+OWNER_MISMATCH: dict[str, str] = {}
+
 #: What a refused update says, by C-8's code (`{}` is the bare ULID). The marker is first (C-8),
 #: and the ID is written `agora:<ULID>` as the foreground stderr writes it, so upload.log and the
 #: foreground read the same way.

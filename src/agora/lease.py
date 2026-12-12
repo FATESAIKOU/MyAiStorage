@@ -53,6 +53,19 @@ def identity(value: str | None) -> str:
     return value
 
 
+#: #728 C-1/C-7: the variable that names the lease owner; `capabilities` reports this same constant.
+OWNER_ENV = "AGORA_LEASE_OWNER"
+
+
+def owner_id() -> str:
+    """The lease owner of this process (#728 C-1): the only place that reads the environment.
+
+    A non-empty `AGORA_LEASE_OWNER` wins and does not fall back (C-3: a typo must not silently
+    change who we are); unset or empty reads `ANGAREION_IDENTITY` as before. ValueError if invalid.
+    """
+    return identity(os.environ.get(OWNER_ENV) or os.environ.get("ANGAREION_IDENTITY"))
+
+
 def timestamp(value: float) -> str:
     """RFC3339 UTC, as the lease stores it."""
     return dt.datetime.fromtimestamp(value, dt.timezone.utc).isoformat().replace("+00:00", "Z")
@@ -248,7 +261,7 @@ class Leases:
         self.settle = _env_seconds("AGORA_LEASE_SETTLE", DEFAULT_SETTLE) if settle is None else settle
 
     def _who(self) -> tuple[str, str]:
-        return identity(os.environ.get("ANGAREION_IDENTITY")), identity(socket.gethostname())
+        return owner_id(), identity(socket.gethostname())
 
     def inspect(self, value: str) -> dict:
         """One directed look only (C-2); no global sync, lease read only when listed."""

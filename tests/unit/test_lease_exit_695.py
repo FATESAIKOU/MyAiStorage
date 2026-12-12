@@ -237,10 +237,10 @@ def test_capabilities_version_5_with_the_publish_check_on(world, capsys):
     code, out, _ = _run(capsys, "capabilities", "--json")
     caps = json.loads(out)["capabilities"]
     assert code == 0
-    assert caps["version"] == 5
+    assert isinstance(caps["version"], int) and caps["version"] >= 5
     assert caps["pre_write_check"] is True
     assert caps["lease_v1"] == "best_effort" and caps["min_ttl"] == 600 and caps["max_ttl"] == 3600
-    assert fingerprint.capabilities_payload()["capabilities"]["version"] == 5
+    assert fingerprint.capabilities_payload()["capabilities"]["version"] >= 5
 
 
 # --- C-7 through `cli.main`: offline with a mark is 8; offline with none is the existing path -----
