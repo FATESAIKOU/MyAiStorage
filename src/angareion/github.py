@@ -651,14 +651,16 @@ class GitHubIssuesBackend:
         listing = self._fetch_listing(page, since)
         return listing.comments, listing.first_date
 
-    def _fetch_listing(self, page: Entity, since: str | None, etag: str | None = None) -> _Listing:
+    def _fetch_listing(
+        self, page: Entity, since: str | None, etag: str | None = None, url: str | None = None
+    ) -> _Listing:
         """One page's listing, optionally conditional on `etag` (#701 C-R4).
 
         A 304 answers for the first response only and carries no comments. `single_etag`
         is the first response's ETag when that response was the whole listing and not
         full (C-R2); it is None otherwise, so a multi-page or full listing never validates.
         """
-        url = self._listing_url(page, since=since)
+        url = url or self._listing_url(page, since=since)
         resp = self._request("GET", url, headers=self._headers(etag=etag), allow_refusal=True)
         if resp.status == 304 and etag is not None:
             return _Listing([], None, True, None)
@@ -682,14 +684,21 @@ class GitHubIssuesBackend:
         """The read validator's key: backend endpoint, credential generation, page, and reader mode (#701 C-R1)."""
         return f"{self.base_url}|{self._read_generation}|{self._etag_key(page, recipient, mentioned)}|read"
 
-    def _read_etag(self, key: str, base: Cursor, url: str) -> str | None:
-        """The confirmed validator's ETag, if it speaks for this exact URL and this exact page start (#701 C-R1)."""
+    def _read_etag(self, key: str, base: Cursor, url: str) -> tuple[str, str] | None:
+        """The confirmed validator's (URL, ETag), if its cursor is exactly this page start (#701 C-R1, C-R14 4).
+
+        A record seeded after a delivery names the older, wider window that was queried
+        before the cursor moved; it is used only once the cursor it was seeded for is the
+        page start (`seen` included), otherwise the read is unconditional.
+        """
         if self._read_validators is None:
             return None
         record = self._read_validators.get(key)
-        if record is None or record.url != url or not self._same_cursor(record.cursor, base):
+        if record is None or not self._same_cursor(record.cursor, base):
             return None
-        return record.etag
+        if urllib.parse.urlsplit(record.url).path != urllib.parse.urlsplit(url).path:
+            return None  # a record never speaks for another page's listing
+        return record.url, record.etag
 
     def _drop_read_validator(self, key: str | None) -> None:
         """A failed or unexpected answer forgets the page's validator, so the next read asks in full (#701 C-R9)."""
@@ -737,7 +746,10 @@ class GitHubIssuesBackend:
             url = self._full_url(self._listing_url(page, since=since))
             key = self._read_key(page, recipient, mentioned) if validating else None
             try:
-                listing = self._fetch_listing(page, since, etag=self._read_etag(key, base, url) if key else None)
+                known = self._read_etag(key, base, url) if key else None
+                if known is not None:
+                    url = known[0]  # the URL actually queried, which a seed records (C-R14 2)
+                listing = self._fetch_listing(page, since, etag=known[1] if known else None, url=url)
             except PageUnavailableError as error:
                 self._drop_read_validator(key)
                 if page.issue == entity.issue:
@@ -783,16 +795,14 @@ class GitHubIssuesBackend:
                 matched.append((comment_id, parsed))
             entries_by_page[page.issue] = entries
 
-            # C-R2: a candidate only when the response was fully consumed and the page's cursor
-            # did not move (C-R4, C-R12). A delivered message always moves the cursor (it is new
-            # by position or by a seen-set change), so this also rules out a delivery.
-            if (
-                key is not None
-                and listing.single_etag is not None
-                and complete
-                and self._same_cursor(advance_cursor(base, entries), base)
-            ):
-                validators.append(ReadValidator(key, ETagRecord(url=url, cursor=base, etag=listing.single_etag)))
+            # C-R2/C-R14: a candidate only when the response was a whole, short, fully parsed
+            # listing. The record keeps the URL actually queried (the older, wider window) and the
+            # cursor this page will have once the read is committed; `_read_etag` uses it only when
+            # that cursor is the next page start. Any change inside the window changes the ETag.
+            if key is not None and listing.single_etag is not None and complete:
+                validators.append(
+                    ReadValidator(key, ETagRecord(url=url, cursor=advance_cursor(base, entries), etag=listing.single_etag))
+                )
 
         matched.sort(key=lambda pair: pair[0])
         messages = [message for _, message in matched]  # oldest arrival first

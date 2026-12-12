@@ -441,7 +441,7 @@ def test_r7_a_damaged_or_mismatched_validator_file_is_dropped_and_read_in_full(w
     else:
         payload = json.loads(path.read_text(encoding="utf-8"))
         for record in payload["targets"].values():
-            record["url"] = COMMENTS + "&since=2000-01-01T00%3A00%3A00Z"
+            record["url"] = OTHER_COMMENTS  # another page's listing: a record never speaks for it
         path.write_text(json.dumps(payload), encoding="utf-8")
 
     _read_and_commit(app)
@@ -548,7 +548,8 @@ def test_r11_a_304_is_one_http_request_with_no_body(world):
 
 
 @pytest.mark.parametrize("case", ["delivered", "out-of-scope-moves-cursor"])
-def test_r12_a_read_that_delivers_or_moves_the_cursor_is_never_a_validator(tmp_path, case):
+def test_r12_a_read_that_delivers_or_moves_the_cursor_seeds_the_old_url_with_the_new_cursor(tmp_path, case):
+    """C-R14 (#773): the record keeps the queried (old) URL and the cursor the page has after this read."""
     state = tmp_path / "state"
     transport = Transport()
     extra = _comment(101, created_at=NEW_AT, to=ME if case == "delivered" else PM)  # PM->PM: not for me, still moves
@@ -560,9 +561,9 @@ def test_r12_a_read_that_delivers_or_moves_the_cursor_is_never_a_validator(tmp_p
 
     _read_and_commit(app, Target(recipient=ME))
 
-    assert app.backend._read_key(GENERAL, ME, None) not in _stored_keys(state)
-    _read_and_commit(app, Target(recipient=ME))
-    assert all("If-None-Match" not in r["headers"] for r in transport.requests if r["url"] == COMMENTS_SINCE)
+    record = _cache(state).get(app.backend._read_key(GENERAL, ME, None))
+    assert record.url == COMMENTS_SINCE and record.cursor.position == "101"
+    assert record.etag == 'W/"v1"'
 
 
 # -- C-R13: the identity lock and the re-read comparison ------------------------------------
