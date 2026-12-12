@@ -8,7 +8,7 @@ from typing import Sequence
 
 from memrecall import __version__
 from memrecall import indexer, store
-from memrecall.agora_cli import AgoraCli
+from memrecall.agora_cli import AgoraCli, Unavailable
 
 EXIT_OK, EXIT_USAGE, EXIT_UNAVAILABLE = 0, 2, 3
 
@@ -42,7 +42,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_UNAVAILABLE
     try:
         if args.cmd == "index":
-            res = indexer.run_index(st, AgoraCli(), max_show=max_show)
+            try:
+                agora = AgoraCli()
+            except Unavailable as exc:
+                print(f"memrecall: agora unavailable: {exc}", file=sys.stderr)
+                return EXIT_UNAVAILABLE
+            res = indexer.run_index(st, agora, max_show=max_show)
             if not res.listed:
                 print(f"memrecall: agora unavailable: {res.error}", file=sys.stderr)
                 return EXIT_UNAVAILABLE

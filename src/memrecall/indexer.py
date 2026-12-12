@@ -8,14 +8,14 @@ changes nothing (C-D3).
 from __future__ import annotations
 
 import hashlib
-import os
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
 from memrecall.agora_cli import AgoraCli, CredScan, ShowFailed, Unavailable, ulid_of
-from memrecall.store import Store
+from memrecall.store import DEFERRED_NOTE, Store
 
 RETENTION_S = 30 * 24 * 3600          # deleted nodes stay this long (Drive trash)
 CHUNK_CHARS = 800
@@ -77,8 +77,8 @@ def _blocked_note(hits: dict[str, int]) -> str:
 def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.time,
               credscan: CredScan | None = None, max_show: int | None = None) -> IndexResult:
     max_show = show_limit() if max_show is None else max_show
-    credscan = credscan or CredScan(store.state_dir / "scratch")
     try:
+        credscan = credscan or CredScan(store.state_dir / "scratch")
         rows = cli.list_sessions()
     except Unavailable as exc:
         store.set_meta("last_run_at", str(int(now())))
@@ -101,27 +101,60 @@ def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.ti
             store.hard_delete(ulid)
             result.purged.append(ulid)
 
-    ordered = list(by_ulid)
-    ordered.sort(key=lambda u: not (store.node(u) and store.node(u)["indexed_at"] is not None))
-    attempts = 0
-    for ulid in ordered:
-        row = by_ulid[ulid]
+    rnd = int(store.get_meta("round") or 0) + 1
+    store.set_meta("round", str(rnd))
+    chosen = _choose_fetches(store, by_ulid, max_show, rnd)
+    for ulid, row in by_ulid.items():
         if row.get("missing_in_cloud") is True:
             continue
         node = store.node(ulid)
         tags = row.get("tags") if isinstance(row.get("tags"), list) else []
         if _needs_show(node, row, role_of(tags)):
-            if attempts >= max_show:
-                store.upsert_node(ulid, state="unindexed", note="deferred")
+            if ulid not in chosen:
+                if not _is_failed(node):      # a failed row keeps its own note and waits its turn
+                    store.upsert_node(ulid, state="unindexed", note=DEFERRED_NOTE)
+                    result.deferred += 1
                 result.unindexed.append(ulid)
-                result.deferred += 1
                 continue
-            attempts += 1
+            store.upsert_node(ulid, last_try_round=rnd)
         _index_one(store, cli, credscan, ulid, row, t, result)
 
     store.set_meta("last_run_at", str(t))
     store.set_meta("last_run_ok", "1")
     return result
+
+
+def _is_failed(node) -> bool:
+    """Unindexed for a reason of its own (show failed, created_at missing, credscan down, ...),
+    as opposed to merely deferred by the budget."""
+    return node is not None and node["state"] == "unindexed" and node["note"] != DEFERRED_NOTE
+
+
+def _choose_fetches(store: Store, by_ulid: dict, max_show: int, rnd: int) -> set[str]:
+    """Which rows may call `show` this round: at most `max_show` of them (C-22).
+
+    Healthy candidates come first: rows already indexed (updates) before the rest (first sight),
+    in listing order. Rows that failed before are tried last, least-recently-tried first
+    (`last_try_round`), so a pile of permanently failing rows can neither starve the healthy
+    ones nor stay untried: with max_show >= 2 one slot per round is kept for the failed rotation;
+    with max_show == 1 the slot goes to it on every other round. Leftover slots flow to either side.
+    """
+    healthy, failed = [], []
+    for ulid, row in by_ulid.items():
+        if row.get("missing_in_cloud") is True:
+            continue
+        node = store.node(ulid)
+        tags = row.get("tags") if isinstance(row.get("tags"), list) else []
+        if not _needs_show(node, row, role_of(tags)):
+            continue
+        (failed if _is_failed(node) else healthy).append((ulid, node))
+    healthy.sort(key=lambda p: not (p[1] and p[1]["indexed_at"] is not None))   # stable
+    failed.sort(key=lambda p: p[1]["last_try_round"] or 0)                      # stable
+    reserve = 1 if failed and (max_show >= 2 or rnd % 2 == 0) else 0
+    h_take = min(len(healthy), max_show - reserve)
+    f_take = min(len(failed), max_show - h_take)
+    picked = healthy[:h_take] + failed[:f_take]
+    return {u for u, _ in picked}
 
 
 def _needs_show(node, row: dict, role: str | None) -> bool:
@@ -227,7 +260,7 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     sha = body_sha256(body)
     same = (node is not None and node["body_sha256"] == sha
             and (node["state"] in ("active", "deleted")
-                 or (node["state"] == "unindexed" and node["note"] == "deferred")))
+                 or (node["state"] == "unindexed" and node["note"] == DEFERRED_NOTE)))
     if same:
         store.upsert_node(ulid, **{**fields, "state": "active", "note": None,
                                    **_gate_meta(store, credscan, ulid, node, title, tags,

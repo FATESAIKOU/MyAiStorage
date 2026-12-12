@@ -13,7 +13,8 @@ from typing import Mapping
 
 STATE_DIR_ENV = "MEMRECALL_STATE_DIR"
 DB_NAME = "index.sqlite3"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+DEFERRED_NOTE = "deferred"   # unindexed only because the round's show budget ran out (C-22)
 INDEX_INCOMPLETE = "索引不完整"
 INDEX_COMPLETE = "索引完整"
 # Tests replace this to move the rule off the real /tmp (pytest's own directories live there).
@@ -28,7 +29,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     state TEXT NOT NULL,          -- active | unindexed | deleted
     note TEXT,                    -- why unindexed (a short code)
     block_reason TEXT,            -- credential pattern names and counts, never content
-    deleted_at INTEGER, indexed_at INTEGER
+    deleted_at INTEGER, indexed_at INTEGER,
+    last_try_round INTEGER        -- round number of the last show attempt (C-22 rotation)
 );
 CREATE TABLE IF NOT EXISTS chunks (ulid TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL,
                                    PRIMARY KEY (ulid, seq));
@@ -99,7 +101,8 @@ class Store:
                     self.db.close()
                     if not create:
                         raise StateDirError("index version mismatch: rerun memrecall index")
-                    self.path.unlink()
+                    for stale in (self.path, self.path.with_name(DB_NAME + "-journal")):
+                        stale.unlink(missing_ok=True)
                     os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
                     self.db = sqlite3.connect(self.path, isolation_level=None)
                     self.db.row_factory = sqlite3.Row

@@ -8,12 +8,12 @@ A failure of either is `Unavailable`; the caller decides what that means.
 from __future__ import annotations
 
 import json
-import re
-import sys
-from datetime import datetime, timezone
 import os
+import re
 import shlex
 import subprocess
+import sys
+from datetime import datetime, timezone
 from typing import Sequence
 
 import yaml
@@ -24,6 +24,7 @@ READ_ONLY_SUBCOMMANDS = frozenset({"search", "show"})
 TIMEOUT_S = 120
 CREDSCAN_CMD_ENV = "MEMRECALL_CREDSCAN_CMD"
 _HIT_LINE = re.compile(r"^  ([a-z0-9-]+): (\d+)$")
+_ISO_STAMP = re.compile(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
 
 
 class Unavailable(Exception):
@@ -48,21 +49,39 @@ def split_document(text: str) -> tuple[str, str]:
     return text[4:end], text[end + 5:]
 
 
-def _normalize_datetimes(value):
+def _utc_text(value: datetime) -> str:
+    value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")   # fractions are dropped
+
+
+def _normalize_datetimes(value, strings: bool = False):
+    """Every YAML datetime becomes UTC `YYYY-MM-DDTHH:MM:SSZ` (C-24). With `strings`, a quoted
+    string that is a whole ISO timestamp is turned the same way, so quoting does not matter."""
     if isinstance(value, datetime):
-        value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return _utc_text(value)
+    if strings and isinstance(value, str) and _ISO_STAMP.match(value):
+        try:
+            return _utc_text(datetime.fromisoformat(value))
+        except ValueError:
+            return value
     if isinstance(value, dict):
-        return {k: _normalize_datetimes(v) for k, v in value.items()}
+        return {k: _normalize_datetimes(v, strings) for k, v in value.items()}
     if isinstance(value, list):
-        return [_normalize_datetimes(v) for v in value]
+        return [_normalize_datetimes(v, strings) for v in value]
     return value
+
+
+def _split_cmd(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        raise Unavailable("command from the environment has unbalanced quotes") from None
 
 
 class AgoraCli:
     def __init__(self, cmd: Sequence[str] | None = None, timeout: float = TIMEOUT_S):
         if cmd is None:
-            cmd = shlex.split(os.environ.get(AGORA_CMD_ENV, "")) or ["agora"]
+            cmd = _split_cmd(os.environ.get(AGORA_CMD_ENV, "")) or ["agora"]
         self.cmd = list(cmd)
         self.timeout = timeout
 
@@ -103,7 +122,10 @@ class AgoraCli:
             raise ShowFailed(str(exc) or "bad show output") from None
         if not isinstance(header, dict):
             raise ShowFailed("show header is not a mapping")
-        return _normalize_datetimes(header), body
+        header = _normalize_datetimes(header)
+        if isinstance(header.get("agora"), dict):     # created_at / updated_at live here
+            header["agora"] = _normalize_datetimes(header["agora"], strings=True)
+        return header, body
 
 
 class CredScan:
@@ -116,7 +138,7 @@ class CredScan:
         self.scratch = scratch_dir
         if cmd is None:
             env = os.environ.get(CREDSCAN_CMD_ENV)
-            cmd = shlex.split(env) if env else [sys.executable, "-m", "agora.credscan"]
+            cmd = _split_cmd(env) if env else [sys.executable, "-m", "agora.credscan"]
         self.cmd = list(cmd)
 
     def scan(self, text: str) -> dict[str, int]:
