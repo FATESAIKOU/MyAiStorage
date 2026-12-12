@@ -223,3 +223,24 @@ def test_c2_validation_comes_before_the_recovery(world, env, monkeypatch, run):
     monkeypatch.setattr(cli, "recover_pending", lambda *a, **k: pytest.fail("recover ran first"))
     code, out, err = run("show", "session", "agora:01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert code == cli.EXIT_INPUT
+
+
+@pytest.mark.parametrize("argv", [("delete", "session", "agora:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--yes"),
+                                  ("edit", "session", "agora:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--add-tag", "t",
+                                   "--expect-tags", "[]"),
+                                  ("continue", "session", "agora:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--agent", "claude")],
+                         ids=["delete", "edit-cas", "continue"])
+def test_c2_fail_closed_commands_read_the_remote_setting_before_any_io(world, env, monkeypatch, run, argv):
+    world(1)
+    monkeypatch.setenv("AGORA_REMOTE_DEADLINE_SECONDS", "nope")
+    monkeypatch.setattr(cli, "recover_pending", lambda *a, **k: pytest.fail("the recovery ran before the setting was read"))
+    code, out, err = run(*argv)
+    assert code == cli.EXIT_INPUT and out == "" and "AGORA_REMOTE_DEADLINE_SECONDS" in err
+    assert calls(env) == []
+
+
+def test_c2_plain_edit_does_not_read_the_remote_setting(world, env, monkeypatch, run):
+    (ulid,) = world(1, local=True)
+    monkeypatch.setenv("AGORA_REMOTE_DEADLINE_SECONDS", "nope")
+    code, out, err = run("edit", "session", _id(ulid), "--add-tag", "t")
+    assert code == 0, err
