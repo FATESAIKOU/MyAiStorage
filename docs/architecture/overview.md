@@ -83,7 +83,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 3. `tui → cli` 只能 lazy。
 4. 新增雙向依賴時，要在這裡記一筆，並寫明哪一邊是 lazy。
 
-**`memrecall`（#738，設計提案）**：與 `agora` 之間只有**子行程（CLI）邊界**，沒有 import；`agora`、`aicomm` 與啟動管理程式不 import `memrecall`（C-17 以 AST 守門）。套件內部：`cli → {retrieve, indexer, store, graph}`；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；`agora_cli` 只用標準庫。無環。
+**`memrecall`（#738，設計提案）**：與 `agora` 之間只有**子行程（CLI）邊界**，沒有 import；`agora`、`aicomm` 與啟動管理程式不 import `memrecall`（C-17 以 AST 守門）。套件內部：`cli → {retrieve, indexer, store, graph, agora_cli}`（`agora_cli` 僅為建構並注入 `indexer` 的組合根）；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；`agora_cli` 只用標準庫＋pyyaml（解析 agora 的 yaml header；datetime 一律正規化成 `…T…Z` 字串）。無環。
 
 ## 公開介面清單（目前收錄的部分）
 
@@ -358,10 +358,10 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ## #738 session 記憶層 `memrecall`（設計提案 v1，待非作者審查）
 
-新增獨立套件 `src/memrecall`（與 `aicomm` 同類），**不 import `agora`，只以子行程呼叫其 CLI**；`agora`、`aicomm` 與啟動管理程式不依賴它。完整設計與契約 C-1～C-18、C-D1～C-D6 見 `docs/design-notes/738-memrecall.md`。
+新增獨立套件 `src/memrecall`（與 `aicomm` 同類），**不 import `agora`，只以子行程呼叫其 CLI**；`agora`、`aicomm` 與啟動管理程式不依賴它。完整設計與契約 C-1～C-25、C-D1～C-D6；PR 切分含 PR-1b（節流、schema_version、datetime 正規化） 見 `docs/design-notes/738-memrecall.md`。
 
-- **依賴方向**：`cli → {retrieve, indexer, store, graph}`；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；`agora_cli` 只用標準庫。無環。
-- **模組**：`agora_cli`（唯讀子行程包裝、`--no-sync`）、`store`（SQLite 單檔：`nodes`／`edges`／`chunks`＋FTS5，0600、不放 `/tmp`）、`indexer`（版本鍵增量、刪除標記、credscan 閘）、`graph`（E1～E4 派生、無環保證、角色樹）、`retrieve`（`Retriever` Protocol＋`FtsGraph`）、`cli`。
+- **依賴方向**：`cli → {retrieve, indexer, store, graph, agora_cli}`（`agora_cli` 僅為建構並注入 `indexer` 的組合根）；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；`agora_cli` 只用標準庫＋pyyaml（解析 agora 的 yaml header；datetime 一律正規化成 `…T…Z` 字串）。無環。
+- **模組**：`agora_cli`（唯讀子行程包裝、`--no-sync`、credscan 子行程包裝）、`store`（SQLite 單檔：`nodes`／`edges`／`chunks`＋FTS5，`meta.schema_version` 不符即重建，0600、不放 `/tmp`；PR-2 起 role 改存 `node_roles` 多 role 全存）、`indexer`（版本鍵增量、單輪 `show` 上限與 `deferred` 續取〔預設 20〕、刪除標記、credscan 閘）、`graph`（E1～E4 派生、無環保證、角色樹）、`retrieve`（`Retriever` Protocol＋`FtsGraph`）、`cli`。
 - **公開介面**：指令 `memrecall = "memrecall.cli:main"`：`find`、`neighbors`、`index`、`status`；退出碼 0（含空陣列）／2 用法錯／3 記憶層不可用（fail-open）。技能 `skills/session-recall/SKILL.md`。
 - **邊界**：圖索引是派生資料，可由 agora 內容完整重建，單向 agora→索引，永不回寫；memrecall 自己不寫任何 session、不加任何 tag（#462／D-29 的 merge 產物依既有決定帶 `role:R`，索引器容受）。agora 本身不新增指令與 header 欄位（可選 d 單：`search --json` 加 `parents`）。
 - 範圍：以上尚未實作；模組行數待 PR-1 之後補。總圖正本三節（模組地圖、依賴方向、公開介面清單）已同步列入 memrecall；本節是摘要。
