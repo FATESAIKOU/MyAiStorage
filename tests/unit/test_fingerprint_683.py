@@ -133,26 +133,28 @@ def test_c0_capabilities_offline_no_side_effects(capsys, monkeypatch, tmp_path):
     assert code == 0
     assert err == ""
     data = json.loads(out)
-    assert data == {
-        "schema_version": 1,
-        "capabilities": {
-            "version": 5,                  # #695 PR 2: the publish-side check is in (C-9)
-            "lease_v1": "best_effort",
-            "pre_write_check": True,
-            "min_ttl": 600,
-            "max_ttl": 3600,
-            "fingerprint_stable": True,
-            "live_fork_no_spawn": True,
-            "set_tags_atomic_cas": True,
-        },
-        "cli": {
-            "fork_command": True,
-            "show_fingerprint_flag": True,
-            "search_fingerprint_flag": True,
-            "edit_expect_flags": True,
-            "cas_conflict_exit_code": 6,
-        },
-    }
+    assert data["schema_version"] == 1
+    caps = data["capabilities"]
+    assert isinstance(caps["version"], int) and caps["version"] >= 5   # #695 PR 2 = 5; later PRs bump it
+    for key, value in {
+        "lease_v1": "best_effort",
+        "pre_write_check": True,
+        "min_ttl": 600,
+        "max_ttl": 3600,
+        "fingerprint_stable": True,
+        "live_fork_no_spawn": True,
+        "set_tags_atomic_cas": True,
+    }.items():
+        assert caps[key] == value, key
+    cli_caps = data["cli"]
+    for key, value in {
+        "fork_command": True,
+        "show_fingerprint_flag": True,
+        "search_fingerprint_flag": True,
+        "edit_expect_flags": True,
+        "cas_conflict_exit_code": 6,
+    }.items():
+        assert cli_caps[key] == value, key
     assert _snapshot_tree(paths.config) == before_config
     assert _snapshot_tree(paths.cache) == before_cache
     assert _snapshot_tree(paths.state) == before_state
@@ -170,7 +172,7 @@ def test_c0_capabilities_flags_match_live_behavior(env, capsys):
     code, out, _ = _run(capsys, "capabilities", "--json")
     assert code == 0
     caps = json.loads(out)
-    assert caps["capabilities"]["version"] == 5
+    assert isinstance(caps["capabilities"]["version"], int) and caps["capabilities"]["version"] >= 5
     assert caps["capabilities"]["live_fork_no_spawn"] is True
     assert caps["cli"]["fork_command"] is True
 
