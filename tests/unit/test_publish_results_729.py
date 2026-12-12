@@ -177,6 +177,73 @@ def test_c2_sent_is_registered_before_the_folder_is_removed(world, monkeypatch):
     assert _only(rows(world))["result"] == "sent"
 
 
+def test_c2_sent_is_registered_before_the_folder_is_removed_even_if_rmtree_raises(world, monkeypatch):
+    """The `done` folder's removal comes after the registration, not before it."""
+    ulid = gen.new_session(world, send=False)
+    real = store.shutil.rmtree
+
+    def boom(path, *a, **kw):
+        if Path(path).parent == world.outbox:
+            raise OSError("rmtree")
+        return real(path, *a, **kw)
+    monkeypatch.setattr(store.shutil, "rmtree", boom)
+    with pytest.raises(OSError, match="rmtree"):
+        store.upload_batch(store.Drive(world), world)
+    assert _only(rows(world))["result"] == "sent"
+
+
+# --- C-2: the other three `rescued` registration points -----------------------------------------------
+
+
+def _rescue_setup(world, monkeypatch, ulid, after, delay=None):
+    trigger = Path(os.environ["FAKE_REMOTE"]).parent / "purge-after.json"
+    trigger.write_text(json.dumps({"after": after, "purge": f"sessions/{ulid}"}), encoding="utf-8")
+    monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
+    if delay:
+        monkeypatch.setenv("FAKE_RCLONE_DELAY", delay)
+    return trigger
+
+
+def _assert_rescued(world, ulid, trigger, before):
+    assert not trigger.exists(), "the purge hook never fired - the test proved nothing"
+    row = _only(rows(world)[before:])
+    assert row["id"] == f"agora:{ulid}" and row["result"] == "rescued" and row["rescued_as"], row
+    assert row["rescued_as"] != f"agora:{ulid}" and row["rescued_as"] != ulid
+
+
+def test_c2_rescue_after_the_recheck_lists_it_gone_is_rescued(world, monkeypatch):
+    """store.py: the re-check listing right before the copies finds the folder gone."""
+    ulid = gen.new_session(world)
+    gen.edit(world, ulid, "再列一次時已被刪")
+    gen.store.Drive(world)                                  # folder id cached
+    trigger = _rescue_setup(world, monkeypatch, ulid, "lsjson", delay="0.2")
+    before = len(rows(world))
+    store.upload_batch(store.Drive(world), world)
+    _assert_rescued(world, ulid, trigger, before)
+
+
+def test_c2_rescue_when_the_folder_goes_during_the_copies_is_rescued(world, monkeypatch):
+    """store.py: the confirmation sees the folder id moved (purged and re-created by our own copy)."""
+    ulid = gen.new_session(world)
+    gen.edit(world, ulid, "copy 期間被刪")
+    trigger = _rescue_setup(world, monkeypatch, ulid, "seg-")
+    before = len(rows(world))
+    store.upload_batch(store.Drive(world), world)
+    _assert_rescued(world, ulid, trigger, before)
+
+
+def test_c2_rescue_from_a_previous_rounds_folder_record_is_rescued(world, monkeypatch):
+    """store.py: an earlier round died after copying (its folder record names an id that is gone now)."""
+    ulid = gen.new_session(world)
+    gen.edit(world, ulid, "上一輪留下紀錄")
+    on_drive = sorted(f.name for f in (gen._remote(world) / ulid).iterdir())      # all of it is "ours" from that round
+    store._note_folder_record(world, ulid, "an-id-from-an-earlier-round", on_drive, lambda *_: None)
+    before = len(rows(world))
+    store.upload_batch(store.Drive(world), world)
+    row = _only(rows(world)[before:])
+    assert row["result"] == "rescued" and row["rescued_as"], row
+
+
 # --- C-3: the same refusal as the markers and the exit code ----------------------------------------
 
 
@@ -392,7 +459,7 @@ def test_c6_reader_a_roll_between_open_and_read_is_not_a_loss(tmp_path, monkeypa
     def open_then_roll(path):
         fd = real_open(path)
         calls.append(path.name)
-        if len(calls) == 2:               # the main file is open; the roll lands before `.1` is looked at
+        if len(calls) == 1:               # the main file is open (it must be first); the roll lands before `.1` is looked at
             os.replace(main, old)
             put(main, 2, ["e", "f"])
         return fd
@@ -402,6 +469,17 @@ def test_c6_reader_a_roll_between_open_and_read_is_not_a_loss(tmp_path, monkeypa
     assert ids(got) == ["d"] and not lost
     got, cur3, lost = pr.read_new(tmp_path, cur2)
     assert ids(got) == ["e", "f"] and not lost and cur3[0] == 2
+
+
+def test_c6_reader_a_main_file_two_generations_ahead_of_the_rolled_one_is_lost(tmp_path):
+    main, old = tmp_path / pr.RESULTS_FILE, tmp_path / pr.ROLLED_FILE
+    put(old, 1, ["a"])
+    _, cur, _ = pr.read_new(tmp_path, None)
+    assert cur[0] == 1
+    put(old, 1, ["b"])
+    put(main, 3, ["c"])                   # a generation (2) went by between `.1` and the main file
+    got, cur2, lost = pr.read_new(tmp_path, cur)
+    assert lost and ids(got) == ["b", "c"] and cur2[0] == 3
 
 
 def test_c6_reader_an_offset_past_the_end_reads_from_zero_and_is_lost(tmp_path):
