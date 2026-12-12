@@ -180,3 +180,23 @@ def test_probe_6_empty_channel(tmp_path):
         n, n304, _b = w.count(lambda: w.read(Target(recipient=ME)))
         tot += n; tot304 += n304
     row("6a to-me, one empty channel + one with msgs, 10 reads", tot, tot304)
+
+
+def test_probe_7_cost_of_one_message_wait_then_read(tmp_path):
+    w = World(tmp_path, [ent(1)])
+    for i in range(5):
+        w.post(1, i)
+    w.read(Target(recipient=ME))
+    for _ in range(3):
+        w.app.check(Target(recipient=ME))
+        w.read(Target(recipient=ME))
+    w.post(1, 30)
+    log = []
+    for step, fn in [("check(finds it)", lambda: w.app.check(Target(recipient=ME))),
+                     ("read(delivers)", lambda: w.read(Target(recipient=ME))),
+                     ("check", lambda: w.app.check(Target(recipient=ME))),
+                     ("check", lambda: w.app.check(Target(recipient=ME))),
+                     ("read", lambda: w.read(Target(recipient=ME)))]:
+        n, n304, _b = w.count(fn)
+        log.append(f"{step}:{n}/{n304}")
+    row("7 one new message, wait→read→wait… (requests/304 per step) " + " ".join(log), 0, 0)

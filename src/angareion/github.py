@@ -717,10 +717,10 @@ class GitHubIssuesBackend:
         """
         pages = pages_to_read(entity, cursor)
         wants_floor = new_recipient and recipient is not None and mentioned is None
-        # Only a single-page channel reads with validators (C-R12: other pages are unconditional).
+        # Each page validates on its own key and its own start (#767): a channel inside a rollover
+        # grace period used to read every page unconditionally on every read.
         validating = (
             conditional
-            and len(pages) == 1
             and self._read_validators is not None
             and self._read_generation is not None
         )
