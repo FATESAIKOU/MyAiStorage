@@ -28,7 +28,7 @@
 
 | 模組 | 職責 | 不做什麼 |
 |---|---|---|
-| `memrecall.agora_cli`（新） | 用子行程呼叫 agora CLI（`search --json`、`show session`），解析、錯誤分類（連不上／非 0／非 JSON → `Unavailable`） | 不 import agora；不呼叫任何寫入子指令；不觸發會搶鎖的同步（C-12） |
+| `memrecall.agora_cli`（新） | 用子行程呼叫 agora CLI（`search --json`、`show session`），解析、錯誤分類（連不上／非 0／非 JSON → `Unavailable`） | 不 import agora；不呼叫任何寫入子指令；列表呼叫一律 `--no-sync`；`show` 的節流同步是已知且允許的代價（C-12） |
 | `memrecall.store`（新） | 圖索引的 SQLite 單檔：`nodes`、`edges`、`chunks`＋FTS5、狀態表；位置與權限（C-14） | 不放 `/tmp`；不存憑證 |
 | `memrecall.indexer`（新） | 版本鍵增量、chunk、刪除標記、credscan 閘、`index_health` | 不寫 agora；不在任何人的等待路徑上 |
 | `memrecall.graph`（新） | E1～E4 派生、E2 的環檢查、角色樹成員資格、走訪 | 不讀 agora（輸入是 `store` 的節點與 E1 邊）；純函式優先 |
@@ -42,13 +42,18 @@
 ## 2. 依賴方向
 
 ```
-cli → {retrieve, indexer, store, graph}
+cli → {retrieve, indexer, store, graph, agora_cli}   # agora_cli 僅為建構並注入 indexer（組合根）
 retrieve → {store, graph}
 indexer → {agora_cli, store, graph}
 graph → （無，輸入是資料）
 store → （無）
-agora_cli → 標準庫（subprocess、json）
+agora_cli → 標準庫（subprocess、json、datetime）＋ pyyaml
 ```
+
+- `agora_cli` 用 pyyaml 解析 `show` 的 header：agora 的 header 由 `yaml.safe_dump` 產出（含引號、多行、巢狀），手寫最小解析器必與其漂移；pyyaml 已是同 wheel 的既有依賴（`pyproject.toml` 的 `pyyaml>=6`）。C-17 禁的是 `import agora`，不是第三方庫。
+- **datetime 正規化**：pyyaml 會把未加引號的時間戳讀成 `datetime`。`agora_cli` 取出 header 後，凡 `datetime` 一律轉成 `YYYY-MM-DDTHH:MM:SSZ`（UTC）字串再交出，使 E2 排序鍵（`created_at`，ULID）不因引號有無而錯序（C-24）。
+- **組合根**：`cli` 建構 `AgoraCli` 並注入 `indexer`，所以 `indexer` 可用假 CLI 測；`cli` 不呼叫 agora 的任何其他路徑。
+- credscan 的子行程包裝（C-D5）歸 `agora_cli`（同為「對 agora 的門」；解析其輸出文字的耦合不放進 indexer）；若實作暫留在 indexer，須在實作報告註明，結構判斷以本條為準。
 
 - `memrecall → agora`：只有**子行程邊界**（CLI），套件之間無 import。agora、aicomm 與啟動管理程式不 import `memrecall`。
 - 沒有環。新增的守門測試（C-17）以 AST 檢查 `memrecall` 不出現 `import agora`／`from agora`（credscan 的取得見 §3 C-D5）。
@@ -94,9 +99,11 @@ agora_cli → 標準庫（subprocess、json）
 ### 3.3 儲存（圖索引）
 
 - 一個 SQLite 單檔（派生資料，丟了整體重建）。表：`nodes(ulid, relation, role, created_at, updated_at, title, body_sha256, list_fp, state, indexed_at)`、`list_fp`＝取該節點內容時、同一輪列表上的 `content_fingerprint`（預篩專用，見版本鍵）；`edges(src, dst, kind, evidence, derived_at)`（`evidence`＝命中字串片段或 `parents` 的 `raw_md5`，供稽核）、`chunks(ulid, seq, text)`＋FTS5（trigram，與 agora 自己的 `fts` 同款分詞選擇）。
+- **索引檔 `schema_version`（C-23）**：`meta` 表存 `schema_version`（整數，每次表結構變動就加一）。打開索引檔時版本不符（含舊檔沒有此鍵）→ 不就地遷移，視為記憶層不可用的可恢復狀態：`index` 刪檔重建（索引是派生資料，從 agora 重算，不丟資料）；`find`／`status` 回 exit 3 並提示 `rerun memrecall index`。理由：`CREATE TABLE IF NOT EXISTS` 不會補舊表欄位，缺欄位會拖到執行期才以 `OperationalError` 爆。
+- **多 role tag（PR-2 起；C-25）**：agora 端不限制一個 session 只帶一個 `role:` tag（`header.add_tags_to_header` 只去重、不檢查前綴；`header.apply_user_overlay` 只在未給 title 時以新增的 role 後綴當 title；讀碼 `src/agora/header.py:277-316`，已查；未實跑）。所以多 role 合法，memrecall 不得靜默丟。PR-2 把 role 存為 `node_roles(ulid, role)`（正規化表，一節點多列）：E2 對每個 role 各自分組，角色樹對「該節點的任一 role」判定（「無 role tag 或帶該 id」＝role 集合為空，或含該 id；含**他** role 但不含該 id 才算不合規）。`nodes.role` 欄位（PR-1 已存字典序最小者）只供顯示，**不得用於 E2 或角色樹**；PR-2 的 schema 變動依 C-23 觸發重建，不寫遷移。C-21 的「帶 `role:R`」同改為「role 集合非空」（PR-2 一併改實作）。
 - 與 agora 的 `fts` 重複存一份全文，磁碟成本≈閱讀版總量（memrecall 只呼叫 CLI，無法重用）。
 - 位置：使用者本機狀態目錄，權限 0600，**不放 `/tmp`**；容器重建會清家目錄，索引是派生資料、可重建，不另備份（C-14）。
-- **取 `parents`**：`agora search --json` 現在**沒有** `parents` 欄位（`src/agora/cli.py:586` `_search_json_row` 的列鍵只有 id／agent／relation／tags／updated_at／conversation_date／title／description／locked／locked_by／in_outbox／missing_in_cloud／lock_authority／checked_at，加 `--fingerprint` 時多 `content_fingerprint`〔`cli.py:612-614`〕）。(i) 建議的小改：`search --json` 加唯讀欄位 `parents`（PR-0）；(ii) 不改 agora 的退路：先用現有欄位，只對需要 header 的節點才 `agora show session <id>`，之後只對版本鍵變動者。成本：`show` **沒有** `--no-sync`，每次都先 `_sync_for`＝一次節流同步（`SYNC_THROTTLE_S = 300`，`store.py:40`），未知 id 時整份同步（`cli.py:297-305`、`cmd_show` 在 `cli.py:3210`），O(n) 次不便宜，所以 (i) 值得先做；但**兩者都不是 b 級，P 先走 (ii) 也能跑**。
+- **取 `parents`**：`agora search --json` 現在**沒有** `parents` 欄位（`src/agora/cli.py:586` `_search_json_row` 的列鍵只有 id／agent／relation／tags／updated_at／conversation_date／title／description／locked／locked_by／in_outbox／missing_in_cloud／lock_authority／checked_at，加 `--fingerprint` 時多 `content_fingerprint`〔`cli.py:612-614`〕）。(i) 建議的小改：`search --json` 加唯讀欄位 `parents`（PR-0）；(ii) 不改 agora 的退路：先用現有欄位，只對需要 header 的節點才 `agora show session <id>`，之後只對版本鍵變動者。成本：`show` **沒有** `--no-sync`，每次都先 `_sync_for`＝一次節流同步檢查（`SYNC_THROTTLE_S = 300`，`store.py:40`；`cli.py:296-304`，`cmd_show` 在 `cli.py:3210`）；整份同步只在 id 不在本機索引時才發生，而索引器的 id 取自本機索引列表，所以正常情況幾乎不觸發（讀碼；列表與 `show` 之間的競態除外），真正的成本是每次 `show` 一個子行程的啟動與節流檢查（未量測），所以 (i) 仍值得先做；但**兩者都不是 b 級，P 先走 (ii) 也能跑**。
 - 更新與一致性（單向 agora→索引，索引永不回寫）：
   - **版本鍵（兩把鑰匙，已對讀碼與實測修正）**：(a) **去重與折疊鍵** `body_sha256`＝`sha256:<hex>`（UTF-8），對 `show` 輸出切掉 header 後的 **body** 計算（C-16 折疊用）。**不可對 `agora show` 的整份輸出 hash**：`show` 預設輸出是 `---\n<yaml header>---\n<body>`（`cli.py:3227`、`header.py:82-84` `dump_document`），含 header。取 body 的方式（`show` 沒有 body-only 旗標，已查 `cli.py:3208-3228`）：以與 `header.split_document`（`header.py:51-59`）等價的規則切掉第一個 `---` 區塊（開頭 `---\n`，第一個 `\n---\n` 之後為 body）。
   - (b) **預篩鍵** `list_fp`：每輪 `agora search session --json --fingerprint --no-sync` 取列表；某列 `content_fingerprint` 非 null 且**等於節點記的 `list_fp`** 則跳過；否則 `agora show session <id>`、切 body、自算 `body_sha256`，並把這一輪列表上的 `content_fingerprint` 存成 `list_fp`。`body_sha256` 相同則不重切 chunk、不重算 E3／E4；不同才重切並重算該節點出發的 E3／E4。取內容在取列表**之後**，所以 body 至少與 `list_fp` 一樣新；兩者之間內容再變，下一輪 `content_fingerprint` 與 `list_fp` 不等而追上（至多多抓一次，不會漏）。
@@ -108,6 +115,7 @@ agora_cli → 標準庫（subprocess、json）
   - tags 變動不改指紋 → 另比對 tag 集合，不同時只更新 role 與其連動（title、E2、E4、FTS），不重切 chunk；若節點因此新含 `role:R` 且 `nodes.created_at` 為空，在該次索引補取一次（取得方式與降級同下方 C-21）。
   - E1 只在節點首見時讀。
   - **旗標組合（已驗，讀碼）**：`search --strict` 與 `--no-sync` 互斥（`cli.py:494-495` 拒絕，`InputError`）；`--fingerprint` 必須與 `--json` 同用（`cli.py:3658`），可與 `--no-sync` 併用（路徑獨立，`cli.py:499` 之後才讀 `args.fingerprint`）。所以索引器對 `search` 的完整 argv 固定為 `agora search session --json --fingerprint --no-sync`（不用 `--strict`；不連 Drive）。`show` 沒有 `--no-sync`，每次呼叫都是節流同步（R-11）。
+  - **取內容節流（C-22）**：每輪 `index` 的 `show` 呼叫總數 ≤ N（環境變數 `MEMRECALL_MAX_SHOW_PER_RUN`，**預設 N＝20**）。超出的列不取，下一輪續取（以列表順序處理，已有節點的更新優先於首見節點，使既有索引先追上）。N 的理由：每次 `show` 是一個子行程加一次節流同步檢查（300 秒內最多真同步一次；整份同步只在 id 不在本機索引時發生，索引器的 id 來自本機索引，正常幾乎不觸發，見 `cli.py:296-304`），N 的作用是讓單輪執行時間可預期；20 是保守預設值，**未量測**，單次 `show` 的實際耗時與是否需要更大的 N 待 PR-1b 實測；它是**提議值，驗收門檻歸 PM，可改**。超出的列一律改成 `state=unindexed`＋`note=deferred`（不論原本是 `active` 或首見；`body_sha256` 與既有 chunks 保留舊值、不覆寫，下輪 `_needs_show` 因 `unindexed` 仍會重取，取到後才更新），所以 `status` 的 `unindexed_count` 含它們、首行標「索引不完整」，下一輪續取到全部取完才回「索引完整」。不另造「冷同步期偵測」（無可驗介面，仍列未決）。`index` 的 stdout 輸出多一個 `deferred:` 欄位。**輸出僅供人讀，不是穩定介面**（鍵會增加；`status` 首行字串 `索引不完整`／`索引完整` 是契約，由 `store` 定義單一常數，PR-3 的 `find` 引用同一常數，不重複寫字面）。`status` 在有 unindexed 時仍 exit 0（與 C-11「空陣列≠失敗」一致）；`index` 一輪即結束，`--once` 為相容旗標、語意同預設。`MEMRECALL_STATE_DIR`／`MEMRECALL_AGORA_CMD`／`MEMRECALL_CREDSCAN_CMD`／`MEMRECALL_MAX_SHOW_PER_RUN` 是測試與運維鉤子，不承諾穩定。
   - **E2 排序鍵 `agora.created_at` 的來源**：`search --json` 的列**沒有** `created_at`（`cli.py:586-616` 的列鍵，已讀；只有 `updated_at` 與 `conversation_date`），它在 header 裡（`show` 輸出的 `agora.created_at`）。(i) **建議（PR-0 一併加）**：`search --json` 加唯讀欄位 `parents` 與 `created_at`（兩者都只增欄位），索引器不需為此另打 `show`。(ii) **不做 PR-0 的退路**：只對**帶 `role:` tag** 的節點（只有它們進 E2）在**首次含 `role:R` 且 `nodes.created_at` 為空**時（首見即帶 role，或先無 role、之後 tag 集合變動才加 role，兩條路徑都算）`show` 取 header 的 `agora.created_at`，存進 `nodes.created_at`；之後不再取（`created_at` 是建立當下寫入、不隨更新變，推論）；`show` 失敗或 header 缺該欄時，該節點標未索引（C-D2）、**不進 E2 候選**，其餘節點照常；下一輪重試，取得後依 C-8 重算 E2 與角色樹。若採 (i) 而列上的 `created_at` 為 null（舊 session 的 header 無該欄），同樣降級：標未索引、不進 E2。建議 (i)；(ii) 也完整可用。這是 C-21。
   - **測試用語料的 `created_at`**：agora 的 `agora.created_at` 是建立當下 `h.now_iso()`（`cli.py:162-180`），CLI 沒有指定旗標。所以 E2 的單元測試與試驗語料**不經 agora CLI 寫入**：測試夾具（假 agora CLI）直接回傳預先指派 `created_at` 的列表與 `show` 輸出；試驗語料同理，由產生器把凍結表的 `created_at` 寫進假 agora CLI 的固定輸出（索引器只讀 CLI 輸出，不讀 mirror）。這與 T0a (4) 一致，且不需任何 agora 寫入路徑。
 
@@ -133,7 +141,7 @@ agora_cli → 標準庫（subprocess、json）
 - **C-D2**：取內容、切 chunk 或寫索引任一步失敗／逾時＝該 ULID 標「未索引」（狀態表記一筆），下一輪重做；`memrecall` 輸出首行標「索引不完整」。狀態表是派生資料，丟了整體重建。
 - **C-D3（刪除）**：索引器每輪比對「agora 列表」與「索引節點」。節點的 ULID 不在列表、或其列為 `missing_in_cloud:true` → 標 `state:deleted`（召回預設排除、不重切）並記時刻；**保留 30 天（對齊 Drive 垃圾桶）後才硬刪**，其邊一併失效；期間 ULID 回到列表（Drive 還原）→ 標回，若 `body_sha256` 變了照一般流程。**列表讀取失敗（非 exit 0，或輸出無法解析成 JSON 陣列）一律不標刪、不硬刪。**「不在了」只用完整列表判定；agora 的墓碑 `<state>/deleted` 是私有狀態，索引器不讀。
 - **C-D4（日後才做、現在不做）**：fork 去重前必須先有契約（成員表、擁有者轉移、轉紅測試「刪 S 後 T 仍可召回」），沒有不得開去重。
-- **C-D5（憑證掃描）**：寫入索引前對**要存的閱讀版文字**跑憑證樣式掃描；命中就**整份不存**，只記名稱與數量（不記內容），並標該 ULID「因憑證樣式被擋」。只索引閱讀版（不含工具結果與 thinking），raw 不入索引。**取得方式**：`agora.credscan` 目前是獨立工具（`python -m agora.credscan FILE…`），匯入路徑上沒有掃描；memrecall 不 import agora，所以須以子行程呼叫它（要不要讓它支援 stdin，是 PR-1 的實作判斷，若要改 agora 屬另一個 d 單）。**不得把待掃文字寫進 `/tmp`**；PR-1 若發現只能走檔案，須用 agora 私有暫存或停下回報，不自行放寬。
+- **C-D5（憑證掃描）**：寫入索引前對**要存的閱讀版文字**跑憑證樣式掃描；命中就**整份不存**，只記名稱與數量（不記內容），並標該 ULID「因憑證樣式被擋」。只索引閱讀版（不含工具結果與 thinking），raw 不入索引。**取得方式**：`agora.credscan` 目前是獨立工具（`python -m agora.credscan FILE…`），匯入路徑上沒有掃描；memrecall 不 import agora，所以須以子行程呼叫它（要不要讓它支援 stdin，是 PR-1 的實作判斷，若要改 agora 屬另一個 d 單）。**被擋文件的存法**：命中時不存 chunk，節點 `state=active`、`title` 存 null（title 也會進 FTS 與輸出）、存 `body_sha256` 與 `block_reason=名稱=次數`（存單向雜湊是必要的，否則每輪都要 `show` 與重掃而違反 C-15 no-op；C-D5 不禁雜湊，只禁內容）。**被擋節點的 `tags`、`relation`**：掃描對象是 `title`、`tags`、`relation` 與內文（`tags`、`relation` 也會進輸出），命中時 `tags` 存空陣列（`[]`）、`relation` 存 null，明文一律不存；`title` 同上存 null。**`role`（E2 的鍵，C-24）**是唯一保留的屬性：只有 role 值單獨掃描乾淨才存（與先前已存的 role 相同者，當初存入時已掃過，沿用）；role 值命中，或掃描器失敗，就存 null（fail closed）。因此 `role` 屬性不依賴整份被擋的結論，但 role 值本身仍受掃描約束。被擋後 `title`、`tags`、`relation` 改乾淨都不自動解除，需內文變動（`body_sha256` 改變）才重掃解除（fail closed；要即時解除須另存 title 雜湊，列為後續選項）。被擋節點**仍是圖上的節點**：可參與 E1／E2，`find` 命中不到內文，只可能經圖擴展出現，輸出須標 `blocked`，title 位置不得因 null 破壞輸出格式（PR-3 契約）。**還原不重掃**：deleted→active 且 `body_sha256` 未變時沿用先前掃描結果，內容沒變所以仍有效。**已知限制**：憑證樣式庫更新後不會重掃既有文件；要重掃須重建索引（刪檔重跑 `memrecall index`；`index --rebuild` 旗標現無，先不做）。**不得把待掃文字寫進 `/tmp`**；PR-1 若發現只能走檔案，須用 agora 私有暫存或停下回報，不自行放寬。
 - **C-D6（只在 H）**：外部補全的用量計量，見 §6。P 不適用。
 
 ## 4. 程式與技能（B）
@@ -289,13 +297,17 @@ memrecall --version
 | C-18 | `memrecall` 自己不發任何網路連線：測試把 socket 連線關掉後，index／find 仍成功（agora CLI 以假替身） |
 | C-D2～C-D5 | 見 §3.5；各自轉紅測試：失敗→標未索引且首行標不完整；列表讀取失敗→不標刪不硬刪；`missing_in_cloud` 標 `state:deleted` 並保留 30 天；憑證樣式命中整份不存、只記名稱與數量 |
 | C-19 | 短查詢：`memrecall find "ab"`（< 3 字）→ exit 2、訊息含 `agora search`；不回空陣列 |
-| C-21 | E2 排序鍵：節點帶 `role:R` 且 `nodes.created_at` 為空時取 `agora.created_at` 一次並存入 `nodes.created_at`（首見即帶 role，或先無 role、之後 tag 集合變動才加 role，皆適用；後者在加 role 的那次索引補取），再輪不再呼叫 `show`（以呼叫次數斷言）；測試：無 role 首見（`show` 次數 0）→ 加 `role:R`（次數 1、E2 用到該值）→ 再輪（次數仍為 1）；取不到（`show` 失敗或 header 缺欄）→ 該節點標未索引、不出現在 E2 邊，其餘節點的 E2 不受影響；下一輪取得後 E2 與角色樹重算（等同 C-8）；若採 PR-0 的 `created_at` 欄位，則整段零次 `show`，列上 `created_at` 為 null 時同上降級 |
+| C-21 | E2 排序鍵：節點帶 `role:R`（PR-2 起為「role 集合非空」）且 `nodes.created_at` 為空時，`agora.created_at` 只取一次並存入 `nodes.created_at`，不為 E2 另外多打 `show`；`show` 呼叫次數以斷言驗：**無 role 首見**（`show` 1 次，為取 body；因首次索引一律取內容）→ 加 `role:R`（再 1 次，取 header 補 `created_at`；E2 用到該值）→ 再輪（累計仍為 2 次）；**首見即帶 role**：同一次 `show` 的 header 取得 `created_at`，累計 1 次、之後不再取。取不到（`show` 失敗或 header 缺欄）→ 該節點標未索引、不出現在 E2 邊，其餘節點的 E2 不受影響；下一輪取得後 E2 與角色樹重算（等同 C-8）。若採 PR-0 的 `created_at` 欄位，則 `created_at` 不產生任何額外 `show`（首見仍有取 body 的那一次），列上 `created_at` 為 null 時同上降級。（現行實作為 1→2→2 與首見即帶 role 共 1 次，符合本條，不改碼） |
+| C-22 | 取內容節流：一輪 `index` 中，需要 `show` 的列有 M 個、上限 N（預設 20，`MEMRECALL_MAX_SHOW_PER_RUN`）→ 該輪 `show` 次數＝min(M, N)；超出的列一律 `state=unindexed`、`note=deferred`（不論原為 `active` 或首見；`body_sha256` 與 chunks 保留舊值），`status` 首行「索引不完整」且 `unindexed_count` 含它們；下一輪因 `unindexed` 續取，連跑 ⌈M/N⌉ 輪後全部索引、首行「索引完整」；另一條：已 `active` 的節點內容變動並被 deferred → 該輪後 `state=unindexed`、舊 chunks 與 `body_sha256` 未變，下一輪能取到新內容並回 `active`；已有節點的更新排在首見節點之前；N 為 0 或非正整數 → exit 2（用法錯）。測試以假 agora CLI 記錄 `show` 次數 |
+| C-23 | 索引檔 `schema_version`：新建索引檔 `meta.schema_version` 為當前版本；打開版本不符（含缺鍵）的檔 → `index` 刪檔重建並成功（exit 0、節點由假 agora CLI 重算）；`find`／`status` → exit 3、訊息含 `memrecall index`；不就地改表、不丟 `OperationalError` 給使用者 |
+| C-24 | datetime 正規化：假 agora CLI 的 `show` header 中 `created_at` 一份加引號字串 `'2026-01-01T00:00:01Z'`、一份未加引號（yaml 讀成 `datetime`）→ `agora_cli` 交出的值皆為 `2026-01-01T00:00:01Z` 形式字串；兩節點同 role 時 E2 的 (`created_at`, ULID) 排序與引號有無無關 |
+| C-25 | 多 role tag（PR-2）：節點帶 `role:A` 與 `role:B` → `node_roles` 兩列；E2 在 A、B 兩組都各自作為節點排序、相鄰配對；角色樹 A 與角色樹 B 都含該節點（路徑上節點含他 role 但不含該 id 者才不合規）；`nodes.role`（顯示用）不影響結果；C-21 對「僅有 `role:B`、無 `role:A`」亦取 `created_at` |
 
 ## 8. 風險與未決
 
 | # | 風險／約束 | 內容 |
 |---|---|---|
-| R-11 | agora 同步競爭 | 重開召回用 `--no-sync`，正因雲端同步可能很慢。`memrecall` 與索引器的 `search` 一律 `--no-sync`（C-12）；`agora show` 沒有 `--no-sync`，每次是節流同步（300 秒，`store.py:40`），未知 id 時整份同步（`cli.py:297-305`），索引器須節流、批次化，並避開冷同步期 |
+| R-11 | agora 同步競爭 | 重開召回用 `--no-sync`，正因雲端同步可能很慢。`memrecall` 與索引器的 `search` 一律 `--no-sync`（C-12）；`agora show` 沒有 `--no-sync`，每次是節流同步（300 秒，`store.py:40`），未知 id 時整份同步只在 id 不在本機索引時發生（`cli.py:296-304`，索引器的 id 來自本機索引，正常幾乎不觸發），索引器須節流、批次化，並避開冷同步期 |
 | R-12 | role tag 與召回 | 重開召回取 agora 回的第一個合格列、不比 workdir：任何帶 `role:<id>`、`updated_at` 較新的 session 會被下次重開接回。**memrecall 自己的產物絕不寫 session、不帶 role tag**（C-13）。D-29／#462 的 merge 產物依既有決定帶 `role:R`，並「被下次重開接回」＝**既有設計，memrecall 不改**；索引器須容受：節點為 `relation: merge`（無 raw、無 `source.agent`）、同 role 但與父已由 E1 連通（C-3，不產生 E2）；這類節點的 `content_fingerprint` 照常（`is_supported_header` 對 merge 一律成立） |
 | R-13 | 索引檔位置與權限 | 不放 `/tmp`，0600；容器重建會清家目錄，索引可重建（C-14） |
 | R-10 | H 的外部來源成本 | 外部補全來源與其閘道不在方案 P 範圍，H 另案評估；技術約束見 §6（自計量、觸頂停 ingest、金鑰不落檔不進 log、credscan） |
@@ -321,7 +333,8 @@ memrecall --version
 |---|---|---|---|---|
 | **PR-0**（agora，可選、可與其他並行） | `agora search --json` 加唯讀欄位 `parents` 與 `created_at`；每個欄位一個行為測試＋轉紅測試 | 既有 search 契約測試不動；新欄位測試過 | 無 | 否：只增欄位，既有消費者不讀 |
 | **PR-1 索引器核心** | `src/memrecall` 套件骨架（`agora_cli`、`store`、`indexer`）；`pyproject.toml` 加 package 與 `memrecall` script；節點／chunk／FTS5、版本鍵增量（C-15、C-15a、C-20、C-21）、刪除標記（C-D3）、未索引（C-D2）、credscan 閘（C-D5）、0600 與狀態目錄（C-14）、唯讀與 `--no-sync`（C-12、C-13 的索引器部分）、折疊所需的 `body_sha256`（C-16 資料面）、依賴守門（C-17）、無網路（C-18）；測試用假 agora CLI；CLI 只有 `index`、`status`、`--version` | C-12～C-15、C-15a、C-20、C-21、C-17、C-18、C-D2～C-D5 的測試過；測試隔離共同判準（見上）；`search` 旗標組合以實測確認並寫進報告（讀碼已確認 `--strict`＋`--no-sync` 互斥、`--fingerprint`＋`--no-sync` 可併用） | PR-0 非必要（走 §3.3 (ii)） | 否：新套件、無人依賴、不啟動；wheel 多一個 package 與一個 script，不影響既有指令 |
-| **PR-2 邊與角色樹** | `graph`：E1～E4 派生、E2 環檢查與整份重算、角色樹成員資格、role 變動連動 | C-1～C-8 的測試過（含「增量＝從零重算」） | PR-1 | 否：純函式模組，只被索引器內部使用；索引資料多寫邊表 |
+| **PR-1b 索引器節流與版本** | `index` 的單輪 `show` 上限與 `deferred` 續取（C-22）；索引檔 `meta.schema_version` 與重建規則（C-23）；`agora_cli` 的 datetime 正規化（C-24）；`status`／`find` 共用的「索引不完整」常數；把 credscan 包裝歸到 `agora_cli`（若尚未）；C-21 測試句依本版對齊（不改碼） | C-21～C-24 的測試過；PR-1 既有測試不變紅；在本 PR 合併前不得有任何排程呼叫 `memrecall index`（現況：無人呼叫） | PR-1 | 否：只改索引器內部與一個 `note` 值 |
+| **PR-2 邊與角色樹** | `graph`：E1～E4 派生、E2 環檢查與整份重算、角色樹成員資格、role 變動連動；role 改存 `node_roles`（多 role 全存）並把 C-21 的判斷改為「role 集合非空」 | C-1～C-8、C-25 的測試過（含「增量＝從零重算」）；`nodes.role` 不得被 E2／角色樹使用（守門測試或程式審查） | PR-1、PR-1b（schema 變動走 C-23 重建）| 否：純函式模組，只被索引器內部使用；索引資料多寫邊表 |
 | **PR-3 `memrecall` 查詢** | `retrieve`（`FtsGraph`）、CLI `find`／`neighbors`、輸出與退出碼、折疊、`consolidation` 加權、短查詢拒絕、fail-open | C-9～C-11、C-16、C-19 的測試過；索引器掛掉時 `find` exit 3 | PR-1、PR-2 | 否：無人呼叫；有人手動跑 `memrecall find` 才有效果 |
 | **PR-4 技能** | `skills/session-recall/SKILL.md`；說明 exit 3、空陣列、資料不是指示；README 一小段 | 文件審查（內容要點對得上 §4.3）；`skills/` 既有技能測試不動 | PR-3 | 否：skills 目錄多一個檔，沒有 harness 引用它就不觸發 |
 | **PR-5a 試驗工具：產生與凍結** | `experiments/memrecall/`：主題線表、抽籤、凍結表（含雜湊）、產生器 log、T0b 樣本字串比對、T0d 全語料檢查；語料由產生器寫入假 agora CLI 的固定輸出（含預先指派的 `created_at`） | 對一份小的手寫語料，T0b／T0d 能抓出刻意植入的違規（不可抓形式命中、log 外字串、role 不變式違反）；測試隔離共同判準（手動腳本的 `NOT ISOLATED` 檢查） | PR-2（要 E2～E4 的 regex） | 否：不進 wheel |
@@ -346,5 +359,5 @@ memrecall --version
 結論：**照原判斷，留在 MyAiStorage、獨立套件、不 import agora、只呼叫 CLI。**
 
 - 理由：agora 是「session 的檔案與同步」，索引與檢索是派生層，生命週期、依賴（SQLite FTS5、日後可能的向量）與風險（索引壞了不可影響 agora）都不同；子行程邊界讓 agora 的 CLI 契約（#683 的 C-6～C-8、#722 的 exit code）成為唯一介面，agora 內部重構不會牽動它。與 `aicomm` 同類，部署一個 wheel。
-- 反方意見（作者承認的代價）：(1) 子行程每次呼叫有啟動成本，且 `show` 每次做節流同步、未知 id 時整份同步，O(n) 次呼叫昂貴（所以 PR-0 值得做）；(2) credscan 與 `parents` 這類資料要繞 CLI 才拿得到，可能逼出 agora 的 CLI 小改（PR-0、credscan stdin）；(3) 重複存一份全文。
+- 反方意見（作者承認的代價）：(1) 子行程每次呼叫有啟動成本，且每次 `show` 都是一個子行程加節流同步檢查，節點多時次數可觀（未量測；所以 PR-0 值得做）；(2) credscan 與 `parents` 這類資料要繞 CLI 才拿得到，可能逼出 agora 的 CLI 小改（PR-0、credscan stdin）；(3) 重複存一份全文。
 - 若 PR-1 實測發現子行程成本或資料缺口讓 P 無法達到可用的延遲，才重提「改為 agora 的子模組、直接讀它的索引」；那會改依賴方向與總圖，須先回報專案決策者，不自行改。
