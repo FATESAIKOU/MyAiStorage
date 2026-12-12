@@ -350,6 +350,17 @@ REV_V4_NEW_SENTENCES = IMPL_V4_NEW_SENTENCES
 #: merged line is the only undeliverable line v4 carries.
 IMPL_V4_KEY_SENTENCES = IMPL_V3_KEY_SENTENCES + IMPL_V4_NEW_SENTENCES
 REV_V4_KEY_SENTENCES = REV_V3_KEY_SENTENCES + REV_V4_NEW_SENTENCES
+#: `impl`/`rev` v5 (#739) keep every v4 sentence and add the 「可用技能」 subsection
+#: (ponytail skills, referenced by name only; no skill text is pasted). Whole
+#: sentences, verbatim.
+IMPL_V5_NEW_SENTENCES = (
+    "可用技能（唯讀參考，專案指示與本 harness 優先）：ponytail（最小改動、答覆列出略過項與風險）、ponytail-review（審 diff：bug／安全／負載／缺測試）、ponytail-audit（全 repo 審查報告，不改檔）、ponytail-debt（彙整 shortcut: 註記）。",
+    "需要時依技能名載入；不執行其 hooks，不使用 ponytail-task-to-pr。",
+    "鎖定來源與審查：ponytail commit ebd1742556064e4e87d94a8060ab19626d48bef8，僅純文字 SKILL.md。",
+)
+REV_V5_NEW_SENTENCES = IMPL_V5_NEW_SENTENCES
+IMPL_V5_KEY_SENTENCES = IMPL_V4_KEY_SENTENCES + IMPL_V5_NEW_SENTENCES
+REV_V5_KEY_SENTENCES = REV_V4_KEY_SENTENCES + REV_V5_NEW_SENTENCES
 #: `arch` (worker-team 的架構師, design §9, #313/#319): the twelve sentences, each
 #: verbatim and whole (with its punctuation), read from the four body sections
 #: only. A short word such as `模組切割` would turn up in unrelated paragraphs, and
@@ -740,6 +751,8 @@ IMPL_V3_REL = "atelier/worker-team/impl/v3.md"
 REV_V3_REL = "atelier/worker-team/rev/v3.md"
 IMPL_V4_REL = "atelier/worker-team/impl/v4.md"
 REV_V4_REL = "atelier/worker-team/rev/v4.md"
+IMPL_V5_REL = "atelier/worker-team/impl/v5.md"
+REV_V5_REL = "atelier/worker-team/rev/v5.md"
 PMO_V3_REL = "atelier/pmo/pm/v3.md"
 PMO_V4_REL = "atelier/pmo/pm/v4.md"
 PMO_V5_REL = "atelier/pmo/pm/v5.md"
@@ -1032,6 +1045,10 @@ def findings_for(path: str, text: str) -> Findings:
         and version_match is not None and int(version_match.group(1)) >= 4
     rev_version_4_or_later = role == "rev" \
         and version_match is not None and int(version_match.group(1)) >= 4
+    impl_version_5_or_later = role == "impl" \
+        and version_match is not None and int(version_match.group(1)) >= 5
+    rev_version_5_or_later = role == "rev" \
+        and version_match is not None and int(version_match.group(1)) >= 5
     arch_version_4_or_later = role == "arch" \
         and version_match is not None and int(version_match.group(1)) >= 4
     for applies, sentences, label in (
@@ -1068,6 +1085,8 @@ def findings_for(path: str, text: str) -> Findings:
             (rev_version_3_or_later, REV_V3_NEW_SENTENCES, "v3 起的 rev"),
             (impl_version_4_or_later, IMPL_V4_NEW_SENTENCES, "v4 起的 impl"),
             (rev_version_4_or_later, REV_V4_NEW_SENTENCES, "v4 起的 rev"),
+            (impl_version_5_or_later, IMPL_V5_NEW_SENTENCES, "v5 起的 impl"),
+            (rev_version_5_or_later, REV_V5_NEW_SENTENCES, "v5 起的 rev"),
             (arch_version_4_or_later, ARCH_V4_NEW_SENTENCES, "v4 起的 arch")):
         if not applies:
             continue
@@ -1376,6 +1395,8 @@ KEY_SENTENCE_CASES: list[tuple[str, str, str]] = (
     + [(REV_V3_REL, sentence, "關鍵句") for sentence in REV_V3_KEY_SENTENCES]
     + [(IMPL_V4_REL, sentence, "關鍵句") for sentence in IMPL_V4_KEY_SENTENCES]
     + [(REV_V4_REL, sentence, "關鍵句") for sentence in REV_V4_KEY_SENTENCES]
+    + [(IMPL_V5_REL, sentence, "關鍵句") for sentence in IMPL_V5_KEY_SENTENCES]
+    + [(REV_V5_REL, sentence, "關鍵句") for sentence in REV_V5_KEY_SENTENCES]
     + [(ARCH_V4_REL, sentence, "關鍵句") for sentence in ARCH_V4_KEY_SENTENCES]
 )
 
@@ -1408,10 +1429,11 @@ def test_a_missing_impl_or_rev_key_sentence_is_flagged(rel, sentence, expected, 
                                  ARCH_V3_REL, ARCH_V4_REL, PM_V4_REL, PM_V5_REL,
                                  PMO_V7_REL,
                                  IMPL_V2_REL, REV_V2_REL, IMPL_V3_REL, REV_V3_REL,
-                                 IMPL_V4_REL, REV_V4_REL),
+                                 IMPL_V4_REL, REV_V4_REL, IMPL_V5_REL, REV_V5_REL),
                          ids=("impl", "rev", "arch", "arch-v2", "arch-v3",
                               "arch-v4", "pm-v4", "pm-v5", "pmo-v7", "impl-v2",
-                              "rev-v2", "impl-v3", "rev-v3", "impl-v4", "rev-v4"))
+                              "rev-v2", "impl-v3", "rev-v3", "impl-v4", "rev-v4",
+                              "impl-v5", "rev-v5"))
 def test_the_impl_and_rev_harnesses_pass_the_format_check(rel):
     found = findings_for(rel, (REPO / rel).read_text(encoding="utf-8"))
     assert not found.errors, "\n".join(found.errors)
@@ -1511,6 +1533,56 @@ def test_v4_has_matching_version_flags(rel):
     assert f"id: atelier:worker-team-{role}@v4\n" in text
     assert "version: v4\n" in text
     assert "（v4）\n" in text.split("\n## ", 1)[0]   # the `# 標題（v4）` heading
+    assert not findings_for(rel, text).errors
+
+
+# --- impl／rev v5：可用技能小節（#739） ------------------------------------------
+
+
+@pytest.mark.parametrize("rel, sentences", ((IMPL_V5_REL, IMPL_V5_KEY_SENTENCES),
+                                            (REV_V5_REL, REV_V5_KEY_SENTENCES)),
+                         ids=("impl-v5", "rev-v5"))
+def test_v5_renders_every_key_sentence_in_the_body(rel, sentences):
+    """#739：v5 渲染出來的 know／do／judge／dont 合起來，含 v4 全部關鍵句與可用技能小節的句子。"""
+    body = _body(split_sections((REPO / rel).read_text(encoding="utf-8")))
+    missing = [sentence for sentence in sentences if sentence not in body]
+    assert not missing, f"{rel} 渲染後缺：{missing}"
+
+
+@pytest.mark.parametrize("rel", (IMPL_V5_REL, REV_V5_REL), ids=("impl-v5", "rev-v5"))
+def test_v5_has_the_skills_subsection_inside_know(rel):
+    """#739：「### 可用技能」小節存在，且落在 know 之內（不在 do 之後）。"""
+    text = (REPO / rel).read_text(encoding="utf-8")
+    assert text.count("\n### 可用技能\n") == 1
+    assert text.index("\n## know\n") < text.index("\n### 可用技能\n") < text.index("\n## do\n")
+
+
+@pytest.mark.parametrize("rel", (IMPL_V5_REL, REV_V5_REL), ids=("impl-v5", "rev-v5"))
+def test_v5_does_not_paste_skill_text_or_enable_task_to_pr(rel):
+    """#739：只引用技能名；不得出現技能全文的標記或「使用 ponytail-task-to-pr」之類的啟用字樣。"""
+    text = (REPO / rel).read_text(encoding="utf-8")
+    assert "不使用 ponytail-task-to-pr" in text
+    assert text.count("ponytail-task-to-pr") == 1
+    assert "name: ponytail" not in text
+
+
+@pytest.mark.parametrize("rel", (IMPL_V4_REL, REV_V4_REL), ids=("impl-v4", "rev-v4"))
+def test_v4_is_not_bound_by_the_v5_sentences(rel):
+    """#739：v5 的新句只約束 v5 起；append-only 的 v4 不得有、也不被追溯要求。"""
+    text = (REPO / rel).read_text(encoding="utf-8")
+    for sentence in IMPL_V5_NEW_SENTENCES:
+        assert sentence not in text, f"{rel} 不該有 v5 的句子：「{sentence}」"
+    assert not findings_for(rel, text).errors
+
+
+@pytest.mark.parametrize("rel", (IMPL_V5_REL, REV_V5_REL), ids=("impl-v5", "rev-v5"))
+def test_v5_has_matching_version_flags(rel):
+    """#739：v5 的 id／version／標題 與檔名一致（版本旗標）。"""
+    role = "impl" if rel == IMPL_V5_REL else "rev"
+    text = (REPO / rel).read_text(encoding="utf-8")
+    assert f"id: atelier:worker-team-{role}@v5\n" in text
+    assert "version: v5\n" in text
+    assert "（v5）\n" in text.split("\n## ", 1)[0]
     assert not findings_for(rel, text).errors
 
 
@@ -2015,10 +2087,11 @@ def test_append_only_ignores_changes_outside_the_harness_tree(tmp_path):
 
 @pytest.mark.parametrize("rel", (PM_V4_REL, PM_V5_REL, IMPL_V2_REL, REV_V2_REL,
                                  ARCH_V3_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
-                                 IMPL_V4_REL, REV_V4_REL, PMO_V7_REL),
+                                 IMPL_V4_REL, REV_V4_REL, IMPL_V5_REL, REV_V5_REL,
+                                 PMO_V7_REL),
                          ids=("pm-v4", "pm-v5", "impl-v2", "rev-v2", "arch-v3",
                               "impl-v3", "rev-v3", "arch-v4", "impl-v4", "rev-v4",
-                              "pmo-v7"))
+                              "impl-v5", "rev-v5", "pmo-v7"))
 def test_a_comm_version_without_the_comm_subsection_is_flagged(rel):
     text = (REPO / rel).read_text(encoding="utf-8")
     assert "### comm\n" in text
@@ -2028,10 +2101,11 @@ def test_a_comm_version_without_the_comm_subsection_is_flagged(rel):
 
 @pytest.mark.parametrize("rel", (PM_V4_REL, PM_V5_REL, IMPL_V2_REL, REV_V2_REL,
                                  ARCH_V3_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
-                                 IMPL_V4_REL, REV_V4_REL, PMO_V7_REL),
+                                 IMPL_V4_REL, REV_V4_REL, IMPL_V5_REL, REV_V5_REL,
+                                 PMO_V7_REL),
                          ids=("pm-v4", "pm-v5", "impl-v2", "rev-v2", "arch-v3",
                               "impl-v3", "rev-v3", "arch-v4", "impl-v4", "rev-v4",
-                              "pmo-v7"))
+                              "impl-v5", "rev-v5", "pmo-v7"))
 def test_the_comm_sentence_names_no_tool(rel):
     body = (REPO / rel).read_text(encoding="utf-8")
     assert "aicomm" not in body
@@ -2665,7 +2739,7 @@ UNGATED_REAL_PAIRS = [(o, n) for o, n in REAL_PAIRS if not is_gated(n)]
 def test_the_gated_real_pairs_include_the_known_ones():
     newer = {n for _, n in GATED_REAL_PAIRS}
     assert {PM_V9_REL, PM_V10_REL, PMO_V8_REL, PMO_V10_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
-            IMPL_V4_REL, REV_V4_REL} <= newer
+            IMPL_V4_REL, REV_V4_REL, IMPL_V5_REL, REV_V5_REL} <= newer
 
 
 @pytest.mark.parametrize("older,newer", GATED_REAL_PAIRS)
