@@ -1,7 +1,7 @@
 """The exit codes of the `aicomm` command: one definition, shared by its modules.
 
 The codes are the command's contract (docs/aicomm.md), so they live in one small module
-of their own instead of inside the spool data format. Nothing here but the eight numbers;
+of their own instead of inside the spool data format. Nothing here but the numbers;
 the standard library is the only thing this module may depend on.
 """
 
@@ -19,3 +19,5 @@ EXIT_UNKNOWN = 6
 # `backfill` (#701 B2): at least one named record was not backfilled and needs a person -
 # it is not `delivered`, it is corrupt, or it is not in the outbox. Nothing was posted for it.
 EXIT_BACKFILL_MANUAL = 7
+# `inbox` (#759): no explicit ANGAREION_IDENTITY, so nothing was read and no cursor was touched.
+EXIT_NO_IDENTITY = 8

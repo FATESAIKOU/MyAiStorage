@@ -762,6 +762,11 @@ def _absolute_outbox(value: str) -> Path:
 def _cmd_inbox(args: argparse.Namespace) -> int:
     if args.wait is not None and (not math.isfinite(args.wait) or args.wait < 0):
         raise UsageError("--wait 要是 0 或正數")
+    # #759: reading moves the cursor; without an explicit identity nothing is made or read.
+    if not os.environ.get("ANGAREION_IDENTITY"):
+        sys.stderr.write("aicomm inbox: 讀信會移動游標，必須明確指定身分：請設環境變數 ANGAREION_IDENTITY"
+                         "（沒設或為空都拒絕）。\n")
+        return exit_codes.EXIT_NO_IDENTITY
     # The port is assembled here, on every run, so a patched `_angareion` is the one used
     # (design §1: the CLI is the assembly point, never a module-level capture of a fake).
     ports = inbox.InboxPorts(angareion=_angareion, relay=_relay)
