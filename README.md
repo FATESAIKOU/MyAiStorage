@@ -268,6 +268,10 @@ CLI 預設以 best-effort 記錄每次 REST transport 嘗試；設定 `ANGAREION
 
 離線彙整：`python scripts/angareion_usage.py path/to/requests.jsonl.1 path/to/requests.jsonl`。輸出為 TSV 的觀測次數，額度累計值不會加總為消耗量。
 
+## 記憶召回
+
+`memrecall` 是先前 session 的唯讀召回（本機索引，不寫 session）；`skills/session-recall/SKILL.md` 是教 agent 何時查、怎麼查、查不到時怎麼辦的技能。設計見 [docs/design-notes/738-memrecall.md](docs/design-notes/738-memrecall.md)。
+
 ## 檔案放哪
 
 | 位置 | 內容 |
