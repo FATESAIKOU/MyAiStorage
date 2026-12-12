@@ -169,3 +169,39 @@ def test_c18_capabilities_match_live_behaviour():
     assert cl["remote_offline_exit_code"] == cli.EXIT_REMOTE_OFFLINE
     assert cl["remote_miss_exit_code"] == cli.EXIT_REMOTE_MISS
     assert fingerprint.capabilities_payload()["capabilities"]["remote_deadline_env"] == dl.REMOTE_ENV
+
+
+# ---- C-17 write-path gate: acquire_all pins "out of budget -> unverified" ----------------------
+
+def _spent_drive(paths):
+    clock = [0.0]
+    d = dl.Deadline(5, clock=lambda: clock[0])
+    drive = store.Drive(paths, deadline=d)
+    clock[0] = 5
+    return drive
+
+
+def test_c17_acquire_all_write_out_of_budget_is_unverified_never_acquired(world, env, monkeypatch):
+    (ulid,) = world(1, local=True)
+    leases = lease.Leases(_spent_drive(store.Paths.from_env()))
+    monkeypatch.setattr(leases, "_plan_acquire", lambda u: {"ttl": 60})
+    monkeypatch.setattr(leases, "_who", lambda: ("alice", "h"))
+
+    def boom(u, d):
+        raise store._deadline_error(dl.Deadline(1), "x")
+    monkeypatch.setattr(leases, "_write", boom)
+    assert leases.acquire_all([ulid]) == {ulid: "unverified"}
+
+
+def test_c17_acquire_all_check_out_of_budget_is_unverified_never_acquired(world, env, monkeypatch):
+    (ulid,) = world(1, local=True)
+    leases = lease.Leases(_spent_drive(store.Paths.from_env()))
+    monkeypatch.setattr(leases, "_plan_acquire", lambda u: {"ttl": 60})
+    monkeypatch.setattr(leases, "_who", lambda: ("alice", "h"))
+    monkeypatch.setattr(leases, "_write", lambda u, d: None)
+    monkeypatch.setattr(leases, "waiter", lambda s: None)
+
+    def boom(u):
+        raise store._deadline_error(dl.Deadline(1), "x")
+    monkeypatch.setattr(leases, "inspect", boom)
+    assert leases.acquire_all([ulid]) == {ulid: "unverified"}

@@ -181,3 +181,14 @@ def test_process_trash_queue_lets_the_deadline_leave_instead_of_a_warning(env):
         background.process_trash_queue(paths, _expired_drive(paths))
     _exactly_deadline(e)
     assert (paths.trash_queue / ulid).exists()
+
+
+def test_delete_session_purge_deadline_is_not_swallowed_by_a_normal_listing_and_absent_look(env, monkeypatch):
+    paths = store.Paths.from_env()
+    drive = store.Drive(paths)
+    monkeypatch.setattr(drive, "_run", lambda *a, **k: (_ for _ in ()).throw(_deadline_exc()))
+    monkeypatch.setattr(drive, "list_sessions", lambda: {})
+    monkeypatch.setattr(store, "_directed_look", lambda d, u: store._Look(there=False, files={}))
+    with pytest.raises(store.StoreError) as e:
+        store.delete_session(paths, drive, "01" + "0" * 24)
+    _exactly_deadline(e)
