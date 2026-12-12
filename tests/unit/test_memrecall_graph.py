@@ -98,6 +98,15 @@ def test_c3_unless_it_would_close_a_cycle():
     assert dropped == [graph.Drop("pm", U(1), U(3), graph.DROP_CYCLE)]
 
 
+def test_c3_cycle_wins_when_cycle_and_redundant_both_hold():
+    # U(1) and U(3) are joined by an E1 path of compliant (untagged) nodes -> redundant, and
+    # U(1) -> U(3) also closes a cycle: the cycle mark takes precedence
+    nodes = {U(1): N("pm", T(2)), U(2): N(), U(3): N("pm", T(1))}
+    edges, dropped = succeeds(nodes, e1((U(3), U(2)), (U(2), U(1))))
+    assert edges == set()
+    assert dropped == [graph.Drop("pm", U(1), U(3), graph.DROP_CYCLE)]
+
+
 def test_c4_a_candidate_whose_target_already_reaches_it_is_dropped_as_cycle():
     nodes = {U(1): N("r", T(1)), U(2): N("r", T(2))}
     edges, dropped = succeeds(nodes, e1((U(1), U(9)), (U(9), U(2))) )
@@ -467,3 +476,13 @@ def test_c23_a_version_2_index_file_is_rebuilt_with_the_new_tables(world, monkey
     assert reopened.roles_of(U(1)) == {"r"}
     reopened.close()
     world.store = store.Store(world.state)
+
+
+def test_c21_created_at_missing_still_aligns_node_roles_with_the_header(world):
+    world.put(U(1), tags=["role:r1"])
+    world.run()
+    assert world.store.roles_of(U(1)) == {"r1"}
+    world.put(U(1), "changed body\n", tags=["role:r2"], created_at=None)
+    world.run()
+    assert world.node(U(1))["note"] == "created_at_missing"
+    assert world.store.roles_of(U(1)) == {"r2"}

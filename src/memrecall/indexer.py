@@ -279,7 +279,7 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     created = agora.get("created_at")
     created = str(created) if created is not None else None
     if roles and not created:
-        store.upsert_node(ulid, state="unindexed", note="created_at_missing")
+        store.upsert_node(ulid, state="unindexed", note="created_at_missing", roles=roles, created_at=None)
         result.unindexed.append(ulid)
         return
     fields = dict(updated_at=None if row.get("in_outbox") else row.get("updated_at"),
