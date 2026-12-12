@@ -612,6 +612,8 @@ def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
     if with_fingerprint:
         from agora import fingerprint
         row["content_fingerprint"] = fingerprint.row_fingerprint(paths, ulid, hdr)
+    row["parents"] = agora.get("parents") or []
+    row["created_at"] = agora.get("created_at")
     return row
 
 
