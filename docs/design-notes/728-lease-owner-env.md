@@ -1,6 +1,6 @@
-# #728 agora 專用租約 owner 環境變數 `AGORA_LEASE_OWNER`（設計，作者模式，第 1 輪修正，待非作者審查）
+# #728 agora 專用租約 owner 環境變數 `AGORA_LEASE_OWNER`（設計）
 
-狀態：待審（第 1 輪修正後）。作者：架構師（作者模式）。需求：issue #728、MLP#2244 的架構師 4 點、#695 的調查結論（選項 O3）。本文件只定介面與契約，不含實作。沒讀 issue 原文（本次不用 GitHub API），需求以派工單轉述的 4 點為準。
+狀態：待審。需求：issue #728、#695 的調查結論（選項 O3）及 MLP 端提出的 4 點。本文件只定介面與契約，不含實作；需求以派工轉述的 4 點為準（未讀 issue 原文）。
 
 ## 1. 目標與非目標
 
@@ -15,10 +15,11 @@
 ## 2. 現況（讀碼，基準 `origin/main` `cef70e54`）
 
 - owner 只來自 `lease.py:251`：`Leases._who()` = `identity(os.environ.get("ANGAREION_IDENTITY"))` 與 `identity(socket.gethostname())`；`identity()`（`lease.py:48`）驗非空、無空白與控制字元。
-- 所有比對（acquire／renew／release／gate／發佈檢查）都經 `_who`；沒有第二個讀 `ANGAREION_IDENTITY` 的租約路徑（讀碼 grep，`src/agora` 內僅此一處）。
-- uploader 以 `env=None` spawn（`background.py:138`），繼承 spawner 環境；單例由 `upload.lock` 保證（`store.hold_upload_lock`）。`uploader_is_running` 只看鎖（`store.py:1226-1233`），**前景 `push` 持鎖時它也為真**（`cache.py:302-310`）。
+- 所有比對（acquire／renew／release／gate／發佈檢查）都經 `_who`；沒有第二個讀 `ANGAREION_IDENTITY` 的租約路徑（`src/agora` 內僅此一處）。
+- uploader 以 `env=None` spawn（`background.py:138`），繼承 spawner 環境；單例由 `upload.lock` 的 flock 保證（`store.hold_upload_lock`，`store.py:1207`）。`run()` 的 `while True` 每一輪都重新取鎖、`finally` 放鎖（`background.py:90`、`105`）。`uploader_is_running` 只看鎖（`store.py:1226-1233`），**前景 `push` 持鎖時它也為真**（`cache.py:302-310`）。
 - `capabilities_payload()`（`fingerprint.py:35`）目前 version 5，`test_fingerprint_683.py` 以整個 dict 相等斷言。
-- `background.start` 的呼叫點共五處（讀碼 grep）：`cli._uploaded`（`cli.py:244`，其呼叫者 `cli.py:229`、`1724`、`2834`、`3181` 共 4 處）、`cli.py:1987`、`cli.py:2252`、`cli.py:3068`（`delete`）、`store.kick_uploader`（`store.py:3391`，由 `sync` 在 `store.py:3545` 呼叫）。
+- `background.start` 的呼叫點共五處：`cli._uploaded`（`cli.py:244`，其呼叫者 `cli.py:229`、`1724`、`2834`、`3181` 共 4 處）、`cli.py:1987`、`cli.py:2252`、`cli.py:3068`（`delete`）、`store.kick_uploader`（`store.py:3391`，由 `sync` 在 `store.py:3545` 呼叫，回傳值不被使用）。
+- `_lease_exit` 只有兩個呼叫者：`_emit`（`cli.py:284`）與 `cmd_push`（`cli.py:3244`）。`_write_one`（`cli.py:1724`）、`cmd_continue`（`cli.py:2834`）、`cmd_delete` 都**不**經 `_emit`，所以現有的 7／8 機制到不了這幾條路徑。
 
 ## 3. 對外介面與契約
 
@@ -29,27 +30,37 @@
 - **C-3 格式同 owner_id。** `AGORA_LEASE_OWNER` 非空但含空白或控制字元：視同 `identity()` 的 ValueError——acquire／renew／release 走既有輸入錯誤路徑，發佈檢查回 `unverified`（8）；**不**回退到 `ANGAREION_IDENTITY`（失敗即封閉，避免拼錯變數靜默換身分）。
 - **C-4 host 不變。** host 仍為 `socket.gethostname()`，比對鍵仍是 `(owner_id, host)`；本變數不影響 host。
 - **C-5 uploader owner 記錄與不一致回應（盡力提示）。**
-  - **記錄。** 單例 uploader 取得 `upload.lock` 後立即寫 `<state>/upload.owner`：單行 UTF-8 `<owner_id> <pid>`（owner_id 無空白，故以單一空白分隔；原子 tmp＋rename）。有效 owner 解析失敗時 owner 欄寫 `-`。uploader 正常結束時，在放鎖**之前**刪除該檔；崩潰會留下舊檔，由下條的 pid 檢查忽略。
-  - **比較。** `background.start()` 在 `uploader_is_running` 為真時，讀 `upload.owner`；僅當**全部**成立才回新常數 `OWNER_MISMATCH`（不 spawn、不等待）：(i) 檔存在且可解析；(ii) 檔內 pid 仍存活（`os.kill(pid, 0)`；此條排除崩潰殘檔與「前景 push 持鎖、背景 uploader 早已結束」的過期檔，對應審查 W1）；(iii) 檔內 owner 不是 `-`；(iv) 當前行程有效 owner 合法；(v) 兩者不同。任一不成立→不判不一致（沿用現況）。
+  - **記錄：owner 寫在持鎖者的鎖檔內容。** `upload.lock` 的內容就是「目前持鎖的 uploader 的 owner」，由持鎖者自己寫，行程崩潰時 flock 自動釋放、殘留內容不被採信（見下）。格式：單行 UTF-8 `agora-uploader-owner/1 <owner_id>\n`（owner_id 無空白）。規則：
+    1. `store.hold_upload_lock` 在**每一次**取鎖成功時先把鎖檔截為空（任何持鎖者——uploader、前景 `push`、`uploader_is_running` 的探測——一取到鎖就清掉前一任留下的內容；截斷失敗忽略）。
+    2. **只有** uploader（`background.run` 的每一輪，取鎖後）寫入自己的有效 owner（單次 `os.write`）；前景 `push` 與其他持鎖者**不寫**，所以它們持鎖期間鎖檔內容為空。寫入的 owner 是 uploader 行程自己環境解析出的值（`lease.owner_id()`），解析失敗（非法）時不寫（內容保持空）。
+    3. 放鎖前（`finally`，`lock.close()` 之前）uploader 再截為空；崩潰沒機會截空，但鎖已釋放，下一個取鎖者依第 1 條清掉。
+    4. 寫入失敗（OSError）：uploader 照跑；該輪等同「未記錄」。
+  - **比較。** `background.start()` 在 `uploader_is_running` 為真時，讀 `upload.lock` 內容；僅當**全部**成立才回新常數 `OWNER_MISMATCH`（不 spawn、不等待）：(i) 內容是完整一行（以 `\n` 結尾）且前綴為 `agora-uploader-owner/1`；(ii) 當前行程有效 owner 合法；(iii) 兩個 owner 不同。任一不成立→不判不一致（沿用現況）。不使用 pid，因此沒有 pid 存活或 pid namespace 的判斷。
+  - **誤報分析。** 採信內容的前提是「鎖目前被持有」。內容只可能來自當前持鎖者，或空：前一任（含崩潰者）的內容在新持鎖者取鎖時被清掉。因此只要寫者與 uploader 的 agora 版本都實作第 1 條，**不存在**過期檔造成的誤報，跨 pid／mount namespace 也不依賴 pid。仍存在的誤報條件只有：(a) 新舊版 agora 混用同一 state，舊版前景 `push` 持鎖而新版崩潰的 uploader 內容尚未被清（部署錯誤的範圍）；(b) 鎖所在檔案系統的 flock 語意不成立（如部分網路檔案系統），這與 `upload.lock` 單例本身的前提相同。漏報（該提示而沒提示）仍可能出現，見下條。
   - **比較雙方皆為有效 owner**（已套 C-1），因此兩邊只靠 `ANGAREION_IDENTITY` 不同、但同設一個 `AGORA_LEASE_OWNER` 時**不**視為不一致。
-  - **可見性的範圍（不宣稱阻止）。** 同機／同容器的所有寫者在 O3 下共用同一 owner，不一致代表**部署設定錯誤**。本契約只保證「呼叫 `start()` 時，若 uploader 的 owner 檔已寫好且 pid 存活，則會被告知」；**不**保證：(a) 兩個寫者同時 `start()`、或 uploader 已 spawn 但尚未寫檔時的窗口（`background.py:129` 檢查與 `:138` spawn 之間，子行程可能因拿不到鎖而 `return 0`，`background.py:94-95`），這種情況條目仍可能被另一個 owner 的 uploader 發佈而沒有任何提示（審查 H3）；(b) 之後的指令會再被提醒以外的事——uploader 仍會把整個 outbox 以自己的 owner 發佈，已 stage 的條目保留在 outbox（審查 W5）。殘餘風險見 §7。
+  - **可見性的範圍（不宣稱阻止）。** 同機／同容器的所有寫者在 O3 下共用同一 owner，不一致只會是部署錯誤。本契約只保證「呼叫 `start()` 時，若 uploader 的 owner 已寫進鎖檔，則會被告知」；**不**保證：(a) 兩個寫者同時 `start()`、或 uploader 已取鎖但尚未寫入的窗口（`background.py:129` 檢查與 `:138` spawn 之間，子行程可能因拿不到鎖而 `return 0`，`background.py:94-95`），這種情況條目仍可能被另一個 owner 的 uploader 發佈而沒有任何提示；(b) uploader 仍會把整個 outbox 以自己的 owner 發佈，已 stage 的條目保留在 outbox。殘餘風險見 §7。
   - **inline 模式**（`AGORA_UPLOAD=inline`）沒有常駐 uploader，`start()` 在檢查前就返回（`background.py:125-127`），不適用。
-  - **呼叫點回應表（每列一條測試，見 §6 T-5a～T-5f）。** `OWNER_MISMATCH` 只有「寫者自己 stage 了條目、又呼叫 `start()`」的呼叫點才回報；不 stage 自己條目的呼叫點維持現況。回報＝對該指令自己的每個 ID 印標記行 `agora-uploader-owner agora:<ULID>` 並**緊接一行** `{"id":"agora:<ULID>","code":"owner-mismatch"}`（stderr；依 #695 C-8：標記行＋緊接 JSON、以 `code` 為權威），另加一行給人看的 `[agora] 背景 uploader 以 owner <A> 運作，本行程是 <B>`；退出碼 7；**不**印「上傳失敗」（那句會說謊，條目沒有失敗）。
+  - **回報形式。** 回報＝對該指令自己的每個 ID 印標記行 `agora-uploader-owner agora:<ULID>` 並**緊接一行** `{"id":"agora:<ULID>","code":"owner-mismatch"}`（stderr；依 #695 C-8：標記行＋緊接 JSON、以 `code` 為權威），另加一行給人看的 `[agora] 背景 uploader 以 owner <A> 運作，本行程是 <B>`；退出碼 7；**不**印「上傳失敗」（條目沒有失敗）。
+  - **結構：共用出口（每個呼叫點的具體路徑）。** 採「把 `OWNER_MISMATCH` 提到所有命令共用的出口」：
+    1. `_uploaded`（`cli.py:232`）收到 `OWNER_MISMATCH`：把 ID 記入行程全域 `publish.OWNER_MISMATCH`（有序去重；`main()` 起頭與 `REFUSED` 一起清空），並回 `True`（uploader 存在、條目留在 outbox，不是上傳失敗，故各呼叫者不會印「上傳失敗」或改走退出 3）。
+    2. `main()` 改為薄包裝：`main(argv)` 呼叫原本的內部函式（改名 `_main`），取得退出碼 `rc` 後呼叫 `_owner_mismatch_exit(rc)`：集合為空→回 `rc`；非空→對集合內每個 ID 印標記行與 JSON（成對、各自相鄰）及人看的一行，然後 `rc == 0` 時回 7，其餘 `rc` 不變（8、7、以及真正的錯誤碼都優先於 7；標記行照印，讓讀者仍看得到）。`cmd_push` 不經 `start()`（持鎖直接上傳），不受影響，仍由 `_lease_exit` 處理。
+    3. 只有經 `main()` 進入的路徑受此出口保護；TUI 等不經 `main()` 的入口維持現況（只讀集合者為 `main()`）。
 
-    | 呼叫點 | 位置 | 回 `OWNER_MISMATCH` 時 | 退出碼 |
+    | 呼叫點 | 位置 | 具體退出路徑 | 結果 |
     |---|---|---|---|
-    | `_uploaded` ← `_save` | `cli.py:229` | 標記行＋JSON（該 ID）；`_uploaded` 回 False | 7 |
-    | `_uploaded` ← `_write_one` | `cli.py:1724` | 同上 | 7 |
-    | `_uploaded` ← `cmd_continue` | `cli.py:2834` | 同上 | 7 |
-    | `_uploaded` ← `cmd_edit` | `cli.py:3181` | 同上 | 7 |
-    | `delete` 結尾 | `cli.py:3068`、`3084` | 對本次 queue 的每個 ID 印標記行＋JSON；本機刪除照做、Drive 垃圾桶仍排在 queue（行為同現況） | 7（取代原本的 0／`EXIT_INPUT`；`FAILED` 與 `OWNER_MISMATCH` 互斥） |
-    | continue 迴圈重踢 | `cli.py:1987`、`2252` | 不處理、不印、不改退出碼（本指令自己的條目已由 `_uploaded` 回報） | 不變 |
-    | `kick_uploader`（`sync`） | `store.py:3391`、`3545` | 不處理、不印、不改退出碼（讀取路徑，沒有自己 stage 的條目） | 不變 |
+    | `_uploaded` ← `_save` | `cli.py:229` | `_save` 回 `(id, True)` → 呼叫的命令（`cmd_fork` 經 `_emit`，`cli.py:3311`；其他 `cli.py:803`、`811`、`1005` 經 `_emit`）回 0 → `main()` 包裝 | 7 |
+    | `_uploaded` ← `_write_one` | `cli.py:1724` | `saved` 元組為 True → `cmd_continue` 的 `_finish(_emit(saved, …))`回 0 → 包裝 | 7 |
+    | `_uploaded` ← `cmd_continue` | `cli.py:2834` | `ok` 為 True → `_finish(0 if ok else EXIT_IN_OUTBOX)` 回 0 → 包裝 | 7 |
+    | `_uploaded` ← `cmd_edit` | `cli.py:3181` | `_emit(...)` 回 0 → 包裝 | 7 |
+    | `delete` 結尾 | `cli.py:3068` | **不處理**：`state` 為 `OWNER_MISMATCH` 時只比對 `== background.FAILED`（`cli.py:3077`），其餘照走，退出碼與現況相同 | 不變 |
+    | continue 迴圈重踢 | `cli.py:1987`、`2252` | **不處理**：兩處都只在 `not uploader_is_running` 時才呼叫 `start()`，`OWNER_MISMATCH` 只能在這之間被搶鎖的競態下出現；回傳值不被使用。前一個指令留下的條目不屬於本指令，不由本指令回報 | 不變 |
+    | `kick_uploader`（`sync`） | `store.py:3391`、`3545` | **不處理**：回傳值不被使用（`store.py:3545`）；讀取路徑，沒有自己 stage 的條目 | 不變 |
 
-    實作：`_uploaded` 收到 `OWNER_MISMATCH` 時把 ID 記入 `publish.OWNER_MISMATCH`（行程全域集合，`main()` 與 `REFUSED` 一起清空），`_lease_exit` 一併處理：該指令自己的 ID 在其中→7；8 仍優先於 7（unknown 先看）；不使用 `publish.REFUSED`，故 #729 的 `refused` 值域不變。
-  - **7 的新條件不會被誤讀為 occupied（審查 W3）。** MLP 判別規則：收到 7 時，**以緊接標記行的 JSON `code` 為準**：`occupied`／`lost`／`stale-base` 是租約衝突，`owner-mismatch` 是部署設定錯誤；不得只看退出碼。新增 `code` 值只在 7 出現，`unverified` 仍專屬 8。
-- **C-6 inspect 不動（唯讀）。** `agora lease inspect --json` 整個回應不加欄位；可見性靠 C-5 的標記行與 `upload.owner` 檔（MLP 要主動查，讀 `$AGORA_STATE_DIR/upload.owner` 或預設 state 目錄）。刻意不改 inspect schema（見 §7 被捨棄）。
-- **C-7 capabilities。** `agora capabilities --json` 的 `capabilities` 物件新增兩個欄位：`"lease_owner_env": true`（布林）與 `"lease_owner_env_name": "AGORA_LEASE_OWNER"`（字串；實作以常數保證**以 `AGORA_` 開頭**）。**`version` bump（PM 裁定 D-1）**：慣例是每個新能力 PR 都 bump（#695 PR1=4、PR2=5）。本單 → 6，#729 → 7。兩單實作順序不同時，`version` 依**合併順序**遞增（先合併者取 6、後者取 7，後合併者在其 PR 內 rebase 時改值）；測試以「欄位存在」為主，`version` 的值只寫進該單自己的測試。離線、唯讀、無副作用的既有性質不變。
+    `_uploaded` 的「該指令自己的 ID」就是傳入的 ulid；`cmd_continue` 在 `saved is None` 時傳入的是 target（本指令所作用的 session，可能是前一輪 staged 的更新），也視為本指令的 ID。
+  - **delete 為什麼不處理（含垃圾桶佇列）。** delete 本指令不 stage 任何要發佈的 outbox 條目；它寫的是垃圾桶佇列（`trash_queue/<ULID>`），那是「請 Drive 刪除」的指示，不是發佈，不經租約 gate（`publish.refuse`），owner 不一致不會讓它被錯誤 owner 發佈出去。因此垃圾桶佇列**不算**「自己的條目」；delete 在任何情況下都不回 `owner-mismatch`／7。outbox 內他人的條目只是 delete 順便喚醒 uploader（`cli.py:3067` 的 `outbox_count`），不是 delete 自己寫的，不回報。
+  - **7 的新條件不會被誤讀為 occupied。** MLP 判別規則：收到 7 時，**以緊接標記行的 JSON `code` 為準**：`occupied`／`lost`／`stale-base` 是租約衝突，`owner-mismatch` 是部署設定錯誤；不得只看退出碼。新增 `code` 值只在 7 出現，`unverified` 仍專屬 8。同一指令同時有兩種 7 的來源時，各自標記行成對，退出碼仍是 7；8 仍優先。
+- **C-6 inspect 不動（唯讀）。** `agora lease inspect --json` 整個回應不加欄位；可見性靠 C-5 的標記行與 `upload.lock` 的內容（MLP 要主動查，讀 `$AGORA_STATE_DIR/upload.lock` 或預設 state 目錄；非空且鎖被持有時才有意義）。刻意不改 inspect schema（見 §7 被捨棄）。
+- **C-7 capabilities。** `agora capabilities --json` 的 `capabilities` 物件新增兩個欄位：`"lease_owner_env": true`（布林）與 `"lease_owner_env_name": "AGORA_LEASE_OWNER"`（字串；實作以常數保證**以 `AGORA_` 開頭**）。**`version` bump**：慣例是每個新能力 PR 都 bump（#695 PR1=4、PR2=5）。**文件不寫死數字**：合併時取當下 `fingerprint.py` 的下一個版本號；測試只驗欄位存在，`version` 的值由合併者在合併當下 pin（更新 `test_fingerprint_683.py` 的整體相等斷言）。離線、唯讀、無副作用的既有性質不變。
 
 ## 4. 與 #695 的相容性與不變項
 
@@ -63,44 +74,57 @@
 
 - 變數值只有空白（` `）：非空且不合法→C-3（不回退）。
 - 值含 `\n`：同上。
-- uploader 長駐期間 spawner 環境改變：uploader 環境固定（繼承值），`upload.owner` 記的是 uploader 的值，正好用來偵測 C-5。
-- `upload.owner` 寫失敗（OSError）：uploader 照跑、不中止；該次等同「未記錄」。
-- 前景 `push` 持鎖、或崩潰留下舊檔：pid 已死→C-5 比較不成立（不誤報）。pid 被別的行程重用的機率視為可忽略，且後果只是多／少一次提示。
+- uploader 長駐期間 spawner 環境改變：uploader 環境固定（繼承值），鎖檔內容記的是 uploader 的值，正好用來偵測 C-5。
+- 鎖檔內容寫失敗（OSError）：uploader 照跑、不中止；該輪等同「未記錄」。
+- 前景 `push` 持鎖、或崩潰留下舊內容：取鎖者先截空（C-5 規則 1），讀到空內容→比較不成立（不提示，也不誤報）。uploader 每輪取鎖、放鎖，內容只存在於持鎖期間。
 - 競態：見 C-5「可見性的範圍」，只做提示，非安全保證。
 
 ## 6. 測試計畫（每條契約一個轉紅測試）
 
-測試走 `tests/unit/`，隔離 fixture；以 monkeypatch 環境。**C-5 的測試不能用 `AGORA_UPLOAD=inline`**（`tests/conftest.py:172` 預設 inline，且 `start()` 在 inline 時於檢查前返回，永遠到不了 `OWNER_MISMATCH`，審查 W4）：測試須 `monkeypatch.delenv("AGORA_UPLOAD")`、stub `subprocess.Popen`（否則會真的 spawn `python -m agora.background`），並以測試內持有 `store.hold_upload_lock` 模擬 uploader、手寫 `upload.owner`（pid 用測試自己的 `os.getpid()`）。
+測試走 `tests/unit/`，隔離 fixture；以 monkeypatch 環境。**C-5 的測試不能用 `AGORA_UPLOAD=inline`**（`tests/conftest.py:172` 預設 inline，且 `start()` 在 inline 時於檢查前返回，永遠到不了 `OWNER_MISMATCH`）：測試須 `monkeypatch.delenv("AGORA_UPLOAD")`、stub `subprocess.Popen`（否則會真的 spawn `python -m agora.background`），並以測試內持有 `store.hold_upload_lock`、手寫鎖檔內容模擬 uploader。
 
 - T-1（C-1）：兩變數不同值，acquire 後 `lease.json.owner_id` 等於 `AGORA_LEASE_OWNER`；另以只設 `ANGAREION_IDENTITY=B` 者 acquire 回 7。拿掉優先序即紅。
 - T-2（C-2）：只設 `ANGAREION_IDENTITY`、`AGORA_LEASE_OWNER=""` 與未設兩案，輸出與既有 `test_lease_*` 一致；`ANGAREION_IDENTITY` 缺＋租約存在仍 8。
 - T-3（C-3）：`AGORA_LEASE_OWNER="a b"` 且 `ANGAREION_IDENTITY` 合法：CLI 回輸入錯誤、發佈檢查 `unverified`；拿掉「不回退」即紅。
 - T-4（C-4）：monkeypatch `socket.gethostname` 不同，同 owner 變數仍 occupied。
-- T-5（C-5 核心，`background.start`）：delenv＋stub Popen＋持鎖＋`upload.owner="A <pid>"`，當前 `AGORA_LEASE_OWNER=B` 呼叫 `start()` 得 `OWNER_MISMATCH` 且 Popen 未被呼叫。反例各一：兩邊有效 owner 同（`ANGAREION_IDENTITY` 不同）→不是；`upload.owner` 缺→不是；pid 已死的殘檔→不是；owner 欄為 `-`→不是。另測 uploader `run()` 取鎖後寫出檔、正常結束時刪檔。拿掉任一條件即紅。
-- 呼叫點表逐列各一條（皆走上述 delenv／stub 設定）：
-  - T-5a：`_save`（`cli.py:229`）→ 退出 7、stderr 有 `agora-uploader-owner agora:<ULID>` 且**下一行**是 `{"id":…,"code":"owner-mismatch"}`、stdout 無「上傳失敗」、outbox 保留。
-  - T-5b：`_write_one`（`cli.py:1724`），同 T-5a 斷言。
-  - T-5c：`cmd_continue`（`cli.py:2834`），同 T-5a 斷言。
+- T-5（C-5 核心，`background.start`）：delenv＋stub Popen；模擬 uploader 的持鎖者取鎖後寫 `agora-uploader-owner/1 A\n`，當前 `AGORA_LEASE_OWNER=B` 呼叫 `start()` 得 `OWNER_MISMATCH` 且 Popen 未被呼叫。反例各一：
+  - (i) 內容缺／空／半行（無 `\n`）→不是；
+  - (ii) 當前行程有效 owner 非法（`AGORA_LEASE_OWNER="a b"`）且 uploader owner 為 A→不是（不回 `OWNER_MISMATCH`，沿用現況；拿掉此條件即紅）；
+  - (iii) 兩邊有效 owner 同（`ANGAREION_IDENTITY` 不同）→不是；
+  - 過期內容不被採信：先手寫內容 `… A` 後放鎖（模擬崩潰），再由「非 uploader 的持鎖者」（模擬前景 `push`，經 `hold_upload_lock`）取鎖，`start()` 不得回 `OWNER_MISMATCH`（內容已被取鎖者清空；拿掉第 1 條即紅）；
+  - uploader `run()` 取鎖後寫出內容、每一輪放鎖前截空；owner 非法時不寫。
+- 呼叫點表逐列各一條（皆走上述 delenv／stub 設定，stub 的持鎖者 owner 為 A、當前為 B）：
+  - T-5a：`_save`（`cli.py:229`，例如 `cmd_fork` 或 import 路徑）→ 退出 7、stderr 有 `agora-uploader-owner agora:<ULID>` 且**下一行**是 `{"id":…,"code":"owner-mismatch"}`、stdout 無「上傳失敗」、outbox 保留。
+  - T-5b：`_write_one`（`cli.py:1724`，經 `cmd_continue`），同 T-5a 斷言，並斷言退出碼是由 `main()` 包裝改成 7（內部 `_main` 回 0）。
+  - T-5c：`cmd_continue`（`cli.py:2834`，`saved is None` 路徑），同 T-5a 斷言。
   - T-5d：`cmd_edit`（`cli.py:3181`），同 T-5a 斷言。
-  - T-5e：`delete`：本機刪除照做、佇列保留、退出 7、每個 queue ID 有標記行＋JSON；對照無 mismatch 時為 0（拿掉 delete 的處理即紅）。
-  - T-5f：`kick_uploader`／`sync`、以及 continue 迴圈重踢（`cli.py:1987`／`2252`）：mismatch 時退出碼與輸出與無 mismatch 時相同（凍結「不處理」的決定）。
-  - 另加 T-5g（W3）：同一指令同時有 `occupied`（7）與 mismatch 的 ID → 退出 7、兩種標記行各自成對；`unverified`＋mismatch → 8。
+  - T-5e：`delete`：(1) 只有他人 outbox 條目、queue 為空；(2) 本次 queue 非空；兩案在 mismatch 下的退出碼、stdout／stderr 都與無 mismatch 時相同（沒有 `owner-mismatch` 行，不回 7），凍結「垃圾桶佇列不算自己的條目」。
+  - T-5f：`kick_uploader`／`sync`、continue 迴圈重踢（`cli.py:1987`／`2252`）：mismatch 時退出碼與輸出與無 mismatch 時相同；這是刻意凍結「不處理」的決定（理由見 C-5 表）。
+  - T-5g：同一指令同時有 `occupied`（7）與 mismatch 的 ID → 退出 7、兩種標記行各自成對；`unverified`＋mismatch → 8；`rc` 為真正錯誤碼（如 3）＋mismatch → 退出碼不變、標記行照印。
+  - T-5h：`cmd_push` 在 mismatch 設定下行為不變（不經 `start()`）。
 - T-6（C-6）：`lease inspect --json` 的 key 集合與無此變數時完全相同（schema 凍結測試）。
-- T-7（C-7）：capabilities 輸出含 `lease_owner_env`（true）與 `lease_owner_env_name`（以 `AGORA_` 開頭）；`os.environ` 取該名稱即為 `lease.owner_id` 實際讀的名稱（同一常數）；`version` 為本單 PR 合併時的值（更新 `test_fingerprint_683.py` 整體相等斷言）。
+- T-7（C-7）：capabilities 輸出含 `lease_owner_env`（true）與 `lease_owner_env_name`（以 `AGORA_` 開頭）；`os.environ` 取該名稱即為 `lease.owner_id` 實際讀的名稱（同一常數）；只驗欄位存在與型別，不驗 `version` 的值（`version` 的值在合併當下由合併者 pin 進 `test_fingerprint_683.py` 的整體相等斷言）。
 - 回歸：`test_lease_*`、`test_background.py`、`test_fingerprint_683.py` 必跑。
 
 ## 7. 風險、未驗、待決
 
-- 未驗：真機、真 Drive；`upload.owner` 在崩潰（寫一半）下的行為只靠 tmp＋rename 推論；pid 存活檢查在容器／pid namespace 不同時可能誤判（同 state 目錄但 pid namespace 不共享，例如 state 在共享 volume）——這種部署下 C-5 退化為「不提示」，不誤報。
-- **殘餘風險（明寫）：** owner 不一致＝部署錯誤，本版**只保證可見（盡力）、不阻止**。B 的條目仍可能由 uploader A 以 A 的 owner 發佈；窗口內（同時 start、uploader 尚未寫檔）連提示都沒有。MLP 要避免，唯一手段是部署時同一 state 下所有寫者設同一個 `AGORA_LEASE_OWNER`。
-- 架構：`lease.owner_id()` 放 `lease.py`（已有 `identity()`）；`upload.owner` 讀寫放 `background.py`；`publish.OWNER_MISMATCH` 放 `publish.py`；依賴方向不變（`cli → background → store`、`→ lease`）；`background` 目前不 import `lease`，需 lazy import（同 #695 §5 的避環做法）。SOLID：單一職責（owner 解析只此一函式）；開放封閉（新來源以函式內優先序擴充，不改比對邏輯）。
-- 已決（PM 裁定，不再待決）：D-1 version 要 bump（6／7，依合併順序）；D-2 沿用 exit 7，補成對 JSON `owner-mismatch`，補呼叫點表；W5 不在 uploader 端跳過外來條目。
-- 被捨棄：(1) 不一致時 uploader 拒發他人條目（O4，已被 #695 §3 否決，PM 再確認）；(2) inspect 加 uploader 欄位（動 JSON schema，違反需求 4）；(3) 變數非法時回退 `ANGAREION_IDENTITY`（靜默換身分）；(4) 新退出碼（改用成對 JSON `code` 區分）。
+- 未驗：真機、真 Drive；多行程競態與崩潰行為都是讀碼推論；鎖檔內容在崩潰（寫一半）下由「完整一行才採信」＋「取鎖者先清空」保證，尚無實測；網路檔案系統上的 flock。
+- **殘餘風險（明寫）：** owner 不一致＝部署錯誤，本版**只保證可見（盡力）、不阻止**。B 的條目仍可能由 uploader A 以 A 的 owner 發佈；窗口內（同時 start、uploader 尚未寫入）連提示都沒有。MLP 要避免，唯一手段是部署時同一 state 下所有寫者設同一個 `AGORA_LEASE_OWNER`。
+- 架構：`lease.owner_id()` 放 `lease.py`（已有 `identity()`）；鎖檔內容讀寫放 `background.py`，截空放 `store.hold_upload_lock`；`publish.OWNER_MISMATCH` 放 `publish.py`；`main()` 薄包裝與 `_owner_mismatch_exit` 放 `cli.py`；依賴方向不變（`cli → background → store`、`→ lease`）；`background` 目前不 import `lease`，需 lazy import（同 #695 §5 的避環做法）。SOLID：單一職責（owner 解析只此一函式）；開放封閉（新來源以函式內優先序擴充，不改比對邏輯；新增呼叫點只需把 ID 記入集合，不必各自寫 7 的分支）。
+- 共用出口的取捨：另一個選項是在 delete／continue／`_write_one` 各自加 7 的分支。分支法的好處是每個命令的退出碼局部、可單獨審；代價是 `_uploaded` 之外要複製三份轉換邏輯，新增呼叫點時容易漏（現行 `_lease_exit` 只被 `_emit` 與 `cmd_push` 呼叫，分支法正是漏在這裡）。共用出口的代價是 `main()` 多一層包裝、退出碼在命令結束後才被改寫、不經 `main()` 的入口（TUI）不受保護；因呼叫點多、容易漏，選共用出口。
+- 決定與理由：
+  - 結果判定：`version` 要 bump，但文件不寫死數字，合併時取下一個版本號，避免兩單同時改同一行測試的衝突。
+  - 7 沿用既有退出碼，另以成對 JSON `owner-mismatch` 區分，不新增退出碼，不更動 #695 契約。
+  - 不在 uploader 端跳過外來條目（#695 O4 已否決，維持）：O3 下同機同容器所有寫者共用同一 owner，所以不一致只會是部署錯誤；代發佈本來就不被阻止。
+  - 兩寫者同時 `start()`、或 uploader 尚未寫入的窗口只保證盡力提示：O3 下漏提示不會產生錯誤 owner 的新風險（代發佈與有無提示無關）。此決定與上一條（代發佈不阻止）是兩件事，分開記錄。
+  - owner 由持鎖者寫進鎖檔內容、不用 pid 存活判斷：flock 在崩潰時自動釋放，不依賴 pid 與 namespace，且不採信殘檔。
+  - delete 不回報 mismatch：垃圾桶佇列不是發佈，不經租約 gate。
+- 被捨棄：(1) 不一致時 uploader 拒發他人條目（O4，已被 #695 §3 否決）；(2) inspect 加 uploader 欄位（動 JSON schema，違反需求 4）；(3) 變數非法時回退 `ANGAREION_IDENTITY`（靜默換身分）；(4) 新退出碼（改用成對 JSON `code` 區分）；(5) 用 `upload.owner` 獨立檔加 pid 存活檢查（pid 重用、跨 namespace 會誤報，且殘檔需要額外判斷）。
 
 ## 8. 給 MLP 確認的介面摘要（可直接貼）
 
 - 新變數 `AGORA_LEASE_OWNER`。非空時是租約 owner（acquire／renew／release、發佈前檢查、uploader 比對、`lease.json.owner_id`）；未設或空＝讀 `ANGAREION_IDENTITY`（現況）；格式同 owner_id（非空、無空白與控制字元），**非空但不合法＝輸入錯誤／`unverified`(8)，不回退**。兩變數並存時 `ANGAREION_IDENTITY` 不影響租約。host 比對不變。
-- 偵測：`agora capabilities --json` 的 `capabilities.lease_owner_env`（true）與 `capabilities.lease_owner_env_name`（`"AGORA_LEASE_OWNER"`，必以 `AGORA_` 開頭）；`version` 隨本單合併 bump（#728 先合併為 6，否則 7）；請以欄位存在為 gate。
-- 單例 uploader 啟動時把自己的有效 owner 與 pid 寫在 `<state>/upload.owner`。寫者 stage 條目後，若已有存活 uploader 且其 owner 與寫者有效 owner 不同：`agora` 不 spawn；stderr 對該指令每個 ID 印 `agora-uploader-owner agora:<ULID>` 並緊接 `{"id":"agora:<ULID>","code":"owner-mismatch"}`；退出 7。**收到 7 請以 JSON `code` 區分**：`occupied`／`lost`／`stale-base`＝租約衝突；`owner-mismatch`＝部署設定錯誤。已 stage 的 outbox 保留。這是盡力提示，**不保證偵測、不阻止代發**（同時啟動、uploader 尚未寫檔的窗口不提示）。
+- 偵測：`agora capabilities --json` 的 `capabilities.lease_owner_env`（true）與 `capabilities.lease_owner_env_name`（`"AGORA_LEASE_OWNER"`，必以 `AGORA_` 開頭）；`version` 隨本單合併 bump（合併時取下一個版本號）；請以欄位存在為 gate，不要比對 `version` 的值。
+- 單例 uploader 持鎖期間把自己的有效 owner 寫在 `<state>/upload.lock` 的內容（`agora-uploader-owner/1 <owner>\n`），放鎖前清空。寫者 stage 條目後，若已有 uploader 持鎖且其 owner 與寫者有效 owner 不同：`agora` 不 spawn；stderr 對該指令每個 ID 印 `agora-uploader-owner agora:<ULID>` 並緊接 `{"id":"agora:<ULID>","code":"owner-mismatch"}`；退出 7。**收到 7 請以 JSON `code` 區分**：`occupied`／`lost`／`stale-base`＝租約衝突；`owner-mismatch`＝部署設定錯誤。已 stage 的 outbox 保留。`delete`、`sync`、continue 內部重踢不會回這個 7。這是盡力提示，**不保證偵測、不阻止代發**（同時啟動、uploader 尚未寫入的窗口不提示）。
 - 不變：#695 契約、7／8 退出碼、`{"id","code"}` JSON 形狀、inspect schema、`lease.json` schema。
 - MLP 需自理：切換 owner 前舊租約要先 release 或等過期；部署時同一 state 目錄下所有寫者要設同一個 `AGORA_LEASE_OWNER`，才不會互相 occupied／觸發 C-5。
