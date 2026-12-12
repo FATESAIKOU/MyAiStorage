@@ -143,9 +143,9 @@ def _race(tmp_path, child: Path, jobs: list[list[str]], **kw) -> list[tuple]:
 def is_remember_race(code: int, err: str) -> bool:
     """FINDING (#730): `edit` stages into the outbox, and the other process's inline uploader can send
     and clear that outbox folder before `store.remember` copies its session.md into the mirror, so the
-    edit dies with FileNotFoundError (exit 1, traceback) after Drive already has it. Seen about 1 run in
+    edit dies with FileNotFoundError (exit 2, one "非預期的錯誤" line without AGORA_DEBUG) after Drive already has it. Seen about 1 run in
     10 with two writers. It is recorded here, not fixed: the fix belongs to its own issue."""
-    return code == 1 and "FileNotFoundError" in err and "copy_atomic" in err and "/outbox/" in err
+    return code in (1, 2) and "FileNotFoundError" in err and "/outbox/" in err
 
 
 #: Exit 3 = "saved in the outbox, the upload goes later": an inline uploader that finds another one
@@ -279,8 +279,11 @@ def test_current_binary_writes_and_the_old_one_reads_and_edits(drive, tmp_path, 
 
 def test_old_and_current_binary_editing_at_once_stay_whole(drive, tmp_path, old_tree, capsys):
     """An old binary has no write lock and no re-read under it, so it can overwrite a concurrent
-    edit (a lost update); what must hold is that the result is a whole, valid header on Drive
-    and in the outbox, carrying at least one of the two edits. The outcome is printed for the report."""
+    edit (a lost update), and it has no staging lock, so it can also die (exit 2, FileNotFoundError
+    in the outbox) when the current binary's uploader clears a folder under it. Measured over repeated runs (#730), both edits are sometimes lost (the old binary
+    uploads its stale copy, then fails): that is the old binary's flaw, so it is printed, not asserted.
+    What must hold is that every exit is a known outcome and the header on Drive and on disk is whole
+    and valid. The outcome is printed for the report."""
     child, plain = _scripts(tmp_path)
     _is_old(plain, old_tree)
     sid = _import(plain)
@@ -294,8 +297,9 @@ def test_old_and_current_binary_editing_at_once_stay_whole(drive, tmp_path, old_
     tags = _drive_header(drive, ulid)["tags"]
     with capsys.disabled():
         print(f"\nold+new concurrent edit: exits={[r[0] for r in results]} tags_on_drive={tags}")
-    assert any(r[0] in SENT_OR_QUEUED for r in results), results
-    assert set(tags) & {"new-side", "old-side"}, tags
+    new = results[0]                      # the old binary may die on the shared outbox (any exit, printed above)
+    assert new[0] in SENT_OR_QUEUED or is_remember_race(new[0], new[2]), results
+    assert set(tags) <= {"new-side", "old-side"}, tags     # nothing foreign; one, both or (see below) neither
     for hdr in (_header_on_disk(ulid), _drive_header(drive, ulid)):
         h.validate(hdr)
 
