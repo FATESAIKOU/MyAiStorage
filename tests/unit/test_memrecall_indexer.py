@@ -191,6 +191,26 @@ def test_c16_same_body_gives_same_body_sha256_and_deleting_one_keeps_the_other(w
 
 # --- C-D2 ------------------------------------------------------------------
 
+def test_cd2_show_failure_on_an_active_node_marks_it_unindexed_only_that_one_and_retries(world, monkeypatch, capsys):
+    from memrecall import cli
+    world.put(ULID_A, "first text\n")
+    world.put(ULID_B, "other text\n")
+    world.run()
+    assert world.node(ULID_A)["state"] == "active"
+    world.put(ULID_A, "second text\n", show_exit=1)         # moved, but the mirror file is gone
+    r = world.run()
+    assert r.unindexed == [ULID_A]
+    a = world.node(ULID_A)
+    assert a["state"] == "unindexed" and a["note"] == "show_failed"
+    assert world.node(ULID_B)["state"] == "active" and world.store.fts_hits("other text") == [ULID_B]
+    monkeypatch.setenv("MEMRECALL_STATE_DIR", str(world.state))
+    assert cli.main(["status"]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == "索引不完整"
+    world.put(ULID_A, "second text\n")                      # the file is back: retried although fp is as listed
+    r = world.run()
+    assert r.unindexed == [] and world.node(ULID_A)["state"] == "active"
+    assert world.store.fts_hits("second text") == [ULID_A]
+
 def test_cd2_failure_counts_as_unindexed_and_status_first_line_says_incomplete(world, monkeypatch, capsys):
     from memrecall import cli
     world.put(ULID_A, show_exit=1)
@@ -318,6 +338,100 @@ def test_cd5_scan_text_goes_through_a_file_under_the_state_dir_that_is_removed(w
     path = seen.read_text().strip()
     assert path.startswith(str(world.state / "scratch") + "/")
     assert not __import__("os").path.exists(path)
+
+
+# --- C-D5: the title goes through the same gate and is never stored for a blocked node -------
+
+def _stored_titles(world):
+    return [r[0] for r in world.store.db.execute("SELECT title FROM nodes WHERE title IS NOT NULL")]
+
+
+@pytest.mark.parametrize("why", ["secret_in_body", "secret_in_title"])
+def test_cd5_blocked_node_keeps_title_null_in_every_later_round(world, why):
+    secret = _secret()
+    body, title = ("key " + secret + "\n", "Deploy notes") if why == "secret_in_body" \
+        else ("clean body\n", "t " + secret)
+    world.put(ULID_A, body, title=title)
+    world.run()
+    assert world.node(ULID_A)["title"] is None
+    world.run()                                              # no-op round: the listing title is plaintext
+    assert world.node(ULID_A)["title"] is None
+    world.put(ULID_A, body, title=title + " v2")             # title moved, body and fp did not
+    world.run()
+    assert world.node(ULID_A)["title"] is None and world.node(ULID_A)["block_reason"]
+    assert world.shows() == 1
+
+
+def test_cd5_title_with_credential_pattern_blocks_a_new_node(world):
+    world.put(ULID_A, "clean body about deploys\n", title="t " + _secret())
+    r = world.run()
+    assert r.blocked == [ULID_A] and "anthropic-key=1" in world.node(ULID_A)["block_reason"]
+    assert world.store.chunk_texts(ULID_A) == [] and _stored_titles(world) == []
+
+
+def test_cd5_title_only_change_is_rescanned_and_blocks_the_node(world):
+    world.put(ULID_A, "clean body about deploys\n", title="plain title")
+    world.run()
+    assert world.store.fts_hits("about deploys") == [ULID_A]
+    world.put(ULID_A, "clean body about deploys\n", title="now " + _secret())
+    r = world.run()
+    assert r.blocked == [ULID_A] and r.fetched == 0           # no show: the body did not move
+    n = world.node(ULID_A)
+    assert n["title"] is None and "anthropic-key=1" in n["block_reason"] and n["state"] == "active"
+    assert world.store.fts_hits("about deploys") == [] and world.store.chunk_texts(ULID_A) == []
+
+
+def test_cd5_clean_title_only_change_is_stored_without_show_or_rechunk(world):
+    world.put(ULID_A, "clean body\n", title="old")
+    world.run()
+    world.put(ULID_A, "clean body\n", title="new")
+    r = world.run()
+    assert world.node(ULID_A)["title"] == "new" and r.fetched == 0 and not r.blocked
+    assert world.store.chunk_texts(ULID_A) == ["clean body"]
+
+
+def test_cd5_title_only_change_with_scanner_down_fails_closed_and_keeps_old_title(world):
+    world.put(ULID_A, "clean body\n", title="old")
+    world.run()
+    world.put(ULID_A, "clean body\n", title="new")
+    r = world.run(credscan=CredScan(world.state / "scratch", cmd=["false"]))
+    n = world.node(ULID_A)
+    assert r.unindexed == [ULID_A] and n["note"] == "credscan_failed" and n["title"] == "old"
+
+
+def test_cd5_blocked_node_title_stays_null_when_the_fingerprint_moves_but_the_body_does_not(world):
+    world.put(ULID_A, f"key {_secret()}\n", title="Deploy notes")
+    world.run()
+    world.put(ULID_A, f"key {_secret()}\n", title="Deploy notes 2", fp="sha256:" + "1" * 64)
+    world.run()
+    assert world.shows() == 2                                # the same-body path was taken
+    assert world.node(ULID_A)["title"] is None and world.node(ULID_A)["block_reason"]
+
+
+def test_cd5_blocked_node_restored_after_deletion_keeps_title_null(world):
+    body = f"key {_secret()}\n"
+    world.put(ULID_A, body, title="Deploy notes")
+    world.run()
+    world.drop(ULID_A)
+    world.run()
+    assert world.node(ULID_A)["state"] == "deleted"
+    world.put(ULID_A, body, title="Deploy notes")
+    world.run()
+    n = world.node(ULID_A)
+    assert n["state"] == "active" and n["title"] is None and n["block_reason"]
+
+
+def test_cd5_failure_paths_never_write_an_unscanned_title(world):
+    secret = _secret()
+    world.put(ULID_A, "plain\n", title="t " + secret)
+    world.run(credscan=CredScan(world.state / "scratch", cmd=["false"]))      # scanner down
+    world.put(ULID_B, f"key {secret}\n", title="Deploy notes")
+    world.run()                                                                # B blocked
+    world.put(ULID_B, f"key {secret}\n", title="Deploy notes 2", fp="sha256:" + "2" * 64,
+              show_exit=1)                                                     # show fails on B
+    world.run()
+    assert world.node(ULID_A)["title"] is None and world.node(ULID_B)["title"] is None
+    assert _stored_titles(world) == []
 
 
 # --- C-18 ------------------------------------------------------------------

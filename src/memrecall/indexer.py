@@ -169,14 +169,39 @@ def _needs_show(node, row: dict, role: str | None) -> bool:
     return role is not None and not node["created_at"]     # C-21
 
 
+def _gate_title(store, credscan, ulid, node, title, result) -> dict:
+    """Fields to merge into the write of a node whose body is already indexed (C-D5).
+
+    A title reaches `nodes` only after a scan: a blocked node never stores one; a changed
+    title is scanned on its own; an unchanged one was scanned when it was stored. A hit
+    blocks the node (chunks dropped), a scanner failure fails closed (unindexed).
+    """
+    if node["block_reason"] is not None:
+        return {"title": None}
+    if not title or title == node["title"]:
+        return {"title": title}
+    try:
+        hits = credscan.scan(title)
+    except Unavailable:
+        result.unindexed.append(ulid)
+        return {"state": "unindexed", "note": "credscan_failed"}
+    if not hits:
+        return {"title": title}
+    store.drop_chunks(ulid)
+    result.blocked.append(ulid)
+    return {"state": "active", "note": None, "title": None, "block_reason": _blocked_note(hits)}
+
+
 def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     tags = row.get("tags") if isinstance(row.get("tags"), list) else []
     role = role_of(tags)
     node = store.node(ulid)
-    meta = dict(relation=row.get("relation"), role=role, tags=json.dumps(tags),
-                title=row.get("title"))
+    title = row.get("title")
+    # no title in `meta`: it is written only where it has passed the gate (C-D5)
+    meta = dict(relation=row.get("relation"), role=role, tags=json.dumps(tags))
     if not _needs_show(node, row, role):
-        store.upsert_node(ulid, **meta)     # tags moved without a content change: no re-chunk
+        # tags or title moved without a content change: no re-chunk
+        store.upsert_node(ulid, **meta, **_gate_title(store, credscan, ulid, node, title, result))
         return
 
     try:
@@ -204,11 +229,12 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     same = (node is not None and node["body_sha256"] == sha
             and node["state"] in ("active", "deleted"))
     if same:
-        store.upsert_node(ulid, state="active", note=None, **fields)
+        store.upsert_node(ulid, **{**fields, "state": "active", "note": None,
+                                   **_gate_title(store, credscan, ulid, node, title, result)})
         return
 
     try:
-        hits = credscan.scan(f"{row.get('title') or ''}\n{body}")
+        hits = credscan.scan(f"{title or ''}\n{body}")
     except Unavailable:
         store.upsert_node(ulid, state="unindexed", note="credscan_failed", **meta)
         result.unindexed.append(ulid)
@@ -216,14 +242,14 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     if hits:
         store.drop_chunks(ulid)
         store.upsert_node(ulid, state="active", note=None, body_sha256=sha,
-                          block_reason=_blocked_note(hits), **{**fields, "title": None})
+                          block_reason=_blocked_note(hits), title=None, **fields)
         result.blocked.append(ulid)
         return
     store.db.execute("BEGIN")
     try:
         store.replace_chunks(ulid, chunk_text(body))
         store.upsert_node(ulid, state="active", note=None, body_sha256=sha,
-                          block_reason=None, **fields)
+                          block_reason=None, title=title, **fields)
         store.db.execute("COMMIT")
     except Exception:
         store.db.execute("ROLLBACK")
