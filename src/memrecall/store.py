@@ -13,7 +13,7 @@ from typing import Mapping
 
 STATE_DIR_ENV = "MEMRECALL_STATE_DIR"
 DB_NAME = "index.sqlite3"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3   # 3: node_roles, edges, refs, dropped (#738 PR-2)
 DEFERRED_NOTE = "deferred"   # unindexed only because the round's show budget ran out (C-22)
 INDEX_INCOMPLETE = "索引不完整"
 INDEX_COMPLETE = "索引完整"
@@ -23,7 +23,8 @@ FORBIDDEN_ROOTS: tuple[str, ...] = ("/tmp",)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
     ulid TEXT PRIMARY KEY,
-    relation TEXT, role TEXT, tags TEXT NOT NULL DEFAULT '[]',
+    relation TEXT, role TEXT,     -- `role`: display only (smallest of node_roles); never a graph input
+    tags TEXT NOT NULL DEFAULT '[]',
     created_at TEXT, updated_at TEXT, title TEXT,
     body_sha256 TEXT, list_fp TEXT,
     state TEXT NOT NULL,          -- active | unindexed | deleted
@@ -37,6 +38,16 @@ CREATE TABLE IF NOT EXISTS chunks (ulid TEXT NOT NULL, seq INTEGER NOT NULL, tex
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(ulid UNINDEXED, seq UNINDEXED, text,
                                                          tokenize='trigram');
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS node_roles (ulid TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (ulid, role));
+CREATE TABLE IF NOT EXISTS edges (src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL,
+                                  evidence TEXT, derived_at INTEGER, PRIMARY KEY (src, dst, kind));
+CREATE INDEX IF NOT EXISTS edges_dst ON edges (dst);
+-- what E3/E4 found in a node's title or body, kept even when the target is not (yet) a node
+CREATE TABLE IF NOT EXISTS refs (src TEXT NOT NULL, part TEXT NOT NULL, kind TEXT NOT NULL,
+                                 target TEXT NOT NULL, evidence TEXT,
+                                 PRIMARY KEY (src, part, kind, target));
+CREATE TABLE IF NOT EXISTS dropped (role TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL,
+                                    reason TEXT NOT NULL, PRIMARY KEY (role, src, dst));
 """
 
 
@@ -132,8 +143,14 @@ class Store:
         return {r["ulid"] for r in self.db.execute("SELECT ulid FROM nodes")}
 
     def upsert_node(self, ulid: str, **fields) -> None:
+        """`roles=[...]` replaces the node's rows in `node_roles` (and the display `role`)."""
         if self.node(ulid) is None:
             self.db.execute("INSERT INTO nodes (ulid, state) VALUES (?, 'unindexed')", (ulid,))
+        if "roles" in fields:
+            roles = sorted(set(fields.pop("roles")))
+            self.db.execute("DELETE FROM node_roles WHERE ulid=?", (ulid,))
+            self.db.executemany("INSERT INTO node_roles VALUES (?, ?)", [(ulid, r) for r in roles])
+            fields["role"] = roles[0] if roles else None
         if fields:
             cols = ", ".join(f"{k}=?" for k in fields)
             self.db.execute(f"UPDATE nodes SET {cols} WHERE ulid=?", (*fields.values(), ulid))
@@ -151,6 +168,9 @@ class Store:
 
     def hard_delete(self, ulid: str) -> None:
         self.drop_chunks(ulid)
+        self.db.execute("DELETE FROM node_roles WHERE ulid=?", (ulid,))
+        self.db.execute("DELETE FROM refs WHERE src=?", (ulid,))
+        self.db.execute("DELETE FROM edges WHERE src=? OR dst=?", (ulid, ulid))
         self.db.execute("DELETE FROM nodes WHERE ulid=?", (ulid,))
 
     def chunk_texts(self, ulid: str) -> list[str]:
@@ -162,6 +182,62 @@ class Store:
         phrase = '"' + query.replace('"', '""') + '"'
         return [r["ulid"] for r in self.db.execute(
             "SELECT DISTINCT ulid FROM chunks_fts WHERE chunks_fts MATCH ?", (phrase,))]
+
+    # --- graph (PR-2) -------------------------------------------------------
+    def roles_of(self, ulid: str) -> set[str]:
+        return {r["role"] for r in self.db.execute("SELECT role FROM node_roles WHERE ulid=?", (ulid,))}
+
+    def set_derive_edges(self, ulid: str, edges: list[tuple[str, str | None]], now: int) -> None:
+        """E1 of one node: (parent ulid, raw_md5) pairs; replaces what was stored for it."""
+        self.db.execute("DELETE FROM edges WHERE src=? AND kind='derive'", (ulid,))
+        self.db.executemany("INSERT OR REPLACE INTO edges VALUES (?, ?, 'derive', ?, ?)",
+                            [(ulid, dst, md5, now) for dst, md5 in edges])
+
+    def set_refs(self, ulid: str, part: str, refs: list[tuple[str, str, str]]) -> None:
+        """(kind, target, evidence) found in `part` ('title' or 'body') of a node."""
+        self.db.execute("DELETE FROM refs WHERE src=? AND part=?", (ulid, part))
+        self.db.executemany("INSERT OR REPLACE INTO refs VALUES (?, ?, ?, ?, ?)",
+                            [(ulid, part, k, t, e) for k, t, e in refs])
+
+    def drop_refs(self, ulid: str) -> None:
+        self.db.execute("DELETE FROM refs WHERE src=?", (ulid,))
+
+    def graph_input(self):
+        """Plain data for `graph.derive_all`: nodes that are not deleted as
+        {ulid: (roles, created_at)} (roles from `node_roles` only), the E1 edges, and the refs."""
+        roles: dict[str, list[str]] = {}
+        for r in self.db.execute("SELECT ulid, role FROM node_roles ORDER BY ulid, role"):
+            roles.setdefault(r["ulid"], []).append(r["role"])
+        nodes = {r["ulid"]: (tuple(roles.get(r["ulid"], ())), r["created_at"]) for r in
+                 self.db.execute("SELECT ulid, created_at FROM nodes WHERE state != 'deleted'")}
+        e1 = [(r["src"], r["dst"], r["evidence"]) for r in self.db.execute(
+            "SELECT src, dst, evidence FROM edges WHERE kind='derive' ORDER BY src, dst")]
+        refs = [(r["src"], r["kind"], r["target"], r["evidence"]) for r in self.db.execute(
+            "SELECT src, kind, target, evidence FROM refs ORDER BY src, kind, target, part")]
+        return nodes, e1, refs
+
+    def apply_derived(self, edges: list[tuple[str, str, str, str | None]],
+                      dropped: list[tuple[str, str, str, str]], now: int) -> None:
+        """Make the derived edges (succeeds, cites, ticket) and the drop log exactly `edges` and
+        `dropped`; rows that are already right keep their `derived_at`. Not E1."""
+        want = {(s, d, k): e for s, d, k, e in edges}
+        have = {(r["src"], r["dst"], r["kind"]): r["evidence"] for r in self.db.execute(
+            "SELECT src, dst, kind, evidence FROM edges WHERE kind != 'derive'")}
+        for key in have.keys() - want.keys():
+            self.db.execute("DELETE FROM edges WHERE src=? AND dst=? AND kind=?", key)
+        for key, evidence in want.items():
+            if key not in have or have[key] != evidence:
+                self.db.execute("INSERT OR REPLACE INTO edges VALUES (?, ?, ?, ?, ?)", (*key, evidence, now))
+        self.db.execute("DELETE FROM dropped")
+        self.db.executemany("INSERT INTO dropped VALUES (?, ?, ?, ?)", dropped)
+
+    def edge_rows(self, kind: str | None = None) -> list[tuple[str, str, str, str | None]]:
+        q = "SELECT src, dst, kind, evidence FROM edges" + (" WHERE kind=?" if kind else "") + " ORDER BY kind, src, dst"
+        return [tuple(r) for r in self.db.execute(q, (kind,) if kind else ())]
+
+    def dropped_rows(self) -> list[tuple[str, str, str, str]]:
+        return [tuple(r) for r in self.db.execute(
+            "SELECT role, src, dst, reason FROM dropped ORDER BY role, src, dst")]
 
     def counts(self) -> dict[str, int]:
         q = lambda sql: self.db.execute(sql).fetchone()[0]  # noqa: E731

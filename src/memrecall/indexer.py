@@ -14,12 +14,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
+from memrecall import graph
 from memrecall.agora_cli import AgoraCli, CredScan, ShowFailed, Unavailable, ulid_of
 from memrecall.store import DEFERRED_NOTE, Store
 
 RETENTION_S = 30 * 24 * 3600          # deleted nodes stay this long (Drive trash)
 CHUNK_CHARS = 800
-_NO_NODE = {"role": None}     # stand-in for a node never stored (its role was never scanned)
 
 
 @dataclass
@@ -65,9 +65,9 @@ def chunk_text(body: str, limit: int = CHUNK_CHARS) -> list[str]:
     return [c for c in chunks if c.strip()]
 
 
-def role_of(tags: Sequence[str]) -> str | None:
-    roles = sorted(t[len("role:"):] for t in tags if isinstance(t, str) and t.startswith("role:"))
-    return roles[0] if roles else None
+def roles_of(tags: Sequence[str]) -> list[str]:
+    """Every `role:` tag value, sorted (C-25: a session may carry several)."""
+    return sorted({t[len("role:"):] for t in tags if isinstance(t, str) and t.startswith("role:")})
 
 
 def _blocked_note(hits: dict[str, int]) -> str:
@@ -109,7 +109,7 @@ def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.ti
             continue
         node = store.node(ulid)
         tags = row.get("tags") if isinstance(row.get("tags"), list) else []
-        if _needs_show(node, row, role_of(tags)):
+        if _needs_show(node, row, roles_of(tags)):
             if ulid not in chosen:
                 if not _is_failed(node):      # a failed row keeps its own note and waits its turn
                     store.upsert_node(ulid, state="unindexed", note=DEFERRED_NOTE)
@@ -118,10 +118,34 @@ def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.ti
                 continue
             store.upsert_node(ulid, last_try_round=rnd)
         _index_one(store, cli, credscan, ulid, row, t, result)
+        _refresh_title_refs(store, ulid)
 
+    rebuild_edges(store, t)
     store.set_meta("last_run_at", str(t))
     store.set_meta("last_run_ok", "1")
     return result
+
+
+def rebuild_edges(store: Store, now: int) -> None:
+    """E2-E4 again from scratch over every live node (C-5, C-8): the one place the indexer
+    calls into `graph`. Rows that did not change keep their `derived_at`."""
+    nodes, e1, refs = store.graph_input()
+    derived = graph.derive_all(graph.build_nodes(nodes), [graph.Edge(s, d, graph.DERIVE, e) for s, d, e in e1], refs)
+    store.db.execute("BEGIN")
+    try:
+        store.apply_derived([(e.src, e.dst, e.kind, e.evidence) for e in derived.edges],
+                            [(d.role, d.src, d.dst, d.reason) for d in derived.dropped], now)
+        store.db.execute("COMMIT")
+    except Exception:
+        store.db.execute("ROLLBACK")
+        raise
+
+
+def _refresh_title_refs(store: Store, ulid: str) -> None:
+    """E4 from the title as stored (a blocked node has none, so nothing is derived from it)."""
+    node = store.node(ulid)
+    title = node["title"] if node is not None and node["block_reason"] is None else None
+    store.set_refs(ulid, "title", [r for r in graph.extract_refs(title) if r[0] == graph.TICKET] if title else [])
 
 
 def _is_failed(node) -> bool:
@@ -145,7 +169,7 @@ def _choose_fetches(store: Store, by_ulid: dict, max_show: int, rnd: int) -> set
             continue
         node = store.node(ulid)
         tags = row.get("tags") if isinstance(row.get("tags"), list) else []
-        if not _needs_show(node, row, role_of(tags)):
+        if not _needs_show(node, row, roles_of(tags)):
             continue
         (failed if _is_failed(node) else healthy).append((ulid, node))
     healthy.sort(key=lambda p: not (p[1] and p[1]["indexed_at"] is not None))   # stable
@@ -157,7 +181,7 @@ def _choose_fetches(store: Store, by_ulid: dict, max_show: int, rnd: int) -> set
     return {u for u, _ in picked}
 
 
-def _needs_show(node, row: dict, role: str | None) -> bool:
+def _needs_show(node, row: dict, roles: Sequence[str]) -> bool:
     # a row in the outbox is stored with no list_fp and no updated_at (its fingerprint may be
     # newer than the mirror, C-20), so neither key matches and it is fetched until it leaves
     if node is None or node["state"] in ("deleted", "unindexed"):
@@ -168,30 +192,35 @@ def _needs_show(node, row: dict, role: str | None) -> bool:
             return True
     elif row.get("updated_at") != node["updated_at"]:
         return True
-    return role is not None and not node["created_at"]     # C-21
+    return bool(roles) and not node["created_at"]     # C-21 (any role tag, C-25)
 
 
 def _meta_text(tags: Sequence, relation) -> str:
     return "\n".join([t for t in tags if isinstance(t, str)] + ([relation] if isinstance(relation, str) else []))
 
 
-def _blocked_meta(role: str | None) -> dict:
-    """What a blocked node keeps of its attributes: no title, tags or relation; only `role`."""
-    return {"title": None, "tags": "[]", "relation": None, "role": role}
+def _blocked_meta(roles: list[str]) -> dict:
+    """What a blocked node keeps of its attributes: no title, tags or relation; only `roles`."""
+    return {"title": None, "tags": "[]", "relation": None, "roles": roles}
 
 
-def _blocked_role(credscan, node, role) -> str | None:
-    """A blocked node keeps `role` (the E2 key, C-24) only if the role value scans clean on its
-    own; an unchanged one was scanned before it was stored. Scanner failure drops it."""
-    if role is None or role == node["role"]:
-        return role
-    try:
-        return None if credscan.scan(f"role:{role}") else role
-    except Unavailable:
-        return None
+def _blocked_roles(store, credscan, ulid, roles) -> list[str]:
+    """A blocked node keeps each role (the E2 key, C-24) only if that role value scans clean on
+    its own; one already stored was scanned before it was stored. Scanner failure drops it."""
+    kept, known = [], store.roles_of(ulid)
+    for role in roles:
+        if role in known:
+            kept.append(role)
+            continue
+        try:
+            if not credscan.scan(f"role:{role}"):
+                kept.append(role)
+        except Unavailable:
+            pass
+    return kept
 
 
-def _gate_meta(store, credscan, ulid, node, title, tags, relation, role, result) -> dict:
+def _gate_meta(store, credscan, ulid, node, title, tags, relation, roles, result) -> dict:
     """Fields to merge into the write of a node whose body is already indexed (C-D5).
 
     Title, tags and relation reach `nodes` only after a scan: a blocked node never stores them
@@ -200,14 +229,14 @@ def _gate_meta(store, credscan, ulid, node, title, tags, relation, role, result)
     node (chunks dropped), a scanner failure fails closed (unindexed, nothing new stored).
     """
     if node["block_reason"] is not None:
-        return _blocked_meta(_blocked_role(credscan, node, role))
+        return _blocked_meta(_blocked_roles(store, credscan, ulid, roles))
     tags_json = json.dumps(tags)
     changed = []
     if title and title != node["title"]:
         changed.append(title)
     if tags_json != node["tags"] or relation != node["relation"]:
         changed.append(_meta_text(tags, relation))
-    ok = dict(title=title, tags=tags_json, relation=relation, role=role)
+    ok = dict(title=title, tags=tags_json, relation=relation, roles=roles)
     if not changed:
         return ok
     try:
@@ -218,22 +247,23 @@ def _gate_meta(store, credscan, ulid, node, title, tags, relation, role, result)
     if not hits:
         return ok
     store.drop_chunks(ulid)
+    store.drop_refs(ulid)
     result.blocked.append(ulid)
     return {"state": "active", "note": None, "block_reason": _blocked_note(hits),
-            **_blocked_meta(_blocked_role(credscan, node, role))}
+            **_blocked_meta(_blocked_roles(store, credscan, ulid, roles))}
 
 
 def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     tags = row.get("tags") if isinstance(row.get("tags"), list) else []
-    role = role_of(tags)
+    roles = roles_of(tags)
     relation = row.get("relation")
     node = store.node(ulid)
     title = row.get("title")
     # no title, tags or relation are written until they have passed the gate (C-D5)
-    if not _needs_show(node, row, role):
+    if not _needs_show(node, row, roles):
         # tags or title moved without a content change: no re-chunk
         store.upsert_node(ulid, **_gate_meta(store, credscan, ulid, node, title, tags, relation,
-                                             role, result))
+                                             roles, result))
         return
 
     try:
@@ -245,16 +275,17 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     result.fetched += 1
 
     agora = header.get("agora") if isinstance(header.get("agora"), dict) else {}
+    store.set_derive_edges(ulid, [(e.dst, e.evidence) for e in graph.derive_e1(ulid, agora.get("parents"))], t)
     created = agora.get("created_at")
     created = str(created) if created is not None else None
-    if role is not None and not created:
-        store.upsert_node(ulid, state="unindexed", note="created_at_missing")
+    if roles and not created:
+        store.upsert_node(ulid, state="unindexed", note="created_at_missing", roles=roles, created_at=None)
         result.unindexed.append(ulid)
         return
     fields = dict(updated_at=None if row.get("in_outbox") else row.get("updated_at"),
                   list_fp=None if row.get("in_outbox") else row.get("content_fingerprint"),
                   indexed_at=t, deleted_at=None)
-    if role is not None:
+    if roles:
         fields["created_at"] = created
 
     sha = body_sha256(body)
@@ -264,7 +295,7 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     if same:
         store.upsert_node(ulid, **{**fields, "state": "active", "note": None,
                                    **_gate_meta(store, credscan, ulid, node, title, tags,
-                                                relation, role, result)})
+                                                relation, roles, result)})
         return
 
     try:
@@ -275,16 +306,18 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
         return
     if hits:
         store.drop_chunks(ulid)
+        store.drop_refs(ulid)
         store.upsert_node(ulid, state="active", note=None, body_sha256=sha,
                           block_reason=_blocked_note(hits),
-                          **_blocked_meta(_blocked_role(credscan, node or _NO_NODE, role)), **fields)
+                          **_blocked_meta(_blocked_roles(store, credscan, ulid, roles)), **fields)
         result.blocked.append(ulid)
         return
     store.db.execute("BEGIN")
     try:
         store.replace_chunks(ulid, chunk_text(body))
+        store.set_refs(ulid, "body", graph.extract_refs(body))
         store.upsert_node(ulid, state="active", note=None, body_sha256=sha, block_reason=None,
-                          title=title, tags=json.dumps(tags), relation=relation, role=role, **fields)
+                          title=title, tags=json.dumps(tags), relation=relation, roles=roles, **fields)
         store.db.execute("COMMIT")
     except Exception:
         store.db.execute("ROLLBACK")

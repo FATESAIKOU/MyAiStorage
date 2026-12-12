@@ -12,7 +12,8 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 ALLOWED = {
     "agora_cli": set(),
     "store": set(),
-    "indexer": {"agora_cli", "store"},
+    "graph": set(),
+    "indexer": {"agora_cli", "store", "graph"},
     "cli": {"indexer", "store", "agora_cli"},
     "__main__": {"cli"},
     "__init__": set(),
