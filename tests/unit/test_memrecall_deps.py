@@ -8,13 +8,14 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2] / "src"
 
-# design 2: the allowed edges between memrecall's own modules (PR-1 has three layers plus the CLI)
+# design 2: the allowed edges between memrecall's own modules (PR-3 adds retrieve; the CLI is the composition root)
 ALLOWED = {
     "agora_cli": set(),
     "store": set(),
     "graph": set(),
     "indexer": {"agora_cli", "store", "graph"},
-    "cli": {"indexer", "store", "agora_cli"},
+    "retrieve": {"store", "graph"},
+    "cli": {"indexer", "retrieve", "store", "agora_cli"},
     "__main__": {"cli"},
     "__init__": set(),
 }

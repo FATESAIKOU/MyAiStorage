@@ -84,6 +84,12 @@ def extract_refs(text: str) -> list[tuple[str, str, str]]:
     return [(k, t, e) for (k, t), e in found.items()]
 
 
+def extract_title_refs(title: str) -> list[tuple[str, str, str]]:
+    """E4 candidates in a title. Only tickets count there: a title is not a citation site, so
+    an `agora:<ULID>` in it makes no E3 (design 3.3; the kind rule is the graph's, not the indexer's)."""
+    return [r for r in extract_refs(title) if r[0] == TICKET]
+
+
 def compliant(info: NodeInfo, role: str) -> bool:
     """May a node sit on an E1 path of role-tree `role`? No role tag at all, or one for it (3.4)."""
     return not info.roles or role in info.roles

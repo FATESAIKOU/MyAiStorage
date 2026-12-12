@@ -1,4 +1,4 @@
-"""memrecall command line: `index`, `status`, `--version` (find/neighbors come later)."""
+"""memrecall command line: `find`, `neighbors`, `index`, `status`, `--version`."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 from typing import Sequence
 
 from memrecall import __version__
-from memrecall import indexer, store
+from memrecall import indexer, retrieve, store
 from memrecall.agora_cli import AgoraCli, Unavailable
 
 EXIT_OK, EXIT_USAGE, EXIT_UNAVAILABLE = 0, 2, 3
@@ -20,7 +20,42 @@ def _parser() -> argparse.ArgumentParser:
     idx = sub.add_parser("index", help="run one indexing round")
     idx.add_argument("--once", action="store_true", help="accepted; a round is always single")
     sub.add_parser("status", help="show index health")
+    find = sub.add_parser("find", help="search the index, then walk the graph")
+    find.add_argument("query")
+    find.add_argument("--scope", choices=("role", "all"), default="all")
+    find.add_argument("--role", help="full role id (with --scope role)")
+    find.add_argument("--from", dest="from_ulid", metavar="ULID", help="walk from this session too")
+    find.add_argument("--hops", type=int, default=retrieve.DEFAULT_HOPS)
+    find.add_argument("--limit", type=int, default=retrieve.DEFAULT_LIMIT)
+    find.add_argument("--max-tokens", type=int, default=retrieve.DEFAULT_MAX_TOKENS)
+    find.add_argument("--json", action="store_true")
+    nb = sub.add_parser("neighbors", help="the sessions one edge away from a session")
+    nb.add_argument("ulid")
+    nb.add_argument("--kinds", default=",".join(retrieve.EDGE_KINDS), help="comma-separated edge kinds")
+    nb.add_argument("--json", action="store_true")
     return p
+
+
+def _query(args, st: store.Store) -> int:
+    """`find` / `neighbors`: exit 0 with results (an empty list is an answer), 2 for a bad
+    argument, 3 when the memory layer cannot answer. Only stdout of an answered query is data."""
+    try:
+        finder = retrieve.FtsGraph(st)
+        if args.cmd == "find":
+            found = finder.find(retrieve.Query(args.query, args.scope, args.role, args.from_ulid,
+                                               args.hops, args.limit, args.max_tokens))
+        else:
+            found = finder.neighbors(args.ulid, [k for k in args.kinds.split(",") if k])
+    except retrieve.QueryError as exc:
+        print(f"memrecall: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except store.StateDirError as exc:
+        print(f"memrecall: memory layer unavailable (this is not an empty result): {exc}", file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    if found.from_missing:
+        print(f"memrecall: from-not-indexed {found.from_missing} (the index may lag)", file=sys.stderr)
+    sys.stdout.write(retrieve.render_json(found) if args.json else retrieve.render_text(found, what="鄰居" if args.cmd == "neighbors" else "結果"))
+    return EXIT_OK
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -36,11 +71,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_USAGE
     try:
         state_dir = store.resolve_state_dir()
-        st = store.Store(state_dir, create=args.cmd == "index")
+        st = store.Store(state_dir, create=args.cmd == "index", readonly=args.cmd in ("find", "neighbors"))
     except store.StateDirError as exc:
         print(f"memrecall: {exc}", file=sys.stderr)
         return EXIT_UNAVAILABLE
     try:
+        if args.cmd in ("find", "neighbors"):
+            return _query(args, st)
         if args.cmd == "index":
             try:
                 agora = AgoraCli()

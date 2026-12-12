@@ -82,7 +82,9 @@ def resolve_state_dir(env: Mapping[str, str] | None = None) -> Path:
 
 
 class Store:
-    def __init__(self, state_dir: Path, *, create: bool = True):
+    def __init__(self, state_dir: Path, *, create: bool = True, readonly: bool = False):
+        """`readonly=True` (the query side, PR-3): the file must exist and carry the current
+        schema; it is opened `mode=ro` and `query_only`, never created, tightened, rebuilt or written."""
         self.state_dir = Path(state_dir)
         self.path = self.state_dir / DB_NAME
         if _under_forbidden(Path(os.path.realpath(self.state_dir))):
@@ -90,6 +92,9 @@ class Store:
         if _under_forbidden(Path(os.path.realpath(self.path))):   # an index symlinked into /tmp
             raise StateDirError(f"index file must not resolve under /tmp: {self.path}")
         new = not self.path.exists()
+        if readonly:
+            self._open_readonly(new)
+            return
         if new:
             if not create:
                 raise StateDirError("no index yet: run `memrecall index`")
@@ -123,6 +128,20 @@ class Store:
                 self.set_meta("schema_version", str(SCHEMA_VERSION))
         except sqlite3.Error as exc:
             raise StateDirError(f"index unusable: {type(exc).__name__}") from None
+
+    def _open_readonly(self, missing: bool) -> None:
+        if missing:
+            raise StateDirError("no index yet: run `memrecall index`")
+        try:
+            self.db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, isolation_level=None)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA query_only=ON")
+            row = self.db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        except sqlite3.Error as exc:
+            raise StateDirError(f"index unusable: {type(exc).__name__}: rerun memrecall index") from None
+        if row is None or row[0] != str(SCHEMA_VERSION):
+            self.db.close()
+            raise StateDirError("index version mismatch: rerun memrecall index")
 
     def close(self) -> None:
         self.db.close()
@@ -182,6 +201,30 @@ class Store:
         phrase = '"' + query.replace('"', '""') + '"'
         return [r["ulid"] for r in self.db.execute(
             "SELECT DISTINCT ulid FROM chunks_fts WHERE chunks_fts MATCH ?", (phrase,))]
+
+    # --- reading for queries (PR-3) --------------------------------------------
+    def fts_scored(self, match: str) -> dict[str, tuple[float, str]]:
+        """{ulid: (bm25 score, best chunk text)} for an FTS5 MATCH expression; the score is
+        bm25's own (lower is better). Only chunks are searched: a title is not in the FTS (3.3)."""
+        out: dict[str, tuple[float, str]] = {}
+        for r in self.db.execute("SELECT ulid, text, bm25(chunks_fts) AS s FROM chunks_fts "
+                                 "WHERE chunks_fts MATCH ? ORDER BY s, ulid, seq", (match,)):
+            out.setdefault(r["ulid"], (r["s"], r["text"]))
+        return out
+
+    def title_matches(self, needle: str) -> list[str]:
+        """Non-deleted nodes whose `nodes.title` contains `needle` (case-folded, ASCII)."""
+        return [r["ulid"] for r in self.db.execute(
+            "SELECT ulid FROM nodes WHERE state != 'deleted' AND title IS NOT NULL "
+            "AND instr(lower(title), lower(?)) > 0 ORDER BY ulid", (needle,))]
+
+    def live_nodes(self) -> dict[str, sqlite3.Row]:
+        """Every node that is not soft-deleted (the only ones a query may return or walk through)."""
+        return {r["ulid"]: r for r in self.db.execute("SELECT * FROM nodes WHERE state != 'deleted'")}
+
+    def all_edges(self) -> list[tuple[str, str, str]]:
+        """Every edge as (src, dst, kind); endpoints are not checked (an E1 dst may not be a node)."""
+        return [tuple(r) for r in self.db.execute("SELECT src, dst, kind FROM edges ORDER BY kind, src, dst")]
 
     # --- graph (PR-2) -------------------------------------------------------
     def roles_of(self, ulid: str) -> set[str]:
