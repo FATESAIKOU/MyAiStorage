@@ -590,3 +590,70 @@ def test_a_team_lock_timeout_in_the_read_round_skips_the_ack(pmo_env, monkeypatc
         f"[warn] {TEAM_KEY} 的狀態鎖等不到（0.2 秒），這一輪跳過它\n"
     )
     assert read_team_state(pmo_env)["ack_at"] is None
+
+
+# --------------------------------------------------------------------------- #
+# #765：`angareion read` exit 8（身分缺）要明顯失敗；其他 PortError 仍 warn＋0
+# --------------------------------------------------------------------------- #
+
+IDENTITY_MISSING_LINE = (
+    "[error] 收信停擺：未設定 ANGAREION_IDENTITY（angareion read exit 8）；"
+    "讀信必須明確指定身分\n"
+)
+
+
+def _read_fails(returncode):
+    ang = FakeAngareion()
+    ang.errors["read"] = PortError("boom", returncode=returncode)
+    return ang
+
+
+def _state_files(env):
+    return sorted(p.name for p in env.state_dir.iterdir()) if env.state_dir.exists() else []
+
+
+def test_tick_read_exit_8_fails_loudly_and_stops_the_round(pmo_env):
+    seed_dispatched(pmo_env)
+    sidecar = FakeSidecar()
+    sidecar.add_agent(TEAM_PM, state="running")
+    deps, _s, _f = make_deps(sidecar, ang=_read_fails(8))
+    before = _state_files(pmo_env)
+
+    rc, out, err = run_tick(pmo_env, deps)
+    assert rc == 8
+    assert err == IDENTITY_MISSING_LINE
+    assert out == ""
+    assert sidecar.agent_reads == []  # 後續階段沒跑
+    assert _state_files(pmo_env) == before or "tick.json" not in _state_files(pmo_env)
+    assert not any(n.startswith("cursor-") for n in _state_files(pmo_env))
+
+
+def test_inbox_read_exit_8_fails_loudly(pmo_env):
+    from _pmo_env import run_cli
+    rc, out, err = run_cli(["inbox", "read"], pmo_env, deps=Deps(angareion=_read_fails(8)))
+    assert rc == 8
+    assert err == IDENTITY_MISSING_LINE
+    assert out == ""
+    assert not any(n.startswith("cursor-") for n in _state_files(pmo_env))
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("code", [1, 2, 3, None])
+def test_inbox_read_other_port_errors_stay_warn_and_zero(pmo_env, code):
+    from _pmo_env import run_cli
+    rc, out, err = run_cli(["inbox", "read"], pmo_env, deps=Deps(angareion=_read_fails(code)))
+    assert rc == 0
+    assert err.startswith("[warn] angareion read：")
+
+
+@pytest.mark.parametrize("code", [1, 2, 3, None])
+def test_tick_other_port_errors_stay_warn_and_zero(pmo_env, code):
+    seed_dispatched(pmo_env)
+    sidecar = FakeSidecar()
+    sidecar.add_agent(TEAM_PM, state="running")
+    deps, _s, _f = make_deps(sidecar, ang=_read_fails(code))
+    rc, _out, err = run_tick(pmo_env, deps)
+    assert rc == 0
+    assert err.startswith("[warn] angareion read：")

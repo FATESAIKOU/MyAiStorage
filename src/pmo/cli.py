@@ -29,6 +29,7 @@ from ._lock import LockTimeout
 from .adapters import Aicomm, Angareion, GitHub, Sidecar
 from .errors import (
     IdentityMismatch,
+    ReadIdentityMissing,
     MissingEnvError,
     PMOError,
     SchemaError,
@@ -961,6 +962,9 @@ def main(
     except UsageError as e:
         print(sanitize.sanitize(f"[pmo] {e}"), file=err, flush=True)
         return 1
+    except ReadIdentityMissing as e:
+        print(sanitize.sanitize(str(e)), file=err, flush=True)
+        return ReadIdentityMissing.EXIT_CODE
     except IdentityMismatch as e:
         print(sanitize.sanitize(f"[pmo] {e}"), file=err, flush=True)
         return 2
