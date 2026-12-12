@@ -255,8 +255,12 @@ def snapshot():
     snaps = remote.parent / "snapshots"
     snaps.mkdir(exist_ok=True)
     n = len([p for p in snaps.iterdir() if p.is_dir()])
-    if remote.exists():
-        shutil.copytree(remote, snaps / f"{n:04d}")
+    while remote.exists():
+        try:
+            shutil.copytree(remote, snaps / f"{n:04d}")
+            return
+        except FileExistsError:         # another fake process took this number first (#730: concurrent writers)
+            n += 1
 
 root = remote
 rest = []
