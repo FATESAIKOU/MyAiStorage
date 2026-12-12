@@ -180,6 +180,7 @@ agora push session agora:01K6… --not-exist-upload   # 雲端沒有 → 把它�
 # 看標頭＋閱讀版／原始匯出
 agora show session agora:01K6…
 agora show session agora:01K6… --raw
+agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session.md（不同步、不寫本機；逾時 11、連不上 13、遠端沒有 14）
 ```
 
 **標頭：** 和 MyBrain 筆記一樣是 OKF frontmatter（`type`、`title`、`description`、`tags`、`status`、`generated`、`verified`、`sources`、`stale_after`…），另外有四個實體共通的 `id`、`refs`、`case`，以及系統欄位 `agora`。
@@ -200,6 +201,9 @@ agora show session agora:01K6… --raw
 | 3 | 還在 outbox（背景上傳器起不來，或 `AGORA_UPLOAD=inline` 時這一輪沒送完） |
 | 4 | 這個 Session 正在接續中（同一台機器有另一個 `continue` 在寫回它）：說明之前先印一行 `agora-locked <agora id>`，呼叫方用它分辨（409）；`--fork` 不受影響 |
 | 5 | `continue` 的 agent 子行程死掉（`returncode != 0`，130／143／-2／-15 除外，見下）：寫回照做，stderr 印一行 `agora-agent-failed rc=<原碼>`；寫回成功回 5，寫回失敗回 3（同樣印那一行） |
+| 11 | 遠端讀取或寫回前置檢查超過期限（#744）：stderr 第一個機器行 `agora-deadline <op> [<id>] budget_seconds=<N> elapsed_seconds=<N>`；期限由 `AGORA_REMOTE_DEADLINE_SECONDS`（預設 60，`show`／`show --remote`／`search --strict`／`lease inspect`，以及 `edit` CAS、`delete`、`continue` 最後寫回的 fail-closed 檢查）與 `AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS`（預設 15，`import`／`merge`／`continue`／`fork`／`edit` 的寫回前置同步，逾時不是 11：放棄同步、用本機索引照常存 outbox）決定；逾時不寫入的命令（fail-closed）回 11 |
+| 13 | 遠端連不上（`show --remote`，或 `show` 本機沒有該 id 且同步離線）：`agora-remote-offline [<id>] rc=<n>` |
+| 14 | 遠端明確沒有這個 session（`show --remote`）：`agora-remote-miss <id>` |
 
 - `continue` 的 agent 失敗（#76）：舊行為是只看寫回結果，agent 死掉又沒有新內容時回 0；第一版改成回 agent 原碼，但原碼會與 agora 自己的 1／2／3／4 撞碼。新行為是寫回仍然照做（死前的內容不丟），但 agent 以 `returncode != 0` 結束（排除 130／143、-2／-15，以及轉送過 SIGTERM／SIGHUP 之後的結束（不論 agent 回什麼碼）；-9／-11 都算失敗）時，stderr 印固定一行 `agora-agent-failed rc=<原碼>`（負值照印，如 `rc=-9`），寫回成功回固定的 5，寫回失敗維持 3。正常結束（0）、使用者離開、被 SIGTERM 溫和停下（exit 0；#107 之後 headless 與互動版都一樣，互動版連 SIGHUP 也當同一個訊號）不變。0／1／2／3／4 的原語意完全不變：絕不把 agent 原碼當 exit code，sidecar 靠 exit 4＝locked 判斷不受影響。
 
