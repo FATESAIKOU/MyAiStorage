@@ -14,7 +14,7 @@ from angareion.cli import EXIT_NO_IDENTITY, main
 from angareion.config import Config, save_config
 from aicomm import exit_codes
 
-CONFIG_IDENTITY = "mypmo-pm-m1"
+CONFIG_IDENTITY = "proj-pm-w1"
 TOKEN = "gh" + "p_FAKE_759_TOKEN_ABC123"
 
 
@@ -70,6 +70,28 @@ def test_the_refusal_code_is_new(ang_env):
     assert EXIT_NO_IDENTITY not in (0, 1, 2, 3)
 
 
+def test_the_two_modules_agree_on_the_refusal_code():
+    """angareion and aicomm deliberately do not share the constant; this test keeps them equal."""
+    assert EXIT_NO_IDENTITY == exit_codes.EXIT_NO_IDENTITY
+
+
+@pytest.mark.parametrize("config_state", ["missing", "corrupt"])
+@pytest.mark.parametrize("argv", [["read"], ["wait", "--timeout", "0"]])
+def test_refusal_comes_before_loading_the_config(tmp_path, monkeypatch, capsys, config_state, argv):
+    """No variable and no usable config.json: still exit 8, not the config-load error code."""
+    config_file = tmp_path / "config.json"
+    if config_state == "corrupt":
+        config_file.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("ANGAREION_CONFIG", str(config_file))
+    monkeypatch.setenv("ANGAREION_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("ANGAREION_IDENTITY", raising=False)
+    transport = NoNetwork()
+    assert main(argv, transport=transport) == 8
+    err = capsys.readouterr().err
+    assert "ANGAREION_IDENTITY" in err and "游標" in err
+    assert transport.calls == 0
+
+
 def test_send_is_not_refused_without_the_variable(ang_env, capsys):
     """`send` keeps the current identity resolution (config.json's); it fails later, not with 8."""
     _, transport = ang_env
@@ -80,7 +102,7 @@ def test_send_is_not_refused_without_the_variable(ang_env, capsys):
 def test_an_explicit_identity_passes_the_guard(ang_env, capsys, monkeypatch):
     """With the variable set the run goes on past the guard (here it stops at the missing token path)."""
     _, transport = ang_env
-    monkeypatch.setenv("ANGAREION_IDENTITY", "mylinuxpool-impl-w1-1")
+    monkeypatch.setenv("ANGAREION_IDENTITY", "proj-impl-w1-1")
     assert main(["read", "--json"], transport=transport) != EXIT_NO_IDENTITY
     assert "必須明確指定身分" not in capsys.readouterr().err
 
