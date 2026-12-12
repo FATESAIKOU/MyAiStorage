@@ -226,7 +226,7 @@ def test_neighbors_lists_direct_edges_with_direction_free_why_and_filters_by_kin
     only = json.loads(q("neighbors", U(1), "--kinds", "derive", "--json")[1])
     assert ulids(only) == [U(3)]
     assert q("neighbors", U(1), "--kinds", "bogus")[0] == 2
-    assert q("neighbors", U(99))[0] == 2
+    assert q("neighbors", U(99))[0] == 0   # well-formed but unindexed: C-30
 
 
 # --- C-11 / C-19: exit codes ----------------------------------------------------------------

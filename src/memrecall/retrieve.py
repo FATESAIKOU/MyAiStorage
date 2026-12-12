@@ -154,7 +154,8 @@ def render_text(found: Found, *, what: str = "結果") -> str:
 
 def render_json(found: Found) -> str:
     doc = {**({"from_not_indexed": found.from_missing} if found.from_missing else {}),
-           "index": INDEX_INCOMPLETE if found.incomplete else "索引完整", "notice": NOTICE,
+           "index": INDEX_INCOMPLETE if found.incomplete else "索引完整",
+           "incomplete": found.incomplete, "notice": NOTICE,
            "cut": found.cut,
            "results": [{"ulid": h.ulid, "ulids": list(h.ulids), "title": h.title, "kind": h.kind,
                         "why": h.why, "snippet": h.snippet, "body_sha256": h.body_sha256,
@@ -190,7 +191,8 @@ class FtsGraph:
     def find(self, q: Query) -> Found:
         check_query(q)
         try:
-            return self._find(q)
+            with self.store.read_txn():
+                return self._find(q)
         except sqlite3.Error as exc:
             raise StateDirError(f"index unusable: {type(exc).__name__}") from None
 
@@ -200,22 +202,26 @@ class FtsGraph:
         if bad:
             raise QueryError(f"unknown edge kind: {','.join(bad)} (known: {','.join(EDGE_KINDS)})")
         try:
-            walk = self._walk()
-            if ulid not in walk.nodes:
-                raise QueryError(f"no such session in the index: {ulid}")
-            seen: dict[str, list[str]] = {}
-            for other, kind in walk.adj.get(ulid, ()):
-                if kind in kinds:
-                    seen.setdefault(other, []).append(kind)
-            hits = []
-            for other, ks in sorted(seen.items()):
-                why = f"via {','.join(sorted(ks))} from {ulid}"
-                hits.append(self._hit(walk, other, why, 0.0, None))
-            return Found(tuple(hits), self._incomplete())
+            with self.store.read_txn():
+                return self._neighbors(ulid, kinds)
         except sqlite3.Error as exc:
             raise StateDirError(f"index unusable: {type(exc).__name__}") from None
 
     # --- internals ------------------------------------------------------------------------
+    def _neighbors(self, ulid: str, kinds: Sequence[str]) -> Found:
+        walk = self._walk()
+        if ulid not in walk.nodes:                       # the index may lag: empty and said so (C-30)
+            return Found((), self._incomplete(), from_missing=ulid)
+        seen: dict[str, list[str]] = {}
+        for other, kind in walk.adj.get(ulid, ()):
+            if kind in kinds:
+                seen.setdefault(other, []).append(kind)
+        hits = []
+        for other, ks in sorted(seen.items()):
+            why = f"via {','.join(sorted(ks))} from {ulid}"
+            hits.append(self._hit(walk, other, why, 0.0, None))
+        return Found(tuple(hits), self._incomplete())
+
     def _incomplete(self) -> bool:
         return self.store.counts()["unindexed"] > 0
 

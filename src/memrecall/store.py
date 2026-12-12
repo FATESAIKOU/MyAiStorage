@@ -6,13 +6,17 @@ the file 0600. No other module opens the database file itself.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Mapping
 
 STATE_DIR_ENV = "MEMRECALL_STATE_DIR"
 DB_NAME = "index.sqlite3"
+NEW_NAME = DB_NAME + ".new"      # a rebuild is written here and swapped in whole (C-26)
+LOCK_NAME = "index.lock"
 SCHEMA_VERSION = 3   # 3: node_roles, edges, refs, dropped (#738 PR-2)
 DEFERRED_NOTE = "deferred"   # unindexed only because the round's show budget ran out (C-22)
 INDEX_INCOMPLETE = "索引不完整"
@@ -81,6 +85,38 @@ def resolve_state_dir(env: Mapping[str, str] | None = None) -> Path:
     return real
 
 
+class IndexLock:
+    """`index.lock` in the state directory: one `index` run at a time (C-28). A non-blocking
+    flock, so a second run learns at once that it must not start; the OS drops it with the process."""
+
+    def __init__(self, state_dir: Path):
+        self.state_dir = Path(state_dir)
+        self._fd: int | None = None
+
+    def acquire(self) -> bool:
+        try:
+            self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.state_dir / LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            raise StateDirError(f"cannot open the index lock: {type(exc).__name__}") from None
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except OSError as exc:
+            os.close(fd)
+            raise StateDirError(f"cannot take the index lock: {type(exc).__name__}") from None
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+
 class Store:
     def __init__(self, state_dir: Path, *, create: bool = True, readonly: bool = False):
         """`readonly=True` (the query side, PR-3): the file must exist and carry the current
@@ -91,6 +127,7 @@ class Store:
             raise StateDirError(f"state directory must not be under /tmp: {self.state_dir}")
         if _under_forbidden(Path(os.path.realpath(self.path))):   # an index symlinked into /tmp
             raise StateDirError(f"index file must not resolve under /tmp: {self.path}")
+        self._pending: Path | None = None   # a rebuild in progress: the `.new` file not yet swapped in
         new = not self.path.exists()
         if readonly:
             self._open_readonly(new)
@@ -117,10 +154,13 @@ class Store:
                     self.db.close()
                     if not create:
                         raise StateDirError("index version mismatch: rerun memrecall index")
-                    for stale in (self.path, self.path.with_name(DB_NAME + "-journal")):
+                    # build the replacement beside the old file; `commit_rebuild` swaps it in (C-26)
+                    fresh = self.state_dir / NEW_NAME
+                    for stale in (fresh, fresh.with_name(NEW_NAME + "-journal")):
                         stale.unlink(missing_ok=True)
-                    os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-                    self.db = sqlite3.connect(self.path, isolation_level=None)
+                    os.close(os.open(fresh, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                    self._pending = fresh
+                    self.db = sqlite3.connect(fresh, isolation_level=None)
                     self.db.row_factory = sqlite3.Row
                     new = True
             self.db.executescript(SCHEMA)
@@ -143,8 +183,32 @@ class Store:
             self.db.close()
             raise StateDirError("index version mismatch: rerun memrecall index")
 
+    def commit_rebuild(self) -> None:
+        """Swap a finished rebuild in (`os.replace`, atomic); until then the old file is untouched.
+        Nothing to do when this store was not a rebuild."""
+        if self._pending is None:
+            return
+        try:
+            os.replace(self._pending, self.path)
+        except OSError as exc:
+            raise StateDirError(f"cannot swap in the rebuilt index: {type(exc).__name__}") from None
+        self._pending = None
+
     def close(self) -> None:
         self.db.close()
+        if self._pending is not None:                  # an unfinished rebuild is thrown away
+            for part in (self._pending, self._pending.with_name(NEW_NAME + "-journal")):
+                part.unlink(missing_ok=True)
+            self._pending = None
+
+    @contextmanager
+    def read_txn(self):
+        """One read transaction: every read inside sees the same committed state (C-29)."""
+        self.db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self.db.execute("ROLLBACK")
 
     # --- meta -------------------------------------------------------------
     def set_meta(self, key: str, value: str) -> None:
@@ -263,16 +327,22 @@ class Store:
                       dropped: list[tuple[str, str, str, str]], now: int) -> None:
         """Make the derived edges (succeeds, cites, ticket) and the drop log exactly `edges` and
         `dropped`; rows that are already right keep their `derived_at`. Not E1."""
-        want = {(s, d, k): e for s, d, k, e in edges}
-        have = {(r["src"], r["dst"], r["kind"]): r["evidence"] for r in self.db.execute(
-            "SELECT src, dst, kind, evidence FROM edges WHERE kind != 'derive'")}
-        for key in have.keys() - want.keys():
-            self.db.execute("DELETE FROM edges WHERE src=? AND dst=? AND kind=?", key)
-        for key, evidence in want.items():
-            if key not in have or have[key] != evidence:
-                self.db.execute("INSERT OR REPLACE INTO edges VALUES (?, ?, ?, ?, ?)", (*key, evidence, now))
-        self.db.execute("DELETE FROM dropped")
-        self.db.executemany("INSERT INTO dropped VALUES (?, ?, ?, ?)", dropped)
+        self.db.execute("BEGIN IMMEDIATE")   # one transaction: a half-applied set is never visible (C-29)
+        try:
+            want = {(s, d, k): e for s, d, k, e in edges}
+            have = {(r["src"], r["dst"], r["kind"]): r["evidence"] for r in self.db.execute(
+                "SELECT src, dst, kind, evidence FROM edges WHERE kind != 'derive'")}
+            for key in have.keys() - want.keys():
+                self.db.execute("DELETE FROM edges WHERE src=? AND dst=? AND kind=?", key)
+            for key, evidence in want.items():
+                if key not in have or have[key] != evidence:
+                    self.db.execute("INSERT OR REPLACE INTO edges VALUES (?, ?, ?, ?, ?)", (*key, evidence, now))
+            self.db.execute("DELETE FROM dropped")
+            self.db.executemany("INSERT INTO dropped VALUES (?, ?, ?, ?)", dropped)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     def edge_rows(self, kind: str | None = None) -> list[tuple[str, str, str, str | None]]:
         q = "SELECT src, dst, kind, evidence FROM edges" + (" WHERE kind=?" if kind else "") + " ORDER BY kind, src, dst"
