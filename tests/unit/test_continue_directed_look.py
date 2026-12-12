@@ -376,7 +376,7 @@ def test_c3_cross_agent_order_and_verified_header(ready, capsys, monkeypatch, ca
     def seen(*args):
         events.append('seen')
         return None if case == 'none' else header
-    def sync(*args):
+    def sync(*args, **kw):    # #744: _presync passes deadline=
         events.append('sync')
         return index
     def gone(*args): events.append('gone')

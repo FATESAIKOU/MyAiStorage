@@ -1904,6 +1904,8 @@ def _ids_of(drive: Drive, listing: "_Listing", ulids, say) -> dict[str, str]:
     if missing:
         try:
             extra = drive.folder_ids()
+        except DeadlineExceeded:
+            raise
         except StoreError as e:
             say(f"補查資料夾 ID 失敗：{e}")
             extra = {}
@@ -1920,6 +1922,8 @@ def _listing_with_md5(drive: Drive):
     """
     try:
         return drive.list_sessions_with_ids()
+    except DeadlineExceeded:
+        raise                  # the budget is not "Drive cannot be listed": never hand it back as a value
     except StoreError as e:
         return e
 
@@ -2304,6 +2308,8 @@ def _delete_batch(drive: Drive, paths: Paths, names: list[str]) -> None:
     """The segments this upload made obsolete, gone in one call (design B.5.5)."""
     try:
         _with_files_from(drive, names, paths.state, "delete", "gdrive:sessions")
+    except DeadlineExceeded:
+        raise
     except StoreError as e:
         warn(f"清掉舊的段失敗，下次再說：{e}")
 
@@ -2802,6 +2808,8 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
                     say(f"{ulid} 上一輪送到一半時資料夾被別台刪掉又被我們重建，剛寫回去的資料夾已清掉")
                     try:
                         drive._run("purge", f"gdrive:sessions/{ulid}")
+                    except DeadlineExceeded:
+                        raise
                     except StoreError as e:
                         # The old folder may still be there: rescuing now would leave X alive
                         # on Drive AND save the work as Y. Keep the record and the entry; the
@@ -2942,6 +2950,8 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
                 say(f"{ulid} copy 期間被別台刪掉，剛寫回去的資料夾已清掉")
                 try:
                     drive._run("purge", f"gdrive:sessions/{ulid}")
+                except DeadlineExceeded:
+                    raise
                 except StoreError as e:
                     # Same rule as the cross-round path: no purge, no rescue.
                     say(f"{ulid} 清掉剛寫回去的資料夾失敗，不另存，留在 outbox 下一輪再判斷：{e}")
@@ -3969,9 +3979,13 @@ def delete_session(paths: Paths, drive: Drive, ulid: str, *, never_confirmed: bo
     # rclone purge on Drive honours drive.use_trash, which defaults to true.
     try:
         drive._run("purge", f"gdrive:sessions/{ulid}")
+    except DeadlineExceeded:
+        raise
     except StoreError as purge_error:
         try:
             remote = drive.list_sessions()
+        except DeadlineExceeded:
+            raise
         except StoreError as list_error:
             raise StoreError(f"{ulid}：purge 失敗（{purge_error}）；列表也失敗（{list_error}），"
                              f"不能確定它是否還在，留在佇列之後再試",
