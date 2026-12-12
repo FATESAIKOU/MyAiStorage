@@ -64,6 +64,7 @@ class Found:
     hits: tuple[Hit, ...]
     incomplete: bool
     cut: int = 0                       # entries dropped for `max_tokens`
+    from_missing: str | None = None    # a well-formed `--from` that is not in the index (it may lag)
 
 
 class Retriever(Protocol):
@@ -127,6 +128,10 @@ def entry_lines(hit: Hit, n: int) -> list[str]:
     return lines
 
 
+def from_missing_line(ulid: str) -> str:
+    return f"from-not-indexed {ulid}（索引可能落後；結果為空不代表沒有相關）"
+
+
 def header_lines(incomplete: bool) -> list[str]:
     return ([INDEX_INCOMPLETE] if incomplete else []) + [NOTICE]
 
@@ -136,7 +141,7 @@ def cut_line(n: int) -> str:
 
 
 def render_text(found: Found, *, what: str = "結果") -> str:
-    out = header_lines(found.incomplete)
+    out = ([from_missing_line(found.from_missing)] if found.from_missing else []) + header_lines(found.incomplete)
     if not found.hits:
         out.append(f"沒有相關{what}（索引可用，查詢沒有命中；這不是記憶層故障）")
     for n, hit in enumerate(found.hits, 1):
@@ -147,7 +152,8 @@ def render_text(found: Found, *, what: str = "結果") -> str:
 
 
 def render_json(found: Found) -> str:
-    doc = {"index": INDEX_INCOMPLETE if found.incomplete else "索引完整", "notice": NOTICE,
+    doc = {**({"from_not_indexed": found.from_missing} if found.from_missing else {}),
+           "index": INDEX_INCOMPLETE if found.incomplete else "索引完整", "notice": NOTICE,
            "cut": found.cut,
            "results": [{"ulid": h.ulid, "ulids": list(h.ulids), "title": h.title, "kind": h.kind,
                         "why": h.why, "snippet": h.snippet, "body_sha256": h.body_sha256,
@@ -261,8 +267,8 @@ class FtsGraph:
         origin = None
         if q.from_ulid is not None:
             origin = parse_ulid(q.from_ulid)
-            if origin not in nodes:
-                raise QueryError(f"no such session in the index: {origin}")
+            if origin not in nodes:                          # the index may lag: empty and said so
+                return Found((), self._incomplete(), from_missing=origin)
             best.setdefault(origin, (max((s for s, _, _ in seeds.values()), default=1.0), "from", None))
         visited = set(best)
         frontier = {u: s for u, (s, _, _) in best.items()}

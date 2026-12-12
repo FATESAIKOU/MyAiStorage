@@ -52,6 +52,8 @@ def _query(args, st: store.Store) -> int:
     except store.StateDirError as exc:
         print(f"memrecall: memory layer unavailable (this is not an empty result): {exc}", file=sys.stderr)
         return EXIT_UNAVAILABLE
+    if found.from_missing:
+        print(f"memrecall: from-not-indexed {found.from_missing} (the index may lag)", file=sys.stderr)
     sys.stdout.write(retrieve.render_json(found) if args.json else retrieve.render_text(found, what="鄰居" if args.cmd == "neighbors" else "結果"))
     return EXIT_OK
 

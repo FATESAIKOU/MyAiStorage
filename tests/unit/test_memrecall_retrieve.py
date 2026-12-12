@@ -320,7 +320,21 @@ def test_c19_short_query_is_exit_2_and_names_agora_search(world, q):
     assert q("find", "needle", "--scope", "role")[0] == 2           # role scope needs a role
     assert q("find", "needle", "--role", "x")[0] == 2
     assert q("find", "needle", "--from", "not-a-ulid")[0] == 2
-    assert q("find", "needle", "--from", U(77))[0] == 2
+
+
+def test_from_that_is_well_formed_but_not_indexed_is_exit_0_empty_and_says_so(world, q):
+    world.put(U(1), "needle here\n")
+    world.run()
+    code, out, err = q("find", "needle", "--from", U(77))
+    assert code == 0 and f"from-not-indexed {U(77)}" in err
+    assert out.splitlines()[0].startswith(f"from-not-indexed {U(77)}")
+    code, out, err = q("find", "needle", "--from", U(77), "--json")
+    doc = json.loads(out)
+    assert code == 0 and doc["results"] == [] and doc["from_not_indexed"] == U(77)
+    # told apart from a plain empty answer (no marker, quiet stderr) and from exit 3
+    code, out, err = q("find", "zzz-none-here")
+    assert code == 0 and "from-not-indexed" not in out + err and "沒有相關" in out
+    assert q("find", "needle", "--from", "not-a-ulid")[0] == 2
 
 
 # --- C-16: folding --------------------------------------------------------------------------
