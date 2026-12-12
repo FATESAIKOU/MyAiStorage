@@ -1,0 +1,16 @@
+{
+ "exception": null,
+ "outbox": {
+  ".bad/01ARZ3NDEKTSV4RRFFQ69G0001/.update": "{\"version\": 1, \"kind\": \"continue\", \"base_md5\": \"4eddbf3b131c59d94f4e11d505e4880e\"}",
+  ".bad/01ARZ3NDEKTSV4RRFFQ69G0001/raw-2c3703e6fa06.json": "{\"v\": 2}"
+ },
+ "refused": {},
+ "remote": {},
+ "return": [],
+ "state": {
+  "outbox/.bad/01ARZ3NDEKTSV4RRFFQ69G0001/.update": "{\"version\": 1, \"kind\": \"continue\", \"base_md5\": \"4eddbf3b131c59d94f4e11d505e4880e\"}",
+  "outbox/.bad/01ARZ3NDEKTSV4RRFFQ69G0001/raw-2c3703e6fa06.json": "{\"v\": 2}",
+  "published/01ARZ3NDEKTSV4RRFFQ69G0001.json": "{\"session_md5\": \"4eddbf3b131c59d94f4e11d505e4880e\", \"segments\": [\"seg-0001-0000-2526bca18f96.part\"]}"
+ },
+ "stderr": "[agora] outbox 的 01ARZ3NDEKTSV4RRFFQ69G0001 壞了（移到 <TMP>/state/outbox/.bad/01ARZ3NDEKTSV4RRFFQ69G0001）\n"
+}

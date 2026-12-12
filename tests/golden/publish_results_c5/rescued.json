@@ -1,0 +1,16 @@
+{
+ "exception": null,
+ "outbox": {},
+ "refused": {},
+ "remote": {
+  "01ARZ3NDEKTSV4RRFFQ69G0002/seg-0001-0000-2c3703e6fa06.part": "{\"v\": 2}",
+  "01ARZ3NDEKTSV4RRFFQ69G0002/session.md": "---\ntype: Session\ntitle: 遠端被刪後的修改\ntags: []\nid: agora:01ARZ3NDEKTSV4RRFFQ69G0002\nrefs: []\ncase: null\nagora:\n  header: 2\n  created_at: '2026-10-02T00:00:00Z'\n  updated_at: '2026-10-02T00:00:00Z'\n  relation: continue\n  parents:\n  - id: agora:01ARZ3NDEKTSV4RRFFQ69G0001\n  source:\n    agent: opencode\n    session_id: ses_x\n    created_at: '2026-10-01T00:00:00Z'\n  raw:\n    md5: 2c3703e6fa06ebb307edc4f3ce4c3377\n    size: 8\n    layout: chunks/1\n    segments:\n    - file: seg-0001-0000-2c3703e6fa06.part\n      size: 8\n      md5: 2c3703e6fa06ebb307edc4f3ce4c3377\n---\n## user\n遠端被刪後的修改\n"
+ },
+ "return": [],
+ "state": {
+  "notices": "01ARZ3NDEKTSV4RRFFQ69G0001 已被別台刪除，這次的修改存成了 01ARZ3NDEKTSV4RRFFQ69G0002\n",
+  "published/01ARZ3NDEKTSV4RRFFQ69G0001.json": "{\"session_md5\": \"4eddbf3b131c59d94f4e11d505e4880e\", \"segments\": [\"seg-0001-0000-2526bca18f96.part\"]}",
+  "published/01ARZ3NDEKTSV4RRFFQ69G0002.json": "{\"session_md5\": \"4a02c128e8cdee175db4b575e76463ad\", \"segments\": [\"seg-0001-0000-2c3703e6fa06.part\"]}"
+ },
+ "stderr": "[agora] 存在檢查 01ARZ3NDEKTSV4RRFFQ69G0001：不在了\n[agora] 01ARZ3NDEKTSV4RRFFQ69G0001 已被別台刪除，這次的修改存成了 01ARZ3NDEKTSV4RRFFQ69G0002\n[agora] 本輪送出的段：01ARZ3NDEKTSV4RRFFQ69G0002\n[agora] 本輪送出的 session.md：01ARZ3NDEKTSV4RRFFQ69G0002\n"
+}

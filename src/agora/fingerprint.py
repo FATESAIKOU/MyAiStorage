@@ -6,6 +6,7 @@ import hashlib
 
 from agora import header as h
 from agora import lease
+from agora import publish_results
 from agora import store
 from agora.errors import InputError
 
@@ -14,7 +15,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 6,
+        "version": 7,                       # #728 = 6; #729 publish-results fields = 7
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -24,6 +25,8 @@ CAPABILITIES_PAYLOAD = {
         "set_tags_atomic_cas": True,
         "lease_owner_env": True,                    # #728
         "lease_owner_env_name": lease.OWNER_ENV,
+        "publish_results_jsonl": True,
+        "publish_results_file": publish_results.RESULTS_FILE,
     },
     "cli": {
         "fork_command": True,

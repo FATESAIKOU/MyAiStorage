@@ -13,7 +13,7 @@
 - `upload_batch`（`store.py:2431`）回傳「仍在等的 ULID」，過程的被拒碼存在行程全域 `publish.REFUSED`（`publish.py:14`）；背景行程結束後這些資訊只剩 `upload.log` 的文字（`publish.REFUSAL_WORDS`）。
 - 成功沒有逐 ID 專用行，只有「本輪送出的 session.md：…」。
 - `upload_batch` 有多個提前 `return`（如 `store.py:2698` 的 session.md 失敗，以及 `2673`、`2685`），所以不能只在函式末尾記錄。
-- **「不在回傳清單」不等於「送達」。** 條目離開批次還有三條非送達路徑：損壞隔離（`quarantine`，`store.py:2464`，`continue`，不進 `entries` 也不進 `left`）、救回（`_rescue_deleted`，`store.py:2524`、`2585`、`2638`、`2769`；舊 ID 資料夾移走，內容以新 ID 存下）、legacy（`store.py:2466`，進 `left`）。送達只發生在確認點（`store.py:2811-2822`：`shutil.rmtree(done)`、`_forget_folder_record`、`publish.REFUSED.pop`）。
+- **「不在回傳清單」不等於「送達」。** 條目離開批次還有三條非送達路徑：損壞隔離（`quarantine`，`store.py:2464`，`continue`，不進 `entries` 也不進 `left`）、救回（`_rescue_deleted`，`store.py:2524`、`2585`、`2638`、`2769`；舊 ID 資料夾移走，內容以新 ID 存下）、legacy（`store.py:2466`，進 `left`）。送達只發生在確認點（`store.py:2818-2822`：`shutil.rmtree(done)`、`_forget_folder_record`、`publish.REFUSED.pop`）。
 - 同一指令內可有多個批次：`cache.py:310` 與 `315` 在同一把鎖內呼叫兩次 `upload_batch`；背景 uploader 迴圈多輪（`background.py:99-104`）。
 
 ## 3. 對外介面與契約
@@ -36,7 +36,7 @@
 - **C-2 結果判定：以事件記錄，不由回傳清單反推。** `_upload_batch` 內帶一個結果記錄器（`ResultRecorder`），在下列**事件點**登記（登記是純旁路，不改任何既有 `say`、回傳值或流程）：
   1. 損壞隔離（`store.py:2464`，`quarantine` 之後）→ `quarantined`。
   2. 每個 `_rescue_deleted` 呼叫點（`store.py:2524`、`2585`、`2638`、`2769`）：**只在回傳非 None 時**登記舊 ID `rescued`，`rescued_as` 為其回傳值。回傳 None（救不回：`store.py:2849-2850` 的 `OSError`、`2859-2861` 的「讀不出這筆」，原條目留在 outbox，`_put_back`）→**不登記**，條目落到第 4 點的 `waiting`。
-  3. 確認點（`store.py:2811-2822`，**不含**下一條的 rebase 分支；在 `shutil.rmtree(done)` **之前**登記，使其後的 `_forget_folder_record` 或其他例外不會把已送達的條目記成 `waiting`）→ `sent`。**只有此處產生 `sent`。** `store.py:2809-2817` 的 rebase 分支（`folder.exists()`：送出的是舊版本、outbox 內是較新版本，仍在等）**不登記 `sent`**，該 ID 為 `waiting`；T-2 另有一案。
+  3. 確認點（`store.py:2818-2822`，**不含**下一條的 rebase 分支；在 `shutil.rmtree(done)` **之前**登記，使其後的 `_forget_folder_record` 或其他例外不會把已送達的條目記成 `waiting`）→ `sent`。**只有此處產生 `sent`。** `store.py:2809-2817` 的 rebase 分支（`folder.exists()`：送出的是舊版本、outbox 內是較新版本，仍在等）**不登記 `sent`**，該 ID 為 `waiting`；T-2 另有一案。
   4. 結束時（`finally`）：已登記者照登記；其餘開始時成員，若在 `publish.REFUSED` → `refused`（`code` 取其值）；否則 `waiting`、`code:null`（含 legacy、列表失敗、md5 不符、上傳期間有新版本、提前 return 的未處理者）。
   - 因 `sent` 在確認點登記，其後 `_clean_segments` 等拋例外時（`store.py:2824`），已確認者仍為 `sent`、其餘為 `waiting`；`finally` 一律寫出，例外照常向上傳（W8）。
   - 同一 ID 同時已登記 `sent` 又在 `REFUSED`：不會發生（確認點已 `pop`）；若發生以 `sent` 為準。未登記者在 `REFUSED` 與 `left` 同時→`refused`。
@@ -45,15 +45,15 @@
 - **C-4 原子追加。** 每行以單次 `os.write` 到 `O_APPEND` 的 fd；行長上限靠欄位長度保證（`id`、`batch`、`rescued_as`、`g` 為固定短字串或整數，`owner` 超過 256 位元組改記 null），整行必小於 4096 B。寫入點在 `upload.lock` 內（單例 uploader 與前景 push 皆持鎖），行不會交錯；`O_APPEND` 另是鎖以外的第二道保證（不依賴鎖也不覆蓋彼此）。寫失敗（OSError）只警告、不影響發佈結果與退出碼。
 - **C-5 不影響既有輸出。** 啟用本功能後，stderr、upload.log 內容、退出碼、outbox 內容與關閉前逐位元相同（不計新檔）。**唯一例外**是寫入失敗時的 `store.warn` 一行（每行程至多一次，走既有 `warn` 路徑）；失敗路徑不在逐位元相同的保證內。記錄器沒有停用旗標，比對基準見 T-5。實作者在 PR 內須列出 `_upload_batch` 的所有 `say` 輸出點並逐一標示「不變」（本設計只定「記錄器不得改 `say`」的規則，不在設計階段逐行枚舉）。
 - **C-6 容量：換檔，讀者可偵測遺失。**
-  - **寫方。** 取得 `upload.lock` 的 `background.run` 起頭，若 `publish-results.jsonl` 超過 1 MiB：先以尾端讀取取得該檔最後一行的 `g`（讀不到則取 `.1` 最後一行的 `g`，再讀不到則 0；`g` 只保證單調不保證連續，讀不到時可能與舊值重複），再 `os.replace` 成 `publish-results.jsonl.1`（覆蓋舊的 `.1`），之後的追加建立新檔，新檔所有行的 `g` 為舊值加 1。**不**截斷原檔。只保留最近一代備份（`.1`）。**只有背景 uploader（`background.run`）換檔**；前景 `push`、inline 模式不換檔，1 MiB 上限只在背景生效（只有前景發佈的使用者，檔案不受上限約束，可接受：每行 <4096 B，且只有事後紀錄用途）。
+  - **寫方。** 換檔時機：**背景 uploader 每次取得 `upload.lock` 之後檢查一次**（`background.run` 外層迴圈的每一圈，**不是每個批次**；一次 run 內的多個批次不在中途換檔，所以單次 run 可能略超過 1 MiB）。若 `publish-results.jsonl` 超過 1 MiB，直接 `os.replace` 成 `publish-results.jsonl.1`（覆蓋舊的 `.1`）；**不**截斷原檔。`g` 在**追加時**決定（`current_generation`），不在換檔時：主檔存在且讀得到最後一行的 `g` 就沿用；主檔不存在（第一次，或剛換檔）取 `.1` 最後一行的 `g` 加 1；兩者都讀不到則以 0 加 1＝1。`g` 絕不取自時鐘（`time.time()` 會破壞單調）。`g` 只保證單調不保證連續；兩者都讀不到的退路可能與舊值重複，此時讀者規則見下（`g` 倒退視為 `lost`）。只保留最近一代備份（`.1`）。**只有背景 uploader（`background.run`）換檔**；前景 `push`、inline 模式不換檔，1 MiB 上限只在背景生效（只有前景發佈的使用者，檔案不受上限約束，可接受：每行 <4096 B，且只有事後紀錄用途）。
   - **遺失的行為（明寫）。** 兩次換檔之間，讀者尚未讀的舊檔尾巴會被第二次換檔覆蓋而消失；這是只留一代的代價，不可避免，但**讀者可偵測**：每行有 `g`，第二次換檔後 `.1` 的 `g` 與新檔的 `g` 都比讀者追蹤的 `g` 大 1 以上。
-  - **讀者規則。** 讀者追蹤 `(g, offset)`，並在**已開啟的 fd 上** `fstat`（取得 `st_size`；判斷世代只用內容的 `g`，不用 inode），不得先 `stat` 路徑再 `open`（中間換檔會把新檔當成追蹤的檔）。順序：開啟 `.1`（若存在）與主檔各一個 fd；(a) `.1` 的 `g` == 追蹤的 `g`：從 offset 讀完 `.1`，再讀主檔從 0 起；(b) 主檔的 `g` == 追蹤的 `g`：從 offset 續讀主檔（`offset > size` 視為異常，改從 0 讀並標 `lost`）；(c) 兩者的 `g` 都大於追蹤的 `g`：舊世代尾巴已遺失，回報 `lost`，從 `.1`（若其 `g` 為追蹤 `g`+1 以上的最舊者）從 0 讀起再讀主檔。`lost` 狀態下，MLP 應以 outbox 現況與逐筆查詢補，不可把缺行當成沒有結果。
+  - **讀者規則。** 讀者追蹤 `(g, offset)`，並在**已開啟的 fd 上** `fstat`（取得 `st_size`；判斷世代只用內容的 `g`，不用 inode），不得先 `stat` 路徑再 `open`（中間換檔會把新檔當成追蹤的檔）。順序：**先開主檔、再開 `.1`**（各一個 fd；若兩者內容的 `g` 相同，是中間換檔使同一檔出現在兩個名字下，只讀一次）；(a) `.1` 的 `g` == 追蹤的 `g`：從 offset 讀完 `.1`，再讀主檔從 0 起；(b) 主檔的 `g` == 追蹤的 `g`：從 offset 續讀主檔（`offset > size` 視為異常，改從 0 讀並標 `lost`）；(c) 兩者的 `g` 都不等於追蹤的 `g`（都大於它＝舊世代尾巴已遺失；**小於它＝`g` 倒退，即上面讀不到 `g` 的退路造成的重複，同樣不可信**）：回報 `lost`，從 `.1` 從 0 讀起再讀主檔。(a) 中主檔的 `g` 不是追蹤 `g`+1 也是 `lost`。`lost` 狀態下，MLP 應以 outbox 現況與逐筆查詢補，不可把缺行當成沒有結果。
   - **reference reader。** repo 內提供 `publish_results.read_new(state_dir, cursor) -> (rows, cursor, lost)`，實作上述規則，作為契約的可執行定義與 T-6 的測試對象；MLP 可直接採用或照規則自行實作。
 - **C-7 capabilities。** `capabilities` 新增 `"publish_results_jsonl": true` 與 `"publish_results_file": "publish-results.jsonl"`（相對於 state 目錄的檔名）。**`version` bump**：文件不寫死數字，合併時取當下 `fingerprint.py` 的下一個版本號。依賴 #728 設計的實作順序第一步：先把 `tests/unit/test_fingerprint_683.py` 的整體相等斷言改為欄位級斷言（既有鍵與值逐一斷言，`version` 只斷言整數且 ≥5）；若 #728 已先做，沿用。兩單在同一 dict 加鍵的合併衝突由後合併者 rebase 解決。
 
 ## 4. 與 #695 的相容性與不變項
 
-不變：#695 全部契約（C-1～C-10）、7／8、標記行、JSON schema、`lease.json`、`.update` 格式。本功能只讀 `publish.REFUSED` 並在事件點登記，不改它們的語意；是純旁路寫檔。與 #728 的關係：`owner` 欄位取 `lease.owner_id()`；兩單可獨立實作，#729 在 #728 之前以 `ANGAREION_IDENTITY` 為值，之後自動跟變。#728 的 `owner-mismatch` 不寫入 `publish.REFUSED`，所以 `code` 值域不受影響。
+不變：#695 全部契約（C-1～C-10）、7／8、標記行、JSON schema、`lease.json`、`.update` 格式。本功能只讀 `publish.REFUSED` 並在事件點登記，不改它們的語意；是純旁路寫檔。與 #728 的關係：`owner` 欄位取 `lease.owner_id()`；#728 已合併，實作直接呼叫 `lease.owner_id()`（`AGORA_LEASE_OWNER` 優先，未設退回 `ANGAREION_IDENTITY`），自動跟變。#728 的 `owner-mismatch` 不寫入 `publish.REFUSED`，所以 `code` 值域不受影響。
 
 ## 5. 架構
 
@@ -64,7 +64,7 @@
 - state 目錄不可寫：不寫、warn 一次、不改結果。
 - 批次中 ID 被 `_rescue_deleted` 改存新 ID：舊 ID 記 `rescued`（附 `rescued_as`）；新 ID 若在同批次送出，因非「開始時」成員不記（限制；MLP 以 `rescued_as` 反查，並以 notices 既有行處理）。
 - 損壞隔離：記 `quarantined`；條目已不在 outbox，MLP 不應等它。
-- crash（行程被殺）：不寫。`finally` 在一般例外會寫；`SIGKILL` 不會。`sent` 登記在記憶體，`rmtree` 之後才被殺時，條目已離開 outbox 且檔案沒有該 ID 的行。讀者規則：**ID 不在 outbox 且檔案無該 ID 的行＝未知，不得推斷為已送達或遺失；要確認請查遠端。**「不在 outbox」也不等於送達（`rescued`、`quarantined` 同樣不在 outbox）。C-1 維持一批一次一行，不改成每個確認點各一行。ID 仍在 outbox 且檔案無新行＝尚未處理或未知，同樣不下結論。
+- crash（行程被殺）：不寫。**最後一行非 `sent`（`waiting`／`refused`）而該 ID 已不在 outbox＝未知**，不推論已送達或遺失（可能是之後的批次已送達、但該批的行因被殺沒寫出），去遠端查。`finally` 在一般例外會寫；`SIGKILL` 不會。`sent` 登記在記憶體，`rmtree` 之後才被殺時，條目已離開 outbox 且檔案沒有該 ID 的行。讀者規則：**ID 不在 outbox 且檔案無該 ID 的行＝未知，不得推斷為已送達或遺失；要確認請查遠端。**「不在 outbox」也不等於送達（`rescued`、`quarantined` 同樣不在 outbox）。C-1 維持一批一次一行，不改成每個確認點各一行。ID 仍在 outbox 且檔案無新行＝尚未處理或未知，同樣不下結論。
 - mirror push（`push_mirror`）、`delete`／trash queue 不經 `upload_batch`，本版不記（未列入契約；見風險）。
 
 ## 7. 測試計畫（每條契約一個轉紅測試）

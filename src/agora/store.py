@@ -2445,7 +2445,19 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
     `notices` is for the detached uploader, whose own words go to upload.log: it leaves
     the lines a person has to see in a file for the next command (review G3). In the
     foreground what it says reaches the terminal already, and a file would say it twice.
+
+    Every ID in the outbox when the round started gets one line in `publish-results.jsonl`
+    (#729), written in the `finally` so a return or an exception anywhere leaves it.
     """
+    from agora import publish_results   # function-local, like `publish`
+    rec = publish_results.ResultRecorder(paths, background=notices)
+    try:
+        return _upload_batch(drive, paths, warn, notices, rec)
+    finally:
+        rec.flush()
+
+
+def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[str]:
     from agora import publish          # function-local: publish imports this module
     say = warn
     left = []
@@ -2454,7 +2466,9 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
     sent_bases = {}         # {ulid: the base the entry was read with} (#695 C-6, publish.rebase_waiting)
     unpaired = set()        # IDs whose marker changed while their documents were read (#695 C-6, J-31)
     manifests = {}          # {ulid: [segment dicts]} of every entry that has a raw
-    for ulid in sorted(outbox_ulids(paths)):
+    started_with = sorted(outbox_ulids(paths))
+    rec.begin(started_with)        # #729: the IDs this round owes a result line
+    for ulid in started_with:
         folder = paths.outbox / ulid
         try:
             base_before = update_base(folder)
@@ -2466,6 +2480,7 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
                 sent_bases[ulid] = None
         except (OSError, h.HeaderError):
             quarantine(folder, paths.outbox / ".bad", f"outbox 的 {ulid} 壞了")
+            rec.quarantined(ulid)
             continue
         if raw_kind(raw_block) == "legacy":
             # A version staged before the upgrade (no `layout`, one whole raw) or one we do
@@ -2526,6 +2541,7 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
         for ulid in gone:
             say(f"存在檢查 {ulid}：不在了")
             rescued[ulid] = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+            rec.rescued(ulid, rescued[ulid])
             _forget_folder_record(paths, ulid)
         entries = {u: m for u, m in entries.items() if u not in gone}
         # Y went into the outbox while we were here: this round takes it too, so a
@@ -2587,6 +2603,7 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
                         continue
                     say(f"存在檢查 {ulid}：不在了")
                     new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+                    rec.rescued(ulid, new_id)
                     _forget_folder_record(paths, ulid)
                     entries.pop(ulid, None)
                     if new_id and new_id not in entries and (paths.outbox / new_id).exists():
@@ -2640,6 +2657,7 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
                             left.append(ulid)
                         continue
                     new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+                    rec.rescued(ulid, new_id)
                     entries.pop(ulid, None)
                     _forget_folder_record(paths, ulid)
                     if new_id and new_id not in entries and (paths.outbox / new_id).exists():
@@ -2771,6 +2789,7 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
                     left.append(ulid)
                     continue
                 new_id = _rescue_deleted(paths, folder, ulid, say, notices)
+                rec.rescued(ulid, new_id)
                 _forget_folder_record(paths, ulid)
                 if new_id and new_id not in entries and (paths.outbox / new_id).exists():
                     left.append(new_id)          # Y goes up on the next pass
@@ -2819,6 +2838,7 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
             left.append(ulid)
             say(f"{ulid} 上傳期間又有新版本，留在 outbox 下一輪再送")
             continue
+        rec.sent(ulid)                              # #729: confirmed - recorded before anything below can raise
         shutil.rmtree(done, ignore_errors=True)
         _forget_folder_record(paths, ulid)          # confirmed: the folder is the one we think
         publish.REFUSED.pop(ulid, None)
