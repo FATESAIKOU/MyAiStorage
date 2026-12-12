@@ -29,9 +29,9 @@ from ._lock import LockTimeout
 from .adapters import Aicomm, Angareion, GitHub, Sidecar
 from .errors import (
     IdentityMismatch,
-    ReadIdentityMissing,
     MissingEnvError,
     PMOError,
+    ReadIdentityMissing,
     SchemaError,
     SentButNotRecorded,
     UsageError,

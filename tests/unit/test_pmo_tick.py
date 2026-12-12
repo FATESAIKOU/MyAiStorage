@@ -18,8 +18,12 @@ from __future__ import annotations
 
 import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve().parent.parent)); import _guard  # noqa: E402,F401
 
+import hashlib
 import json
+import os
 import threading
+
+import pytest
 
 from pmo.fakes import FakeAngareion, FakeSidecar, FakeSidecars
 from pmo import teamstate
@@ -612,32 +616,85 @@ def _state_files(env):
     return sorted(p.name for p in env.state_dir.iterdir()) if env.state_dir.exists() else []
 
 
-def test_tick_read_exit_8_fails_loudly_and_stops_the_round(pmo_env):
+def _snapshot(env):
+    """state 目錄每個檔的 sha256；用來嚴格比對「沒有新建、沒有改寫」。"""
+    if not env.state_dir.exists():
+        return {}
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in env.state_dir.iterdir() if p.is_file()}
+
+
+def _cursor_snapshot(snap):
+    return {k: v for k, v in snap.items() if k.startswith("cursor-")}
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_tick_read_exit_8_fails_loudly_and_stops_the_round(pmo_env, preexisting):
     seed_dispatched(pmo_env)
+    tick_json = pmo_env.state_dir / "tick.json"
+    if preexisting:
+        # 先跑一輪正常 tick 產生合法的 tick.json，再以它的位元組當已知內容
+        ok_sidecar = FakeSidecar()
+        ok_sidecar.add_agent(TEAM_PM, state="running")
+        ok_deps, _s, _f = make_deps(ok_sidecar)
+        assert run_tick(pmo_env, ok_deps)[0] == 0
+        assert tick_json.exists()
+        known = tick_json.read_bytes()
+    else:
+        tick_json.unlink(missing_ok=True)
     sidecar = FakeSidecar()
     sidecar.add_agent(TEAM_PM, state="running")
     deps, _s, _f = make_deps(sidecar, ang=_read_fails(8))
-    before = _state_files(pmo_env)
+    before = _snapshot(pmo_env)
 
     rc, out, err = run_tick(pmo_env, deps)
     assert rc == 8
     assert err == IDENTITY_MISSING_LINE
     assert out == ""
     assert sidecar.agent_reads == []  # 後續階段沒跑
-    assert _state_files(pmo_env) == before or "tick.json" not in _state_files(pmo_env)
-    assert not any(n.startswith("cursor-") for n in _state_files(pmo_env))
+    after = _snapshot(pmo_env)
+    # tick.json：位元組相同，或（原本沒有時）仍不存在
+    assert after.get("tick.json") == before.get("tick.json")
+    if preexisting:
+        assert tick_json.read_bytes() == known
+    else:
+        assert not tick_json.exists()
+    # 沒有任何 cursor-* 檔被新建或改寫
+    assert _cursor_snapshot(after) == _cursor_snapshot(before) == {}
+
+
+def test_tick_read_exit_8_is_masked_by_the_cutover_gate_while_the_original_cursor_remains(
+    pmo_env, monkeypatch, tmp_path
+):
+    """釘住現況：身分缺在此狀態被切換閘門遮蓋，屬既有行為（#765 W1，本 PR 不改順序）。"""
+    root = tmp_path / "angareion-state"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("ANGAREION_STATE_DIR", str(root))
+    cursor = root / f"cursor-{PMO_IDENTITY}.json"
+    cursor.write_bytes(b'{"target":{"position":"old"}}')
+    os.chmod(cursor, 0o600)
+    seed_dispatched(pmo_env)
+    sidecar = FakeSidecar()
+    sidecar.add_agent(TEAM_PM, state="running")
+    deps, _s, _f = make_deps(sidecar, ang=_read_fails(8))
+
+    rc, out, err = run_tick(pmo_env, deps)
+    # 閘門先於 angareion 呼叫：明顯失敗（exit 2＋切換訊息），不是靜默成功、不是 warn＋0
+    assert rc == 2
+    assert "舊游標仍在原路徑" in out + err
+    assert rc != 0 and not err.startswith("[warn] angareion read：")
+    assert IDENTITY_MISSING_LINE not in out + err
+    assert cursor.exists()
 
 
 def test_inbox_read_exit_8_fails_loudly(pmo_env):
     from _pmo_env import run_cli
+    before = _snapshot(pmo_env)
     rc, out, err = run_cli(["inbox", "read"], pmo_env, deps=Deps(angareion=_read_fails(8)))
     assert rc == 8
     assert err == IDENTITY_MISSING_LINE
     assert out == ""
-    assert not any(n.startswith("cursor-") for n in _state_files(pmo_env))
-
-
-import pytest  # noqa: E402
+    assert _cursor_snapshot(_snapshot(pmo_env)) == _cursor_snapshot(before) == {}
 
 
 @pytest.mark.parametrize("code", [1, 2, 3, None])

@@ -573,6 +573,7 @@ def run_receive_round(ctx, *, team_lock_timeout: float = 10.0, lock_skipped: set
                 except (OSError, ValueError, UnicodeDecodeError) as error:
                     from .errors import SchemaError
                     raise SchemaError('原始游標或備份無效') from error
+            # 順序：切換閘門先於 angareion 呼叫；身分缺（exit 8）只在閘門通過後才有機會出現（既有行為）
             if original.exists() or original.is_symlink():
                 raise CursorNotMigrated('舊游標仍在原路徑；停用同身份讀者並完成游標切換後才可收信')
             retired = remote_state / '.pmo-cursor-retired' / original.name
@@ -590,8 +591,8 @@ def run_receive_round(ctx, *, team_lock_timeout: float = 10.0, lock_skipped: set
                 collect_sources(queue, ctx.deps.angareion, identity, iso_utc(ctx.deps.now()),
                                 work_parent=ctx.state_dir, spool_root=spool_reader.spool_root(), log=ctx.log)
             except PortError as error:
-                if error.returncode == 8:
-                    from .errors import ReadIdentityMissing
+                from .errors import ReadIdentityMissing
+                if error.returncode == ReadIdentityMissing.EXIT_CODE:
                     raise ReadIdentityMissing(ReadIdentityMissing.MESSAGE) from error
                 from .inbox import one_line_for_event
                 ctx.log(f'[warn] angareion read：{one_line_for_event(error)}')
