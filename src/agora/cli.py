@@ -68,11 +68,11 @@ EXIT_CAS_CONFLICT = 6  # `edit --expect-*`: an expectation did not hold, nothing
 EXIT_LEASE_CONFLICT = 7  # #695 C-8: another machine holds the session, or the write was over a version that is gone; stderr `agora-lease-conflict <id>`
 EXIT_LEASE_UNVERIFIED = 8  # #695 C-8: the lease or the base could not be confirmed; nothing written; stderr `agora-lease-unverified <id>`
 EXIT_LOCAL_MISS = 9    # #744 C-4: `show --local-only`: no mirror document here (says nothing about the cloud); stderr `agora-local-miss <id>`
+EXIT_LOCAL_ERROR = 10  # #744 C-5: `show --local-only`: the local document is unreadable or inconsistent; stderr `agora-local-error <id>`
 EXIT_DEADLINE = 11     # #744 C-13: a remote read / write-back check ran out of its deadline (`agora-deadline …`)
 EXIT_RATE_LIMITED = 12  # reserved for PR-C (`agora-rate-limited`); not printed by this version
 EXIT_REMOTE_OFFLINE = 13  # #744 C-13: the remote cannot be reached (`agora-remote-offline`)
 EXIT_REMOTE_MISS = 14  # #744 C-13: the remote says there is no such session (`agora-remote-miss`)
-EXIT_LOCAL_ERROR = 10  # #744 C-5: `show --local-only`: the local document is unreadable or inconsistent; stderr `agora-local-error <id>`
 SEARCH_LEASE_LIMIT = 100  # #695 C-9: `search --strict` reads at most this many candidate leases
 #: `continue`'s agent child ended this way, but that is a goodbye, not a crash
 #: (#76): 130 is Ctrl-C and 143 is SIGTERM in the shell convention; -2 (SIGINT)
