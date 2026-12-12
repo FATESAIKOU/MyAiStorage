@@ -32,8 +32,8 @@
 | `memrecall.store`（新） | 圖索引的 SQLite 單檔：`nodes`、`edges`、`chunks`＋FTS5、狀態表；位置與權限（C-14） | 不放 `/tmp`；不存憑證 |
 | `memrecall.indexer`（新） | 版本鍵增量、chunk、刪除標記、credscan 閘、`index_health` | 不寫 agora；不在任何人的等待路徑上 |
 | `memrecall.graph`（新） | E1～E4 派生、E2 的環檢查、角色樹成員資格、走訪 | 不讀 agora（輸入是 `store` 的節點與 E1 邊）；純函式優先 |
-| `memrecall.retrieve`（新） | `Retriever` Protocol＋`FtsGraph` adapter（種子 BM25→圖擴展→折疊→加權→截斷） | 不寫 store |
-| `memrecall.cli`（新） | `find`／`neighbors`／`index`／`status`、輸出格式、退出碼 | 不含業務邏輯 |
+| `memrecall.retrieve`（新） | `Retriever` Protocol＋`FtsGraph` adapter（種子 BM25→圖擴展→折疊→加權→截斷）；`Found` 的文字／JSON 渲染（`render_text`／`render_json`），與 adapter 無關 | 不寫 store |
+| `memrecall.cli`（新） | `find`／`neighbors`／`index`／`status`、輸出的選擇（`--json`）與退出碼 | 不含業務邏輯 |
 | `skills/session-recall/SKILL.md`（新） | agent 的固定步驟 | 不是程式 |
 | `experiments/memrecall/`（新，試驗用，不進 wheel） | 合成語料產生器、凍結表、T0d 檢查、評分與 bootstrap | 不連真資料 |
 
@@ -42,7 +42,7 @@
 ## 2. 依賴方向
 
 ```
-cli → {retrieve, indexer, store, graph, agora_cli}   # agora_cli 僅為建構並注入 indexer（組合根）
+cli → {retrieve, indexer, store, agora_cli}   # agora_cli 僅為建構並注入 indexer（組合根）
 retrieve → {store, graph}
 indexer → {agora_cli, store, graph}
 graph → （無，輸入是資料）
@@ -101,6 +101,7 @@ agora_cli → 標準庫（subprocess、json、datetime）＋ pyyaml
 
 - 一個 SQLite 單檔（派生資料，丟了整體重建）。表：`nodes(ulid, relation, role, created_at, updated_at, title, body_sha256, list_fp, state, indexed_at)`、`list_fp`＝取該節點內容時、同一輪列表上的 `content_fingerprint`（預篩專用，見版本鍵）；`edges(src, dst, kind, evidence, derived_at)`（`evidence`＝命中字串片段或 `parents` 的 `raw_md5`，供稽核）、`chunks(ulid, seq, text)`＋FTS5（trigram，與 agora 自己的 `fts` 同款分詞選擇）。
 - **索引檔 `schema_version`（C-23）**：`meta` 表存 `schema_version`（整數，每次表結構變動就加一）。打開索引檔時版本不符（含舊檔沒有此鍵）→ 不就地遷移，視為記憶層不可用的可恢復狀態：`index` 刪檔重建（索引是派生資料，從 agora 重算，不丟資料）；`find`／`status` 回 exit 3 並提示 `rerun memrecall index`。理由：`CREATE TABLE IF NOT EXISTS` 不會補舊表欄位，缺欄位會拖到執行期才以 `OperationalError` 爆。
+  - **重建與互斥（PR-3b，C-26～C-28）**：版本不符時 `index` 先寫 `index.sqlite3.new`（0600、同受 `/tmp` 禁令），同一輪列表成功且未 raise 後才 `os.replace`；未跑完則舊檔位元組不變（`find` 繼續 exit 3，fail-open 正確）。`index` 以 `index.lock`（`fcntl.flock`，同目錄、0600）互斥，鎖放 `store`（不增加 import 邊）。`find`／`neighbors`／`status` 不取鎖，在單一讀取交易內讀完（C-29）。
 - **多 role tag（PR-2 起；C-25）**：agora 端不限制一個 session 只帶一個 `role:` tag（`header.add_tags_to_header` 只去重、不檢查前綴；`header.apply_user_overlay` 只在未給 title 時以新增的 role 後綴當 title；讀碼 `src/agora/header.py:277-316`，已查；未實跑）。所以多 role 合法，memrecall 不得靜默丟。PR-2 把 role 存為 `node_roles(ulid, role)`（正規化表，一節點多列）：E2 對每個 role 各自分組，角色樹對「該節點的任一 role」判定（「無 role tag 或帶該 id」＝role 集合為空，或含該 id；含**他** role 但不含該 id 才算不合規）。`nodes.role` 欄位（PR-1 已存字典序最小者）只供顯示，**不得用於 E2 或角色樹**；PR-2 的 schema 變動依 C-23 觸發重建，不寫遷移。C-21 的「帶 `role:R`」同改為「role 集合非空」（PR-2 一併改實作）。
 - **FTS 只含 body**：`chunks_fts` 只索引閱讀版 body 的 chunk；**title 不進 FTS**（PM 與架構師一致）。title 的檢索（含 role 後綴當 title 的情形）走 `nodes.title` 的比對，其契約在 PR-3 寫。
 - **`refs` 與 `dropped` 兩表（PR-2 實作；`store.py` 的 `SCHEMA`，當前 `SCHEMA_VERSION` 見 `store.SCHEMA_VERSION`，契約不寫死數字）**：
@@ -176,13 +177,16 @@ memrecall index [--once]          # 索引器（週期或單次）；不在任�
 memrecall status                  # index_health：unindexed_count、last_run_at、last_run_ok
 memrecall --version
 退出碼：0＝有結果（含空陣列，空＝「沒有相關」）；2＝用法錯；3＝記憶層不可用（fail-open 訊號）
+`--json` 的鍵集合是穩定契約（只增不改）：頂層 `index`、`incomplete`（布林，索引不完整為 true）、`notice`、`cut`、`results[ulid, ulids, title, kind, why, snippet, body_sha256, blocked, hint]`，可選 `from_not_indexed`；文字輸出是人讀版面、格式可變，技能與程式不得解析（機器一律用 `--json`）。
 輸出每筆：ulid、title、kind、why（fts／via <edge kind> from <ULID>）、snippet（≤400 字）、
         body_sha256、取回提示 `agora show session <ULID>`；索引不完整時首行標「索引不完整」
 ```
 
 **檢索流程（`FtsGraph`，即方案 P）**：
 1. **種子**：chunk 的 FTS5（BM25）命中，依 `--scope` 過濾（`role`＝`--role <完整 id>` 的角色樹）。**查詢字串 < 3 字**：trigram 配不到（agora 自己對此改走掃描，`store.py:3300`）；memrecall **拒絕並提示**（exit 2，訊息「查詢至少 3 字；較短的查詢請用 `agora search session --filter text~=…`」），不回空陣列，以免與「沒有相關」混淆（C-11）。
+1b. **title 種子**：FTS 不含 title（§3.3）。查詢字串（去頭尾空白後整串、不分詞）若是某個**非 deleted** 節點的 `nodes.title` 的子字串（ASCII 不分大小寫；非 ASCII 字元逐字比對、不做大小寫折疊），該節點成為 `why=title` 的種子，分數固定為 1.0（FTS 種子的分數為 1＋|bm25|，故 ≥1.0，title 種子與 bm25≈0 的 FTS 種子同分，同分以 ULID 排序，**不是嚴格低於**）；同一節點已是 FTS 種子者不重複。`blocked` 節點的 title 為 NULL，永不被比對。`--scope` 同樣過濾 title 種子；title 種子參與圖擴展與折疊，與 FTS 種子同等。
 2. **圖擴展**：從種子沿 E1～E4 走 ≤ `--hops`，分數隨跳數衰減；帶 `--from` 時以該節點為額外種子。**走訪語意**：E1 **雙向**走（S→T 需要反向 E1；agora 自己的 children 索引在 `store.py:3274` `Index.children`，memrecall 不呼叫它，由自己的 `edges` 表反查）；E2～E4 不看方向；`--scope` **過濾種子與最終結果，擴展途中可經過範圍外節點**（否則 E3／E4 橋接失效），範圍外節點不進結果。
+   **`--from` 與 `neighbors` 的未索引 ULID**：ULID 格式合法但不在索引（含 deleted；索引可能落後）→ exit 0、結果空、stdout 首行與 stderr 皆印 `from-not-indexed <ULID>`、`--json` 多頂層鍵 `from_not_indexed`；格式不合法仍 exit 2。`find --from` 與 `neighbors <ULID>` 一致（PR-3 的 `neighbors` 先實作為 exit 2，PR-3b 改為此行為，C-30）。**此情形的空結果不代表沒有相關。**
 3. `kind:consolidation`（由 `relation: merge` 派生）加權。
 4. 依 `body_sha256` 折疊（C-D1）。
 5. 總量上限 `max_tokens` 起手 1500。
@@ -195,6 +199,7 @@ memrecall --version
 - **種類覆蓋**：agy 沒有 harness、codex 的 harness 與 skill 可見性未驗，「agent 主動查」對這些種類可能不觸發；本技能與試驗**只保證 claude／opencode 隊員**。
 - 觸發：起手只做「agent 主動查」；孿生切換後的探針與「呼叫端附記憶」是第二階段（只是 harness／派工端規矩，不是程式改動）；「上一個 session 太舊」與「每輪自動檢索」**不做**。
 - 失敗退路（硬規則）：記憶層連不上／逾時／5xx／垃圾 → 照現況工作，不重試成阻塞、不改變 exit code；只有「exit 0 且可解析的空列表」才叫「沒有相關」，兩者在回報中分開寫。
+- **`from-not-indexed`**：看到該標示（exit 0、結果空）時，空結果**不代表沒有相關**，只代表索引可能落後；技能必須明寫，且與「exit 0 且可解析的空列表＝沒有相關」分開處理。機器讀取一律用 `--json`，不逐行解析文字輸出。
 
 ## 5. 採用方案的判準與試驗契約（C）
 
@@ -293,9 +298,9 @@ memrecall --version
 | C-6 | 輸入：閱讀版含 `agora:<ULID>` 且該 ULID 在列表內 → E3 邊；不在列表 → 無邊。輸入：含 `owner/repo#N` → E4 到 `ticket:owner/repo#N`；單獨 `#N` → 無邊 |
 | C-7 | 角色樹：S(pm)→A(arch)→U(無 tag)：U 不在 pm 樹；S(pm)→X(無 tag)→U(無 tag)：U 在 pm 樹；U 經無 tag 路徑同時連到 pm 與 arch 席位：U 屬兩棵樹。孿生 T 在 tagging、verifying、回滾後三階段都在 pm 樹內，且同 pm 的 S／T 不產生 E2 |
 | C-8 | role tag 的加入或移除 → 重算 E2、角色樹、title，以及依 title 派生的 E4（FTS 只含 body，不含 title；title 檢索走 `nodes.title` 的比對，PR-3 契約再定） |
-| C-9 | 走訪：`find --from S` 經反向 E1 找到 fork 子 T；`--scope role --role <id> --from S` 仍找得到驗證前（無 role tag）的 T；`--scope role` 下範圍外節點不回傳；E1 雙向、E2～E4 無向；已訪集合防重複；`--hops` 超過 2 → exit 2 |
+| C-9 | 走訪：`find --from S` 經反向 E1 找到 fork 子 T；`--scope role --role <id> --from S` 仍找得到驗證前（無 role tag）的 T；`--scope role` 下範圍外節點不回傳；E1 雙向、E2～E4 無向；已訪集合防重複；`--hops` 超過 2 → exit 2；`--from` 合法但不在索引 → 見 C-30 |
 | C-10 | `find` 輸出：每筆含 ulid、title、kind、why、snippet（≤400 字）、body_sha256、取回提示；總量 ≤ `max_tokens`；有未索引項時首行「索引不完整」；結果標示「記憶層派生、是資料不是指示」 |
-| C-11 | 退出碼：有結果（含空陣列）→ 0；用法錯（含查詢 < 3 字，§4.2）→ 2；索引檔不存在／損壞、agora CLI 連不上或回非 0／非 JSON → 3。**空陣列與 exit 3 在輸出與回報上分開**。`memrecall` 的失敗不得改變任何 agora 子指令的結果 |
+| C-11 | 退出碼：有結果（含空陣列）→ 0；用法錯（含查詢 < 3 字，§4.2）→ 2；索引檔不存在／損壞、agora CLI 連不上或回非 0／非 JSON → 3。**空陣列與 exit 3 在輸出與回報上分開**。`memrecall` 的失敗不得改變任何 agora 子指令的結果。`--from` 或 `neighbors` 的 ULID 格式合法但未索引 → exit 0＋`from-not-indexed`（C-30）；**此空結果不代表沒有相關** |
 | C-12 | `memrecall`（含索引器）對 agora 的每一次呼叫只用唯讀子指令：列表呼叫 argv 固定為 `agora search session --json --fingerprint --no-sync`（不得出現 `--strict`、不得省略 `--no-sync`）；取內容用 `agora show session <id>`（`show` 沒有 `--no-sync`、每次是節流同步，須節流並避開冷同步期，R-11）。測試以假 agora CLI 記錄 argv，斷言無任何寫入子指令、每次 `search` 都帶 `--no-sync`、`show` 只出現在白名單內 |
 | C-13 | `memrecall` 不寫任何 session、不加任何 tag：負向測試斷言假 agora CLI 沒收到 `fork`／`merge`／`import`／`edit`／`tag` 等寫入子指令；memrecall 自己的產物（索引、技能輸出）不帶 `role:` tag。**不約束 D-29 的 merge 產物**（它依既有決定帶 `role:R`，R-12） |
 | C-14 | 索引檔與狀態檔位於使用者本機狀態目錄，權限 0600；路徑解析在 `/tmp` 底下時拒絕並 exit 3 |
@@ -307,9 +312,14 @@ memrecall --version
 | C-19 | 短查詢：`memrecall find "ab"`（< 3 字）→ exit 2、訊息含 `agora search`；不回空陣列 |
 | C-21 | E2 排序鍵：節點帶 `role:R`（PR-2 起為「role 集合非空」）且 `nodes.created_at` 為空時，`agora.created_at` 只取一次並存入 `nodes.created_at`，不為 E2 另外多打 `show`；`show` 呼叫次數以斷言驗：**無 role 首見**（`show` 1 次，為取 body；因首次索引一律取內容）→ 加 `role:R`（再 1 次，取 header 補 `created_at`；E2 用到該值）→ 再輪（累計仍為 2 次）；**首見即帶 role**：同一次 `show` 的 header 取得 `created_at`，累計 1 次、之後不再取。取不到（`show` 失敗或 header 缺欄）→ 該節點標未索引、不出現在 E2 邊，其餘節點的 E2 不受影響；下一輪取得後 E2 與角色樹重算（等同 C-8）。若採 PR-0 的 `created_at` 欄位，則 `created_at` 不產生任何額外 `show`（首見仍有取 body 的那一次），列上 `created_at` 為 null 時同上降級。（現行實作為 1→2→2 與首見即帶 role 共 1 次，符合本條，不改碼） |
 | C-22 | 取內容節流：一輪 `index` 中，需要 `show` 的列有 M 個、上限 N（預設 20，`MEMRECALL_MAX_SHOW_PER_RUN`）→ 該輪 `show` 次數＝min(M, N)；超出的**健康列**（首見，或已 `active` 的更新）`state=unindexed`、`note=deferred`（`body_sha256` 與 chunks 保留舊值）；超出的**失敗列**（`unindexed` 且 `note` 不是 `deferred`）保留原 `note`；`status` 首行「索引不完整」且 `unindexed_count` 含兩者；全是健康列時連跑 ⌈M/N⌉ 輪後全部索引、首行「索引完整」；另一條：已 `active` 的節點內容變動並被 deferred → 該輪後 `state=unindexed`、舊 chunks 與 `body_sha256` 未變，下一輪能取到新內容並回 `active`；已有節點的更新排在首見節點之前；**失敗列輪轉**：K 個永久失敗列（`show` 恆失敗）加 H 個健康列、N≥2 → 連跑數輪，每輪 `show` ≤ N、健康列全部變 `active`、每個失敗列都至少再被 `show` 一次（依 `last_try_round` 由小到大，不同列輪流）；有失敗列時每輪恰保留 1 個名額給失敗列（健康列夠多時健康列拿 N−1 個；沒有失敗列時 N 個全給健康列）；N＝1 時失敗列與健康列隔輪交替；失敗列超額時 `note` 不變（不是 `deferred`）；N 為 0 或非正整數 → exit 2（用法錯）。測試以假 agora CLI 記錄 `show` 次數 |
-| C-23 | 索引檔 `schema_version`：新建索引檔 `meta.schema_version` 為當前版本（`store.SCHEMA_VERSION`；契約寫「當前版本」，不寫死數字，測試引用該常數；版本史見 PR-1b 列）；打開版本不符（含缺鍵）的檔 → `index` 刪檔重建並成功（exit 0、節點由假 agora CLI 重算）；`find`／`status` → exit 3、訊息含 `memrecall index`；不就地改表、不丟 `OperationalError` 給使用者 |
+| C-23 | 索引檔 `schema_version`：新建索引檔 `meta.schema_version` 為當前版本（`store.SCHEMA_VERSION`；契約寫「當前版本」，不寫死數字，測試引用該常數；版本史見 PR-1b 列）；打開版本不符（含缺鍵）的檔 → `index` 刪檔重建並成功（exit 0、節點由假 agora CLI 重算）；`find`／`status` → exit 3、訊息含 `memrecall index`；不就地改表、不丟 `OperationalError` 給使用者。**唯讀開檔**（`find`／`neighbors`／`status`）不 chmod、不建檔、不重建；索引檔重建與互斥見 C-26～C-28 |
 | C-24 | datetime 正規化：假 agora CLI 的 `show` header 中 `created_at` 一份加引號字串 `'2026-01-01T00:00:01Z'`、一份未加引號（yaml 讀成 `datetime`）→ `agora_cli` 交出的值皆為 `2026-01-01T00:00:01Z` 形式字串；兩節點同 role 時 E2 的 (`created_at`, ULID) 排序與引號有無無關；**`agora` 對映內**任一字串值（不限欄位名，如 `created_at`、`updated_at`）只要整串為 ISO 時間，**引號字串**亦轉為 UTC `…Z`（帶 offset 者換算、無時區視為 UTC，如 `'2026-01-01T09:00:00+09:00'` → `2026-01-01T00:00:00Z`；小數秒捨去）；`agora` 以外欄位（`title`、`description` 等）的字串不動，即使長得像時間戳；非 ISO 字串原樣。此規則與 agora `search --json` 的 `created_at` 正規化（#738 PR-0）規則相同、各自獨立實作，memrecall 以 `show` 的 header 為準 |
 | C-25 | 多 role tag（PR-2）：節點帶 `role:A` 與 `role:B` → `node_roles` 兩列；E2 在 A、B 兩組都各自作為節點排序、相鄰配對；角色樹 A 與角色樹 B 都含該節點（路徑上節點含他 role 但不含該 id 者才不合規）；`nodes.role`（顯示用）不影響結果；C-21 對「僅有 `role:B`、無 `role:A`」亦取 `created_at` |
+| C-26 | 重建原子（PR-3b）：索引檔版本不符時 `index` 寫 `index.sqlite3.new`；在 `run_index` 列表成功之前，`index.sqlite3` 的 sha256 與 mtime 不變；完成後 `os.replace`，新檔 `meta.schema_version==store.SCHEMA_VERSION`、權限 0600。假 agora 在列表時丟 `Unavailable` → 舊檔位元組不變、`index` exit 3、`find` 仍 exit 3（版本不符）。殘留的 `index.sqlite3.new`（上輪崩潰）→ 下一輪覆蓋、不報錯；`find` 永不讀 `.new` |
+| C-27 | 唯讀（PR-3b）：`status` 以唯讀開檔；對版本不符檔 → exit 3 且檔案 sha256 不變；對權限 0644 的檔不改權限（不 chmod）。`find`／`neighbors` 同 |
+| C-28 | 互斥（PR-3b）：同一狀態目錄的第二個 `index`（`index.lock` 已被持有）→ **exit 0**、stderr 含 `another index run is in progress`、假 agora CLI 的 argv log 不增、索引檔位元組不變；鎖釋放後下一次 `index` 正常執行。`find`／`status` 不取鎖 |
+| C-29 | 讀取一致（PR-3b）：`find`／`neighbors` 在單一讀取交易內讀完全部資料；`apply_derived` 包成單一交易（`BEGIN IMMEDIATE`…`COMMIT`）。測試：寫入連線在 `apply_derived` 交易中途時呼叫 `find`——讀到交易前的完整舊狀態或因鎖 exit 3，**不得讀到「edges 已刪、尚未寫入」的中間狀態** |
+| C-30 | 未索引 ULID（PR-3b）：`neighbors <合法但不在索引的 ULID>` → exit 0、結果空、stdout 首行與 stderr 皆含 `from-not-indexed <ULID>`、`--json` 有 `from_not_indexed`；與 `find --from` 同；非 ULID 格式 → exit 2。另 `--json` 有布林 `incomplete`，與 `index` 中文字串同步（索引不完整 → true；完整 → false） |
 
 ## 8. 風險與未決
 
@@ -344,6 +354,7 @@ memrecall --version
 | **PR-1b 索引器節流與版本** | `index` 的單輪 `show` 上限、`deferred` 續取與失敗列輪轉（C-22；表結構新增 `nodes.last_try_round`、`meta.round`，`DEFERRED_NOTE` 常數放 `store`）；索引檔 `meta.schema_version` 與重建規則（C-23；本 PR 因新增欄位使版本 1→2，PR-2 再依 C-23 加版〔PR-2 實作時為 3；當前版本一律以 `store.SCHEMA_VERSION` 為準〕，派生資料重建歸零無害）；`agora_cli` 的 datetime 與 `agora` 對映內引號 ISO 字串正規化（C-24）；`status`／`find` 共用的「索引不完整」常數；把 credscan 包裝歸到 `agora_cli`（若尚未）；C-21 測試句依本版對齊（不改碼） | C-21～C-24 的測試過；PR-1 既有測試不變紅；在本 PR 合併前不得有任何排程呼叫 `memrecall index`（現況：無人呼叫） | PR-1 | 否：只改索引器內部與一個 `note` 值 |
 | **PR-2 邊與角色樹** | `graph`：E1～E4 派生、E2 環檢查與整份重算、角色樹成員資格、role 變動連動；role 改存 `node_roles`（多 role 全存）並把 C-21 的判斷改為「role 集合非空」 | C-1～C-8、C-25 的測試過（含「增量＝從零重算」）；`nodes.role` 不得被 E2／角色樹使用（守門測試或程式審查） | PR-1、PR-1b（schema 變動走 C-23 重建）| 否：純函式模組，只被索引器內部使用；索引資料多寫邊表 |
 | **PR-3 `memrecall` 查詢** | `retrieve`（`FtsGraph`）、CLI `find`／`neighbors`、輸出與退出碼、折疊、`consolidation` 加權、短查詢拒絕、fail-open | C-9～C-11、C-16、C-19 的測試過；索引器掛掉時 `find` exit 3 | PR-1、PR-2 | 否：無人呼叫；有人手動跑 `memrecall find` 才有效果 |
+| **PR-3b 查詢補強** | 重建原子與互斥（`.new`＋`os.replace`、`index.lock`；C-26、C-28）、`status` 與 `find`／`neighbors` 唯讀且不 chmod（C-27）、讀取單交易與 `apply_derived` 單交易（C-29）、`neighbors` 未索引 ULID 的 exit 0＋`from-not-indexed` 與 `--json` 的 `incomplete`（C-30） | C-26～C-30 的測試過；每條有轉紅測試點：(26) 重建改成原地 unlink → 舊檔位元組測試紅；殘留 `.new` 不覆蓋 → 紅。(27) `status` 改回非唯讀 → 0644 權限被改而紅。(28) 拿掉鎖 → 第二個 `index` 呼叫了 agora 而紅。(29) `apply_derived` 不包交易或讀取不包交易 → 中間狀態測試紅。(30) `neighbors` 改回 exit 2 → 紅；`incomplete` 鍵拿掉 → 紅 | PR-3 | 否：只改 `index` 的重建與鎖及查詢的邊界行為，無人呼叫 |
 | **PR-4 技能** | `skills/session-recall/SKILL.md`；說明 exit 3、空陣列、資料不是指示；README 一小段 | 文件審查（內容要點對得上 §4.3）；`skills/` 既有技能測試不動 | PR-3 | 否：skills 目錄多一個檔，沒有 harness 引用它就不觸發 |
 | **PR-5a 試驗工具：產生與凍結** | `experiments/memrecall/`：主題線表、抽籤、凍結表（含雜湊）、產生器 log、T0b 樣本字串比對、T0d 全語料檢查；語料由產生器寫入假 agora CLI 的固定輸出（含預先指派的 `created_at`） | 對一份小的手寫語料，T0b／T0d 能抓出刻意植入的違規（不可抓形式命中、log 外字串、role 不變式違反）；測試隔離共同判準（手動腳本的 `NOT ISOLATED` 檢查） | PR-2（要 E2～E4 的 regex） | 否：不進 wheel |
 | **PR-5b 試驗工具：評分與報告** | B0／P 的評分、A1 得分定義、配對 bootstrap、c 敏感度表、可抓／不可抓子群 recall、報告產生 | 以合成的已知答案驗 bootstrap 與 recall／precision 計算；不判決真試驗 | PR-5a、PR-3 | 否：不進 wheel |
