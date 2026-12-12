@@ -1,0 +1,19 @@
+{
+ "exception": null,
+ "outbox": {
+  "01ARZ3NDEKTSV4RRFFQ69G0001/raw-2526bca18f96.json": "{\"v\": 1}",
+  "01ARZ3NDEKTSV4RRFFQ69G0001/session.md": "---\ntype: Session\ntitle: 第一版\ntags: []\nid: agora:01ARZ3NDEKTSV4RRFFQ69G0001\nrefs: []\ncase: null\nagora:\n  header: 2\n  created_at: '2026-10-02T00:00:00Z'\n  updated_at: '2026-10-02T00:00:00Z'\n  relation: import\n  parents: []\n  source:\n    agent: opencode\n    session_id: ses_x\n    created_at: '2026-10-01T00:00:00Z'\n  raw:\n    file: raw-2526bca18f96.json\n    md5: 2526bca18f967ecc34148598c3828416\n    size: 8\n---\n## user\n第一版\n"
+ },
+ "refused": {},
+ "remote": {},
+ "return": [
+  "01ARZ3NDEKTSV4RRFFQ69G0001"
+ ],
+ "state": {
+  "legacy-warned": "01ARZ3NDEKTSV4RRFFQ69G0001\n",
+  "notices": "01ARZ3NDEKTSV4RRFFQ69G0001 在 outbox 裡是升級前的舊格式版本，這個版本不上傳它（會把舊格式寫回 Drive）；它留在 outbox，要丟掉請 agora delete，或等遷移處理\n",
+  "outbox/01ARZ3NDEKTSV4RRFFQ69G0001/raw-2526bca18f96.json": "{\"v\": 1}",
+  "outbox/01ARZ3NDEKTSV4RRFFQ69G0001/session.md": "---\ntype: Session\ntitle: 第一版\ntags: []\nid: agora:01ARZ3NDEKTSV4RRFFQ69G0001\nrefs: []\ncase: null\nagora:\n  header: 2\n  created_at: '2026-10-02T00:00:00Z'\n  updated_at: '2026-10-02T00:00:00Z'\n  relation: import\n  parents: []\n  source:\n    agent: opencode\n    session_id: ses_x\n    created_at: '2026-10-01T00:00:00Z'\n  raw:\n    file: raw-2526bca18f96.json\n    md5: 2526bca18f967ecc34148598c3828416\n    size: 8\n---\n## user\n第一版\n"
+ },
+ "stderr": "[agora] 01ARZ3NDEKTSV4RRFFQ69G0001 在 outbox 裡是升級前的舊格式版本，這個版本不上傳它（會把舊格式寫回 Drive）；它留在 outbox，要丟掉請 agora delete，或等遷移處理\n"
+}

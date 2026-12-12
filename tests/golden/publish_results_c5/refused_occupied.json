@@ -1,0 +1,27 @@
+{
+ "exception": null,
+ "outbox": {
+  "01ARZ3NDEKTSV4RRFFQ69G0001/.update": "{\"version\": 1, \"kind\": \"continue\", \"base_md5\": \"4eddbf3b131c59d94f4e11d505e4880e\"}",
+  "01ARZ3NDEKTSV4RRFFQ69G0001/raw-2c3703e6fa06.json": "{\"v\": 2}",
+  "01ARZ3NDEKTSV4RRFFQ69G0001/session.md": "---\ntype: Session\ntitle: 被拒的\ntags: []\nid: agora:01ARZ3NDEKTSV4RRFFQ69G0001\nrefs: []\ncase: null\nagora:\n  header: 2\n  created_at: '2026-10-02T00:00:00Z'\n  updated_at: '2026-10-02T00:00:00Z'\n  relation: import\n  parents: []\n  source:\n    agent: opencode\n    session_id: ses_x\n    created_at: '2026-10-01T00:00:00Z'\n  raw:\n    md5: 2c3703e6fa06ebb307edc4f3ce4c3377\n    size: 8\n    layout: chunks/1\n    segments:\n    - file: seg-0002-0000-2c3703e6fa06.part\n      size: 8\n      md5: 2c3703e6fa06ebb307edc4f3ce4c3377\n---\n## user\n被拒的\n"
+ },
+ "refused": {
+  "01ARZ3NDEKTSV4RRFFQ69G0001": "occupied"
+ },
+ "remote": {
+  "01ARZ3NDEKTSV4RRFFQ69G0001/lease.json": "{\"version\": 1, \"session_id\": \"agora:01ARZ3NDEKTSV4RRFFQ69G0001\", \"owner_id\": \"golden-other-w2-1\", \"host\": \"5418fbae1ae0\", \"agent\": null, \"started_at\": \"2027-01-15T07:58:20Z\", \"expires_at\": \"2027-01-15T08:08:20Z\", \"ttl\": 600, \"lease_epoch\": 1}",
+  "01ARZ3NDEKTSV4RRFFQ69G0001/seg-0001-0000-2526bca18f96.part": "{\"v\": 1}",
+  "01ARZ3NDEKTSV4RRFFQ69G0001/session.md": "---\ntype: Session\ntitle: 第一版\ntags: []\nid: agora:01ARZ3NDEKTSV4RRFFQ69G0001\nrefs: []\ncase: null\nagora:\n  header: 2\n  created_at: '2026-10-02T00:00:00Z'\n  updated_at: '2026-10-02T00:00:00Z'\n  relation: import\n  parents: []\n  source:\n    agent: opencode\n    session_id: ses_x\n    created_at: '2026-10-01T00:00:00Z'\n  raw:\n    md5: 2526bca18f967ecc34148598c3828416\n    size: 8\n    layout: chunks/1\n    segments:\n    - file: seg-0001-0000-2526bca18f96.part\n      size: 8\n      md5: 2526bca18f967ecc34148598c3828416\n---\n## user\n第一版\n"
+ },
+ "return": [
+  "01ARZ3NDEKTSV4RRFFQ69G0001"
+ ],
+ "state": {
+  "lease-seen/01ARZ3NDEKTSV4RRFFQ69G0001": "",
+  "outbox/01ARZ3NDEKTSV4RRFFQ69G0001/.update": "{\"version\": 1, \"kind\": \"continue\", \"base_md5\": \"4eddbf3b131c59d94f4e11d505e4880e\"}",
+  "outbox/01ARZ3NDEKTSV4RRFFQ69G0001/raw-2c3703e6fa06.json": "{\"v\": 2}",
+  "outbox/01ARZ3NDEKTSV4RRFFQ69G0001/session.md": "---\ntype: Session\ntitle: 被拒的\ntags: []\nid: agora:01ARZ3NDEKTSV4RRFFQ69G0001\nrefs: []\ncase: null\nagora:\n  header: 2\n  created_at: '2026-10-02T00:00:00Z'\n  updated_at: '2026-10-02T00:00:00Z'\n  relation: import\n  parents: []\n  source:\n    agent: opencode\n    session_id: ses_x\n    created_at: '2026-10-01T00:00:00Z'\n  raw:\n    md5: 2c3703e6fa06ebb307edc4f3ce4c3377\n    size: 8\n    layout: chunks/1\n    segments:\n    - file: seg-0002-0000-2c3703e6fa06.part\n      size: 8\n      md5: 2c3703e6fa06ebb307edc4f3ce4c3377\n---\n## user\n被拒的\n",
+  "published/01ARZ3NDEKTSV4RRFFQ69G0001.json": "{\"session_md5\": \"4eddbf3b131c59d94f4e11d505e4880e\", \"segments\": [\"seg-0001-0000-2526bca18f96.part\"]}"
+ },
+ "stderr": "[agora] agora-lease-conflict agora:01ARZ3NDEKTSV4RRFFQ69G0001 occupied：另一台持有租約，這筆留在 outbox\n"
+}
