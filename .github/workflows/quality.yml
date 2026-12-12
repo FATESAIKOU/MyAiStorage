@@ -5,8 +5,8 @@ name: Quality
 # other metric values are report only.
 #
 # The uses: line is pinned to a commit SHA so the same inputs keep producing the same
-# numbers. 7aa136eb73356893e35a9ae8959412a6ac6720bc is MyCodeQuality's main at the time
-# of writing (includes the QC-5 gate); to upgrade, change both the uses: ref and qmetrics-ref to the new SHA.
+# numbers. 6b0ddf6346d7162c0c9944c05039744835c1eae9 is MyCodeQuality v0.12.0
+# (workflow_call contract: qmetrics-ref required); to upgrade, change both the uses: ref and qmetrics-ref to the new SHA.
 
 on:
   pull_request:
@@ -19,12 +19,12 @@ permissions:
 
 jobs:
   quality:
-    uses: FATESAIKOU/MyCodeQuality/.github/workflows/quality.yml@7aa136eb73356893e35a9ae8959412a6ac6720bc
+    uses: FATESAIKOU/MyCodeQuality/.github/workflows/quality.yml@6b0ddf6346d7162c0c9944c05039744835c1eae9
     with:
       python-version: "3.12"
       src: src
       tests: tests
-      qmetrics-ref: 7aa136eb73356893e35a9ae8959412a6ac6720bc
+      qmetrics-ref: 6b0ddf6346d7162c0c9944c05039744835c1eae9
       # Q1 fails pull_request when a file exceeds 1000 lines, a new function is AST-identical
       # to an existing one, or any of these is null (parse failure). After architect review,
       # the PR gets the label quality:arch-ok to pass; the label change re-runs this check.
