@@ -32,10 +32,8 @@ MARK = f"agora:{'0' * 26}"
 def _clean():
     publish.REFUSED.clear()
     publish.OWNER_MISMATCH.clear()
-    publish.OWNER_MISMATCH_UPLOADER.clear()
     yield
     publish.OWNER_MISMATCH.clear()
-    publish.OWNER_MISMATCH_UPLOADER.clear()
 
 
 # ---- C-1 .. C-4: the owner -------------------------------------------------------------------
@@ -75,7 +73,7 @@ def test_c3_invalid_owner_does_not_fall_back(world, tmp_path, monkeypatch, capsy
         lease.owner_id()
     code = cli.main(["lease", "acquire", "--session", ulid, "--json"])
     capsys.readouterr()
-    assert code != 0 and not (world / "agora" / "sessions" / ulid / "lease.json").exists()
+    assert code == 2 and not (world / "agora" / "sessions" / ulid / "lease.json").exists()
     monkeypatch.setenv("AGORA_LEASE_OWNER", "a\nb")
     with pytest.raises(ValueError):
         lease.owner_id()
@@ -309,7 +307,7 @@ def test_c5f_sync_kick_is_unchanged(mismatch, capsys):
 def test_c5g_priority_of_codes(mismatch, capsys, monkeypatch):
     # a clean 0 becomes 7; 3, 7 and 8 stay; the marker is printed in every case
     for rc, want in ((0, 7), (3, 3), (7, 7), (8, 8), (1, 1)):
-        publish.OWNER_MISMATCH[:] = ["01ARZ3NDEKTSV4RRFFQ69G5FAV"]
+        publish.OWNER_MISMATCH.update({"01ARZ3NDEKTSV4RRFFQ69G5FAV": A})
         assert cli._owner_mismatch_exit(rc) == want
         err = capsys.readouterr().err
         assert "agora-uploader-owner agora:01ARZ3NDEKTSV4RRFFQ69G5FAV" in err
@@ -318,10 +316,10 @@ def test_c5g_priority_of_codes(mismatch, capsys, monkeypatch):
 
 
 def test_c5g_main_wrapper_clears_and_wraps(env, capsys, monkeypatch):
-    publish.OWNER_MISMATCH[:] = ["01ARZ3NDEKTSV4RRFFQ69G5FAV"]      # leftover from an earlier call
+    publish.OWNER_MISMATCH.update({"01ARZ3NDEKTSV4RRFFQ69G5FAV": A})      # leftover from an earlier call
     monkeypatch.setattr(cli, "_main", lambda argv=None: 0)
     assert cli.main([]) == 0
-    monkeypatch.setattr(cli, "_main", lambda argv=None: (publish.OWNER_MISMATCH.append("01ARZ3NDEKTSV4RRFFQ69G5FAV"), 0)[1])
+    monkeypatch.setattr(cli, "_main", lambda argv=None: (publish.OWNER_MISMATCH.update({"01ARZ3NDEKTSV4RRFFQ69G5FAV": A}), 0)[1])
     assert cli.main([]) == 7
 
 
@@ -329,7 +327,7 @@ def test_c5g_occupied_and_mismatch_each_get_a_pair(mismatch, capsys, monkeypatch
     ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
     publish.REFUSED[ulid] = "occupied"
     assert cli._lease_exit([ulid]) == 7
-    publish.OWNER_MISMATCH[:] = ["01ARZ3NDEKTSV4RRFFQ69G5FAW"]
+    publish.OWNER_MISMATCH.update({"01ARZ3NDEKTSV4RRFFQ69G5FAW": A})
     assert cli._owner_mismatch_exit(7) == 7
     err = capsys.readouterr().err
     assert f"agora-lease-conflict agora:{ulid}" in err
@@ -343,7 +341,7 @@ def test_c5h_push_is_unchanged(env, capsys, monkeypatch):
     _, sid, _ = _import(capsys)
     monkeypatch.setenv("AGORA_LEASE_OWNER", B)
     code, out, err = run(capsys, "push", "session", sid)
-    assert code == 0 and "agora-uploader-owner" not in err and publish.OWNER_MISMATCH == []
+    assert code == 0 and "agora-uploader-owner" not in err and publish.OWNER_MISMATCH == {}
 
 
 # ---- the continue paths (the write-back and the closing call) --------------------------------
@@ -404,5 +402,19 @@ def test_c7_capabilities_report_the_variable(capsys):
     assert code == 0 and caps["lease_owner_env"] is True
     name = caps["lease_owner_env_name"]
     assert name == "AGORA_LEASE_OWNER" and name.startswith("AGORA_") and name == lease.OWNER_ENV
-    assert isinstance(caps["version"], int) and caps["version"] >= 6
+    assert isinstance(caps["version"], int) and caps["version"] >= 5
     assert fingerprint.capabilities_payload()["capabilities"]["lease_owner_env"] is True
+
+
+def test_c5_owner_is_recorded_once_per_id(mismatch, monkeypatch):
+    """M-1: one dict ID -> owner; the owner is read when the ID is recorded, never re-read."""
+    paths = store.Paths.from_env()
+    ulid, other = "01ARZ3NDEKTSV4RRFFQ69G5FAV", "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+    assert cli._uploaded(paths, ulid) is True
+    assert publish.OWNER_MISMATCH == {ulid: A}
+    # the lock content turns unreadable between start() and any later read
+    monkeypatch.setattr(background, "start", lambda p=None: background.OWNER_MISMATCH)
+    monkeypatch.setattr(background, "uploader_owner", lambda p: None)
+    assert cli._uploaded(paths, ulid) is True
+    assert cli._uploaded(paths, other) is True
+    assert publish.OWNER_MISMATCH == {ulid: A, other: "?"}

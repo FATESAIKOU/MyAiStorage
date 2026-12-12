@@ -249,11 +249,7 @@ def _uploaded(paths: store.Paths, ulid: str) -> bool:
         # #728 C-5: not a failed upload - the entry waits in the outbox for an uploader of
         # another owner; `main()` turns this into the marker lines and exit 7.
         if ulid not in publish.OWNER_MISMATCH:
-            publish.OWNER_MISMATCH.append(ulid)
-        if not publish.OWNER_MISMATCH_UPLOADER:
-            publish.OWNER_MISMATCH_UPLOADER.append(background.uploader_owner(paths) or "?")
-        if not publish.OWNER_MISMATCH_UPLOADER:
-            publish.OWNER_MISMATCH_UPLOADER.append(background.uploader_owner(paths) or "?")
+            publish.OWNER_MISMATCH[ulid] = background.uploader_owner(paths) or "?"
         return True
     # Only what this call wrote counts: an entry that never uploads must not turn
     # someone else's successful import into a failure (review P6).
@@ -3581,7 +3577,7 @@ def _owner_mismatch_exit(rc: int) -> int:
         print(f"agora-uploader-owner agora:{ulid}", file=sys.stderr)
         print(json.dumps({"id": f"agora:{ulid}", "code": "owner-mismatch"}, ensure_ascii=False),
               file=sys.stderr)
-    theirs = publish.OWNER_MISMATCH_UPLOADER[0] if publish.OWNER_MISMATCH_UPLOADER else "?"
+    theirs = next(iter(publish.OWNER_MISMATCH.values()))
     try:
         mine = lease.owner_id()
     except ValueError:
@@ -3592,7 +3588,6 @@ def _owner_mismatch_exit(rc: int) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     publish.OWNER_MISMATCH.clear()
-    publish.OWNER_MISMATCH_UPLOADER.clear()
     return _owner_mismatch_exit(_main(argv))
 
 

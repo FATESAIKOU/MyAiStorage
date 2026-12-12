@@ -44,6 +44,7 @@
   - **結構：共用出口（每個呼叫點的具體路徑）。** 採「把 `OWNER_MISMATCH` 提到所有命令共用的出口」：
     1. `_uploaded`（`cli.py:232`）收到 `OWNER_MISMATCH`：把 ID 記入行程全域 `publish.OWNER_MISMATCH`（有序去重；`main()` 起頭與 `REFUSED` 一起清空），並回 `True`（uploader 存在、條目留在 outbox，不是上傳失敗，故各呼叫者不會印「上傳失敗」或改走退出 3）。
     2. `main()` 改為薄包裝：`main(argv)` 呼叫原本的內部函式（改名 `_main`），取得退出碼 `rc` 後呼叫 `_owner_mismatch_exit(rc)`：集合為空→回 `rc`；非空→對集合內每個 ID 印標記行與 JSON（成對、各自相鄰）及人看的一行，然後 `rc == 0` 時回 7，其餘 `rc` 不變（8、7、以及真正的錯誤碼都優先於 7；標記行照印，讓讀者仍看得到）。`cmd_push` 不經 `start()`（持鎖直接上傳），不受影響，仍由 `_lease_exit` 處理。
+    （實作備註：不另設第二個全域。`publish.OWNER_MISMATCH` 實作為 `dict[ID→uploader owner]`，owner 在記入該 ID 當下讀一次、讀不到記 `"?"`，之後不再讀；人讀行取第一筆的值。）
     3. 無參數的互動模式（TUI，`cli.py:3571` 起）也在 `main()` 之內，**一律被包裝**，不另排除：TUI 結束後才依集合改退出碼並印標記行。只有不經 `main()` 的呼叫（測試直接呼叫 cmd 函式等）不受保護。`publish.OWNER_MISMATCH` 與 `REFUSED` 一樣只在 `main()` 起頭清空，不經 `main()` 的呼叫會跨指令累積；測試夾具須在每個測試前自行清空（`isolated_home` 不清）。
 
     | 呼叫點 | 位置 | 具體退出路徑 | 結果 |
