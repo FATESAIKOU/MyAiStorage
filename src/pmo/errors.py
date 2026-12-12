@@ -53,3 +53,19 @@ class SentButNotRecorded(PMOError):
     def __init__(self, message: str, message_id: str = "") -> None:
         super().__init__(message)
         self.message_id = message_id
+
+
+class ReadIdentityMissing(PMOError):
+    """`angareion read` refused to run: no explicit `ANGAREION_IDENTITY` (exit 8).
+
+    Reading without an identity would silently collect nothing, so the inbox
+    round stops loudly instead of the usual `[warn]`＋exit 0 (#765). It is not
+    a `PortError`, so tick's step wrapper does not turn it into a warning.
+    `main` maps it to exit 8, the code `angareion` itself uses.
+    """
+
+    EXIT_CODE = 8
+    MESSAGE = (
+        "[error] 收信停擺：未設定 ANGAREION_IDENTITY（angareion read exit 8）；"
+        "讀信必須明確指定身分"
+    )
