@@ -307,6 +307,15 @@ def test_c7_outbox_yes_with_mirror_missing_exit_9(guarded, capsys):
     assert _all_state(paths) == before and (paths.outbox / ULID).is_dir()
 
 
+@pytest.mark.parametrize("name", [f".done-{ULID}"])
+def test_c7_done_alone_mirror_missing_exit_9(guarded, capsys, name):
+    paths = store.Paths.from_env()
+    (paths.outbox / name).mkdir(parents=True)
+    code, out, err = _run(capsys, "show", "session", ID, "--local-only")
+    assert code == 9 and "in_outbox=yes" in _status(err)
+    assert [p.name for p in paths.outbox.iterdir()] == [name]
+
+
 @pytest.mark.parametrize("name", [ULID, f".old-{ULID}", f".tmp-{ULID}", f".done-{ULID}"])
 def test_c7_remnants_count_and_nothing_is_renamed(guarded, capsys, name):
     paths, hdr, body = _put_mirror()
