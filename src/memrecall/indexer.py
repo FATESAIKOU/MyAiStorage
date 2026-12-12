@@ -23,6 +23,7 @@ from memrecall.store import Store
 RETENTION_S = 30 * 24 * 3600          # deleted nodes stay this long (Drive trash)
 CHUNK_CHARS = 800
 CREDSCAN_CMD_ENV = "MEMRECALL_CREDSCAN_CMD"
+_NO_NODE = {"role": None}     # stand-in for a node never stored (its role was never scanned)
 _HIT_LINE = re.compile(r"^  ([a-z0-9-]+): (\d+)$")
 
 
@@ -169,45 +170,75 @@ def _needs_show(node, row: dict, role: str | None) -> bool:
     return role is not None and not node["created_at"]     # C-21
 
 
-def _gate_title(store, credscan, ulid, node, title, result) -> dict:
+def _meta_text(tags: Sequence, relation) -> str:
+    return "\n".join([t for t in tags if isinstance(t, str)] + ([relation] if isinstance(relation, str) else []))
+
+
+def _blocked_meta(role: str | None) -> dict:
+    """What a blocked node keeps of its attributes: no title, tags or relation; only `role`."""
+    return {"title": None, "tags": "[]", "relation": None, "role": role}
+
+
+def _blocked_role(credscan, node, role) -> str | None:
+    """A blocked node keeps `role` (the E2 key, C-24) only if the role value scans clean on its
+    own; an unchanged one was scanned before it was stored. Scanner failure drops it."""
+    if role is None or role == node["role"]:
+        return role
+    try:
+        return None if credscan.scan(f"role:{role}") else role
+    except Unavailable:
+        return None
+
+
+def _gate_meta(store, credscan, ulid, node, title, tags, relation, role, result) -> dict:
     """Fields to merge into the write of a node whose body is already indexed (C-D5).
 
-    A title reaches `nodes` only after a scan: a blocked node never stores one; a changed
-    title is scanned on its own; an unchanged one was scanned when it was stored. A hit
-    blocks the node (chunks dropped), a scanner failure fails closed (unindexed).
+    Title, tags and relation reach `nodes` only after a scan: a blocked node never stores them
+    (it is released by a body change only, not by a clean title or tags); the ones that changed
+    are scanned together, unchanged ones were scanned when they were stored. A hit blocks the
+    node (chunks dropped), a scanner failure fails closed (unindexed, nothing new stored).
     """
     if node["block_reason"] is not None:
-        return {"title": None}
-    if not title or title == node["title"]:
-        return {"title": title}
+        return _blocked_meta(_blocked_role(credscan, node, role))
+    tags_json = json.dumps(tags)
+    changed = []
+    if title and title != node["title"]:
+        changed.append(title)
+    if tags_json != node["tags"] or relation != node["relation"]:
+        changed.append(_meta_text(tags, relation))
+    ok = dict(title=title, tags=tags_json, relation=relation, role=role)
+    if not changed:
+        return ok
     try:
-        hits = credscan.scan(title)
+        hits = credscan.scan("\n".join(changed))
     except Unavailable:
         result.unindexed.append(ulid)
         return {"state": "unindexed", "note": "credscan_failed"}
     if not hits:
-        return {"title": title}
+        return ok
     store.drop_chunks(ulid)
     result.blocked.append(ulid)
-    return {"state": "active", "note": None, "title": None, "block_reason": _blocked_note(hits)}
+    return {"state": "active", "note": None, "block_reason": _blocked_note(hits),
+            **_blocked_meta(_blocked_role(credscan, node, role))}
 
 
 def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     tags = row.get("tags") if isinstance(row.get("tags"), list) else []
     role = role_of(tags)
+    relation = row.get("relation")
     node = store.node(ulid)
     title = row.get("title")
-    # no title in `meta`: it is written only where it has passed the gate (C-D5)
-    meta = dict(relation=row.get("relation"), role=role, tags=json.dumps(tags))
+    # no title, tags or relation are written until they have passed the gate (C-D5)
     if not _needs_show(node, row, role):
         # tags or title moved without a content change: no re-chunk
-        store.upsert_node(ulid, **meta, **_gate_title(store, credscan, ulid, node, title, result))
+        store.upsert_node(ulid, **_gate_meta(store, credscan, ulid, node, title, tags, relation,
+                                             role, result))
         return
 
     try:
         header, body = cli.show_session(row["id"])
     except ShowFailed:
-        store.upsert_node(ulid, state="unindexed", note="show_failed", **meta)
+        store.upsert_node(ulid, state="unindexed", note="show_failed")
         result.unindexed.append(ulid)
         return
     result.fetched += 1
@@ -216,10 +247,10 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     created = agora.get("created_at")
     created = str(created) if created is not None else None
     if role is not None and not created:
-        store.upsert_node(ulid, state="unindexed", note="created_at_missing", **meta)
+        store.upsert_node(ulid, state="unindexed", note="created_at_missing")
         result.unindexed.append(ulid)
         return
-    fields = dict(meta, updated_at=None if row.get("in_outbox") else row.get("updated_at"),
+    fields = dict(updated_at=None if row.get("in_outbox") else row.get("updated_at"),
                   list_fp=None if row.get("in_outbox") else row.get("content_fingerprint"),
                   indexed_at=t, deleted_at=None)
     if role is not None:
@@ -230,28 +261,30 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
             and node["state"] in ("active", "deleted"))
     if same:
         store.upsert_node(ulid, **{**fields, "state": "active", "note": None,
-                                   **_gate_title(store, credscan, ulid, node, title, result)})
+                                   **_gate_meta(store, credscan, ulid, node, title, tags,
+                                                relation, role, result)})
         return
 
     try:
-        hits = credscan.scan(f"{title or ''}\n{body}")
+        hits = credscan.scan(f"{title or ''}\n{_meta_text(tags, relation)}\n{body}")
     except Unavailable:
-        store.upsert_node(ulid, state="unindexed", note="credscan_failed", **meta)
+        store.upsert_node(ulid, state="unindexed", note="credscan_failed")
         result.unindexed.append(ulid)
         return
     if hits:
         store.drop_chunks(ulid)
         store.upsert_node(ulid, state="active", note=None, body_sha256=sha,
-                          block_reason=_blocked_note(hits), title=None, **fields)
+                          block_reason=_blocked_note(hits),
+                          **_blocked_meta(_blocked_role(credscan, node or _NO_NODE, role)), **fields)
         result.blocked.append(ulid)
         return
     store.db.execute("BEGIN")
     try:
         store.replace_chunks(ulid, chunk_text(body))
-        store.upsert_node(ulid, state="active", note=None, body_sha256=sha,
-                          block_reason=None, title=title, **fields)
+        store.upsert_node(ulid, state="active", note=None, body_sha256=sha, block_reason=None,
+                          title=title, tags=json.dumps(tags), relation=relation, role=role, **fields)
         store.db.execute("COMMIT")
     except Exception:
         store.db.execute("ROLLBACK")
-        store.upsert_node(ulid, state="unindexed", note="write_failed", **meta)
+        store.upsert_node(ulid, state="unindexed", note="write_failed")
         result.unindexed.append(ulid)

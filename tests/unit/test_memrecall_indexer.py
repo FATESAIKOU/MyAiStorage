@@ -463,3 +463,124 @@ def test_c20_in_outbox_row_with_null_fingerprint_is_fetched_every_round(world):
     world.run()
     world.run()
     assert world.shows() == 3                   # out of the outbox: the updated_at rule skips it
+
+
+# --- C-D5: tags and relation go through the same gate as title and body ----------------------
+
+def _stored_meta(world):
+    return [(r["tags"], r["relation"]) for r in world.store.db.execute("SELECT tags, relation FROM nodes")]
+
+
+def _no_plaintext_on_disk(world, secret):
+    world.store.db.execute("PRAGMA wal_checkpoint")
+    for p in world.state.rglob("*"):
+        if p.is_file():
+            assert secret.encode() not in p.read_bytes(), p
+
+
+@pytest.mark.parametrize("where", ["tag", "relation", "role_tag"])
+def test_cd5_secret_in_tags_or_relation_blocks_a_new_node_and_not_the_others(world, where):
+    secret = _secret()
+    kw = {"tag": dict(tags=["kind:x", "note:" + secret]), "relation": dict(relation="r-" + secret),
+          "role_tag": dict(tags=["role:" + secret])}[where]
+    world.put(ULID_A, "clean body about deploys\n", **kw)
+    world.put(ULID_B, "other clean doc\n", tags=["role:ok-1"])
+    r = world.run()
+    assert r.blocked == [ULID_A]
+    n = world.node(ULID_A)
+    assert n["block_reason"] and "anthropic-key=1" in n["block_reason"] and secret not in n["block_reason"]
+    assert n["tags"] == "[]" and n["relation"] is None and n["role"] is None and n["title"] is None
+    assert world.store.chunk_texts(ULID_A) == [] and world.store.fts_hits("about deploys") == []
+    b = world.node(ULID_B)
+    assert b["state"] == "active" and b["block_reason"] is None and b["role"] == "ok-1"
+    assert world.store.fts_hits("other clean") == [ULID_B]
+    _no_plaintext_on_disk(world, secret)
+
+
+def test_cd5_tags_change_alone_is_rescanned_and_blocks_the_node(world):
+    secret = _secret()
+    world.put(ULID_A, "clean body about deploys\n", tags=["role:r1", "a:b"])
+    world.run()
+    assert world.node(ULID_A)["tags"] != "[]"
+    world.put(ULID_A, "clean body about deploys\n", tags=["role:r1", "a:b", "k:" + secret])
+    r = world.run()
+    assert r.blocked == [ULID_A] and r.fetched == 0           # same body and fp: no show
+    n = world.node(ULID_A)
+    assert n["tags"] == "[]" and "anthropic-key=1" in n["block_reason"] and n["state"] == "active"
+    assert n["role"] == "r1"                                  # the role value itself is clean: kept (C-21/E2)
+    assert world.store.chunk_texts(ULID_A) == []
+    _no_plaintext_on_disk(world, secret)
+
+
+def test_cd5_relation_change_alone_is_rescanned_and_blocks_the_node(world):
+    secret = _secret()
+    world.put(ULID_A, "clean body\n", relation="fork")
+    world.run()
+    world.put(ULID_A, "clean body\n", relation="fork-" + secret)
+    r = world.run()
+    assert r.blocked == [ULID_A] and world.node(ULID_A)["relation"] is None
+    _no_plaintext_on_disk(world, secret)
+
+
+def test_cd5_clean_tags_change_is_stored_without_show(world):
+    world.put(ULID_A, "clean body\n", tags=["a:1"])
+    world.run()
+    world.put(ULID_A, "clean body\n", tags=["a:1", "b:2"])
+    r = world.run()
+    assert r.fetched == 0 and not r.blocked and world.node(ULID_A)["tags"] == '["a:1", "b:2"]'
+
+
+def test_cd5_blocked_node_never_stores_tags_relation_or_title_in_later_rounds(world):
+    secret = _secret()
+    world.put(ULID_A, f"key {secret}\n", tags=["role:r1", "x:y"], relation="fork", title="Deploy")
+    world.run()
+    n = world.node(ULID_A)
+    assert n["tags"] == "[]" and n["relation"] is None and n["title"] is None and n["role"] == "r1"
+    world.run()                                               # no-op round
+    world.put(ULID_A, f"key {secret}\n", tags=["role:r1", "x:z"], relation="merge", title="Deploy 2")
+    world.run()                                               # tags moved; body and fp did not
+    world.put(ULID_A, f"key {secret}\n", tags=["role:r2", "x:z"], relation="merge", title="Deploy 2",
+              fp="sha256:" + "3" * 64)                        # fp moved; same-body path
+    world.run()
+    n = world.node(ULID_A)
+    assert n["tags"] == "[]" and n["relation"] is None and n["title"] is None
+    assert n["role"] == "r2" and n["block_reason"]
+    assert _stored_meta(world) == [("[]", None)]
+
+
+def test_cd5_blocked_node_with_a_secret_role_loses_the_role_in_a_no_show_round(world):
+    secret = _secret()
+    world.put(ULID_A, f"key {secret}\n", tags=["role:r1"])
+    world.run()
+    world.put(ULID_A, f"key {secret}\n", tags=["role:" + secret])
+    world.run()
+    assert world.node(ULID_A)["role"] is None
+    _no_plaintext_on_disk(world, secret)
+
+
+def test_cd5_blocked_title_is_released_only_by_a_body_change(world):
+    # the block is not lifted by a title (or tags) change alone, even a clean one; a changed body
+    # that scans clean lifts it, and the title and tags are stored again
+    world.put(ULID_A, f"key {_secret()}\n", title="Deploy", tags=["a:1"])
+    world.run()
+    world.put(ULID_A, f"key {_secret()}\n", title="Clean new title", tags=["a:2"])
+    world.run()
+    n = world.node(ULID_A)
+    assert n["block_reason"] and n["title"] is None and n["tags"] == "[]"
+    world.put(ULID_A, "now clean\n", title="Clean new title", tags=["a:2"])
+    world.run()
+    n = world.node(ULID_A)
+    assert n["block_reason"] is None and n["title"] == "Clean new title" and n["tags"] == '["a:2"]'
+
+
+def test_cd5_failure_paths_never_write_unscanned_tags_or_relation(world):
+    secret = _secret()
+    world.put(ULID_A, "plain\n", tags=["k:" + secret], relation="r-" + secret)
+    world.put(ULID_B, "plain\n", tags=["role:r1", "k:" + secret], relation="r-" + secret, show_exit=1)
+    world.put(ULID_C, "plain\n", tags=["role:r1", "k:" + secret], created_at=None)
+    # A: scanner down; B: show fails; C: created_at missing
+    world.run(credscan=CredScan(world.state / "scratch", cmd=["false"]))
+    for u in (ULID_A, ULID_B, ULID_C):
+        assert world.node(u)["state"] == "unindexed"
+    assert _stored_meta(world) == [("[]", None)] * 3
+    _no_plaintext_on_disk(world, secret)
