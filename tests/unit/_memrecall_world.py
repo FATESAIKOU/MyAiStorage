@@ -38,7 +38,7 @@ class World:
 
     def put(self, ulid, body_raw="hello world\n", *, title="T", tags=(), relation="import",
             created_at="2026-01-01T00:00:00Z", updated_at="2026-01-02T00:00:00Z",
-            fp="auto", in_outbox=False, missing=False, show_exit=0):
+            fp="auto", in_outbox=False, missing=False, show_exit=0, parents=()):
         """Add or replace one session in the listing and in the show answers."""
         fingerprint = raw_fp(body_raw) if fp == "auto" else fp
         row = {"id": f"agora:{ulid}", "relation": relation, "tags": list(tags),
@@ -47,6 +47,8 @@ class World:
         self.sc["rows"] = [r for r in self.sc["rows"] if r["id"] != row["id"]] + [row]
         header = {"id": f"agora:{ulid}", "title": title, "tags": list(tags),
                   "agora": {"header": 2, "relation": relation, "updated_at": updated_at}}
+        if parents:
+            header["agora"]["parents"] = [{"id": f"agora:{p}", "raw_md5": f"md5-{p[-2:]}"} for p in parents]
         if created_at is not None:
             header["agora"]["created_at"] = created_at
         self.sc["sessions"][ulid] = {"header": header, "body_raw": body_raw, "show_exit": show_exit}
