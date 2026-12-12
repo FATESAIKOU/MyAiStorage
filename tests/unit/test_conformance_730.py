@@ -30,13 +30,16 @@ from test_agent_claude_increment import Session
 REPO = Path(__file__).resolve().parent.parent.parent
 FAKE = REPO / "tests" / "fakes" / "fake_rclone.py"
 SID = "aaaaaaaa-bbbb-4ccc-8ddd-000000000730"
-OLD_REV = "1ba16a5a~1"   # the commit before `capabilities --json` (#683) landed
+#: the commit before `capabilities --json` (#683) landed (`1ba16a5a~1`), by full name so it can be fetched
+OLD_REV = "577cd01df4529a6becf877f381584a4d9d1cc600"
 LIMIT = 90
 
-#: Runs `agora.cli.main` once all children have reached it (a go-file), so the writes overlap.
+#: Writes `<go>.ready-<pid>`, waits for the go-file (the parent writes it once every child is ready), then runs
+#: `agora.cli.main`, so the writes overlap without any wall-clock wait.
 CHILD = """
 import os, sys, time
 go = sys.argv[1]
+open(f"{go}.ready-{os.getpid()}", "w").close()
 while not os.path.exists(go):
     time.sleep(0.005)
 from agora import cli
@@ -62,9 +65,8 @@ def drive(tmp_path, monkeypatch):
     Session(proj, SID).turns(10)
     # same rule as tests/perf/measure_continue_mem.py: never run outside the temporary state
     p = store.Paths.from_env()
-    tmp = str(tmp_path.resolve())
     for d in (p.config, p.cache, p.state, Path(os.environ["HOME"]), Path(os.environ["TMPDIR"]) if "TMPDIR" in os.environ else tmp_path):
-        assert str(Path(d).resolve()).startswith(tmp) or str(Path(d).resolve()).startswith("/tmp"), f"NOT ISOLATED: {d}"
+        assert Path(d).resolve().is_relative_to(tmp_path.resolve()), f"NOT ISOLATED: {d}"
     return remote
 
 
@@ -116,11 +118,20 @@ def _drive_header(remote: Path, ulid: str) -> dict:
     return hdr
 
 
+def _release(go: Path, n: int) -> None:
+    """Open the gate once `n` children have written their ready file: they really overlap, no clock."""
+    end = time.monotonic() + LIMIT
+    while len(list(go.parent.glob(f"{go.name}.ready-*"))) < n:
+        if time.monotonic() > end:
+            pytest.fail(f"only {len(list(go.parent.glob(f'{go.name}.ready-*')))} of {n} children got ready")
+        time.sleep(0.005)
+    go.write_text("go")
+
+
 def _race(tmp_path, child: Path, jobs: list[list[str]], **kw) -> list[tuple]:
     go = tmp_path / "go"
     procs = [_py(child, [str(go), *j], **kw) for j in jobs]
-    time.sleep(1.0)                     # every child is in its wait loop
-    go.write_text("go")
+    _release(go, len(procs))
     results = [_done(p) for p in procs]
     for code, _, err in results:
         if code in (0, 3, 6) or is_remember_race(code, err):
@@ -211,10 +222,17 @@ def old_tree(tmp_path):
     out = tmp_path / "old-binary"
     out.mkdir()
     tar = tmp_path / "old.tar"
-    r = subprocess.run(["git", "-C", str(REPO), "archive", "--format=tar", "-o", str(tar), OLD_REV, "src"],
-                       capture_output=True, text=True)
-    if r.returncode:
-        pytest.skip(f"git history for {OLD_REV} not available: {r.stderr.strip()}")
+    def archive():
+        return subprocess.run(["git", "-C", str(REPO), "archive", "--format=tar", "-o", str(tar), OLD_REV, "src"],
+                              capture_output=True, text=True)
+    r = archive()
+    if r.returncode:        # a shallow checkout (CI: fetch-depth 1): fetch just that one commit from origin
+        f = subprocess.run(["git", "-C", str(REPO), "fetch", "--depth=1", "origin", OLD_REV],
+                           capture_output=True, text=True, timeout=120)
+        r = archive() if f.returncode == 0 else f
+        if r.returncode:
+            pytest.skip(f"old binary {OLD_REV} is not in this checkout and `git fetch --depth=1 origin {OLD_REV}` "
+                        f"failed: {r.stderr.strip()}")
     with tarfile.open(tar) as t:
         t.extractall(out)              # a tar of our own repo, into a fresh directory
     return str(out / "src")
@@ -270,8 +288,7 @@ def test_old_and_current_binary_editing_at_once_stay_whole(drive, tmp_path, old_
     go = tmp_path / "go"
     procs = [_py(child, [str(go), "edit", "session", sid, "--add-tag", "new-side"]),
              _py(child, [str(go), "edit", "session", sid, "--add-tag", "old-side"], pythonpath=old_tree)]
-    time.sleep(1.0)
-    go.write_text("go")
+    _release(go, len(procs))
     results = [_done(p) for p in procs]
     _drain()
     tags = _drive_header(drive, ulid)["tags"]
@@ -291,15 +308,21 @@ def test_detached_uploader_empties_the_outbox_and_ends(drive, tmp_path):
     sid = _import(plain, extra={"AGORA_UPLOAD": "detached"})
     ulid = sid.split(":")[1]
     p = store.Paths.from_env()
+    log = p.state / "upload.log"
+    # Only the detached process writes its progress to upload.log (inline prints it on the CLI's own
+    # stderr), so the finish line landing there is what tells a `-m agora.background` child from inline.
     end = time.time() + 60
+    while time.time() < end and "背景上傳結束" not in (log.read_text(errors="replace") if log.exists() else ""):
+        time.sleep(0.2)
+    text = log.read_text(errors="replace") if log.exists() else ""
+    assert "背景上傳開始" in text and "背景上傳結束" in text, f"no detached uploader wrote upload.log: {text!r}"
     while time.time() < end and (store.waiting_ulids(p) or store.uploader_is_running(p)):
         time.sleep(0.2)
     assert not store.waiting_ulids(p), "the outbox is not empty"
     assert not store.uploader_is_running(p), "the uploader did not end"
     assert (drive / "agora" / "sessions" / ulid / "session.md").is_file()
     assert _drive_header(drive, ulid)["id"] == sid
-    log = p.state / "upload.log"
-    assert not log.exists() or "Traceback" not in log.read_text(errors="replace")
+    assert "Traceback" not in log.read_text(errors="replace")
 
 
 def test_background_module_run_uploads_a_staged_session(drive, tmp_path):
@@ -357,3 +380,18 @@ def test_capabilities_json_matches_the_table_field_by_field(tmp_path, capsys):
             print(" | ".join(map(str, r)))
     assert [r for r in rows if r[3] != "ok"] == []
     assert set(actual) == set(EXPECTED_CAPABILITIES), set(actual) ^ set(EXPECTED_CAPABILITIES)   # no extra or missing field
+
+
+# ---- 5. the fake itself: its snapshot numbering when another process took the number -----------
+
+def test_fake_rclone_snapshot_skips_a_number_another_process_took(tmp_path):
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir()
+    (snaps / "0000").write_text("taken")      # not a directory, so the count is 0, yet 0000 is occupied
+    env = {**os.environ, "FAKE_REMOTE": str(remote)}
+    r = subprocess.run([sys.executable, str(FAKE), "mkdir", "gdrive:agora"], capture_output=True, text=True,
+                       env=env, timeout=LIMIT)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert (snaps / "0001" / "agora").is_dir()
