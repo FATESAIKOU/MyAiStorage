@@ -119,6 +119,15 @@ def test_c2_a_plain_failure_is_waiting_with_no_code(world):
     assert row["result"] == "waiting" and row["code"] is None
 
 
+def test_c2_a_session_md_copy_failure_waits(world, monkeypatch):
+    """The early return after the session.md copy (not the segments') still leaves a `waiting` line."""
+    gen.new_session(world, send=False)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "session.md")
+    before = len(rows(world))
+    assert store.upload_batch(store.Drive(world), world)
+    assert _only(rows(world)[before:])["result"] == "waiting"
+
+
 def test_c2_a_damaged_entry_is_quarantined_never_sent(world):
     ret, exc, got = run_case("quarantined", world)
     assert ret == [] and _only(got)["result"] == "quarantined"

@@ -35,7 +35,8 @@ ME, OTHER = "golden-owner-w1-1", "golden-other-w2-1"
 NEW_FILE = "publish-results.jsonl"          # the one file the recorder adds; not compared
 SKIP_STATE = {NEW_FILE, NEW_FILE + ".1", "upload.lock"}
 _CLEAR = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR",
-          "OPENCODE_CONFIG_CONTENT", "CODEX_HOME", "FAKE_RCLONE_FAIL")
+          "OPENCODE_CONFIG_CONTENT", "CODEX_HOME", "FAKE_RCLONE_FAIL", "ANGAREION_CONFIG",
+          "ANGAREION_STATE_DIR", "ANGAREION_TOKEN_FILE")
 
 
 @contextlib.contextmanager
@@ -56,6 +57,8 @@ def isolated(root: Path):
             HOME=str(root / "home"), TMPDIR=str(root / "tmp"), AGORA_CONFIG=str(root / "config"),
             AGORA_CACHE_DIR=str(root / "cache"), AGORA_STATE_DIR=str(root / "state"),
             AGORA_CODEX_HOME=str(root / "codex"), AGORA_RCLONE=str(wrapper), FAKE_REMOTE=str(root / "remote"),
+            ANGAREION_CONFIG=str(root / "config" / "angareion.json"), ANGAREION_STATE_DIR=str(root / "state-angareion"),
+            ANGAREION_TOKEN_FILE=str(root / "config" / "angareion.token"),
             AGORA_UPLOAD="inline", AGORA_NOW=str(NOW), AGORA_LEASE_SETTLE="0", ANGAREION_IDENTITY=ME)
         paths = store.Paths.from_env()
         for where in (paths.config, paths.cache, paths.state, Path(os.environ["HOME"]), Path(os.environ["TMPDIR"])):
@@ -222,6 +225,7 @@ def run_case(name: str, root: Path) -> dict:
             }
         finally:
             mp.restore()
+            publish.REFUSED.clear()
     return json.loads(json.dumps(result).replace(str(root), "<TMP>").replace(str(root.resolve()), "<TMP>"))
 
 
