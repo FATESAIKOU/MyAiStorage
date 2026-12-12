@@ -40,6 +40,7 @@ import jsonschema
 from agora import cas_edit
 from agora import fork_ops
 from agora import header as h
+from agora import lease
 from agora import orphan_guard
 from agora import private_tmp, publish
 from agora import store
@@ -243,6 +244,16 @@ def _uploaded(paths: store.Paths, ulid: str) -> bool:
     with store.terminal_may_be_gone():
         state = background.start(paths)
     if state == background.STARTED:
+        return True
+    if state == background.OWNER_MISMATCH:
+        # #728 C-5: not a failed upload - the entry waits in the outbox for an uploader of
+        # another owner; `main()` turns this into the marker lines and exit 7.
+        if ulid not in publish.OWNER_MISMATCH:
+            publish.OWNER_MISMATCH.append(ulid)
+        if not publish.OWNER_MISMATCH_UPLOADER:
+            publish.OWNER_MISMATCH_UPLOADER.append(background.uploader_owner(paths) or "?")
+        if not publish.OWNER_MISMATCH_UPLOADER:
+            publish.OWNER_MISMATCH_UPLOADER.append(background.uploader_owner(paths) or "?")
         return True
     # Only what this call wrote counts: an entry that never uploads must not turn
     # someone else's successful import into a failure (review P6).
@@ -3558,7 +3569,34 @@ def _held_stderr(held: io.StringIO, enabled: bool):
             sys.stderr.write(held.getvalue())
 
 
+def _owner_mismatch_exit(rc: int) -> int:
+    """#728 C-5: say which IDs wait for an uploader of another owner; only a clean 0 becomes 7.
+
+    The marker lines are printed whatever `rc` is, so a reader of a 3, 7 or 8 still sees them.
+    """
+    if not publish.OWNER_MISMATCH:
+        return rc
+    ids = list(publish.OWNER_MISMATCH)
+    for ulid in ids:
+        print(f"agora-uploader-owner agora:{ulid}", file=sys.stderr)
+        print(json.dumps({"id": f"agora:{ulid}", "code": "owner-mismatch"}, ensure_ascii=False),
+              file=sys.stderr)
+    theirs = publish.OWNER_MISMATCH_UPLOADER[0] if publish.OWNER_MISMATCH_UPLOADER else "?"
+    try:
+        mine = lease.owner_id()
+    except ValueError:
+        mine = "?"
+    print(f"[agora] 背景 uploader 以 owner {theirs} 運作，本行程是 {mine}", file=sys.stderr)
+    return EXIT_LEASE_CONFLICT if rc == 0 else rc
+
+
 def main(argv: list[str] | None = None) -> int:
+    publish.OWNER_MISMATCH.clear()
+    publish.OWNER_MISMATCH_UPLOADER.clear()
+    return _owner_mismatch_exit(_main(argv))
+
+
+def _main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     publish.REFUSED.clear()              # #695 C-8: what this command refused, not what an earlier one did
     if argv and argv[0] == "lease":

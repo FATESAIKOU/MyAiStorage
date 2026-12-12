@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 
 from agora import header as h
+from agora import lease
 from agora import store
 from agora.errors import InputError
 
@@ -13,7 +14,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 5,
+        "version": 6,
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -21,6 +22,8 @@ CAPABILITIES_PAYLOAD = {
         "fingerprint_stable": True,
         "live_fork_no_spawn": True,
         "set_tags_atomic_cas": True,
+        "lease_owner_env": True,                    # #728
+        "lease_owner_env_name": lease.OWNER_ENV,
     },
     "cli": {
         "fork_command": True,

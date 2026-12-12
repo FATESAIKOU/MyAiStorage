@@ -36,7 +36,7 @@
     3. 放鎖前（`finally`，`lock.close()` 之前）uploader 再截為空；崩潰沒機會截空，但鎖已釋放，下一個取鎖者依第 1 條清掉。
     4. 寫入失敗（OSError）：uploader 照跑；該輪等同「未記錄」。
   - **比較。** `background.start()` 在 `uploader_is_running` 為真時，讀 `upload.lock` 內容；僅當**全部**成立才回新常數 `OWNER_MISMATCH`（不 spawn、不等待）：(i) 內容是完整一行（以 `\n` 結尾）且前綴為 `agora-uploader-owner/1`；(ii) 當前行程有效 owner 合法；(iii) 兩個 owner 不同。任一不成立→不判不一致（沿用現況）。不使用 pid，因此沒有 pid 存活或 pid namespace 的判斷。
-  - **誤報分析。** 採信內容的前提是「鎖目前被持有」。內容只可能來自當前持鎖者，或空：前一任（含崩潰者）的內容在新持鎖者取鎖時被清掉。因此只要寫者與 uploader 的 agora 版本都實作第 1 條，過期檔造成的誤報只剩一個**殘餘窗口**：新持鎖者 `flock` 成功（`store.py:1220`）到截空之間的微秒級窗口內，讀者可能讀到前一任（崩潰者）的內容而誤報 `OWNER_MISMATCH`。這個窗口與下方可見性範圍的漏報窗口同列為殘餘窗口，理由相同：O3 下不一致只會是部署錯誤，誤報的代價是多一次 exit 7 重跑；不改讀者取鎖規則（讀者在持鎖時讀不到內容，與 `uploader_is_running` 語意衝突）。跨 pid／mount namespace 不依賴 pid。另有誤報條件：(a) 新舊版 agora 混用同一 state，舊版前景 `push` 持鎖而新版崩潰的 uploader 內容尚未被清（部署錯誤的範圍）；(b) 鎖所在檔案系統的 flock 語意不成立（如部分網路檔案系統），這與 `upload.lock` 單例本身的前提相同。漏報（該提示而沒提示）仍可能出現，見下條。
+  - **誤報分析。** 採信內容的前提是「鎖目前被持有」。內容只可能來自當前持鎖者，或空：前一任（含崩潰者）的內容在新持鎖者取鎖時被清掉。因此只要寫者與 uploader 的 agora 版本都實作第 1 條，過期檔造成的誤報只剩一個**殘餘窗口**：新持鎖者 `flock` 成功（`store.py:1219`）到截空之間的微秒級窗口內，讀者可能讀到前一任（崩潰者）的內容而誤報 `OWNER_MISMATCH`。這個窗口與下方可見性範圍的漏報窗口同列為殘餘窗口，理由相同：O3 下不一致只會是部署錯誤，誤報的代價是多一次 exit 7 重跑；不改讀者取鎖規則（讀者在持鎖時讀不到內容，與 `uploader_is_running` 語意衝突）。跨 pid／mount namespace 不依賴 pid。另有誤報條件：(a) 新舊版 agora 混用同一 state，舊版前景 `push` 持鎖而新版崩潰的 uploader 內容尚未被清（部署錯誤的範圍）；(b) 鎖所在檔案系統的 flock 語意不成立（如部分網路檔案系統），這與 `upload.lock` 單例本身的前提相同。漏報（該提示而沒提示）仍可能出現，見下條。
   - **比較雙方皆為有效 owner**（已套 C-1），因此兩邊只靠 `ANGAREION_IDENTITY` 不同、但同設一個 `AGORA_LEASE_OWNER` 時**不**視為不一致。
   - **可見性的範圍（不宣稱阻止）。** 同機／同容器的所有寫者在 O3 下共用同一 owner，不一致只會是部署錯誤。本契約只保證「呼叫 `start()` 時，若 uploader 的 owner 已寫進鎖檔，則會被告知」；**不**保證：(a) 兩個寫者同時 `start()`、或 uploader 已取鎖但尚未寫入的窗口（`background.py:129` 檢查與 `:138` spawn 之間，子行程可能因拿不到鎖而 `return 0`，`background.py:94-95`），這種情況條目仍可能被另一個 owner 的 uploader 發佈而沒有任何提示；(b) uploader 仍會把整個 outbox 以自己的 owner 發佈，已 stage 的條目保留在 outbox。殘餘風險見 §7。
   - **inline 模式**（`AGORA_UPLOAD=inline`）沒有常駐 uploader，`start()` 在檢查前就返回（`background.py:125-127`），不適用。
@@ -44,7 +44,7 @@
   - **結構：共用出口（每個呼叫點的具體路徑）。** 採「把 `OWNER_MISMATCH` 提到所有命令共用的出口」：
     1. `_uploaded`（`cli.py:232`）收到 `OWNER_MISMATCH`：把 ID 記入行程全域 `publish.OWNER_MISMATCH`（有序去重；`main()` 起頭與 `REFUSED` 一起清空），並回 `True`（uploader 存在、條目留在 outbox，不是上傳失敗，故各呼叫者不會印「上傳失敗」或改走退出 3）。
     2. `main()` 改為薄包裝：`main(argv)` 呼叫原本的內部函式（改名 `_main`），取得退出碼 `rc` 後呼叫 `_owner_mismatch_exit(rc)`：集合為空→回 `rc`；非空→對集合內每個 ID 印標記行與 JSON（成對、各自相鄰）及人看的一行，然後 `rc == 0` 時回 7，其餘 `rc` 不變（8、7、以及真正的錯誤碼都優先於 7；標記行照印，讓讀者仍看得到）。`cmd_push` 不經 `start()`（持鎖直接上傳），不受影響，仍由 `_lease_exit` 處理。
-    3. 無參數的互動模式（TUI，`cli.py:3570` 起）也在 `main()` 之內，**一律被包裝**，不另排除：TUI 結束後才依集合改退出碼並印標記行。只有不經 `main()` 的呼叫（測試直接呼叫 cmd 函式等）不受保護。`publish.OWNER_MISMATCH` 與 `REFUSED` 一樣只在 `main()` 起頭清空，不經 `main()` 的呼叫會跨指令累積；測試夾具須在每個測試前自行清空（`isolated_home` 不清）。
+    3. 無參數的互動模式（TUI，`cli.py:3571` 起）也在 `main()` 之內，**一律被包裝**，不另排除：TUI 結束後才依集合改退出碼並印標記行。只有不經 `main()` 的呼叫（測試直接呼叫 cmd 函式等）不受保護。`publish.OWNER_MISMATCH` 與 `REFUSED` 一樣只在 `main()` 起頭清空，不經 `main()` 的呼叫會跨指令累積；測試夾具須在每個測試前自行清空（`isolated_home` 不清）。
 
     | 呼叫點 | 位置 | 具體退出路徑 | 結果 |
     |---|---|---|---|

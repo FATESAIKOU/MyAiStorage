@@ -23,6 +23,8 @@ LOG_MAX = 1 << 20            # above this the log starts again when the next one
 STARTED = "background"       # handed to a detached uploader
 FINISHED = "foreground"      # ran right here, and there is nothing left
 FAILED = "failed"            # could not start, or (inline) did not get through
+OWNER_MISMATCH = "owner-mismatch"   # #728 C-5: a running uploader holds the lease as another owner
+OWNER_PREFIX = "agora-uploader-owner/1"
 
 
 def _trim_log(paths: store.Paths) -> None:
@@ -33,6 +35,43 @@ def _trim_log(paths: store.Paths) -> None:
             (paths.state / "upload.log").write_bytes(b"")
     except OSError:
         pass
+
+
+def _record_owner(lock) -> None:
+    """#728 C-5: the holder's own lease owner, as the lock file's content (one write).
+
+    An owner that does not resolve, or a write that fails, leaves the file empty: "not recorded".
+    """
+    from agora import lease      # lazy: lease imports store, and this module is kept light
+    try:
+        os.write(lock.fileno(), f"{OWNER_PREFIX} {lease.owner_id()}\n".encode("utf-8"))
+    except (OSError, ValueError):
+        pass
+
+
+def _clear_owner(lock) -> None:
+    try:
+        lock.truncate(0)
+    except OSError:
+        pass
+
+
+def uploader_owner(paths: store.Paths) -> str | None:
+    """The owner the running uploader recorded in `upload.lock`, or None (#728 C-5).
+
+    Only a complete line with the exact prefix counts; the caller has already seen the lock held.
+    """
+    try:
+        raw = (paths.state / "upload.lock").read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.endswith("\n") or text.count("\n") != 1:
+        return None
+    prefix, sep, owner = text[:-1].partition(" ")
+    if prefix != OWNER_PREFIX or not sep or not owner:
+        return None
+    return owner
 
 
 def _waiting(paths: store.Paths) -> set[tuple[str, str | None]]:
@@ -94,6 +133,7 @@ def run(paths: store.Paths | None = None, *, notices: bool = False) -> int:
             print("[agora] 已經有一個上傳在跑，交給它", file=sys.stderr, flush=True)
             return 0
         try:
+            _record_owner(lock)
             store.restore_done(paths)   # E3: what a crashed uploader left, now that it is ours
             seen = None
             while (waiting := _waiting(paths)) and waiting != seen:
@@ -102,6 +142,7 @@ def run(paths: store.Paths | None = None, *, notices: bool = False) -> int:
                 store.push_outbox(drive, paths, notices=notices)   # outbox first, then
                 process_trash_queue(paths, drive)   # the trash queue
         finally:
+            _clear_owner(lock)
             lock.close()      # closing the file is what lets the flock go
         left = _waiting(paths)
         if not left or left == seen:
@@ -112,8 +153,20 @@ def run(paths: store.Paths | None = None, *, notices: bool = False) -> int:
     return 0
 
 
+def _owner_differs(paths: store.Paths) -> bool:
+    """#728 C-5: the uploader recorded a valid owner and ours is valid and different."""
+    from agora import lease
+    theirs = uploader_owner(paths)
+    if theirs is None:
+        return False
+    try:
+        return lease.owner_id() != theirs
+    except ValueError:
+        return False
+
+
 def start(paths: store.Paths | None = None) -> str:
-    """Hand the outbox to a detached uploader: STARTED, FINISHED or FAILED.
+    """Hand the outbox to a detached uploader: STARTED, FINISHED, FAILED or OWNER_MISMATCH (#728).
 
     `AGORA_UPLOAD=inline` runs the very same code in the foreground instead, which is
     what the unit tests use: they assume Drive already has the session when the command
@@ -128,6 +181,8 @@ def start(paths: store.Paths | None = None) -> str:
     paths.state.mkdir(parents=True, exist_ok=True)
     if not store.uploader_is_running(paths):
         _trim_log(paths)     # P7: rewriting the file under a running uploader loses lines
+    elif _owner_differs(paths):
+        return OWNER_MISMATCH    # #728 C-5: best effort; nothing is spawned, the entry stays in the outbox
     try:
         with open(paths.state / "upload.log", "ab") as log:
             # env=None: the caller's AGORA_* settings must reach the child, or a test
