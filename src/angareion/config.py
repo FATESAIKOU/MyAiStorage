@@ -157,6 +157,10 @@ def resolve_identity(config: Config) -> str:
     value is validated as it stands - a name with a space around it is a
     mistyped name, and `config.json`'s `identity` is not trimmed either, so the
     two places behave the same way.
+
+    The `identity` in config.json no longer applies to the reading commands
+    (read / wait / inbox, #759): they refuse without the variable, so it only
+    serves as the default for the sending commands.
     """
     if IDENTITY_ENV not in os.environ:
         return config.identity
