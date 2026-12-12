@@ -103,4 +103,5 @@ def test_cli_index_then_status_and_agora_down_is_exit_3(world, monkeypatch, caps
 def test_cli_version_and_usage(capsys):
     assert cli.main(["--version"]) == 0
     assert capsys.readouterr().out.startswith("memrecall ")
-    assert cli.main(["find", "abc"]) == 2
+    assert cli.main(["no-such-command"]) == 2
+    assert cli.main(["find"]) == 2                 # the query is required
