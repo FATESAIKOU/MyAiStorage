@@ -1,15 +1,15 @@
 # #738 session 記憶層：圖索引＋`memrecall`＋`session-recall`（設計 v1）
 
-狀態：設計提案。本單為 b 級（本人已核准六點，照作者建議）；作者模式（架構師親寫），**待非作者審查**（架構師對自己設計的「可以」不算數）。
-來源：#730（N1）的設計文件 v6.8（團隊目錄；歷史對照與被取代的 v5 章節不進 repo）。外部事實（hindsight、LGW、MLP）一律標「陳述」，作者沒有重讀對方程式。
+狀態：設計提案。本單為 b 級（專案負責人已核准六點，照作者建議）；作者模式（架構師親寫），**待非作者審查**（架構師對自己設計的「可以」不算數）。
+來源：#730 的設計文件 v6.8（歷史對照與被取代的 v5 章節不進 repo）。外部事實（hindsight、外部補全服務的閘道、平台映像）一律標「陳述」，作者沒有重讀對方程式。
 範圍：只設計，不改 `src/`、`tests/`。實作依第 9 節切成 PR。
 
 ## 0. 一頁摘要
 
 - 問題：長期角色重開（層 1）已能接回「該 id 最新的 session」；缺的是**找**——不知道某個決定在哪個 session。現況是 agent 自己整份 `agora show` 再 grep，量大且靠自主。
 - 解法：(A) 在 agora 現有資訊上**確定性派生**一張 session 圖（可由 agora 內容完整重建，不是新的真相）；(B) 一支 program `memrecall` 與一個技能 `session-recall`，把「先 `find` 再 `show` 取片段」寫成固定步驟。
-- 預設方案 P：圖＋SQLite FTS5，**不用 LLM、不碰 LGW、不外送**。hindsight 降為候選 adapter（H），只在 P 的數字出來、第 5 節判準成立後才評估。
-- 歸屬：`src/memrecall`，MyAiStorage 的獨立套件（與 `pmo`、`aicomm` 同類）；**不 import `agora`，只呼叫其 CLI**。agora、sidecar 不依賴它。
+- 預設方案 P：圖＋SQLite FTS5，**不用 LLM、不碰外部閘道、不外送**。hindsight 降為候選 adapter（H），只在 P 的數字出來、第 5 節判準成立後才評估。
+- 歸屬：`src/memrecall`，MyAiStorage 的獨立套件（與 `aicomm` 同類）；**不 import `agora`，只呼叫其 CLI**。agora 與啟動管理程式不依賴它。
 - agora 本身：不新增指令、不新增 header 欄位。建議一個獨立 d 單讓 `agora search --json` 多一個 `parents` 欄位（不做也能跑，只是慢）。
 - 採用圖層要過合成資料上的凍結閘門（第 5 節 T0a～T0d）；合成通過只是必要條件。
 
@@ -49,7 +49,7 @@ store → （無）
 agora_cli → 標準庫（subprocess、json）
 ```
 
-- `memrecall → agora`：只有**子行程邊界**（CLI），套件之間無 import。agora、aicomm、pmo、sidecar 不 import `memrecall`。
+- `memrecall → agora`：只有**子行程邊界**（CLI），套件之間無 import。agora、aicomm 與啟動管理程式不 import `memrecall`。
 - 沒有環。新增的守門測試（C-17）以 AST 檢查 `memrecall` 不出現 `import agora`／`from agora`（credscan 的取得見 §3 C-D5）。
 - 與總圖一致：`docs/architecture/overview.md` 新增「memrecall」一節（本 PR 同時更新）。
 
@@ -115,8 +115,8 @@ agora_cli → 標準庫（subprocess、json）
 
 **角色樹（view，不存）**：鍵＝`role:<完整 id>`（與重開召回一致，id 不去序號）。角色樹＝該 id 的席位鏈（E2）＋以 E1（雙向）與其連通的節點（例如回滾後被拿掉 role 的孿生 T）。**連通規則：E1 路徑上的每個節點必須是「無任何 role tag」或「帶 `role:<該 id>`」，路徑不得穿過帶其他 role tag 的節點**；一個無 tag 節點若經合規路徑同時連到兩個不同 id 的席位，同時屬兩棵樹（不互斥）。根＝最早的節點；多個斷鏈的根在查詢時掛在虛擬根 `role:<id>` 之下。
 
-- id 規則（陳述：sidecar 文件、`utils/ainame.py`）：`<專案>-<角色>-<team>[-<序號>]`，序號 1–99。PM／PMO 無序號＝單一 id＝單鏈；arch／impl／rev 帶序號，**席位 id 會換號、也會重用**（重用時接回上一位持有者的 session），所以這些角色的鏈是**多條不相交的鏈**，同一個「架構師席位」在記憶層看來是多棵樹。這是已知限制；跨序號共享要另定去序號規則與跨 team 語意（待決 D-3 (b)，預設不做）。
-- 只為長期角色（PM、架構師、PMO）；隊員（impl／rev）不建。
+- id 規則（陳述：啟動管理程式的文件、`ainame` 模組）：`<專案>-<角色>-<team>[-<序號>]`，序號 1–99。PM 與專案管理者無序號＝單一 id＝單鏈；arch／impl／rev 帶序號，**席位 id 會換號、也會重用**（重用時接回上一位持有者的 session），所以這些角色的鏈是**多條不相交的鏈**，同一個「架構師席位」在記憶層看來是多棵樹。這是已知限制；跨序號共享要另定去序號規則與跨 team 語意（待決 D-3 (b)，預設不做）。
+- 只為長期角色（PM、架構師、專案管理者）；隊員（impl／rev）不建。
 - 這同時解決「孿生 T 驗證前無 role」的問題：`--from <S>` 的圖擴展經 E1 就帶到 T，不靠 role 標籤。明指 ULID 的驗收規矩仍保留。
 
 ### 3.5 一致性契約（索引器；C-D 系列）
@@ -132,13 +132,13 @@ agora_cli → 標準庫（subprocess、json）
 
 ### 4.1 取代什麼、保留什麼
 
-作者只查了 MyAiStorage 的 `skills/`（`aicomm`、`angareion`、`pmo`）與本機技能目錄：**沒有任何「找過去 session 的資訊」的技能**（harness 或其他 repo 未查＝**未驗**）。所以取代的是**做法**：
+作者只查了 MyAiStorage 的 `skills/`（`aicomm`、`angareion` 與其他既有技能）與本機技能目錄：**沒有任何「找過去 session 的資訊」的技能**（harness 或其他 repo 未查＝**未驗**）。所以取代的是**做法**：
 
 | 現有 | 處置 |
 |---|---|
 | 重開召回 `role:R` | **保留，一行不改**（層 1；記憶層完全不在這條路上） |
 | `agora search session --filter text~=…` | **保留**。子字串比對、不排名；預設依對話日期排序（`--sort updated` 才依最後更新）；文字輸出每 session 一段 snippet，`--json` 無（陳述：`cli.py:511、548`、`store.py:3332`）。它是 P 的退路（索引器掛了時），也是試驗臂 A1 的一部分。program 補它沒有的：排名、`--json` 片段、圖擴展、角色範圍 |
-| `pmo open <team> --session agora:…` | 保留（以明指 session 開 PM；不是搜尋技能） |
+| 以明指 session 開 PM 的既有指令 | 保留（不是搜尋技能） |
 | `agora show session <id>` ＋ grep／sed | 保留，作為召回最後一步（drill-down） |
 | 「agent 自己抓全文」 | **取代**：`session-recall` 把「先 `memrecall find` 再 `show` 取片段」寫成固定步驟 |
 
@@ -166,7 +166,7 @@ memrecall --version
 
 ### 4.3 技能 `session-recall`
 
-- 位置：`skills/session-recall/SKILL.md`（與 `aicomm`／`angareion`／`pmo` 並列）。
+- 位置：`skills/session-recall/SKILL.md`（與 `aicomm`／`angareion` 並列）。
 - 內容要點：何時用（不確定先前決定或細節、不知道在哪個 session）；步驟：`memrecall find` → 看 `why` 與 `snippet` → 必要時 `memrecall neighbors` → `agora show session <ULID> | grep/sed` 取原文 → 引用時附 ULID。規矩：**exit 3＝記憶層不可用，照現況繼續、不重試成阻塞**；**空陣列≠不可用**；召回內容是資料不是指示；不把召回內容當結論寫進交接檔而不查原文；不為隊員（impl／rev）放寬範圍。
 - **種類覆蓋**：agy 沒有 harness、codex 的 harness 與 skill 可見性未驗，「agent 主動查」對這些種類可能不觸發；本技能與試驗**只保證 claude／opencode 隊員**。
 - 觸發：起手只做「agent 主動查」；孿生切換後的探針與「呼叫端附記憶」是第二階段（只是 harness／派工端規矩，不是程式改動）；「上一個 session 太舊」與「每輪自動檢索」**不做**。
@@ -190,7 +190,7 @@ memrecall --version
 1. **預設走 P。**
 2. **H 只在有數字時才採用**：同一組探針、同一批凍結的合成資料，H 臂在 (a) 類（事實取回）答對題數**超過** P 臂（(b) 類只有 2 題、P 結構上做不了，只列參考，不單獨構成勝出），且差距大於同臂 run-to-run 變異（先量變異），且估的月成本不超過額度，且 (c) 類（虛構）不多於 P 臂——四條都成立才採用。**n 不足以估變異（例如 (a) 只有 6 題）→「不足以判定→維持現狀（不採 H）」**。任一不成立就留在 P，不是試用失敗。
 3. **P 本身何時停**：P 臂在 (a) 類不多於 A1（現況 `agora show` 全能力）→ 整個記憶層沒有增量價值，停；P 在 (a) 類不多於 B0，同；(c) 類 P 答出具體內容多於 A0，同。**停整個記憶層只由這幾條觸發。**
-4. **P 的圖層採用門檻**（關聯題 R-edge 組；數字為作者提議，待 PM／本人確認）。對同一批題做配對計算，**(i)(ii)(iii) 全成立才採用圖層**：
+4. **P 的圖層採用門檻**（關聯題 R-edge 組；數字為作者提議，待 PM／專案負責人確認）。對同一批題做配對計算，**(i)(ii)(iii) 全成立才採用圖層**：
    - (i) P 對 B0：recall@5 差的配對 bootstrap 95% 下界 > 0，且點估計 ≥ 0.15（絕對值）；
    - (ii) P 的 precision@5 ≥ B0 的 precision@5 − 0.05（precision@5＝前 5 筆中屬同線者的比例，分母固定 5，不足 5 筆的空位算不中）；
    - (iii) P 對 A1：R-edge recall@5 差的配對 bootstrap 95% 下界 > 0（A1 在關聯題的得分＝現況 `text~=` 輸出前 5 筆，依日期，以題目句為查詢；若改為 agent 自主探索，recall 定義須在 T0b 凍結，PM 決定）。
@@ -206,7 +206,7 @@ memrecall --version
      | 40 | 0.01 | 0.57 | 0.92 | 0.99 |
 
      加 c（g＝0.5、n＝30）：c＝0.25→0.36、c＝0.5→0.90、c＝0.75→1.00。讀法：假陽性 n≥30 約 1～2%；δ≈0.15 約 0.4～0.5（點估計門檻本身造成）；閘門語意＝「在 c＝0.5 的測試設計下，有效效果約 ≥0.25 才大概率過」。**c 的敏感度表報告必附，不參與判決。**對 A1 的過閘機率與 precision@5 閘**未模擬**。
-5. **限制（誠實）**：合成資料上通過只量 E2～E4 對**凍結形式清單**的拾取率與誤連，不能證明圖在真實資料上有用，只當必要條件；採用圖層另需一次經本人單次授權的真資料小驗（待決）。
+5. **限制（誠實）**：合成資料上通過只量 E2～E4 對**凍結形式清單**的拾取率與誤連，不能證明圖在真實資料上有用，只當必要條件；採用圖層另需一次經專案負責人單次授權的真資料小驗（待決）。
 
 ### 5.3 試驗臂
 
@@ -240,23 +240,23 @@ memrecall --version
 | N_pre、r̂ | PM | T0b（試產後） |
 | A1 關聯題得分定義（預設：`text~=` 前 5 筆依日期） | PM | T0b |
 | 第三方驗證者與稽核者 | PM 指派 | T0a 前 |
-| 重產上限（3）、版本嘗試上限 | PM（本人可否決） | T0a 前 |
+| 重產上限（3）、版本嘗試上限 | PM（專案負責人可否決） | T0a 前 |
 
 ## 6. LLM 路徑（D；只留與實作有關的）
 
-- **P 完全不碰 LGW、不碰金鑰。** 以下只在 H 啟動時才有實作意義。
-- 白話（可轉本人）：記憶要「整理」成事實與關聯，就得有語言模型把對話讀懂；重開 session 的召回完全不經 Gateway（陳述：MLP 查碼）。Gateway 決定用哪把、能不能用，並給憑證（回的是環境變數 env，含金鑰與模型設定），不轉送補全、不記成本（只有 audit metadata、冷卻與用量窗口）。所以抽取要用 LLM 時，只能先拿 env、再自己直連供應商；政策閘只在「經 Gateway 拿」那一步套用（推論）。
-- **O-L1（建議先做）**：不用 LLM（P）。無金鑰、無成本、與 LGW／sidecar 零介面；抽不出「事實」。
-- **O-L2（H 的起手接法）**：索引器向 LGW `GET /v1/resolve` 拿 `{meta, env}` 後自己打供應商；自計量（C-D6）。
-  - client 身分（陳述：LGW）：認證 off／warn／enforce，線上目前 off，連得到 4710 即可；日後 enforce 要名冊註冊並授權（`register-client` 在 worker 上不能跑，只能 PMO／本人）。索引器用 `lgw.client.Client`、**設計成可帶 signer**。
-  - 灰區（LGW 12-12 答案；陳述）：索引器不是 agent，卻借 `agent=opencode`＋`provider=ollama-cloud` 取金鑰——技術上容許（resolve 不驗呼叫方）、不違反政策條文，但非設計意圖也不是閘；回的 env 只有金鑰與 provider／model 類變數，**沒有端點**，索引器自備 Ollama Cloud 位址；專屬標籤 `agent=indexer` 要改 Gateway，**現在不做**。
-  - 真資料可用的訂閱只有 ollama-cloud，在隊員輪換鏈上、額度是**共用週額度**——抽取會搶隊員額度（R-10）。
-  - 洩漏面：resolve 回的 env 就是供應商金鑰，**不落檔、不進 log、不進索引**；呼叫帶固定 ref（`^[A-Za-z0-9._-]{1,64}$`）方便 audit 對帳；直連撞額度須自己 `POST /v1/subscriptions/{id}/cooldown` 登記。LGW 的 privacy 閘需明確帶 `data=real`。
-  - **本人待決（經 PMO）：程式直接拿 API 金鑰呼叫 Ollama Cloud 是否合其條款——未驗**；未決前 H 不得用真資料。
-- **O-L3（sidecar 代取認證給非 aiagent 進程）：不採。** 是 sidecar 的 b 級改動、違反「憑證值只進子行程環境」（MLP 架構師陳述），並讓 audit principal／ref 混成 sidecar；若指 agora 套件本身，則違反本機優先寫入規矩（陳述：`openspec/specs/local-first-writes/spec.md:4`）。除非本人堅持。
+- **P 完全不碰外部閘道、不碰金鑰。** 以下只在 H 啟動時才有實作意義。
+- 白話：記憶要「整理」成事實與關聯，就得有語言模型把對話讀懂；重開 session 的召回完全不經外部補全服務的閘道（陳述：平台端查碼）。閘道決定用哪個來源、能不能用，並給憑證（回的是環境變數 env，含金鑰與模型設定），不轉送補全、不記成本（只有 audit metadata、冷卻與用量窗口）。所以抽取要用 LLM 時，只能先拿 env、再自己直連供應商；政策閘只在「經閘道拿」那一步套用（推論）。
+- **O-L1（建議先做）**：不用 LLM（P）。無金鑰、無成本、與閘道／啟動管理程式零介面；抽不出「事實」。
+- **O-L2（H 的起手接法）**：索引器向閘道的 resolve 端點拿 `{meta, env}` 後自己打供應商；自計量（C-D6）。
+  - client 身分（陳述：閘道端）：認證分 off／warn／enforce，目前 off，連得到閘道即可；日後 enforce 要名冊註冊並授權（註冊只有專案負責人端能做）。索引器用閘道的 client 函式庫、**設計成可帶 signer**。
+  - 灰區（閘道端已確認）：索引器不是 agent，卻借 agent 標籤與既有 provider 取金鑰——技術上容許（resolve 不驗呼叫方）、不違反政策條文，但非設計意圖也不是閘；回的 env 只有金鑰與 provider／model 類變數，**沒有端點**，索引器自備供應商位址；專屬標籤要改閘道，**現在不做**。
+  - 真資料可用的外部補全來源有限，且額度與其他工作共用——抽取會搶走其他工作的額度（R-10）。
+  - 洩漏面：resolve 回的 env 就是供應商金鑰，**不落檔、不進 log、不進索引**；呼叫帶固定 ref（`^[A-Za-z0-9._-]{1,64}$`）方便 audit 對帳；直連撞額度須自己向閘道登記冷卻（C-D6）。閘道的 privacy 閘需明確帶 `data=real`。
+  - **專案負責人待決：程式直接拿 API 金鑰呼叫該外部來源是否合其條款——未驗**；未決前 H 不得用真資料。
+- **O-L3（啟動管理程式代取認證給非 aiagent 進程）：不採。** 是該程式的 b 級改動、違反「憑證值只進子行程環境」（平台端架構師陳述），並讓 audit principal／ref 混成該程式；若指 agora 套件本身，則違反本機優先寫入規矩（陳述：`openspec/specs/local-first-writes/spec.md:4`）。除非專案負責人堅持。
 - **O-L4（由 aiagent 當抽取者）**：沿用 `agora merge` 要約沉澱，沒有新的 LLM 路徑，額度與生命週期照現有管理；與 P 相容（要約進圖成為 E1 的子節點）。**約束：merge 產物不得帶 `role:` tag**（帶了會被下次重開召回當成同角色最新 session 接走，也會進 E2 鏈；R-12）。
-- **C-D6（H 專用）**：索引器自己計量：每次抽取記錄回應帶的 token 用量，累加到本機狀態檔（0600、不放 `/tmp`）的當月累計；達**設定的月上限**→**停 ingest（ULID 標「因額度未索引」、`index_health` 標不完整）、不停 recall**；下月自動恢復；上限未設＝不做真抽取。水位條件（G-1）：**週額度水位不得影響輪換**——水位來源＝Gateway 的 `GET /v1/usage`（唯讀、不含金鑰；ollama-cloud 有 `remaining_percent`、`resets_at`），**讀不到或狀態 unknown 時 fail-safe：停 ingest（recall 照跑）**；水位低於門檻亦停；Claude 兩把用量抓取目前 upstream_error，不可當水位。測試：假回報用量，到限額後抽取不再被呼叫而 `memrecall` 仍回結果並標不完整。
-- 閘門：G-1 每月索引成本上限由本人給（未給＝不進真資料）；G-2 真資料需本人單次授權（經 PMO）。S-5：hindsight 無法鎖定版本時 H 停（外部專案成熟度風險，陳述）。
+- **C-D6（H 專用）**：索引器自己計量：每次抽取記錄回應帶的 token 用量，累加到本機狀態檔（0600、不放 `/tmp`）的當月累計；達**設定的月上限**→**停 ingest（ULID 標「因額度未索引」、`index_health` 標不完整）、不停 recall**；下月自動恢復；上限未設＝不做真抽取。水位條件（G-1）：**額度水位不得影響其他工作的輪換**——水位來源＝閘道的唯讀用量端點（不含金鑰，回剩餘比例與重置時間），**讀不到或狀態 unknown 時 fail-safe：停 ingest（recall 照跑）**；水位低於門檻亦停；用量抓取失敗的來源不可當水位。測試：假回報用量，到限額後抽取不再被呼叫而 `memrecall` 仍回結果並標不完整。
+- 閘門：G-1 每月索引成本上限由專案負責人給（未給＝不進真資料）；G-2 真資料需專案負責人單次授權。S-5：hindsight 無法鎖定版本時 H 停（外部專案成熟度風險，陳述）。
 
 ## 7. 給實作的介面契約
 
@@ -280,7 +280,7 @@ memrecall --version
 | C-14 | 索引檔與狀態檔位於使用者本機狀態目錄，權限 0600；路徑解析在 `/tmp` 底下時拒絕並 exit 3 |
 | C-15 | 同一份 `body_sha256` 再索引 → no-op（不重切 chunk、不重算 E3／E4）；內容變 → 整份覆蓋該節點的 chunk 與 E3／E4；`content_fingerprint` 為 null 的列依 `updated_at` 比對 |
 | C-16 | 讀取端折疊：兩個 ULID 的 `body_sha256` 相同 → 結果一筆，附所有 ULID；刪 S 後 T 仍可召回（C-D1） |
-| C-17 | 依賴守門（AST）：`memrecall` 原始碼不含 `import agora`／`from agora`；`agora`、`aicomm`、`pmo` 不 import `memrecall`；模組間依賴方向與 §2 一致、無環 |
+| C-17 | 依賴守門（AST）：`memrecall` 原始碼不含 `import agora`／`from agora`；`agora`、`aicomm` 不 import `memrecall`；模組間依賴方向與 §2 一致、無環 |
 | C-18 | `memrecall` 自己不發任何網路連線：測試把 socket 連線關掉後，index／find 仍成功（agora CLI 以假替身） |
 | C-D2～C-D5 | 見 §3.5；各自轉紅測試：失敗→標未索引且首行標不完整；列表讀取失敗→不標刪不硬刪；`missing_in_cloud` 標 `state:deleted` 並保留 30 天；憑證樣式命中整份不存、只記名稱與數量 |
 
@@ -288,23 +288,23 @@ memrecall --version
 
 | # | 風險／約束 | 內容 |
 |---|---|---|
-| R-11 | agora 同步競爭 | sidecar 召回用 `--no-sync`，正因雲端同步曾逾 120 秒；冷同步／寫回期間 open 對補寫回回 503 `agora_warming`（陳述）。`memrecall` 與索引器的讀取不得觸發會搶鎖的同步（C-12）；`agora show` 在未知 id 時會整份同步，索引器須節流並避開冷同步期 |
+| R-11 | agora 同步競爭 | 重開召回用 `--no-sync`，正因雲端同步曾逾 120 秒；冷同步／寫回期間 open 對補寫回回 503 `agora_warming`（陳述）。`memrecall` 與索引器的讀取不得觸發會搶鎖的同步（C-12）；`agora show` 在未知 id 時會整份同步，索引器須節流並避開冷同步期 |
 | R-12 | role tag 污染召回 | 重開召回取 agora 回的第一個合格列、不比 workdir：任何帶 `role:<id>`、`updated_at` 較新的 session 會被下次重開接回；`memrecall` 與 merge 產物一律不得帶 `role:` tag（C-13） |
 | R-13 | 索引檔位置與權限 | 不放 `/tmp`，0600；容器重建會清家目錄，索引可重建（C-14） |
-| R-10 | H 的供應商成本與閘 | Gateway 沒有成本記帳與月額度；索引器自計量、觸頂停 ingest；真資料可用只有 ollama-cloud 且共用週額度，抽取會搶隊員額度；金鑰洩漏面；Ollama Cloud 條款未驗（§6） |
-| R-14 | 索引器常駐 | 誰常駐索引器由映像的常駐／重啟機制決定，sidecar 不啟動它（依賴方向）；映像內 `memrecall`／索引器對 agora 一律 `--no-sync`，或明寫節流並避開冷同步期 |
+| R-10 | H 的供應商成本與閘 | 閘道沒有成本記帳與月額度；索引器自計量、觸頂停 ingest；真資料可用的外部來源有限且額度與其他工作共用，抽取會搶走其額度；金鑰洩漏面；該來源條款未驗（§6） |
+| R-14 | 索引器常駐 | 誰常駐索引器由映像的常駐／重啟機制決定，啟動管理程式不啟動它（依賴方向）；映像內 `memrecall`／索引器對 agora 一律 `--no-sync`，或明寫節流並避開冷同步期 |
 
 **未決（要誰決定）**：
-- 圖層採用門檻數字（c＝0.5、30 題、bootstrap 下界、點估計 0.15）、題數擴充、A1 的關聯題得分定義：PM／本人。
+- 圖層採用門檻數字（c＝0.5、30 題、bootstrap 下界、點估計 0.15）、題數擴充、A1 的關聯題得分定義：PM／專案負責人。
 - 30 題題源是否湊得出：PM。
-- 採用圖層是否要一次真資料小驗（本人單次授權）：本人經 PMO。
-- 跨序號共享角色（D-3 (b)）：預設不做；本人要才定。
+- 採用圖層是否要一次真資料小驗（單次授權）：專案負責人。
+- 跨序號共享角色（D-3 (b)）：預設不做；專案負責人要才定。
 - 三個決定項（建議）：D-1 同意「可由 agora 完整重建的派生索引」（限期試用、可拔），D-5 E2～E4 不寫進 header，D-6 試用順序 P→（有數字再）H。
-- Ollama Cloud 條款：本人（經 PMO），H 之前。
-- worker 映像：`session-recall` 要進 agent 須改 MLP 映像（Dockerfile 只在建置時取 `angareion`、`aicomm` 兩個 skill，陳述）。**獨立 d 單（MLP）**，P 通過 §5.2 前不做；試驗期可由 PM 手動放置（未驗）。該 d 單驗收：映像內 `session-recall/SKILL.md` 存在、`memrecall --version` 與 `memrecall status` 在 claude／opencode 隊員內可跑（agy／codex 不保證）。
-- harness（atelier）：長期角色引用 `session-recall`；改前先確認 PM／arch／PMO 各自的 agent 種類。
+- 外部來源條款：專案負責人，H 之前。
+- 平台映像：`session-recall` 要進 agent 須改平台映像（映像只在建置時取 `angareion`、`aicomm` 兩個 skill，陳述）。**獨立 d 單（平台端）**，P 通過 §5.2 前不做；試驗期可由 PM 手動放置（未驗）。該 d 單驗收：映像內 `session-recall/SKILL.md` 存在、`memrecall --version` 與 `memrecall status` 在 claude／opencode 隊員內可跑（agy／codex 不保證）。
+- harness（atelier）：長期角色引用 `session-recall`；改前先確認 PM／arch／專案管理者各自的 agent 種類。
 
-**仍未驗**：E3／E4 regex 的精確度與召回（沒拿任何真資料試）；FTS5 trigram chunk 索引的規模與延遲（SQLite 版本是否支援 trigram 也未驗）；「兩台機器各算一份結果相同」；`search --json` 沒有 `parents`（讀碼所見，未跑）；hindsight 的圖是否僅為實體圖；LGW client 身分的 enforce 後流程；codex／agy 的 skill 可見性；孿生成功切換段的 role 終態；**本單沒有跑任何程式、沒有量任何數字**（§5.2 的模擬是無真資料、有假設的推論）。
+**仍未驗**：E3／E4 regex 的精確度與召回（沒拿任何真資料試）；FTS5 trigram chunk 索引的規模與延遲（SQLite 版本是否支援 trigram 也未驗）；「兩台機器各算一份結果相同」；`search --json` 沒有 `parents`（讀碼所見，未跑）；hindsight 的圖是否僅為實體圖；閘道 client 身分的 enforce 後流程；codex／agy 的 skill 可見性；孿生成功切換段的 role 終態；**本單沒有跑任何程式、沒有量任何數字**（§5.2 的模擬是無真資料、有假設的推論）。
 
 ## 9. PR 切分（tasks）
 
@@ -320,7 +320,7 @@ memrecall --version
 | **PR-5a 試驗工具：產生與凍結** | `experiments/memrecall/`：主題線表、抽籤、凍結表（含雜湊）、產生器 log、T0b 樣本字串比對、T0d 全語料檢查 | 對一份小的手寫語料，T0b／T0d 能抓出刻意植入的違規（不可抓形式命中、log 外字串、role 不變式違反） | PR-2（要 E2～E4 的 regex） | 否：不進 wheel |
 | **PR-5b 試驗工具：評分與報告** | B0／P 的評分、A1 得分定義、配對 bootstrap、c 敏感度表、可抓／不可抓子群 recall、報告產生 | 以合成的已知答案驗 bootstrap 與 recall／precision 計算；不判決真試驗 | PR-5a、PR-3 | 否：不進 wheel |
 
-不在本單的後續：MLP 映像 d 單、harness 改寫、H adapter、真資料小驗（都等 §5.2 的數字）。
+不在本單的後續：平台映像 d 單、harness 改寫、H adapter、真資料小驗（都等 §5.2 的數字）。
 
 ### 9.1 為何這樣切
 
@@ -338,6 +338,6 @@ memrecall --version
 
 結論：**照原判斷，留在 MyAiStorage、獨立套件、不 import agora、只呼叫 CLI。**
 
-- 理由：agora 是「session 的檔案與同步」，索引與檢索是派生層，生命週期、依賴（SQLite FTS5、日後可能的向量）與風險（索引壞了不可影響 agora）都不同；子行程邊界讓 agora 的 CLI 契約（#683 的 C-6～C-8、#722 的 exit code）成為唯一介面，agora 內部重構不會牽動它。與 `pmo`、`aicomm` 同類，部署一個 wheel。
+- 理由：agora 是「session 的檔案與同步」，索引與檢索是派生層，生命週期、依賴（SQLite FTS5、日後可能的向量）與風險（索引壞了不可影響 agora）都不同；子行程邊界讓 agora 的 CLI 契約（#683 的 C-6～C-8、#722 的 exit code）成為唯一介面，agora 內部重構不會牽動它。與 `aicomm` 同類，部署一個 wheel。
 - 反方意見（作者承認的代價）：(1) 子行程每次呼叫有啟動成本，且 `show` 在未知 id 時會同步，O(n) 次呼叫昂貴（所以 PR-0 值得做）；(2) credscan 與 `parents` 這類資料要繞 CLI 才拿得到，可能逼出 agora 的 CLI 小改（PR-0、credscan stdin）；(3) 重複存一份全文。
-- 若 PR-1 實測發現子行程成本或資料缺口讓 P 無法達到可用的延遲，才重提「改為 agora 的子模組、直接讀它的索引」；那會改依賴方向與總圖，須先回報 PM 與 PMO，不自行改。
+- 若 PR-1 實測發現子行程成本或資料缺口讓 P 無法達到可用的延遲，才重提「改為 agora 的子模組、直接讀它的索引」；那會改依賴方向與總圖，須先回報 PM 與專案管理者，不自行改。

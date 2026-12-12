@@ -353,7 +353,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ## #738 session 記憶層 `memrecall`（設計提案 v1，待非作者審查）
 
-新增獨立套件 `src/memrecall`（與 `pmo`、`aicomm` 同類），**不 import `agora`，只以子行程呼叫其 CLI**；`agora`、`aicomm`、`pmo`、sidecar 不依賴它。完整設計與契約 C-1～C-18、C-D1～C-D6 見 `docs/design-notes/738-memrecall.md`。
+新增獨立套件 `src/memrecall`（與 `aicomm` 同類），**不 import `agora`，只以子行程呼叫其 CLI**；`agora`、`aicomm` 與啟動管理程式不依賴它。完整設計與契約 C-1～C-18、C-D1～C-D6 見 `docs/design-notes/738-memrecall.md`。
 
 - **依賴方向**：`cli → {retrieve, indexer, store, graph}`；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；`agora_cli` 只用標準庫。無環。
 - **模組**：`agora_cli`（唯讀子行程包裝、`--no-sync`）、`store`（SQLite 單檔：`nodes`／`edges`／`chunks`＋FTS5，0600、不放 `/tmp`）、`indexer`（版本鍵增量、刪除標記、credscan 閘）、`graph`（E1～E4 派生、無環保證、角色樹）、`retrieve`（`Retriever` Protocol＋`FtsGraph`）、`cli`。
