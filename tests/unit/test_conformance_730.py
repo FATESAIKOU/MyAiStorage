@@ -58,6 +58,7 @@ def drive(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_REMOTE", str(remote))
     monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
     monkeypatch.setenv("AGORA_UPLOAD", "inline")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))  # conftest leaves TMPDIR alone; pin it so an outer TMPDIR=/tmp can't trip the guard
     monkeypatch.setenv("AGORA_CLAUDE_HOME", str(tmp_path / "claude-home"))
     (tmp_path / "config").mkdir(exist_ok=True)
     proj = tmp_path / "claude-home" / ".claude" / "projects" / "-golden-conf"
@@ -65,7 +66,7 @@ def drive(tmp_path, monkeypatch):
     Session(proj, SID).turns(10)
     # same rule as tests/perf/measure_continue_mem.py: never run outside the temporary state
     p = store.Paths.from_env()
-    for d in (p.config, p.cache, p.state, Path(os.environ["HOME"]), Path(os.environ["TMPDIR"]) if "TMPDIR" in os.environ else tmp_path):
+    for d in (p.config, p.cache, p.state, Path(os.environ["HOME"]), Path(os.environ["TMPDIR"])):
         assert Path(d).resolve().is_relative_to(tmp_path.resolve()), f"NOT ISOLATED: {d}"
     return remote
 
