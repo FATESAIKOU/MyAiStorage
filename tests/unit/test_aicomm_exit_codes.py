@@ -25,6 +25,7 @@ CODES = {
     "EXIT_BACKEND": 2,
     "EXIT_TIMEOUT": 3,
     "EXIT_NOT_WOKEN": 4,
+    "EXIT_NO_IDENTITY": 8,
 }
 
 

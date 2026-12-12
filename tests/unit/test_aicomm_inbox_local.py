@@ -577,7 +577,7 @@ def test_a_held_lock_never_blocks_the_wait(world, monkeypatch, capsys):
 
 
 def test_without_a_local_identity_wait_behaves_like_today(world, monkeypatch, capsys):
-    world.delenv("ANGAREION_IDENTITY")
+    world.setenv("ANGAREION_IDENTITY", "Not A Name")  # #759: unset is refused; an illegal name has no local path
     world.setenv("FAKE_ANG_READ_OUT", "hi\n")
     r = run_aicomm(["inbox", "--wait", "5"], monkeypatch, capsys)
     assert r.code == 0 and r.out == "hi\n"
@@ -588,7 +588,7 @@ def test_without_a_local_identity_wait_behaves_like_today(world, monkeypatch, ca
 def test_wait_does_not_scan_the_spool_without_a_local_identity(world, monkeypatch, capsys):
     # A message sits in the spool, but this run has no usable identity: it is not read.
     local(world)
-    world.delenv("ANGAREION_IDENTITY")
+    world.setenv("ANGAREION_IDENTITY", "Not A Name")  # #759: unset is refused; an illegal name has no local path
     world.setenv("FAKE_ANG_WAIT_EXIT", "3")
     short_poll(monkeypatch)
     r = run_aicomm(["inbox", "--wait", "5"], monkeypatch, capsys)

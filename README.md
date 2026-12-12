@@ -289,3 +289,7 @@ nohup uv run pytest -q -m integration tests/integration > it.log 2>&1 &
 ## 授權
 
 [MIT](LICENSE)。第三方內容的授權聲明見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
+## angareion／aicomm 讀信的身分
+
+讀信必須明確 `ANGAREION_IDENTITY`（#759）：`angareion read`／`wait` 與 `aicomm inbox` 在環境變數沒設或為空時 exit 8 拒絕，不使用 config.json 的預設 `identity`，也不建立游標檔；`send` 不受影響。config.json 的 `identity` 對讀信類（read／wait／inbox）不再生效，只供送訊類的預設。

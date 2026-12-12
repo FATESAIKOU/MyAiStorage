@@ -67,6 +67,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("ANGAREION_CONFIG", str(config_file))
     monkeypatch.setenv("ANGAREION_STATE_DIR", str(state_dir))
     monkeypatch.setenv("ANGAREION_TOKEN_FILE", str(token_file))
+    monkeypatch.setenv("ANGAREION_IDENTITY", IDENTITY)  # #759
 
     git = FakeGit(
         {

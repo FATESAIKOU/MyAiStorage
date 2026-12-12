@@ -97,6 +97,7 @@ def cli_env(tmp_path, monkeypatch):
     monkeypatch.setenv("ANGAREION_CONFIG", str(config_file))
     monkeypatch.setenv("ANGAREION_STATE_DIR", str(state_dir))
     monkeypatch.setenv("ANGAREION_TOKEN_FILE", str(token_file))
+    monkeypatch.setenv("ANGAREION_IDENTITY", IDENTITY)  # #759: reading needs an explicit identity
 
     git = FakeGit(
         {
@@ -1524,7 +1525,7 @@ def test_another_seat_never_advances_this_seats_cursor(cli_env, capsys, monkeypa
     assert not (cli_env["state_dir"] / f"cursor-{IDENTITY}.json").exists()
 
     # Back as the configured seat: its own message is still unread.
-    monkeypatch.delenv("ANGAREION_IDENTITY")
+    monkeypatch.setenv("ANGAREION_IDENTITY", IDENTITY)
     assert run(cli_env, ["read", "--json"]) == 0
     assert [m["id"] for m in json.loads(capsys.readouterr().out)] == ["01AAAA00000000000000000000"]
 
@@ -1553,7 +1554,7 @@ def test_the_environment_identity_names_the_cursor_and_the_wait_state_file(cli_e
     assert wait_state_file_path(cli_env["state_dir"], OTHER_SEAT).name == f"wait-{OTHER_SEAT}.json"
 
 
-@pytest.mark.parametrize("bad", ["mypmo-pm", "MyPMO-pm-m1", "not-an-agent", "@all", ""])
+@pytest.mark.parametrize("bad", ["mypmo-pm", "MyPMO-pm-m1", "not-an-agent", "@all"])
 def test_a_bad_environment_identity_is_a_configuration_error(cli_env, capsys, monkeypatch, bad):
     monkeypatch.setenv("ANGAREION_IDENTITY", bad)
     ret = run(cli_env, ["read", "--json"])
@@ -1564,7 +1565,7 @@ def test_a_bad_environment_identity_is_a_configuration_error(cli_env, capsys, mo
 
 
 def test_a_config_identity_that_is_not_a_new_grammar_name_exits_2(cli_env, capsys, monkeypatch):
-    monkeypatch.delenv("ANGAREION_IDENTITY", raising=False)
+    monkeypatch.setenv("ANGAREION_IDENTITY", IDENTITY)  # #759: reading needs it; config.json's name is still validated
     config_file = cli_env["config"].config_file
     data = json.loads(config_file.read_text(encoding="utf-8"))
     data["identity"] = "mylinuxpool-impl-2"  # the old grammar
