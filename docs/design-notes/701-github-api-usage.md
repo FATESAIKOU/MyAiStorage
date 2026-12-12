@@ -87,7 +87,7 @@ sidecar remote POST '/agents/<PMO_ID>/poke' --port <發布埠> --connect-port <�
 `github.py` 的 `_check_page` 帶 ETag；`_listing` 每頁無條件，`read` 使用後者。`state.py` 的 cache 和 cursor 都是整檔讀改寫；atomic replace 只防半檔，不防覆蓋。`backend.py` 會建立 pages，故不能用「整份 cursor 檔逐字不變」判定 304 正確。以下是唯一實作契約；目前未實作。
 
 - **C-R1** validator 獨立於 wait 檔，key／record 綁定 backend endpoint、identity、issue、完整 URL、scope、recipient／mentioned 模式、完整 page cursor 的 position、at、seen；不存 token。認證或權限變更須顯式清空 identity 的 read validators（設定／憑證替換入口）；401、403、其他非預期狀態清除該 validator，不將錯誤變 304。無法確定授權世代時不使用 validator。
-- **C-R2** 只對第一頁單頁、少於 100 項、無 Link next、完整解析、已完整消化且本次無需交付的結果建立；其他頁、rollover、滿頁、解析失敗或多頁均無條件。URL 不變不足以證明沒有新信：完整 page cursor 與交付條件都要匹配。
+- **C-R2** 對 `pages_to_read` 的**每一頁分別**判定（#767）：該頁單頁、少於 100 項、無 Link next、完整解析、該頁游標未動（本次無交付）時才建立候選。key 含頁（issue），起點用該頁 `page_base`。滿頁、有 next、解析失敗或該頁有交付，該頁無條件；舊頁不因「舊」而一律無條件。URL 不變不足以證明沒有新信：該頁完整 cursor 與交付條件都要匹配。交付後種驗證器的例外見 §6.2 C-R14。
 - **C-R3** 只有持久游標、既有 recipient 且 scope 未變時可使用；`--since` 和首次 recipient 需要服務端 Date，一律無條件，不建立 validator。
 - **C-R4** 304 僅在完整證據匹配時表示該頁無需交付；無本文時不重建訊息。仍按既有 pages／多頻道語意處理其餘頁；cursor 可因其他頁變動。
 - **C-R5** 先完整輸出並真的 flush，再成功 commit cursor，最後 confirm validator；flush／commit 失敗不 confirm；commit 後 confirm 前 crash 僅丟快取。validator 寫入失敗降級無條件。
@@ -97,7 +97,7 @@ sidecar remote POST '/agents/<PMO_ID>/poke' --port <發布埠> --connect-port <�
 - **C-R9** 認證及非預期回應使該 validator 失效；之後恢復時必須重新無條件取得及交付，而非僅驗 drop。
 - **C-R10** 多頻道每個候選須對應已 flush、已提交的 cursor；整批失敗不留下未交付證據。
 - **C-R11** 304 primary 額度依 [GitHub 官方文件](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests)：正確授權的條件請求回 304 不計 primary；secondary 仍適用。
-- **C-R12** 非空、滿頁、next、舊頁或任何不能證明安全的情形無條件；不以測試執行順序推論安全。
+- **C-R12** 非空、滿頁、next、該頁有交付，或任何不能證明安全的情形無條件（#767：不再把「舊頁」「rollover」列為無條件）；不以測試執行順序推論安全。
 - **C-R13** GET 與輸出 flush 均在鎖外；flush 成功後非阻塞取得每 identity 固定 inode flock，在鎖內重讀並比對磁碟完整 cursor 與本次讀取起點：相等才 commit cursor、寫 validator；不等則不提交、不寫 validator，稍後重讀，避免覆蓋別人進度或漏交付。拿不到鎖亦跳過 cursor 與 validator，可能重複但不漏信。所有 cursor writer（含 wait）須遵守同一鎖及鎖內重讀／比對；wait 另以固定鎖保護其 cache 整檔 load／修改／write，鎖次序 identity → wait-cache，禁止反向。鎖內不做網路或 stdout flush，僅做本機比對及寫入；本機 IO 仍可能阻塞，毫秒級是目標而非硬上限。crash 由 OS 釋鎖；commit 後 confirm 前 crash 只丟快取。鎖或 IO 失敗不確認；共享檔系統鎖語意未驗，外部 writer 須升級或停用。
 
 ### 6.1 轉紅測試契約
@@ -121,6 +121,37 @@ sidecar remote POST '/agents/<PMO_ID>/poke' --port <發布埠> --connect-port <�
 | R13 | 兩獨立行程以 FIFO／selectors 卡住第一個 stdout flush，第二個仍能提交 cursor；另在第一個 flush 後讓第二個推進 cursor，驗第一個鎖內比對不符時不提交、不寫 validator。交錯不同頻道及 read／wait、爭鎖、crash，驗無互蓋、wait cache 完整、爭鎖不寫、釋鎖可恢復；移除鎖、比對或把 flush 放鎖內即紅 |
 
 既有回歸候選（實作者逐一核對影響）：`test_angareion_etag.py`、`test_angareion_paged_read.py`、`test_angareion_library.py`、`test_angareion_cli.py`、`test_angareion_backend.py`、`test_angareion_pages.py`、`test_angareion_new_identity.py`。A0 聚合工具 d；A1 上述整套 c，鎖與提交不可拆成不安全的先行 PR；A2 wait 間隔 d。PR 跑 `.github/workflows/quality.yml` 的 MyCodeQuality deterministic diff metrics（超過 1000 行、新函式 AST 重複、解析失敗有 gate），審架構後可依流程用 `quality:arch-ok`；與 mutation 測試不同，實際結果尚未驗。
+
+### 6.2 #767 修訂：每頁驗證、交付後種驗證器、已知限制
+
+**C-R2／C-R12 改字（已修，PR #771）**：`read` 的驗證器每頁各用自己的 key 與自己的起點。安全性與現頁同理：舊頁的 key 含 issue，不與現頁互答；304 需 url 與該頁 `page_base` 都對上；某頁有交付則該頁不成候選；候選仍只在 `commit_checked` 接受的 key 才確認（C-R13）。最壞情形是多一次 200，不是漏信。
+
+**量測**（假後端）：一則新訊息對一個身分、一個頻道要 5 步：`wait` 查到（200）、`read` 交付（200）、`wait` 重存 ETag（200）、`wait` 安靜（304）、`read` 確認驗證器（200），即 4 次無條件 200。
+
+**已讀碼的結論（`github.py`）**：現行 `read` 只在 `record.url == 本次用 base 算出的 URL` 時送 ETag（`_read_etag`），`wait` 只在 `record.url == cursor_url` 時優先查記錄的視窗，否則改查新游標視窗或掃描視窗（`check` 的 URL 選擇段）。兩者都不會拿「舊 URL＋新游標」的記錄去查舊視窗；所以種子記錄若不改查詢端，下一次會是 URL 不符的 200。
+
+**C-R14（read 端種子，4→3，核准）** 例外於 C-R2「交付不留驗證器」。條件全部成立才種：
+1. 該頁回應單頁、少於 100 項、無 Link next、完整解析、有 `single_etag`；
+2. 種子記錄的 cursor＝本次要提交的**新游標**（該頁 advance 後），url＝本次**實際查的舊 URL**，etag＝該回應的 ETag；
+3. 只在 `commit_checked` 回傳的 accepted key 才寫；順序不變：輸出 flush → commit 游標 → confirm。拿不到鎖、游標被別人動、flush 或 commit 失敗都不種；
+4. 查詢端：記錄的 cursor 與當前該頁 base 完全相同（含 `seen` 集合）時，才改送記錄的 url 與 etag；否則用算出的 URL 且無條件；
+5. 排除：`--since`（C-R3）、首次「寄給我的」、本次有跳頁警告的頁、`single_etag` 為空（視窗 ≥100 或有 next）；
+6. 舊視窗只會比新視窗寬、不會漏信：`since` 以 updated_at 過濾，視窗內新增或被改的留言都會改變列表→ETag 變→200，交付仍以新游標過濾；視窗隨訊息數長到 100 筆就自然停用（回到完整查詢）。
+測試點：(a) 交付後第一次安靜 `read` 為 304（請求數 4→3）；(b) 種子後同頁別人新增一則→200、讀到、不重不漏；(c) 兩行程：A 交付 flush 後 B 已推進游標→A 不種；(d) flush 失敗／commit 失敗／拿不到鎖不種；(e) 同秒 `seen` 變動→記錄不匹配→無條件；(f) `wait` 在種子後不動游標、read 仍讀到他人訊息；(g) 改壞轉紅：拿掉 accepted 檢查、拿掉 cursor 比對（含 seen）、把 url 換成新視窗各自要轉紅。
+
+**C-R15（wait 端記錄也種，→2，待驗，未核准）**：目標是 `read` 交付後把同樣的「舊 URL＋新游標＋etag」寫進 `wait-*.json`，使其後的 `wait` 也是 304（4→2）。依上面的讀碼，`check` 現在不會吃這種記錄，要改 URL 選擇規則（記錄的 cursor 與當前 base 相同就查記錄的 url）、並讓 `read` 在鎖次序 identity → wait-cache（C-R13）下寫 wait 快取。這會動 #96 的「優先查游標視窗」邏輯與跨快取寫入，尚未實證、無測試；實作前先出小設計與實證（假後端 304 計數、鎖次序測試），通過後另核。本次只核准 C-R14。
+
+**已知限制（#767）**：`since` 視窗內有 100 筆以上（或有 next）時，ETag 只代表第 1 頁，滿頁後多一則留言會落在新的第 2 頁而第 1 頁位元組不變，304 會永遠遮住它，所以這種視窗每次全查（`read` 與 `check` 皆然），沒有安全的降法；爆發量大的頻道靠換頁（rollover）與游標推進縮小視窗。
+
+**首讀（#224）**：新身分或狀態被清掉後，「寄給我的」第一次讀要從頭翻各頻道，量是各頻道頁數總和。首讀限回看 N 天會改變 #224 的規格（N 天前寄給自己的訊息收不到），**需規格持有人裁定，未採用**；只拉最後一頁會漏訊息，不採用。對策是容器重建時保留或還原 angareion 的狀態目錄（游標與 ETag 檔，同身分單一寫入者；另案追蹤）：游標只會比實際晚，最壞多讀、不漏。
+
+### 6.3 #767 轉紅測試（補入 6.1）
+
+| 契約 | 輸入／注入 → 可觀測輸出；紅因 |
+|---|---|
+| R2（#767） | 換頁頻道舊頁＋現頁各自安靜 → 兩頁都 304；某頁新增→只該頁 200 且讀到；恢復 `len(pages)==1` 判斷即紅 |
+| R14 | 見 C-R14 測試點 (a)～(g)；刪 accepted、cursor 比對或改用新視窗 URL 即紅 |
+| R15 | 待驗，實證前不寫實作測試 |
 
 ## 7. 直送與補登：唯一狀態契約
 
