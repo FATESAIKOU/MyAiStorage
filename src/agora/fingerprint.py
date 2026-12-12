@@ -15,7 +15,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 8,                       # #728 = 6; #729 publish-results fields = 7; #744 show --local-only = 8
+        "version": 9,                       # #728 = 6; #729 publish-results fields = 7; #744 show --local-only = 8; --fingerprint --local-only = 9
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -35,6 +35,7 @@ CAPABILITIES_PAYLOAD = {
         "edit_expect_flags": True,
         "cas_conflict_exit_code": 6,
         "show_local_only_flag": True,       # #744
+        "show_fingerprint_local_only_flag": True,   # #744 PR-A2
     },
 }
 

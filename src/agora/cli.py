@@ -3291,7 +3291,7 @@ def cmd_show_local_only(args) -> int:
     """`agora show session <id> --local-only` (#744): the mirror's own document, nothing else.
 
     No sync, no uploader, no index, no recovery, no lock: it opens one file."""
-    conflicts = [flag for flag, on in (("--raw", args.raw), ("--fingerprint", args.fingerprint),
+    conflicts = [flag for flag, on in (("--raw", args.raw),
                                        ("--json", args.json), ("--strict", args.strict),
                                        ("--no-sync", args.no_sync)) if on]
     if args.action != "show" or args.type != "session":
@@ -3327,6 +3327,18 @@ def cmd_show_local_only(args) -> int:
             raise h.HeaderError("id mismatch")
     except Exception:         # UnicodeDecodeError, HeaderError, a YAML error: all "unreadable" (C-5)
         return _local_error(paths, agora_id, ulid)
+    if args.fingerprint:
+        # Same function and same output as `show --fingerprint`, but over the mirror's document only
+        # (`fingerprint.read_session_document` reads the outbox first; not used here).
+        from agora import fingerprint
+        fp = fingerprint.content_fingerprint(hdr, body)
+        if fp is None:
+            print(f"[agora] {agora_id} 的來源或標頭版本不支援計算指紋", file=sys.stderr)
+            print(_local_status_line(paths, agora_id, ulid), file=sys.stderr)
+            return EXIT_INPUT
+        print(_local_status_line(paths, agora_id, ulid), file=sys.stderr)
+        print(fp)
+        return 0
     print(_local_status_line(paths, agora_id, ulid), file=sys.stderr)
     sys.stdout.write(text)
     return 0
