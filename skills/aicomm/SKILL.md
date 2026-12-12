@@ -111,6 +111,7 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 - 戳的內容固定（請對方執行 `aicomm inbox`），不含你的訊息。對方在 `running` 時，戳會排到它這一輪之後，不打斷。
 - 連送兩則會戳兩次，沒有去重；一件事一則講完。
 - 自己不會戳自己（用環境變數 `ANGAREION_IDENTITY` 認自己）。
+- **讀信必須明確 `ANGAREION_IDENTITY`**（#759）：`read`／`wait`（以及 `aicomm inbox`）會移動游標，環境變數沒設或為空就 **exit 8** 拒絕（不讀 config.json 的預設身分、不建游標檔、不連網）；`send` 不受影響。
 - `--require-wake`：任何一位是 `not-woken` 或 `unknown` 就回 **4**（訊息已送達，**不要重送**）；全部叫醒（`woken`，含 `woken … queued`）、或沒有人要叫醒（廣播、只寄給自己）回 0。與 `--no-wake` 不能同時給（exit 1，訊息不送出）。
 - 原因碼（與 `src/aicomm/cli.py` 的常數一致；新增要改設計文件並同步這裡）：
   - `not-woken` 的原因碼：`not-found`、`peer-unavailable`、`lookup-incomplete`、`peer-port-out-of-range`、`peer-bad-answer`、`bad-answer`、`bad-name`、`agent-not-running`、`awaiting-answer`、`state-<state>`、`http-<碼>`

@@ -550,6 +550,7 @@ class CliEnv:
         monkeypatch.setenv("ANGAREION_CONFIG", str(config_file))
         monkeypatch.setenv("ANGAREION_STATE_DIR", str(self.state_dir))
         monkeypatch.setenv("ANGAREION_TOKEN_FILE", str(token_file))
+        monkeypatch.setenv("ANGAREION_IDENTITY", ME)  # #759
         self.git = FakeGit({f"origin/main:{BACKENDS_PATH}": backends_json({"github-main": ("github", REPO)})}, fetch_head_mtime=1000.0)
         self.store = ChannelStore(clone, git=self.git, interval=0)
         self.pages = Pages(kind)

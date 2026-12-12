@@ -38,6 +38,7 @@ from angareion.config import (
     load_token,
     mask_token,
     resolve_identity,
+    IDENTITY_ENV,
 )
 from angareion.github import HttpTransport, GitHubIssuesBackend
 from angareion.messages import (
@@ -66,6 +67,16 @@ EXIT_OK = 0
 EXIT_USAGE = 1
 EXIT_BACKEND = 2
 EXIT_TIMEOUT = 3
+# #759: a reading command (`read`, `wait`) without an explicit ANGAREION_IDENTITY. Nothing was
+# read and no cursor file was touched. Same number in `aicomm` (exit_codes.EXIT_NO_IDENTITY).
+EXIT_NO_IDENTITY = 8
+
+#: Commands that move the cursor: they must be told who they are (#759).
+_READING_COMMANDS = ("read", "wait")
+NO_IDENTITY_MESSAGE = (
+    f"Error: 讀信會移動游標，必須明確指定身分：請設環境變數 {IDENTITY_ENV}"
+    "（不使用 config.json 的預設身分；沒設或為空都拒絕）。\n"
+)
 
 # #52: a soft reminder only - no code checks or blocks any message. Channel
 # messages live on GitHub, so the help, the skill and the docs all say the
@@ -744,6 +755,12 @@ def main(
             "(ask, update, withdraw, submit, list, snapshot).\n"
         )
         return EXIT_USAGE
+
+    # #759: reading moves the cursor, so it never falls back to config.json's identity
+    # (a program that forgot the variable would read, and consume, another seat's mail).
+    if args.command in _READING_COMMANDS and not os.environ.get(IDENTITY_ENV):
+        sys.stderr.write(NO_IDENTITY_MESSAGE)
+        return EXIT_NO_IDENTITY
 
     try:
         config = load_config()
