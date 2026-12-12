@@ -282,6 +282,8 @@ App 的寫者只在使用者按「送出」時寫 `submit`；不寫 `ask`、`upd
 
 - 它決定的是**整個席位**，不是只有 `from`：`send` 的 `from`、不給 `--channel` 時「寄給我的」、**游標檔 `cursor-<名>.json`**、**`wait` 的狀態檔 `wait-<名>.json`** 全部換成它。換席位就是換一份本機進度，另一個席位的游標不會被推進。
 - 兩邊都必須是合法的 AI 名；`identity` 或 `ANGAREION_IDENTITY` 不合新文法 → **exit 2**（設定錯），並說明是哪一步。**設了但空字串也算錯**（寧可不要跑，也不要用錯席位跑）；**值原樣驗、不修剪空白**——`ANGAREION_IDENTITY=" mypmo-pm-m1 "` 是打錯，不是合法席位。
+- **讀信必須明確 `ANGAREION_IDENTITY`**（#759）：`read`／`wait`（以及 `aicomm inbox`，同為 exit 8）會移動游標，環境變數沒設或為空就 **exit 8** 拒絕（不讀 config.json 的預設身分、不建游標檔、不連網）；`send` 不受影響。
+  （所以對 `read`／`wait`，空字串是 exit 8，不是上一條的 exit 2；`send` 的空字串仍照上一條。）
 - `identity_slug` 仍會把名字裡不安穩的字元換掉，所以手寫的名字不會跑出狀態目錄。
 
 ### repo 裡的兩個設定檔

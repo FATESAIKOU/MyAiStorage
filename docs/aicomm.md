@@ -93,6 +93,7 @@ aicomm 的日常四個指令是 send、inbox、log、ready；另有補登用的 
 - **耐久性與限制**：同機直送只在收件端 HOME 活著期間有效——容器重建清掉 HOME 時，**未讀的本機信也一起消失**，寄件端不會知道。要撐過重建，就把 `AICOMM_SPOOL_DIR` 指到能存活的位置（部署選項，不是預設）。本機無法離線驗證 channel 是否存在：拼錯的 channel 名可能被本機路徑接受並送達（遠端路徑仍由 Angareion 拒絕）。直送信不寫任何頻道，`aicomm log`、其他機器與 PMO 的 Angareion log 都看不到；留痕就是 spool 檔與 sidecar 的 poke 紀錄。同一個 id 在別台機器上不算同一則。
 - **破管**：雙來源合併要緩衝遠端的輸出，所以 `inbox` 的 stdout 破管時，遠端游標可能已經前進、那一則可能漏交（Angareion 自己的 `read` 承諾不變）。本機信的已讀記錄只在 flush 成功後才寫，寫入失敗可能重播。
 - **身份**：本機路徑只認 `ANGAREION_IDENTITY`（合法、非空）；沒設或不合格就不建立目錄、不直送，交給 Angareion 依它自己的規則解析。替別人設身份跑 `inbox` 不構成身分驗證（同 uid 的程序本來就能互相冒用）。
+- **`inbox` 沒有明確身分就拒絕**（#759）：`ANGAREION_IDENTITY` 沒設或為空時 `inbox`（含 `--wait`、`--mentioned`、`--json`）exit 8，什麼都不做——不建 spool 目錄、不跑 `angareion`；讀信會移動游標，不能靠 config.json 的預設身分。`send` 不受影響。
 
 **部署與撤銷**：升級且確實使用相容 inbox 的席位，在自己的環境執行 `aicomm ready`；HOME 重建後重做。ready 是能力宣告，不代表存活。失敗時沿用遠端後援；PMO 必須用自己的 tick／inbox 初始化，不可用 ready 代替游標與身分檢查。撤銷前先停止讀取並排空或交接未讀，再刪除該身份的 `ready.json`。
 
