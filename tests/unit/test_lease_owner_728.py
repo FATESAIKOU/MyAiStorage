@@ -413,7 +413,7 @@ def test_c5_owner_is_recorded_once_per_id(mismatch, monkeypatch):
     assert cli._uploaded(paths, ulid) is True
     assert publish.OWNER_MISMATCH == {ulid: A}
     # the lock content turns unreadable between start() and any later read
-    monkeypatch.setattr(background, "start", lambda p=None: background.OWNER_MISMATCH)
+    monkeypatch.setattr(background, "start", lambda p=None, **kw: background.OWNER_MISMATCH)
     monkeypatch.setattr(background, "uploader_owner", lambda p: None)
     assert cli._uploaded(paths, ulid) is True
     assert cli._uploaded(paths, other) is True

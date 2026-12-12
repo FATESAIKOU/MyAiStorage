@@ -1728,7 +1728,7 @@ def test_a_deleted_session_is_queued_for_the_trash_and_the_command_returns(env, 
     paths = store.Paths.from_env()
     ulid = sid.split(":")[1]
     started = []
-    monkeypatch.setattr(background, "start", lambda paths=None: started.append(1) or background.STARTED)
+    monkeypatch.setattr(background, "start", lambda paths=None, **kw: started.append(1) or background.STARTED)
 
     code, out, err = run(capsys, "delete", "session", sid, "--yes")
 
@@ -1745,7 +1745,7 @@ def test_a_cloud_lost_session_is_not_queued_and_starts_nothing(env, capsys, monk
     from agora import background
     a, ulid = _lost_in_the_cloud(capsys)
     started = []
-    monkeypatch.setattr(background, "start", lambda paths=None: started.append(1) or background.STARTED)
+    monkeypatch.setattr(background, "start", lambda paths=None, **kw: started.append(1) or background.STARTED)
 
     code, _, err = run(capsys, "delete", "session", a, "--yes")
 
@@ -1763,7 +1763,7 @@ def test_delete_still_starts_the_uploader_for_another_session_waiting(env, capsy
     paths = store.Paths.from_env()
     shutil.rmtree(Path(os.environ["FAKE_REMOTE"]) / "agora" / "sessions" / sid.split(":")[1])
     started = []
-    monkeypatch.setattr(background, "start", lambda p=None: started.append(p) or background.STARTED)
+    monkeypatch.setattr(background, "start", lambda p=None, **kw: started.append(p) or background.STARTED)
     monkeypatch.setattr(store, "outbox_count", lambda p: 1)     # something else is waiting
     run(capsys, "search", "session", "--filter", "text~=Markdown", "--no-sync")
     before = len(started)      # whatever a command starts on its own is not this one's doing
@@ -1784,7 +1784,7 @@ def test_delete_says_exit_3_when_the_uploader_could_not_start(env, capsys, monke
     paths = store.Paths.from_env()
     ulid = sid.split(":")[1]
     started = []
-    monkeypatch.setattr(background, "start", lambda p=None: started.append(p) or background.FAILED)
+    monkeypatch.setattr(background, "start", lambda p=None, **kw: started.append(p) or background.FAILED)
 
     code, _, err = run(capsys, "delete", "session", sid, "--yes")
 
@@ -1920,7 +1920,7 @@ def test_delete_drops_a_version_an_uploader_left_aside_too(env, capsys, monkeypa
     aside = paths.outbox / f".done-{ulid}"
     aside.mkdir(parents=True)
     (aside / "session.md").write_text("當掉時留在一旁的\n", encoding="utf-8")
-    monkeypatch.setattr(background, "start", lambda p=None: background.STARTED)
+    monkeypatch.setattr(background, "start", lambda p=None, **kw: background.STARTED)
 
     code, _, err = run(capsys, "delete", "session", sid, "--yes")
 
@@ -1936,7 +1936,7 @@ def test_a_delete_with_nothing_queued_does_not_blame_the_trash_when_the_uploader
     a, ulid = _lost_in_the_cloud(capsys)
     paths = store.Paths.from_env()
     (paths.outbox / "01AAAAAAAAAAAAAAAAAAAAAAAA").mkdir(parents=True)   # something else waiting
-    monkeypatch.setattr(background, "start", lambda p=None: background.FAILED)
+    monkeypatch.setattr(background, "start", lambda p=None, **kw: background.FAILED)
 
     code, _, err = run(capsys, "delete", "session", a, "--yes")
 

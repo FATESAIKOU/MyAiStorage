@@ -196,7 +196,7 @@ def test_a_sync_starts_the_uploader_instead_of_uploading(env, monkeypatch):
     ulid = _staged(paths)
     monkeypatch.delenv("AGORA_UPLOAD", raising=False)
     started, uploaded = [], []
-    monkeypatch.setattr(background, "start", lambda paths=None: started.append(1))
+    monkeypatch.setattr(background, "start", lambda paths=None, **kw: started.append(1))
     monkeypatch.setattr(store, "push_outbox",
                         lambda *a, **k: uploaded.append(1) or [])
 
@@ -209,7 +209,7 @@ def test_a_sync_starts_the_uploader_instead_of_uploading(env, monkeypatch):
 def test_a_sync_with_nothing_waiting_starts_nothing(env, monkeypatch):
     paths = store.Paths.from_env()
     started = []
-    monkeypatch.setattr(background, "start", lambda paths=None: started.append(1))
+    monkeypatch.setattr(background, "start", lambda paths=None, **kw: started.append(1))
     store.sync(paths)
     assert not started
 

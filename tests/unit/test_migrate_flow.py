@@ -109,7 +109,7 @@ def test_the_whole_migration_drops_only_what_the_last_inventory_says(world, caps
 def test_a_replacement_that_is_not_on_drive_yet_is_not_identical(world, capsys, monkeypatch):
     _source(world, SID[1])
     _legacy_from_source(world, U(1), SID[1])
-    monkeypatch.setattr(background, "start", lambda paths=None: background.FAILED)    # queued, not uploaded
+    monkeypatch.setattr(background, "start", lambda paths=None, **kw: background.FAILED)    # queued, not uploaded
     code, out = _import(capsys, SID[1])
     assert code != 0 and "outbox" in out.err
     s = by_id(_inventory(world, capsys))[U(1)]

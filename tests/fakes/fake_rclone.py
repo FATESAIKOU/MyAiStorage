@@ -96,9 +96,9 @@ shared remote, `refresh` first refreshes the view below and then runs it. The te
 control directory is not snapshotted.
 
 FAKE_RCLONE_DELAY_MATCH=<text> with FAKE_RCLONE_DELAY_SECONDS=<n> (#744 PR-B): only a call
-whose arguments contain <text> sleeps <n> seconds (the whole word list is searched, like
+whose arguments contain <text> (or any of several, comma-separated) sleeps <n> seconds (the whole word list is searched, like
 FAKE_RCLONE_FAIL). FAKE_RCLONE_DELAY_AFTER=<k> lets the first k matching calls through
-first (counted in $FAKE_REMOTE/../delay.count). FAKE_RCLONE_SPAWN_CHILD=<path> starts a
+first (counted in $FAKE_REMOTE/../delay.count); FAKE_RCLONE_DELAY_COUNT=<n> delays only n calls. FAKE_RCLONE_SPAWN_CHILD=<path> starts a
 grandchild that sleeps for minutes and writes both pids to <path> (`<pid> <child pid>`);
 FAKE_RCLONE_IGNORE_TERM=1 makes the call ignore SIGTERM, so only KILL stops it.
 FAKE_RCLONE_PARTIAL_HANG=<text>: a `copyto`/`copy` whose arguments contain <text> writes half
@@ -163,11 +163,13 @@ def _pre_call_hooks(argv):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
         Path(pid_file).write_text(f"{os.getpid()} {child.pid}\n", encoding="utf-8")
     needle = os.environ.get("FAKE_RCLONE_DELAY_MATCH")
-    if needle and needle in " ".join(argv):
+    if needle and any(part in " ".join(argv) for part in needle.split(",") if part):
         counter = Path(os.environ["FAKE_REMOTE"]).parent / "delay.count"
         seen = int(counter.read_text()) if counter.exists() else 0
         counter.write_text(str(seen + 1))
-        if seen >= int(os.environ.get("FAKE_RCLONE_DELAY_AFTER", "0")):
+        first = int(os.environ.get("FAKE_RCLONE_DELAY_AFTER", "0"))
+        count = int(os.environ.get("FAKE_RCLONE_DELAY_COUNT", "0"))      # 0: every matching call from `first` on
+        if seen >= first and (not count or seen < first + count):
             time.sleep(float(os.environ.get("FAKE_RCLONE_DELAY_SECONDS", "0")))
 
 if os.environ.get("FAKE_RCLONE_HOLD") and "lsjson" in sys.argv[1:] and "-R" in sys.argv[1:]:
