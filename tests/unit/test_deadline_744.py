@@ -231,7 +231,7 @@ def test_c5_deadline_exceeded_is_a_store_error_and_not_not_found():
 @pytest.mark.parametrize("message,rc,kind", [
     ("rclone lsjson 失敗（rc=3）：x", 3, "not-found"),
     ("rclone lsjson 失敗（rc=1）：directory not found", 1, "not-found"),
-    ("rclone lsjson 失敗：dial tcp: lookup x: No Such Host", 1, "offline"),
+    ("rclone lsjson 失敗：lookup x: No Such Host", 1, "offline"),
     ("Network is unreachable", 1, "offline"),
     ("connection refused", 7, "offline"),
     ("dial tcp 1.2.3.4:443", 1, "offline"),

@@ -326,3 +326,20 @@ def test_c22_only_writeback_commands_give_the_inline_upload_a_deadline(world, en
     seen.clear()
     run("pull", "session", _id(ulid))
     assert all(d is None for d in seen)
+
+
+def test_c22_trash_queue_lets_a_deadline_through_and_keeps_the_entry(world, env, monkeypatch):
+    """`process_trash_queue` must not log a budget that ran out as one more failed delete and
+    carry on: the exception leaves, the queue entry stays for the next command."""
+    (ulid,) = world(1, local=True)
+    paths = store.Paths.from_env()
+    paths.trash_queue.mkdir(parents=True, exist_ok=True)
+    (paths.trash_queue / ulid).write_text("", encoding="utf-8")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "purge")                       # the purge fails; the look decides
+    monkeypatch.setattr(store, "_directed_look",
+                        lambda drive, u: (_ for _ in ()).throw(store.DeadlineExceeded("x", op="lsjson")))
+    monkeypatch.setattr(store.Drive, "list_sessions", lambda self: {})     # the listing came back without it
+    drive = store.Drive(paths, deadline=dl.Deadline(30))
+    with pytest.raises(store.DeadlineExceeded):
+        background.process_trash_queue(paths, drive)
+    assert (paths.trash_queue / ulid).exists()

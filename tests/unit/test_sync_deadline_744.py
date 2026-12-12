@@ -203,14 +203,19 @@ def test_c6_small_batch_hang_leaves_no_half_file(remote_with, env, monkeypatch):
 def test_c6_bulk_publishes_only_verified_files_and_indexes_them(remote_with, env, monkeypatch):
     n = store.BULK_DOWNLOAD_MIN + 2
     ulids = remote_with(n)
+    paths = store.Paths.from_env()
+    # the last session's file is already in the mirror (its index row is not): it comes after the
+    # sessions the bulk copy never reached, and must still be indexed on the way out
+    seeded = _mirror(ulids[-1])
+    seeded.parent.mkdir(parents=True, exist_ok=True)
+    seeded.write_bytes((env / "agora" / "sessions" / ulids[-1] / "session.md").read_bytes())
     monkeypatch.setenv("FAKE_RCLONE_BULK_PARTIAL", "4")
     monkeypatch.setenv("FAKE_RCLONE_BULK_PARTIAL_HANG", "1")
-    paths = store.Paths.from_env()
     before = _snapshot_state()
     with pytest.raises(store.DeadlineExceeded):
         _sync(dl.Deadline(2.0))
     landed = [u for u in ulids if _mirror(u).exists()]
-    assert 1 <= len(landed) <= 4
+    assert ulids[-1] in landed and 2 <= len(landed) <= 5
     drive_md5 = {u: hashlib.md5((env / "agora" / "sessions" / u / "session.md").read_bytes()).hexdigest()
                  for u in landed}
     for u in landed:

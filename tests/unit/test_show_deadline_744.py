@@ -179,8 +179,11 @@ def test_c2_bad_remote_value_is_exit_1_before_any_io(world, env, monkeypatch, ru
 @pytest.mark.parametrize("argv", [("import", "session", "--agent", "claude", "--external-session-id", "x"),
                                   ("fork", "session", "agora:01ARZ3NDEKTSV4RRFFQ69G5FAV"),
                                   ("edit", "session", "agora:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--add-tag", "t")])
-def test_c2_bad_writeback_value_is_exit_1_before_any_io(world, env, monkeypatch, run, bad, argv):
+@pytest.mark.parametrize("inline", [True, False], ids=["inline-upload", "detached-upload"])
+def test_c2_bad_writeback_value_is_exit_1_before_any_io(world, env, monkeypatch, run, bad, argv, inline):
     world(1)
+    if not inline:
+        monkeypatch.delenv("AGORA_UPLOAD")       # only the pre-sync reads the setting then
     monkeypatch.setenv("AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS", bad)
     code, out, err = run(*argv)
     assert code == cli.EXIT_INPUT and out == "" and "AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS" in err
