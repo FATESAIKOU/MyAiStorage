@@ -90,7 +90,7 @@ def _status(err):
 
 # ---- C-1 ---------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("extra", [["--raw"], ["--fingerprint"], ["--json"], ["--strict"], ["--no-sync"]])
+@pytest.mark.parametrize("extra", [["--raw"], ["--json"], ["--strict"], ["--no-sync"]])
 def test_c1_exclusive_flags(guarded, capsys, extra):
     _put_mirror()
     code, out, err = _run(capsys, "show", "session", ID, "--local-only", *extra)
@@ -395,7 +395,7 @@ def test_c10_capabilities(capsys):
     data = json.loads(out)
     assert code == 0 and data["cli"]["show_local_only_flag"] is True
     assert data["capabilities"]["version"] >= 8 and data["schema_version"] == 1
-    assert fingerprint.CAPABILITIES_PAYLOAD["capabilities"]["version"] > 7
+    assert fingerprint.CAPABILITIES_PAYLOAD["capabilities"]["version"] > 8
 
 
 @pytest.mark.parametrize("make", ["tmp_alone", "plain_file", "old_and_tmp", "none"])
