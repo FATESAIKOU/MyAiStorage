@@ -583,6 +583,23 @@ def _limit_of(args) -> int | None:
     return raw
 
 
+def _created_at_utc(value):
+    """`created_at` as `YYYY-MM-DDTHH:MM:SSZ`. A quoted string passes through; an
+    unquoted YAML timestamp (a datetime, or its `str()` after the index's JSON
+    round trip) is converted to UTC (naive = UTC), as in #738 PR-1b C-24."""
+    import datetime as dt
+    if isinstance(value, str) and " " in value.strip() and "T" not in value:
+        try:
+            value = dt.datetime.fromisoformat(value.strip())
+        except ValueError:
+            return value
+    if not isinstance(value, dt.datetime):
+        return value
+    if value.tzinfo is not None:
+        value = value.astimezone(dt.timezone.utc)
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
                      in_outbox: bool, missing: bool, with_fingerprint: bool = False) -> dict:
     """One `--json` row (#301): the same session the text line would name, as fields.
@@ -613,7 +630,7 @@ def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
         from agora import fingerprint
         row["content_fingerprint"] = fingerprint.row_fingerprint(paths, ulid, hdr)
     row["parents"] = agora.get("parents") or []
-    row["created_at"] = agora.get("created_at")
+    row["created_at"] = _created_at_utc(agora.get("created_at"))
     return row
 
 

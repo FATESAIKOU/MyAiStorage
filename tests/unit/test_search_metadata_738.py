@@ -34,3 +34,38 @@ def test_pr0_created_at_from_header_and_missing_defaults_to_null(remote, capsys)
     rows = _search_headers(capsys, [present, missing])
     assert rows[present['id']]['created_at'] == '2026-01-02T03:04:05Z'
     assert rows[missing['id']]['created_at'] is None
+
+
+def test_pr0_new_keys_come_last_in_fixed_order(remote, capsys):
+    row = next(iter(_search_headers(capsys, [_header(session_id='order')], '--fingerprint').values()))
+    assert list(row)[-3:] == ['content_fingerprint', 'parents', 'created_at']
+    plain = next(iter(_search_headers(capsys, [_header(session_id='order2')]).values()))
+    assert list(plain)[-2:] == ['parents', 'created_at']
+    assert list(plain)[-3] == 'checked_at'
+
+
+def test_pr0_fork_session_parents_pass_through_verbatim(remote, capsys):
+    hdr = _header(session_id='forked', relation='fork')
+    parents = [{'id': 'agora:01ARZ3NDEKTSV4RRFFQ69G5FAV', 'raw_md5': 'd41d8cd9'}]
+    hdr['agora']['parents'] = parents
+    merged = _header(session_id='merged', relation='merge')
+    merged['agora']['parents'] = parents + [{'id': 'agora:01ARZ3NDEKTSV4RRFFQ69G5FAW', 'raw_md5': 'e'}]
+    rows = _search_headers(capsys, [hdr, merged])
+    assert rows[hdr['id']]['parents'] == parents
+    assert rows[merged['id']]['parents'] == merged['agora']['parents']
+    assert rows[hdr['id']]['relation'] == 'fork'
+
+
+def test_pr0_created_at_is_normalised_to_utc_z(remote, capsys):
+    import datetime as dt
+    cases = {
+        'dt-naive': (dt.datetime(2026, 1, 2, 3, 4, 5), '2026-01-02T03:04:05Z'),
+        'dt-utc': (dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.timezone.utc), '2026-01-02T03:04:05Z'),
+        'dt-offset': (dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.timezone(dt.timedelta(hours=9))),
+                      '2026-01-01T18:04:05Z'),
+        'quoted': ('2026-01-02T03:04:05Z', '2026-01-02T03:04:05Z'),
+    }
+    headers = {k: _header(session_id=k, created_at=v[0]) for k, v in cases.items()}
+    rows = _search_headers(capsys, list(headers.values()))
+    for k, (_, want) in cases.items():
+        assert rows[headers[k]['id']]['created_at'] == want, k
