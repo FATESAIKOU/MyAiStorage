@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from typing import Sequence
 
@@ -69,10 +70,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as exc:
             print(f"memrecall: {exc}", file=sys.stderr)
             return EXIT_USAGE
+    lock = None
     try:
         state_dir = store.resolve_state_dir()
-        st = store.Store(state_dir, create=args.cmd == "index", readonly=args.cmd in ("find", "neighbors"))
+        if args.cmd == "index":
+            lock = store.IndexLock(state_dir)
+            if not lock.acquire():                     # nothing is opened, listed or written (C-28)
+                print("memrecall: another index run is in progress; this one does nothing", file=sys.stderr)
+                return EXIT_OK
+        st = store.Store(state_dir, create=args.cmd == "index", readonly=args.cmd != "index")
     except store.StateDirError as exc:
+        if lock:
+            lock.release()
         print(f"memrecall: {exc}", file=sys.stderr)
         return EXIT_UNAVAILABLE
     try:
@@ -91,13 +100,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"fetched: {res.fetched}\nunindexed: {len(res.unindexed)}\n"
                   f"deferred: {res.deferred}\nblocked: {len(res.blocked)}\ndeleted: {len(res.deleted)}")
             return EXIT_OK
-        c = st.counts()
+        try:
+            with st.read_txn():
+                c = st.counts()
+                last_at, last_ok = st.get_meta("last_run_at"), st.get_meta("last_run_ok")
+        except sqlite3.Error as exc:
+            print(f"memrecall: index unusable: {type(exc).__name__}: rerun memrecall index", file=sys.stderr)
+            return EXIT_UNAVAILABLE
         incomplete = c["unindexed"] > 0
         print(f"{store.INDEX_INCOMPLETE if incomplete else store.INDEX_COMPLETE}\n"
               f"nodes: {c['nodes']}\nunindexed_count: {c['unindexed']}\n"
               f"blocked_count: {c['blocked']}\ndeleted_count: {c['deleted']}\n"
-              f"last_run_at: {st.get_meta('last_run_at') or 'never'}\n"
-              f"last_run_ok: {st.get_meta('last_run_ok') or 'never'}")
+              f"last_run_at: {last_at or 'never'}\n"
+              f"last_run_ok: {last_ok or 'never'}")
         return EXIT_OK
     finally:
         st.close()
+        if lock:
+            lock.release()
