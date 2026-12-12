@@ -185,6 +185,7 @@ def test_c2_bad_writeback_value_is_exit_1_before_any_io(world, env, monkeypatch,
     if not inline:
         monkeypatch.delenv("AGORA_UPLOAD")       # only the pre-sync reads the setting then
     monkeypatch.setenv("AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS", bad)
+    monkeypatch.setattr(cli, "recover_pending", lambda *a, **k: pytest.fail("the recovery ran before the setting was read"))
     code, out, err = run(*argv)
     assert code == cli.EXIT_INPUT and out == "" and "AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS" in err
     assert calls(env) == []
