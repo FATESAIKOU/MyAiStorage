@@ -126,6 +126,9 @@ def _cli_setup(monkeypatch, tmp_path, transport, callback):
     from angareion.config import Config
     from _angareion_fakes import StaticResolver, entity
     cfg = Config(identity='project-pm-w1', config_dir=tmp_path, registry_repo='owner/repo', registry_issue=3, state_dir=tmp_path/'state')
+    import os
+    if not os.environ.get('ANGAREION_IDENTITY'):
+        monkeypatch.setenv('ANGAREION_IDENTITY', 'project-pm-w1')  # #759: reading needs an explicit identity
     monkeypatch.setattr(cli, 'load_config', lambda: cfg)
     monkeypatch.setattr(cli, 'load_token', lambda config: 'fake')
     clients = {}
@@ -535,6 +538,7 @@ def _cli_command(monkeypatch, tmp_path, argv, name):
     from angareion.config import Config
     from _angareion_fakes import StaticResolver, entity
     cfg = Config(identity='project-pm-w1', config_dir=tmp_path, registry_repo='owner/repo', registry_issue=3, state_dir=tmp_path/'state')
+    monkeypatch.setenv('ANGAREION_IDENTITY', 'project-pm-w1')  # #759
     monkeypatch.setattr(cli, 'load_config', lambda: cfg)
     monkeypatch.setattr(cli, 'load_token', lambda config: 'fake')
     def callback(args, config, app, *rest):
