@@ -145,7 +145,7 @@ def _refresh_title_refs(store: Store, ulid: str) -> None:
     """E4 from the title as stored (a blocked node has none, so nothing is derived from it)."""
     node = store.node(ulid)
     title = node["title"] if node is not None and node["block_reason"] is None else None
-    store.set_refs(ulid, "title", [r for r in graph.extract_refs(title) if r[0] == graph.TICKET] if title else [])
+    store.set_refs(ulid, "title", graph.extract_title_refs(title) if title else [])
 
 
 def _is_failed(node) -> bool:
