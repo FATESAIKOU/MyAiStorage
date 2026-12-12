@@ -156,10 +156,10 @@ def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.ti
 
 
 def _needs_show(node, row: dict, role: str | None) -> bool:
+    # a row in the outbox is stored with no list_fp and no updated_at (its fingerprint may be
+    # newer than the mirror, C-20), so neither key matches and it is fetched until it leaves
     if node is None or node["state"] in ("deleted", "unindexed"):
         return True
-    if row.get("in_outbox"):
-        return True                       # fingerprint may be newer than the mirror (C-20)
     fp = row.get("content_fingerprint")
     if fp is not None:
         if fp != node["list_fp"]:
@@ -194,7 +194,7 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
         store.upsert_node(ulid, state="unindexed", note="created_at_missing", **meta)
         result.unindexed.append(ulid)
         return
-    fields = dict(meta, updated_at=row.get("updated_at"),
+    fields = dict(meta, updated_at=None if row.get("in_outbox") else row.get("updated_at"),
                   list_fp=None if row.get("in_outbox") else row.get("content_fingerprint"),
                   indexed_at=t, deleted_at=None)
     if role is not None:

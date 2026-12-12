@@ -338,3 +338,14 @@ def test_chunking_splits_long_text_and_keeps_every_line():
     chunks = indexer.chunk_text(text, 200)
     assert len(chunks) > 5 and all(len(c) <= 200 for c in chunks)
     assert "\n".join(chunks) == text
+
+
+def test_c20_in_outbox_row_with_null_fingerprint_is_fetched_every_round(world):
+    world.put(ULID_A, fp=None, in_outbox=True)
+    world.run()
+    world.run()
+    assert world.shows() == 2                   # same updated_at, yet asked again while in the outbox
+    world.put(ULID_A, fp=None, in_outbox=False)
+    world.run()
+    world.run()
+    assert world.shows() == 3                   # out of the outbox: the updated_at rule skips it
