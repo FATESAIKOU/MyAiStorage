@@ -25,6 +25,21 @@ def _drive_tree(env):
     return tree(env / "agora")
 
 
+def _merge_ids(ulid):
+    """Two different sources for `merge`. The second ID must differ from the first even when the
+    random ULID already ends in "0" (replacing the last char with "0" would then repeat it)."""
+    other = "1" if ulid[-1] != "1" else "2"
+    return [_id(ulid), _id(ulid[:-1] + other)]
+
+
+def test_merge_ids_stay_distinct_when_the_ulid_ends_in_zero():
+    """Deterministic repro of the 1/32 flake: a ULID ending in "0" must not yield a duplicate."""
+    ulid = "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+    first, second = _merge_ids(ulid)
+    assert first != second, (first, second)
+    assert _merge_ids(ULID_X)[0] != _merge_ids(ULID_X)[1]
+
+
 # ---- C-14 (A): the pre-sync gives up, the write goes on ----------------------------------
 
 @pytest.mark.parametrize("argv_of", [
@@ -87,7 +102,7 @@ def test_c14_a_every_listed_command_uses_the_presync_helper(world, env, monkeypa
 
     monkeypatch.setattr(cli, "_presync", spy)
     monkeypatch.setattr(store, "seen_current", lambda *a, **k: None)     # continue: the directed look did not settle it
-    ids = [] if action == "import" else [_id(ulid)] + ([_id(ulid)[:-1] + "0"] if action == "merge" else [])
+    ids = [] if action == "import" else _merge_ids(ulid) if action == "merge" else [_id(ulid)]
     run(action, "session", *ids, *extra)
     assert len(seen) == 1, (action, seen)
 
