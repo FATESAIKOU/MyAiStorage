@@ -236,7 +236,8 @@ def test_r2_only_a_single_short_fully_parsed_page_becomes_a_validator(tmp_path, 
 
     _read_and_commit(_app(transport, state, resolver=resolver))
 
-    expected_keys = 1 if shape == "ninety-nine" else 0
+    # #767: a rollover channel validates page by page, so both of its quiet pages are candidates.
+    expected_keys = {"ninety-nine": 1, "rollover": 2}.get(shape, 0)
     assert len(_stored_keys(state)) == expected_keys, f"{shape}: wrong number of validator candidates"
 
 
