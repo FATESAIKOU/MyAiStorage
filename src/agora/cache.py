@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import time
 from datetime import datetime
 from pathlib import Path
@@ -318,28 +319,35 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
     # every 10 seconds it says why it is still waiting.
     # The lock is taken without blocking, or that saying could never happen (review R7).
     held, said_at = None, time.monotonic()
-    while held is None:
-        try:
-            drive.check_deadline("等鎖")
-        except store.DeadlineExceeded as e:
-            e.holder = store.upload_holder_snapshot(paths)
-            raise
-        held = store.hold_upload_lock(paths)
-        if held is None:
-            if time.monotonic() - said_at >= WAIT_SAY_EVERY:
-                _line("背景上傳中，還在等…")
-                said_at = time.monotonic()
-            time.sleep(min(0.2, deadline.remaining()) if deadline is not None else 0.2)
-    with held:
+    try:
+        while held is None:
+            try:
+                drive.check_deadline("等鎖")
+            except store.DeadlineExceeded as e:
+                e.holder = store.upload_holder_snapshot(paths)
+                raise
+            # A pending SIGTERM must be raised only after `held` has the handle,
+            # so the surrounding finally can always release a newly acquired lock.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                held = store.hold_upload_lock(paths)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            if held is None:
+                if time.monotonic() - said_at >= WAIT_SAY_EVERY:
+                    _line("背景上傳中，還在等…")
+                    said_at = time.monotonic()
+                time.sleep(min(0.2, deadline.remaining()) if deadline is not None else 0.2)
         drive.check_deadline("等鎖")
         store.restore_done(paths, selected)
         staged = store.outbox_ulids(paths, selected)
-        left = store.push_outbox(drive, paths, selected=selected)   # staged writes first; those are the same sessions
-        # Anything asked for that appeared while we were sending goes in this same lock
-        # (G1): `upload_batch` works on the whole outbox, and outside the lock that is
-        # push and the background on the same outbox at once.
+        left = store.push_outbox(drive, paths, selected=selected)
+        # A selected session staged after the snapshot still goes under this lock.
         if any(_arrived_late(i, agents, staged, paths) for i in wanted):
             left = sorted(set(left) | set(store.upload_batch(drive, paths, selected=selected)))
+    finally:
+        if held is not None:
+            held.close()
     if left:
         _line(f"outbox 還有 {len(left)} 筆沒上傳成功")
     drive.check_deadline("列表")

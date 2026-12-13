@@ -1420,10 +1420,12 @@ class _UploadLock:
     def close(self):
         if not self._lock.closed:
             try:
-                self._diagnostic.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self._lock.close()
+                try:
+                    self._diagnostic.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            finally:
+                self._lock.close()
 
 
 def upload_holder_snapshot(paths: Paths) -> str:
