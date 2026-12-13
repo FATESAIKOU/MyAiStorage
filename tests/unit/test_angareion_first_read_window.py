@@ -526,3 +526,28 @@ def test_c9_wait_cache_distinguishes_window_scope_and_page():
     assert "If-None-Match" not in transport.headers[-1]
     assert not check(replace(CHANNEL, issue=11), FLOOR)
     assert "If-None-Match" not in transport.headers[-1]
+
+
+def test_c1_no_targets_does_not_resolve_invalid_setting(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "invalid")
+    resolver = StaticResolver([])
+    app = Angareion(FakeBackend(resolver), CursorStore(tmp_path, ME), resolver, ME, wall_clock=lambda: NOW)
+    assert app.read(Target(recipient=ME)).messages == []
+    assert app.wait(Target(recipient=ME), 0) is False
+
+
+def test_c9_finding_message_does_not_advance_wait_scan():
+    import json
+    from angareion.backend import MemoryETagCache
+    from angareion.github import GitHubIssuesBackend, HttpResponse
+    from angareion.messages import serialize_message
+    message = Message(from_="example-pm-w1", to=ME, channel="general", content="new", id="01J00000000000000000000001")
+    payload = json.dumps([{"id": 1, "created_at": FLOOR, "body": serialize_message(message)}]).encode()
+    class Transport:
+        def request(self, method, url, headers=None, body=None, timeout=None):
+            return HttpResponse(200, {}, payload)
+    resolver = StaticResolver([CHANNEL])
+    backend = GitHubIssuesBackend(resolver, transport=Transport())
+    scan = {}
+    assert backend.check(CHANNEL, Cursor(), window=FLOOR, window_cache=MemoryETagCache(), window_scan=scan)
+    assert scan == {}
