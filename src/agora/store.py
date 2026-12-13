@@ -748,7 +748,12 @@ class Drive:
             raise _deadline_error(deadline, self.stage or (args[0] if args else "rclone"))
         cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false"]
         if root:
-            cmd += ["--drive-root-folder-id", self.folder_id()]
+            try:
+                cmd += ["--drive-root-folder-id", self.folder_id()]
+            except DeadlineExceeded as e:
+                if self.stage:
+                    e.op = self.stage
+                raise
         default_limit = RCLONE_COPY_TIMEOUT if args and args[0] in ("copy", "copyto", "move", "moveto") else RCLONE_LIST_TIMEOUT
         raw_limit = os.environ.get(RCLONE_CALL_TIMEOUT_ENV, "")
         if raw_limit:
