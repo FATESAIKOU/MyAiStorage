@@ -184,6 +184,8 @@ def pull(paths: store.Paths, ids: list[str], agents: dict, *,
                 else:
                     _drop_reading(paths, kind, bare)   # the agent really lost it (review M2)
             done, skipped = done + (not fresh), skipped + fresh
+        except store.DeadlineExceeded:
+            raise
         except Exception as e:      # one session must not stop the rest (review K5)
             failed += 1
             _line(f"{session_id} 拉不到：{e}")
@@ -283,7 +285,7 @@ def _pull_agora(paths: store.Paths, drive: store.Drive, index: store.Index,
 
 
 def push(paths: store.Paths, ids: list[str], agents: dict, *,
-         not_exist_upload: bool = False) -> tuple[int, int]:
+         not_exist_upload: bool = False, deadline=None) -> tuple[int, int]:
     """`agora push session <agora id>…`: send the given sessions to Drive; (pushed, failed).
 
     Only `session.md` and the raw its header names go up (R7), and only for the
@@ -292,36 +294,55 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
     anyone deciding to - so it gets one line and nothing happens (review Q1).
     """
     wanted = list(dict.fromkeys(ids))   # the same id twice is one job, one line (S2-7)
-    drive = store.Drive(paths)
+    drive = store.Drive(paths, deadline=deadline)
+    selected = set()
+    for item in wanted:
+        try:
+            kind, ulid = _split(item, agents)
+            if kind == "agora" and store._ULID_NAME.fullmatch(ulid):
+                selected.add(ulid)
+        except ValueError:
+            pass
     # The lock, and wait for it: push is the one command whose contract is "it is on
     # Drive when this returns" (N2). No timeout - one throttled rclone call alone can
     # take 50 seconds - but Ctrl-C still gets out, and every 10 seconds it says why.
     # The lock is taken without blocking, or that saying could never happen (review R7).
     held, said_at = None, time.monotonic()
     while held is None:
+        try:
+            drive.check_deadline("等鎖")
+        except store.DeadlineExceeded as e:
+            e.holder = store.upload_holder_snapshot(paths)
+            raise
         held = store.hold_upload_lock(paths)
         if held is None:
             if time.monotonic() - said_at >= WAIT_SAY_EVERY:
                 _line("背景上傳中，還在等…")
                 said_at = time.monotonic()
-            time.sleep(0.2)
+            time.sleep(min(0.2, deadline.remaining()) if deadline is not None else 0.2)
     with held:
-        staged = store.outbox_ulids(paths)
-        left = store.push_outbox(drive, paths)   # staged writes first; those are the same sessions
+        drive.check_deadline("等鎖")
+        store.restore_done(paths, selected)
+        staged = store.outbox_ulids(paths, selected)
+        left = store.push_outbox(drive, paths, selected=selected)   # staged writes first; those are the same sessions
         # Anything asked for that appeared while we were sending goes in this same lock
         # (G1): `upload_batch` works on the whole outbox, and outside the lock that is
         # push and the background on the same outbox at once.
         if any(_arrived_late(i, agents, staged, paths) for i in wanted):
-            left = sorted(set(left) | set(store.upload_batch(drive, paths)))
+            left = sorted(set(left) | set(store.upload_batch(drive, paths, selected=selected)))
     if left:
         _line(f"outbox 還有 {len(left)} 筆沒上傳成功")
+    drive.check_deadline("列表")
     listing = store._listing_with_md5(drive)   # offline: every id here fails, and says so
     done = failed = 0
     fresh: "bool | store.StoreError | None" = None     # `_fresh_drive`'s answer, asked at most once
     for k, agora_id in enumerate(wanted, 1):
         store.progress("push", k, len(wanted))
         try:
+            drive.check_deadline("本機處理")
             kind, ulid = _split(agora_id, agents)
+            if kind == "agora" and not store._ULID_NAME.fullmatch(ulid):
+                raise ValueError(f"無效的 agora session id：{agora_id}")
             if kind != "agora":
                 raise ValueError(f"push 只吃 agora 的 session id，收到 {agora_id}")
             if ulid in store.queued_for_trash(paths):   # M5/N10: on its way to the trash
@@ -347,6 +368,8 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                         try:
                             _fresh_drive(drive, _revive_count(paths, wanted, agents))
                             fresh = True
+                        except store.DeadlineExceeded:
+                            raise
                         except store.StoreError as e:
                             fresh = e
                     if isinstance(fresh, store.StoreError):
@@ -358,6 +381,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
         except Exception as e:      # one session must not stop the rest (review K5)
             failed += 1
             _line(f"{agora_id} 傳不上去：{e}")
+    drive.check_deadline("本機處理")
     return done, failed
 
 
@@ -393,6 +417,8 @@ def _fresh_drive(drive: store.Drive, count: int) -> None:
         if not any(isinstance(e, dict) and e.get("ID") == root_id for e in mine):
             raise store.StoreError(f"設定的 root 資料夾 {root_id} 在 Drive 上找不到")
         children = json.loads(drive._run("lsjson", "gdrive:", "--dirs-only") or "[]")
+    except store.DeadlineExceeded:
+        raise
     except store.StoreError as e:
         raise store.StoreError(refuse.format(why=e)) from None
     except ValueError as e:

@@ -33,6 +33,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2436,7 +2437,7 @@ def _unheld(path: Path) -> bool:
 def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                     only: str | None = None,
                     report: str | None = None,
-                    deadline: dl.Deadline | None = None) -> str | None:
+                    deadline: dl.Deadline | None = None, strict_deadline: bool = False) -> str | None:
     """Finish continue runs whose agora and agent both ended before collecting (S3).
 
     The lock is held by agora and inherited by the agent (pass_fds), so it is
@@ -2458,6 +2459,8 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
     left exactly as they are (not renamed, not quarantined) with one `補存延後` line each.
     None - every other command - finishes records as it always did.
     """
+    if strict_deadline and deadline is not None and deadline.expired():
+        raise store._deadline_error(deadline, "復原")
     if not paths.pending.exists():
         return None
     reason: str | None = None
@@ -2466,6 +2469,8 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
         if store.now() - tmp.stat().st_mtime > 86400:
             tmp.unlink(missing_ok=True)
     for path in sorted(paths.pending.glob("*.json")):
+        if strict_deadline and deadline is not None and deadline.expired():
+            raise store._deadline_error(deadline, "復原")
         if only is not None and not notice_only and path.stem != only:
             if _unheld(path):   # #608 C-1: someone else's record - counted, never read or touched
                 skipped += 1
@@ -2501,7 +2506,10 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
             try:
                 saved, _, _ = _final_write(run, load_agent(record["agent"]))
             except store.DeadlineExceeded:
-                _restore_pending_name(run)   # unsaved, and nothing about it was decided: it stays
+                _restore_pending_name(run)
+                if strict_deadline:
+                    raise
+                # unsaved, and nothing about it was decided: it stays
                 print(f"[agora] 補存延後：{path.stem}（期限用完，下次再試）", file=sys.stderr)
                 if path.stem == report:
                     reason = "期限用完"
@@ -3630,7 +3638,8 @@ def _pull_or_push(args, paths: store.Paths, action: str) -> int:
     flag = "not_exist_delete" if action == "pull" else "not_exist_upload"
     done, failed = getattr(cache, action)(paths, _ids_of(args, action),
                                          {name: load_agent(name) for name in AGENTS},
-                                         **{flag: getattr(args, flag)})
+                                         **{flag: getattr(args, flag)},
+                                         **(_kw(deadline=getattr(args, "deadline", None)) if action == "push" else {}))
     print(f"[agora] {'拉下' if action == 'pull' else '寫回'} {done} 個"
           + (f"，{failed} 個失敗" if failed else ""))
     if action == "push":
@@ -3893,7 +3902,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--not-exist-delete", action="store_true",
                    help="pull：給的 id 雲端沒有時，刪掉本機的副本（agent 的 id 是刪它的全文快取）")
     p.add_argument("--not-exist-upload", action="store_true",
-                   help="push：給的 id 雲端沒有時，把它傳回去")
+                   help="push：給的 id 雲端沒有時，把它傳回去；只推指定項，總期限預設 240 秒，逾時 exit 11")
     return p
 
 
@@ -3995,7 +4004,9 @@ def _prepare_deadlines(args, cas: bool) -> None:
     """
     args.deadline = None
     _UPLOAD_BUDGET["on"] = args.action in _WRITEBACK_ACTIONS
-    if args.action == "show" and not args.no_sync:
+    if args.action == "push":
+        args.deadline = dl.from_env(dl.PUSH_ENV, dl.PUSH_DEFAULT)
+    elif args.action == "show" and not args.no_sync:
         args.deadline = _remote_deadline()
     elif args.action == "search" and args.strict and not args.no_sync:
         args.deadline = _remote_deadline()
@@ -4008,7 +4019,7 @@ def _prepare_deadlines(args, cas: bool) -> None:
 
 
 def _default_deadline_op(args) -> str:
-    return {"show": "show", "search": "search-strict", "edit": "presync-strict", "delete": "presync-strict",
+    return {"push": "push", "show": "show", "search": "search-strict", "edit": "presync-strict", "delete": "presync-strict",
             "continue": "presync-strict"}.get(args.action, "presync")
 
 
@@ -4022,9 +4033,25 @@ def _default_deadline_id(args) -> str | None:
     return None
 
 
+class _PushTerminated(BaseException):
+    pass
+
+
 def main(argv: list[str] | None = None) -> int:
     publish.OWNER_MISMATCH.clear()
-    return _owner_mismatch_exit(_main(argv))
+    actual = sys.argv[1:] if argv is None else argv
+    if not actual or actual[0] != "push" or threading.current_thread() is not threading.main_thread():
+        return _owner_mismatch_exit(_main(argv))
+    old_handler = signal.getsignal(signal.SIGTERM)
+    def terminate(signum, frame):
+        raise _PushTerminated()
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        return _owner_mismatch_exit(_main(argv))
+    except _PushTerminated:
+        return 128 + signal.SIGTERM
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -4136,7 +4163,10 @@ def _main(argv: list[str] | None = None) -> int:
             # refused anyway, so it keeps the finish of every record (only=None).
             only = report if report is not None and args.agent else None
             args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync, only=only, report=report,
-                                                  **_kw(deadline=args.deadline))
+                                                  **_kw(deadline=args.deadline),
+                                                  **({"strict_deadline": True} if args.action == "push" else {}))
+            if args.action == "push" and args.deadline.expired():
+                raise store._deadline_error(args.deadline, "復原")
             for line in store.take_notices(paths):
                 print(f"[agora] {line}", file=sys.stderr)
             if waiting := store.outbox_count(paths):
@@ -4168,7 +4198,15 @@ def _main(argv: list[str] | None = None) -> int:
         # C-13: the command's remote budget ran out where nothing could carry on without it.
         _deadline_marker(getattr(e, "cli_op", None) or _default_deadline_op(args), e,
                          getattr(e, "cli_id", None) or _default_deadline_id(args))
-        print(f"[agora] 遠端期限用完，沒有完成（{e}）", file=sys.stderr)
+        if args.action == "push":
+            try:
+                count = str(store.outbox_count(paths))
+            except OSError:
+                count = "unknown"
+            holder = f"；{e.holder}" if getattr(e, "holder", None) else ""
+            print(f"[agora] push 期限用完：階段 {e.op or '本機處理'}，outbox {count} 筆，已過 {int(e.elapsed)} 秒{holder}", file=sys.stderr)
+        else:
+            print(f"[agora] 遠端期限用完，沒有完成（{e}）", file=sys.stderr)
         return EXIT_DEADLINE
     except (h.HeaderError, store.StoreError, AgentError) as e:
         print(f"[agora] {e}", file=sys.stderr)

@@ -28,6 +28,8 @@ CAPABILITIES_PAYLOAD = {
         "lease_owner_env_name": lease.OWNER_ENV,
         "publish_results_jsonl": True,
         "publish_results_file": publish_results.RESULTS_FILE,
+        "push_deadline_env": deadline.PUSH_ENV,
+        "rclone_call_timeout_env": store.RCLONE_CALL_TIMEOUT_ENV,
         "remote_deadline_env": deadline.REMOTE_ENV,                       # #744 PR-B C-18
         "writeback_sync_deadline_env": deadline.WRITEBACK_SYNC_ENV,
     },

@@ -632,9 +632,20 @@ def _communicate(cmd: list[str], timeout: float | None) -> "subprocess.Completed
     a short grace, then KILL, then reap. Only the pid we just started is touched - never
     a name match, never the caller's own group. Raises `TimeoutExpired` after cleaning up.
     """
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, start_new_session=True)
+    # Defer SIGTERM until the newly created process has a handle guarded by cleanup.
+    mask = None
+    if hasattr(signal, "pthread_sigmask"):
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
+    except BaseException:
+        if mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        raise
+    try:
+        if mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         out, err = proc.communicate(timeout=timeout)
     except BaseException:                  # a timeout, or the caller being interrupted
         _stop_group(proc)
@@ -696,8 +707,15 @@ class Drive:
         self.rclone = os.environ.get("AGORA_RCLONE", "rclone")
         self.conf = paths.config / "rclone.conf"
         self.settings_file = paths.config / "config.json"
+        self.stage = None
         self.fetched = 0                  # downloads so far: pull tells a skip from a pull (P3)
         self.settings = json.loads(self.settings_file.read_text()) if self.settings_file.exists() else {}
+
+    def check_deadline(self, stage: str | None = None) -> None:
+        if stage is not None:
+            self.stage = stage
+        if self.deadline is not None and self.deadline.expired():
+            raise _deadline_error(self.deadline, self.stage)
 
     def known_root(self) -> str | None:
         """Return the configured root ID without changing settings or contacting Drive."""
@@ -712,7 +730,7 @@ class Drive:
     def _run(self, *args: str, root: bool = True, timeout: float | None = None) -> str:
         deadline = self.deadline
         if deadline is not None and deadline.expired():     # C-3: before anything, rclone not started
-            raise _deadline_error(deadline, args[0] if args else "rclone")
+            raise _deadline_error(deadline, self.stage or (args[0] if args else "rclone"))
         cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false"]
         if root:
             cmd += ["--drive-root-folder-id", self.folder_id()]
@@ -731,7 +749,7 @@ class Drive:
         if deadline is not None:
             limit = deadline.remaining() if limit is None else min(limit, deadline.remaining())
             if limit <= 0:
-                raise _deadline_error(deadline, args[0] if args else "rclone")
+                raise _deadline_error(deadline, self.stage or (args[0] if args else "rclone"))
         try:
             # DEVNULL, and never a prompt: a periodic write-back runs while the agent
             # owns the terminal, and rclone waiting for a password to be typed would
@@ -740,7 +758,7 @@ class Drive:
             proc = _communicate(cmd + list(args), limit)
         except subprocess.TimeoutExpired:   # a look that took too long says nothing either way (#600)
             if deadline is not None and deadline.expired():
-                raise _deadline_error(deadline, args[0]) from None
+                raise _deadline_error(deadline, self.stage or (args[0] if args else "rclone")) from None
             raise StoreError(f"rclone {args[0]} 超過 {limit:g} 秒沒有回應") from None
         except OSError as e:   # rclone missing or not executable: a Drive problem, not a bad file (R1)
             raise StoreError(f"叫不起 rclone（{self.rclone}）：{e}") from None
@@ -757,6 +775,7 @@ class Drive:
                 raise StoreError(_UNREADABLE_REPLY) from None
             raise StoreError(f"rclone {args[0]} 失敗（rc={proc.returncode}）：{err.strip()[-300:]}",
                              returncode=proc.returncode)
+        self.check_deadline()
         # rc=0: stderr is not read at all - a bad byte there must not fail a working run
         # (#634 C-18). Show it one day with "replace", for diagnosis only.
         return out
@@ -1366,6 +1385,41 @@ def queued_for_trash(paths: Paths) -> set[str]:
     return {p.name for p in paths.trash_queue.iterdir() if p.is_file()}
 
 
+class _UploadLock:
+    """File-compatible lock with a separate, best-effort diagnostic snapshot."""
+    def __init__(self, lock, diagnostic: Path):
+        self._lock, self._diagnostic = lock, diagnostic
+
+    def __getattr__(self, name):
+        return getattr(self._lock, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if not self._lock.closed:
+            try:
+                self._diagnostic.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._lock.close()
+
+
+def upload_holder_snapshot(paths: Paths) -> str:
+    try:
+        data = json.loads((paths.state / "upload.lock.info").read_text())
+        pid, started = data["pid"], data["started"]
+        if not isinstance(pid, int) or pid <= 0 or not isinstance(started, (int, float)) or not math.isfinite(started):
+            raise ValueError
+        age = max(0, int(time.time() - started))
+        return f"持鎖行程 PID {pid} 已存活約 {age} 秒，可能卡住（快照可能過期；見 docs/design-notes/777-push-deadline.md）"
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return "持有者未知（快照可能過期）"
+
+
 def hold_upload_lock(paths: Paths, blocking: bool = False):
     """The upload lock, or None when somebody else has it.
 
@@ -1386,7 +1440,12 @@ def hold_upload_lock(paths: Paths, blocking: bool = False):
         lock.truncate(0)      # #728 C-5: whatever the previous holder (a crash too) left is not ours
     except OSError:
         pass
-    return lock          # closing the file lets the flock go, so `with` is the protocol
+    diagnostic = paths.state / "upload.lock.info"
+    try:
+        write_atomic(diagnostic, json.dumps({"pid": os.getpid(), "started": time.time()}))
+    except OSError:
+        pass
+    return _UploadLock(lock, diagnostic)
 
 
 def uploader_is_running(paths: Paths) -> bool:
@@ -1398,7 +1457,7 @@ def uploader_is_running(paths: Paths) -> bool:
     return False
 
 
-def restore_done(paths: Paths) -> None:
+def restore_done(paths: Paths, selected: set[str] | None = None) -> None:
     """Put back `.done-<ULID>` folders an uploader left behind, so they go again.
 
     Only by whoever has just taken the upload lock - the background, at the start of
@@ -1410,7 +1469,9 @@ def restore_done(paths: Paths) -> None:
     if not paths.outbox.exists():
         return
     for done in paths.outbox.glob(".done-*"):
-        _put_back(done, paths.outbox / done.name[len(".done-"):])
+        ulid = done.name[len(".done-"):]
+        if selected is None or ulid in selected:
+            _put_back(done, paths.outbox / ulid)
 
 
 def _restorable_old(paths: Paths) -> dict[str, Path]:
@@ -1469,7 +1530,7 @@ def _finish_crashed_swap(paths: Paths, ulid: str, folder: Path, tmp: Path, old: 
     shutil.rmtree(old, ignore_errors=True)
 
 
-def outbox_ulids(paths: Paths) -> set[str]:
+def outbox_ulids(paths: Paths, selected: set[str] | None = None) -> set[str]:
     """The ULIDs waiting in the outbox. Never touches the upload lock (T3-sec3 R6).
 
     Only an entry named exactly after its ULID counts; a plain `.old-` is put back here,
@@ -1478,8 +1539,11 @@ def outbox_ulids(paths: Paths) -> set[str]:
     if not paths.outbox.exists():
         return set()
     for ulid, old in _restorable_old(paths).items():
+        if selected is not None and ulid not in selected:
+            continue
         old.rename(paths.outbox / ulid)   # a stage crashed mid-swap: keep the previous complete entry
-    return {p.name for p in paths.outbox.iterdir() if p.is_dir() and not p.name.startswith(".")}
+    return {p.name for p in paths.outbox.iterdir() if p.is_dir() and not p.name.startswith(".")
+            and (selected is None or p.name in selected)}
 
 
 def outbox_folders(paths: Paths) -> dict[str, Path]:
@@ -2609,7 +2673,7 @@ def _warn_legacy_once(paths: Paths, ulid: str, say, notices: bool, corrupt: bool
         pass
 
 
-def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -> list[str]:
+def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *, selected: set[str] | None = None) -> list[str]:
     """Send the whole outbox in a fixed number of rclone calls (spec「一批只連固定幾次 Drive」).
 
     raws first, then session.md: a reader tells a version is finished by its session.md,
@@ -2629,12 +2693,12 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
     from agora import publish_results   # function-local, like `publish`
     rec = publish_results.ResultRecorder(paths, background=notices)
     try:
-        return _upload_batch(drive, paths, warn, notices, rec)
+        return _upload_batch(drive, paths, warn, notices, rec, selected)
     finally:
         rec.flush()
 
 
-def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[str]:
+def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected: set[str] | None = None) -> list[str]:
     from agora import publish          # function-local: publish imports this module
     say = warn
     left = []
@@ -2643,9 +2707,10 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
     sent_bases = {}         # {ulid: the base the entry was read with} (#695 C-6, publish.rebase_waiting)
     unpaired = set()        # IDs whose marker changed while their documents were read (#695 C-6, J-31)
     manifests = {}          # {ulid: [segment dicts]} of every entry that has a raw
-    started_with = sorted(outbox_ulids(paths))
+    started_with = sorted(outbox_ulids(paths, selected))
     rec.begin(started_with)        # #729: the IDs this round owes a result line
     for ulid in started_with:
+        drive.check_deadline("本機處理")
         folder = paths.outbox / ulid
         try:
             base_before = update_base(folder)
@@ -2678,6 +2743,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
     if updates:
         # L7: an update needs its id to still be there, or we would put back what
         # another machine deleted.
+        drive.check_deadline("列表")
         remote = _listing_with_md5(drive)
         if isinstance(remote, StoreError):
             # V6 (PM): not being able to see is not seeing it there either. Sending now
@@ -2740,6 +2806,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         # and fast now that a pass sends only what each entry names (review N1).
         # What is still left over - one call between this look and the copies - is
         # written down in the design's Risks; the next round's L7 catches it.
+        drive.check_deadline("列表")
         again = _listing_with_md5(drive)
         if isinstance(again, dict):
             # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
@@ -2880,7 +2947,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         segment_files = [f"{u}/{seg['file']}" for u in entries for seg in cuts[u]]
         if segment_files:
             try:
+                drive.check_deadline("copy raw")
                 _copy_batch(drive, paths, segment_files, source=batch_dir)
+                drive.check_deadline()
             except DeadlineExceeded:
                 raise                  # #744 C-22: inline upload out of budget; entries stay in the outbox
             except StoreError as e:
@@ -2894,6 +2963,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         sessions = list(entries)
         if sessions:
             try:
+                drive.check_deadline("copy session.md")
                 _copy_batch(drive, paths, [f"{u}/session.md" for u in sessions],
                             source=batch_dir)
             except DeadlineExceeded:
@@ -2907,7 +2977,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         if batch_dir is not None:
             shutil.rmtree(batch_dir, ignore_errors=True)
 
+    drive.check_deadline("確認列表")
     remote = _listing_with_md5(drive)
+    drive.check_deadline()
     listed = isinstance(remote, dict)
     # C-14 (#633): a listing that could not be read is not "Drive has no sessions/"; the
     # two are said differently below. Either way nothing leaves the outbox.
@@ -2917,6 +2989,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         remote = {}           # nothing confirmed, so nothing leaves the outbox
     confirmed = []               # (ulid, manifest, the folder's listing) of what left the outbox
     for ulid, (sent_md5, sent_name, sent_raw) in entries.items():
+        drive.check_deadline("本機確認")
         folder = paths.outbox / ulid
         files = remote.get(ulid) or {}
         if files.get("session.md") != sent_md5:
@@ -3199,13 +3272,13 @@ def _put_back(done: Path, folder: Path) -> None:
             shutil.rmtree(done, ignore_errors=True)
 
 
-def push_outbox(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -> list[str]:
+def push_outbox(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *, selected: set[str] | None = None) -> list[str]:
     """Send the outbox in one batch; return the ULIDs still waiting (they stay).
 
     `warn` is where the per-entry failures go when a caller wants its own sink -
     the interactive mode's waiting window, which does not see our stderr (review L5).
     """
-    return upload_batch(drive, paths, warn=warn, notices=notices)
+    return upload_batch(drive, paths, warn=warn, notices=notices, selected=selected)
 
 
 def bad_count(paths: Paths) -> int:
