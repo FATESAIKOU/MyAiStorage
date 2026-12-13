@@ -131,8 +131,8 @@ def _stage_after_push_looked(paths, monkeypatch, ulid, title="推送途中才寫
     second upload path was written for."""
     real = store.push_outbox
 
-    def push_outbox_then_stage(drive, paths_, warn=store.warn):
-        left = real(drive, paths_, warn)
+    def push_outbox_then_stage(drive, paths_, warn=store.warn, *, selected=None):
+        left = real(drive, paths_, warn, selected=selected)
         folder = store.stage(paths_, _kept_header(ulid, title), f"## user\n{title}\n", b'{"v": 2}')
         store.remember(paths_, folder)
         return left
@@ -171,9 +171,9 @@ def test_push_sends_a_late_entry_while_holding_the_upload_lock(env, monkeypatch,
     real_batch = store.upload_batch
     held = []
 
-    def spy(drive, paths_, warn=store.warn, notices=False):
+    def spy(drive, paths_, warn=store.warn, notices=False, *, selected=None):
         held.append(store.uploader_is_running(paths_))
-        return real_batch(drive, paths_, warn, notices)
+        return real_batch(drive, paths_, warn, notices, selected=selected)
 
     monkeypatch.setattr(store, "upload_batch", spy)
 

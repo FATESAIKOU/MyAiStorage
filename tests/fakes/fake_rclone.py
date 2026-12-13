@@ -170,6 +170,10 @@ def _pre_call_hooks(argv):
         first = int(os.environ.get("FAKE_RCLONE_DELAY_AFTER", "0"))
         count = int(os.environ.get("FAKE_RCLONE_DELAY_COUNT", "0"))      # 0: every matching call from `first` on
         if seen >= first and (not count or seen < first + count):
+            ready = os.environ.get("FAKE_RCLONE_READY_FIFO")
+            if ready:
+                with open(ready, "w") as fifo:
+                    fifo.write("ready\n")
             time.sleep(float(os.environ.get("FAKE_RCLONE_DELAY_SECONDS", "0")))
 
 if os.environ.get("FAKE_RCLONE_HOLD") and "lsjson" in sys.argv[1:] and "-R" in sys.argv[1:]:

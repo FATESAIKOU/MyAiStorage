@@ -1,0 +1,335 @@
+import _guard
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from agora import background, cache, cli, deadline, store
+from agora.errors import InputError
+from test_cache import drive, _header, sessions_on  # noqa: F401
+from test_upload_batch import env, _stage  # noqa: F401
+
+
+class Clock:
+    def __init__(self):
+        self.value = 0.0
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += seconds
+
+
+def test_push_budget_setting_is_checked_only_for_push(monkeypatch):
+    args = SimpleNamespace(action='push')
+    monkeypatch.delenv(deadline.PUSH_ENV, raising=False)
+    cli._prepare_deadlines(args, False)
+    assert args.deadline.budget() == 240
+    monkeypatch.setenv(deadline.PUSH_ENV, '73')
+    cli._prepare_deadlines(args, False)
+    assert args.deadline.budget() == 73
+    monkeypatch.setenv(deadline.PUSH_ENV, 'invalid')
+    with pytest.raises(InputError):
+        cli._prepare_deadlines(args, False)
+    cli._prepare_deadlines(SimpleNamespace(action='pull'), False)
+
+
+@pytest.mark.parametrize('value', ['0', '-1', 'nan', 'inf', '86401'])
+def test_bad_push_budget_fails_before_recovery(monkeypatch, capsys, value):
+    monkeypatch.setenv(deadline.PUSH_ENV, value)
+    monkeypatch.setattr(cli, 'recover_pending', lambda *a, **kw: pytest.fail('recovery started'))
+    assert cli.main(['push', 'session', '01ARZ3NDEKTSV4RRFFQ69G5FAV']) == 1
+    assert deadline.PUSH_ENV in capsys.readouterr().err
+
+
+def test_push_only_selected_outbox_and_done_are_touched(drive):
+    paths = store.Paths.from_env()
+    first, other = _header(), _header()
+    a, b = first['id'][6:], other['id'][6:]
+    store.stage(paths, first, '## user\na\n', b'a')
+    store.stage(paths, other, '## user\nb\n', b'b')
+    (paths.outbox / b).rename(paths.outbox / ('.done-' + b))
+    assert cache.push(paths, [a, 'agora:' + a], {}) == (1, 0)
+    assert (sessions_on(drive) / a / 'session.md').exists()
+    assert not (sessions_on(drive) / b).exists()
+    assert (paths.outbox / ('.done-' + b)).exists()
+
+
+def test_wait_for_lock_uses_remaining_budget_and_reports_holder(monkeypatch, tmp_path):
+    clock = Clock()
+    d = deadline.Deadline(.45, clock=clock)
+    waits = []
+    monkeypatch.setattr(store, 'hold_upload_lock', lambda paths: None)
+    monkeypatch.setattr(store, 'upload_holder_snapshot', lambda paths: '持有者未知')
+    monkeypatch.setattr(cache.time, 'sleep', lambda sec: (waits.append(sec), clock.advance(sec)))
+    monkeypatch.setattr(store, 'push_outbox', lambda *a, **kw: pytest.fail('work started'))
+    with pytest.raises(store.DeadlineExceeded) as caught:
+        cache.push(store.Paths.from_env(), [], {}, deadline=d)
+    assert caught.value.op == '等鎖' and caught.value.holder == '持有者未知'
+    assert waits == pytest.approx([.2, .2, .05])
+
+
+def test_owner_and_diagnostic_are_separate_and_snapshot_may_be_stale(monkeypatch):
+    paths = store.Paths.from_env()
+    monkeypatch.setattr(store.time, 'time', lambda: 1000)
+    lock = store.hold_upload_lock(paths)
+    try:
+        background._record_owner(lock)
+        owner = background.uploader_owner(paths)
+        data = json.loads((paths.state / 'upload.lock.info').read_text())
+        assert data['pid'] > 0 and data['started'] == 1000
+        if owner:
+            assert (paths.state / 'upload.lock').read_text().count('\n') == 1
+        monkeypatch.setattr(store.time, 'time', lambda: 1010)
+        assert '10 秒' in store.upload_holder_snapshot(paths)
+        assert '快照可能過期' in store.upload_holder_snapshot(paths)
+    finally:
+        lock.close()
+    assert not (paths.state / 'upload.lock.info').exists()
+    assert '未知' in store.upload_holder_snapshot(paths)
+
+
+def test_deadline_during_session_copy_keeps_unconfirmed_outbox(env, monkeypatch):
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    clock = Clock()
+    d = deadline.Deadline(3, clock=clock)
+    drive = store.Drive(paths, deadline=d)
+    real = store._copy_batch
+    calls = []
+    def copy(drive, paths, names, **kw):
+        calls.append(list(names))
+        if any(n.endswith('/session.md') for n in names):
+            clock.advance(3)
+            drive.check_deadline()
+        return real(drive, paths, names, **kw)
+    monkeypatch.setattr(store, '_copy_batch', copy)
+    with pytest.raises(store.DeadlineExceeded) as caught:
+        store.upload_batch(drive, paths, selected={ulid})
+    assert caught.value.op == 'copy session.md'
+    assert any('/seg-' in n for n in calls[0])
+    assert (paths.outbox / ulid).is_dir()
+
+
+def test_push_marker_reports_stage_and_total_outbox(monkeypatch, capsys):
+    paths = store.Paths.from_env()
+    paths.outbox.mkdir(parents=True)
+    (paths.outbox / '.done-01ARZ3NDEKTSV4RRFFQ69G5FAV').mkdir()
+    def fail(*args, **kwargs):
+        raise store.DeadlineExceeded('expired', op='確認列表', budget=240, elapsed=240)
+    monkeypatch.setattr(cache, 'push', fail)
+    assert cli.main(['push', 'session', '01ARZ3NDEKTSV4RRFFQ69G5FAV']) == 11
+    err = capsys.readouterr().err
+    assert err.count('agora-deadline push ') == 1
+    assert 'budget_seconds=240 elapsed_seconds=240' in err
+    assert '確認列表' in err and 'outbox 1 筆' in err
+
+
+@pytest.mark.parametrize('phase', ['copy raw', 'copy session.md', '確認列表'])
+def test_timeout_each_phase_keeps_unconfirmed_outbox(env, monkeypatch, phase):
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    clock = Clock()
+    d = deadline.Deadline(10, clock=clock)
+    drive = store.Drive(paths, deadline=d)
+    calls = []
+    real_copy, real_listing = store._copy_batch, store._listing_with_md5
+    def copy(drive, paths, names, **kw):
+        calls.append(drive.stage)
+        if drive.stage == phase:
+            clock.advance(10)
+        drive.check_deadline()
+        return real_copy(drive, paths, names, **kw)
+    def listing(drive):
+        if drive.stage == phase:
+            clock.advance(10)
+        drive.check_deadline()
+        return real_listing(drive)
+    monkeypatch.setattr(store, '_copy_batch', copy)
+    monkeypatch.setattr(store, '_listing_with_md5', listing)
+    with pytest.raises(store.DeadlineExceeded) as caught:
+        store.upload_batch(drive, paths, selected={ulid})
+    assert caught.value.op == phase
+    assert (paths.outbox / ulid).is_dir()
+    if phase == 'copy raw':
+        assert calls == ['copy raw']
+    if phase == 'copy session.md':
+        assert calls == ['copy raw', 'copy session.md']
+
+
+def test_real_hung_background_process_is_killed_and_retry_succeeds(env, monkeypatch, tmp_path):
+    import os
+    import subprocess
+    from pathlib import Path
+
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    store.Drive(paths).folder_id()  # establish root before enabling the gate
+    fifo = tmp_path / 'ready.fifo'
+    os.mkfifo(fifo)
+    pids = tmp_path / 'pids'
+    monkeypatch.setenv('FAKE_RCLONE_DELAY_MATCH', 'copy')
+    monkeypatch.setenv('FAKE_RCLONE_DELAY_SECONDS', '600')
+    monkeypatch.setenv('FAKE_RCLONE_SPAWN_CHILD', str(pids))
+    monkeypatch.setenv('FAKE_RCLONE_READY_FIFO', str(fifo))
+    real_popen = subprocess.Popen
+    seen = []
+
+    class ControlledPopen(real_popen):
+        def communicate(self, *args, **kwargs):
+            if 'copy' in self.args and not seen:
+                limit = kwargs.get('timeout')
+                assert limit is not None and limit > 0
+                with open(fifo) as ready:
+                    assert ready.readline() == 'ready\n'
+                seen.append((self.pid, limit))
+                raise subprocess.TimeoutExpired(self.args, limit)
+            return super().communicate(*args, **kwargs)
+
+    monkeypatch.setattr(store.subprocess, 'Popen', ControlledPopen)
+    assert background.run(paths) == 0
+    assert seen and seen[0][1] == 1800
+    parent, child = map(int, pids.read_text().split())
+    assert parent == seen[0][0]
+    def alive(pid):
+        try:
+            return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+        except FileNotFoundError:
+            return False
+    assert not alive(parent) and not alive(child)
+    assert (paths.outbox / ulid).exists()
+    lock = store.hold_upload_lock(paths)
+    assert lock is not None
+    lock.close()
+    monkeypatch.setattr(store.subprocess, 'Popen', real_popen)
+    for key in ('FAKE_RCLONE_DELAY_MATCH', 'FAKE_RCLONE_DELAY_SECONDS', 'FAKE_RCLONE_SPAWN_CHILD', 'FAKE_RCLONE_READY_FIFO'):
+        monkeypatch.delenv(key)
+    assert background.run(paths) == 0
+    assert not (paths.outbox / ulid).exists()
+
+
+@pytest.mark.parametrize('interrupt', ['sigterm', 'sigterm_during_spawn', 'keyboard'])
+def test_push_interruption_reaps_own_rclone_and_releases_lock(env, monkeypatch, tmp_path, interrupt):
+    import os
+    import signal
+    import subprocess
+    from pathlib import Path
+
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    store.Drive(paths).folder_id()
+    fifo = tmp_path / 'ready.fifo'
+    os.mkfifo(fifo)
+    pids = tmp_path / 'pids'
+    monkeypatch.setenv('FAKE_RCLONE_DELAY_MATCH', 'copy')
+    monkeypatch.setenv('FAKE_RCLONE_DELAY_SECONDS', '600')
+    monkeypatch.setenv('FAKE_RCLONE_SPAWN_CHILD', str(pids))
+    monkeypatch.setenv('FAKE_RCLONE_READY_FIFO', str(fifo))
+    original = subprocess.Popen
+    seen = []
+
+    def ready():
+        with open(fifo) as pipe:
+            assert pipe.readline() == 'ready\n'
+
+    class InterruptedPopen(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if 'copy' in self.args and interrupt == 'sigterm_during_spawn':
+                ready()
+                seen.append(self.pid)
+                signal.raise_signal(signal.SIGTERM)
+
+        def communicate(self, *args, **kwargs):
+            if 'copy' in self.args and not seen:
+                ready()
+                seen.append(self.pid)
+                if interrupt == 'sigterm':
+                    signal.raise_signal(signal.SIGTERM)
+                else:
+                    raise KeyboardInterrupt()
+            return super().communicate(*args, **kwargs)
+
+    old = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(store.subprocess, 'Popen', InterruptedPopen)
+    code = cli.main(['push', 'session', ulid])
+    assert code == (130 if interrupt == 'keyboard' else 143)
+    assert signal.getsignal(signal.SIGTERM) is old
+    parent, child = map(int, pids.read_text().split())
+    assert seen == [parent]
+    def alive(pid):
+        try:
+            return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+        except FileNotFoundError:
+            return False
+    assert not alive(parent) and not alive(child)
+    assert (paths.outbox / ulid).is_dir()
+    lock = store.hold_upload_lock(paths)
+    assert lock is not None
+    lock.close()
+
+
+def test_recovery_and_push_share_deadline_and_expired_recovery_stops_push(monkeypatch, capsys):
+    clock = Clock()
+    d = deadline.Deadline(10, clock=clock)
+    seen = []
+    monkeypatch.setattr(deadline, 'from_env', lambda *a, **kw: d)
+    def recover(paths, **kwargs):
+        seen.append(kwargs['deadline'])
+        clock.advance(10)
+    monkeypatch.setattr(cli, 'recover_pending', recover)
+    monkeypatch.setattr(cache, 'push', lambda *a, **kw: pytest.fail('push after recovery expiry'))
+    assert cli.main(['push', 'session', '01ARZ3NDEKTSV4RRFFQ69G5FAV']) == 11
+    assert seen == [d]
+    assert '復原' in capsys.readouterr().err
+
+
+def test_recovery_and_successful_push_receive_identical_deadline(monkeypatch):
+    d = deadline.Deadline(10, clock=Clock())
+    seen = []
+    monkeypatch.setattr(deadline, 'from_env', lambda *a, **kw: d)
+    monkeypatch.setattr(cli, 'recover_pending', lambda paths, **kw: seen.append(kw['deadline']))
+    monkeypatch.setattr(cache, 'push', lambda *a, **kw: (seen.append(kw['deadline']) or (0, 0)))
+    assert cli.main(['push', 'session', '01ARZ3NDEKTSV4RRFFQ69G5FAV']) == 0
+    assert seen == [d, d]
+
+
+def test_background_still_sends_every_outbox_entry(env):
+    paths = store.Paths.from_env()
+    first, second = _stage(paths, 'first'), _stage(paths, 'second')
+    assert background.run(paths) == 0
+    assert not (paths.outbox / first).exists()
+    assert not (paths.outbox / second).exists()
+
+
+def test_invalid_id_is_per_item_error_and_not_a_path(drive, capsys):
+    paths = store.Paths.from_env()
+    h = _header()
+    ulid = h['id'][6:]
+    store.stage(paths, h, '## user\nvalid\n', b'raw')
+    assert cache.push(paths, ['agora:../../bad', ulid], {}) == (1, 1)
+    assert '無效' in capsys.readouterr().err
+    assert (sessions_on(drive) / ulid / 'session.md').exists()
+
+
+def test_slow_listing_model_stops_before_later_work(env, monkeypatch):
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    store.mark_update(paths.outbox / ulid)
+    clock = Clock()
+    drive = store.Drive(paths, deadline=deadline.Deadline(240, clock=clock))
+    listings = []
+    def list_slow(drive):
+        listings.append(drive.stage)
+        clock.advance(110)
+        return {ulid: {'session.md': 'present'}}
+    monkeypatch.setattr(store, '_listing_with_md5', list_slow)
+    monkeypatch.setattr(store, '_ids_of', lambda *a: {ulid: 'folder'})
+    monkeypatch.setattr(store, '_copy_batch', lambda *a, **kw: None)
+    with pytest.raises(store.DeadlineExceeded):
+        store.upload_batch(drive, paths, selected={ulid})
+    assert len(listings) == 3
+    assert clock.value == 330
+    assert (paths.outbox / ulid).exists()
