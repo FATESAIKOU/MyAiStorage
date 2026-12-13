@@ -761,8 +761,11 @@ class Drive:
         else:
             call_limit = default_limit
         limit = min(timeout, call_limit) if timeout is not None else call_limit
+        deadline_is_limit = False
         if deadline is not None:
-            limit = deadline.remaining() if limit is None else min(limit, deadline.remaining())
+            remaining = deadline.remaining()
+            deadline_is_limit = remaining <= limit
+            limit = min(limit, remaining)
             if limit <= 0:
                 raise _deadline_error(deadline, self.stage or (args[0] if args else "rclone"))
         try:
@@ -772,7 +775,7 @@ class Drive:
             # timeout, holding the session back (design「不弄亂 agent 的畫面」, P9/P15).
             proc = _communicate(cmd + list(args), limit)
         except subprocess.TimeoutExpired:   # a look that took too long says nothing either way (#600)
-            if deadline is not None and deadline.expired():
+            if deadline is not None and deadline_is_limit:
                 raise _deadline_error(deadline, self.stage or (args[0] if args else "rclone")) from None
             raise StoreError(f"rclone {args[0]} 超過 {limit:g} 秒沒有回應") from None
         except OSError as e:   # rclone missing or not executable: a Drive problem, not a bad file (R1)
