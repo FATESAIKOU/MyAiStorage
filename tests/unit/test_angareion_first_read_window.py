@@ -106,7 +106,7 @@ def test_c8_wait_is_noncommitting_and_notifies_once(tmp_path):
 
 def test_c9_window_and_time_cursor_do_not_seed_read_validators(tmp_path):
     import json
-    from angareion.backend import MemoryETagCache
+    from angareion.backend import ETagRecord, MemoryETagCache
     from angareion.github import GitHubIssuesBackend, HttpResponse
     from angareion.messages import serialize_message
 
@@ -126,22 +126,25 @@ def test_c9_window_and_time_cursor_do_not_seed_read_validators(tmp_path):
     store = CursorStore(tmp_path, ME)
     app = Angareion(backend, store, resolver, ME, wall_clock=lambda: NOW, read_validators=cache)
     target = Target(channel="general")
+    key = backend._read_key(CHANNEL, None, None)
+    url = backend._full_url(backend._listing_url(CHANNEL, since=FLOOR))
+    old_validator = ETagRecord(url, Cursor(at=FLOOR), '"stale"')
+    cache.put(key, old_validator)
     first = app.read(target)
     assert len(transport.requests) == 1
     assert "since=2026-10-10T12%3A00%3A00Z" in transport.requests[0][0]
     first.commit()
-    key = backend._read_key(CHANNEL, None, None)
-    assert cache.get(key) is None
+    assert cache.get(key) == old_validator
     message = Message(from_="example-pm-w1", to=ME, channel="general", content="boundary", id="01J00000000000000000000001")
     transport.comments = [{"id": 1, "created_at": FLOOR, "updated_at": FLOOR, "body": serialize_message(message)}]
     second = app.read(target)
     assert [m.content for m in second.messages] == ["boundary"]
     assert "If-None-Match" not in transport.requests[-1][1]
     second.commit()
-    assert cache.get(key) is None
+    assert cache.get(key) == old_validator
     third = app.read(target)
     third.commit()
-    assert cache.get(key) is not None
+    assert cache.get(key) != old_validator
 
 
 def test_c10_notice_is_one_stderr_line(capsys):
