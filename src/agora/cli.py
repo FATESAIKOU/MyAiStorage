@@ -4013,6 +4013,10 @@ def _prepare_deadlines(args, cas: bool) -> None:
     """
     args.deadline = None
     _UPLOAD_BUDGET["on"] = args.action in _WRITEBACK_ACTIONS
+    try:
+        store.rclone_call_limit(None)       # #777 C-8: every command may call Drive; a bad per-call limit is an input error here
+    except store.StoreError as e:
+        raise InputError(str(e)) from None
     if args.action == "push":
         args.deadline = dl.from_env(dl.PUSH_ENV, dl.PUSH_DEFAULT)
     elif args.action == "show" and not args.no_sync:
@@ -4044,25 +4048,25 @@ def _default_deadline_id(args) -> str | None:
     return None
 
 
-class _PushTerminated(BaseException):
-    pass
+def _terminate_push(signum, frame) -> None:
+    """SIGTERM during `push`: unwind to the cleanup, then ignore any further TERM (#777 C-5).
+
+    The second one must not interrupt the reaping of the children and the lock release."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise store.PushTerminated()
 
 
 def main(argv: list[str] | None = None) -> int:
     publish.OWNER_MISMATCH.clear()
-    actual = sys.argv[1:] if argv is None else argv
-    if not actual or actual[0] != "push" or threading.current_thread() is not threading.main_thread():
-        return _owner_mismatch_exit(_main(argv))
-    old_handler = signal.getsignal(signal.SIGTERM)
-    def terminate(signum, frame):
-        raise _PushTerminated()
-    signal.signal(signal.SIGTERM, terminate)
+    # `_main` installs `_terminate_push` for the push it parses; this puts the old handler back.
+    old_handler = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
     try:
         return _owner_mismatch_exit(_main(argv))
-    except _PushTerminated:
+    except store.PushTerminated:
         return 128 + signal.SIGTERM
     finally:
-        signal.signal(signal.SIGTERM, old_handler)
+        if old_handler is not None:
+            signal.signal(signal.SIGTERM, old_handler)
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -4160,6 +4164,8 @@ def _main(argv: list[str] | None = None) -> int:
             return EXIT_INPUT
     held = io.StringIO()
     cas = args.action == "edit" and (args.expect_tags is not None or args.expect_updated_at is not None)
+    if args.action == "push" and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _terminate_push)      # #777 C-5: before the lock, the recovery and any child
     try:
         _prepare_deadlines(args, cas)       # C-2/C-21: before any IO, and before the recovery below
     except InputError as e:

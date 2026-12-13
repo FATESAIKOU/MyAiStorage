@@ -350,10 +350,10 @@ def test_one_entry_that_cannot_be_verified_does_not_end_the_round(env, monkeypat
     ulids = [_stage(paths, f"第 {i} 個") for i in range(2)]
     broken, real = ulids[0], store._entry_md5s
 
-    def md5s(folder):
+    def md5s(folder, **kw):
         if folder.name == f".done-{broken}":
             raise h.HeaderError("讀不出來了")
-        return real(folder)
+        return real(folder, **kw)
 
     monkeypatch.setattr(store, "_entry_md5s", md5s)
     assert store.upload_batch(store.Drive(paths), paths) == [broken]
@@ -373,13 +373,13 @@ def test_an_edit_that_lands_while_we_compare_is_not_lost(env, monkeypatch, capsy
     hdr = store.read_entry(paths.outbox / ulid)
     real = store._entry_md5s
 
-    def md5s(folder):
+    def md5s(folder, **kw):
         if folder.name.startswith(".done-") and not getattr(md5s, "done", False):
             md5s.done = True
             hdr["title"] = "上傳途中改的"
             store.stage(paths, hdr, "## user\n上傳途中改的\n", b'{"v": 2}')
             store.remember(paths, paths.outbox / ulid)
-        return real(folder)
+        return real(folder, **kw)
 
     monkeypatch.setattr(store, "_entry_md5s", md5s)
     capsys.readouterr()

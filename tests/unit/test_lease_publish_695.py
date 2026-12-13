@@ -554,11 +554,11 @@ def test_an_edit_landing_just_after_our_claim_is_rebased_on_the_version_we_sent(
     fired: list[int] = []
     real = store._entry_md5s
 
-    def edit_during_confirm(folder):
+    def edit_during_confirm(folder, **kw):
         if not fired and folder.name == f".done-{ulid}":
             fired.append(1)
             _edit(a, ulid, "第三版（確認期間寫的）")   # outbox/<ULID> is plain again: a new stage
-        return real(folder)
+        return real(folder, **kw)
 
     monkeypatch.setattr(store, "_entry_md5s", edit_during_confirm)
     left, refusals, said = _publish(a)
@@ -650,8 +650,8 @@ def _swap_marker_during_read(monkeypatch, folder_name: str, new_base: str) -> No
     replaced (another base), as a stage landing in that moment would do."""
     real = store._entry_for_batch
 
-    def swapping(folder):
-        out = real(folder)
+    def swapping(folder, **kw):
+        out = real(folder, **kw)
         if folder.name == folder_name:
             (folder / store.UPDATE_MARK).write_text(
                 json.dumps({"version": 1, "kind": "continue", "base_md5": new_base}), encoding="utf-8")

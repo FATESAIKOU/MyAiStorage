@@ -63,7 +63,11 @@ def test_wait_for_lock_uses_remaining_budget_and_reports_holder(monkeypatch, tmp
     waits = []
     monkeypatch.setattr(store, 'hold_upload_lock', lambda paths: None)
     monkeypatch.setattr(store, 'upload_holder_snapshot', lambda paths: '持有者未知')
-    monkeypatch.setattr(cache.time, 'sleep', lambda sec: (waits.append(sec), clock.advance(sec)))
+    def sleep(sec):
+        waits.append(sec)
+        clock.advance(sec)
+        assert len(waits) <= 10, 'the wait for the lock ignored the deadline'   # a guard, not a hang
+    monkeypatch.setattr(cache.time, 'sleep', sleep)
     monkeypatch.setattr(store, 'push_outbox', lambda *a, **kw: pytest.fail('work started'))
     with pytest.raises(store.DeadlineExceeded) as caught:
         cache.push(store.Paths.from_env(), [], {}, deadline=d)
@@ -138,13 +142,13 @@ def test_timeout_each_phase_keeps_unconfirmed_outbox(env, monkeypatch, phase):
     calls = []
     real_copy, real_listing = store._copy_batch, store._listing_with_md5
     def copy(drive, paths, names, **kw):
-        calls.append(drive.stage)
-        if drive.stage == phase:
+        calls.append(drive.stage_now)
+        if drive.stage_now == phase:
             clock.advance(10)
         drive.check_deadline()
         return real_copy(drive, paths, names, **kw)
     def listing(drive):
-        if drive.stage == phase:
+        if drive.stage_now == phase:
             clock.advance(10)
         drive.check_deadline()
         return real_listing(drive)
@@ -160,11 +164,31 @@ def test_timeout_each_phase_keeps_unconfirmed_outbox(env, monkeypatch, phase):
         assert calls == ['copy raw', 'copy session.md']
 
 
-def test_real_hung_background_process_is_killed_and_retry_succeeds(env, monkeypatch, tmp_path):
+@pytest.fixture
+def time_limit():
+    """Fails the test by assertion when it runs past two minutes, instead of hanging the run."""
+    import signal
+
+    def expired(signum, frame):
+        raise AssertionError('the test ran past its time limit')
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(120)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous)
+
+
+def test_real_hung_background_process_is_killed_and_retry_succeeds(env, monkeypatch, tmp_path, time_limit):
+    import math
     import os
     import subprocess
     from pathlib import Path
 
+    real_communicate = store._communicate
+    def finite_limit(cmd, timeout):          # every rclone wait, setup included, must have a finite limit
+        assert timeout is None or math.isfinite(timeout), 'a rclone wait without a finite limit'
+        return real_communicate(cmd, timeout)
+    monkeypatch.setattr(store, '_communicate', finite_limit)
     paths = store.Paths.from_env()
     ulid = _stage(paths)
     store.Drive(paths).folder_id()  # establish root before enabling the gate
@@ -323,7 +347,7 @@ def test_slow_listing_model_stops_before_later_work(env, monkeypatch):
     drive = store.Drive(paths, deadline=deadline.Deadline(240, clock=clock))
     listings = []
     def list_slow(drive):
-        listings.append(drive.stage)
+        listings.append(drive.stage_now)
         clock.advance(110)
         return {ulid: {'session.md': 'present'}}
     monkeypatch.setattr(store, '_listing_with_md5', list_slow)
@@ -461,11 +485,10 @@ def test_sigterm_during_lock_acquisition_closes_lock(env, monkeypatch):
 
 def test_config_lock_deadline_keeps_push_phase(env, monkeypatch):
     drive = store.Drive(store.Paths.from_env(), deadline=deadline.Deadline(10, clock=Clock()))
-    drive.stage = '列表'
     def fail():
         raise store.DeadlineExceeded('expired', op='lock', budget=10, elapsed=10)
     monkeypatch.setattr(drive, 'folder_id', fail)
-    with pytest.raises(store.DeadlineExceeded) as caught:
+    with drive.stage('列表'), pytest.raises(store.DeadlineExceeded) as caught:
         drive._run('lsjson', 'gdrive:sessions')
     assert caught.value.op == '列表'
 
@@ -491,3 +514,190 @@ def test_stale_diagnostic_is_not_evidence_of_a_held_lock():
     (paths.state / 'upload.lock.info').write_text(json.dumps({'pid': 1, 'started': 1}))
     assert '快照可能過期' in store.upload_holder_snapshot(paths)
     assert not store.uploader_is_running(paths)
+
+
+def test_deadline_while_comparing_puts_the_entry_back(env, monkeypatch):
+    """#777 review M-1: the budget running out after `.done-` is set aside must not lose the entry."""
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    clock = Clock()
+    drive = store.Drive(paths, deadline=deadline.Deadline(3, clock=clock))
+    real = store._entry_md5s
+    def expire_then_compare(folder, *, drive=None):
+        clock.advance(3)
+        return real(folder, drive=drive)
+    monkeypatch.setattr(store, '_entry_md5s', expire_then_compare)
+    with pytest.raises(store.DeadlineExceeded):
+        store.upload_batch(drive, paths, selected={ulid})
+    assert ulid in store.outbox_ulids(paths)
+    assert (paths.outbox / ulid).is_dir()
+    assert not list(paths.outbox.glob('.done-*'))
+
+
+def test_term_stops_a_child_started_during_the_block(monkeypatch):
+    """#777 review M-2: the child must not inherit the SIGTERM block; TERM ends it within the grace."""
+    import signal
+    import subprocess
+    started = []
+    original = subprocess.Popen
+    class Recording(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+    monkeypatch.setattr(store.subprocess, 'Popen', Recording)
+    # Short grace: a child that ignores TERM is KILLed after 0.5 s, and its status says so.
+    monkeypatch.setattr(store, 'TERM_GRACE_SECONDS', 0.5)
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    with pytest.raises(subprocess.TimeoutExpired):
+        store._communicate(['sleep', '30'], 0.2)
+    assert started[0].returncode == -signal.SIGTERM
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before
+
+
+def test_rclone_call_limit_defaults_and_setting(monkeypatch):
+    monkeypatch.delenv(store.RCLONE_CALL_TIMEOUT_ENV, raising=False)
+    assert store.rclone_call_limit('copy') == 1800
+    assert store.rclone_call_limit('moveto') == 1800
+    assert store.rclone_call_limit('lsjson') == 300
+    assert store.rclone_call_limit(None) == 300
+    monkeypatch.setenv(store.RCLONE_CALL_TIMEOUT_ENV, '40')
+    assert store.rclone_call_limit('copy') == 40 and store.rclone_call_limit('lsjson') == 40
+
+
+@pytest.mark.parametrize('value', ['0', '-1', 'nan', 'inf', 'x'])
+def test_bad_rclone_call_limit_is_an_input_error_before_any_work(monkeypatch, capsys, value):
+    monkeypatch.setenv(store.RCLONE_CALL_TIMEOUT_ENV, value)
+    monkeypatch.setattr(cli, 'recover_pending', lambda *a, **kw: pytest.fail('recovery started'))
+    monkeypatch.setattr(cache, 'push', lambda *a, **kw: pytest.fail('push started'))
+    assert cli.main(['push', 'session', '01ARZ3NDEKTSV4RRFFQ69G5FAV']) == 1
+    err = capsys.readouterr().err
+    assert store.RCLONE_CALL_TIMEOUT_ENV in err and '傳不上去' not in err
+
+
+def test_stage_is_scoped_and_only_names_the_phase_inside_it(env):
+    """#777 review arch 2: `stage` is a scope; checks only check; other commands keep `args[0]`."""
+    paths = store.Paths.from_env()
+    clock = Clock()
+    drive = store.Drive(paths, deadline=deadline.Deadline(10, clock=clock))
+    with drive.stage('列表'):
+        with drive.stage('copy raw'):
+            assert drive.stage_now == 'copy raw'
+        assert drive.stage_now == '列表'
+    assert drive.stage_now is None
+    with pytest.raises(RuntimeError), drive.stage('本機確認'):
+        raise RuntimeError('inside the phase')
+    assert drive.stage_now is None
+    drive.check_deadline('本機處理')
+    assert drive.stage_now is None
+    clock.advance(10)
+    with pytest.raises(store.DeadlineExceeded) as caught:
+        drive._run('lsjson', 'gdrive:', root=False)
+    assert caught.value.op == 'lsjson'
+    assert store.DeadlineExceeded('x', holder='h').holder == 'h'
+
+
+def test_second_sigterm_during_cleanup_is_ignored(env, monkeypatch, tmp_path):
+    """#777 arch 3: after the first SIGTERM the rest are ignored, so the cleanup always finishes."""
+    import os
+    import signal
+    import subprocess
+    from pathlib import Path
+
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    store.Drive(paths).folder_id()
+    fifo = tmp_path / 'ready.fifo'
+    os.mkfifo(fifo)
+    pids = tmp_path / 'pids'
+    monkeypatch.setenv('FAKE_RCLONE_DELAY_MATCH', 'copy')
+    monkeypatch.setenv('FAKE_RCLONE_DELAY_SECONDS', '600')
+    monkeypatch.setenv('FAKE_RCLONE_SPAWN_CHILD', str(pids))
+    monkeypatch.setenv('FAKE_RCLONE_READY_FIFO', str(fifo))
+    original = subprocess.Popen
+    seen = []
+
+    class Interrupted(original):
+        def communicate(self, *args, **kwargs):
+            if 'copy' in self.args and not seen:
+                with open(fifo) as pipe:
+                    assert pipe.readline() == 'ready\n'
+                seen.append(self.pid)
+                signal.raise_signal(signal.SIGTERM)        # the first: unwinds into the cleanup
+            return super().communicate(*args, **kwargs)
+
+    real_killpg = os.killpg
+    def killpg(pgid, sig):
+        if sig == signal.SIGTERM:
+            signal.raise_signal(signal.SIGTERM)            # the second, while the group is being stopped
+        return real_killpg(pgid, sig)
+
+    monkeypatch.setattr(store.subprocess, 'Popen', Interrupted)
+    monkeypatch.setattr(store.os, 'killpg', killpg)
+    try:
+        assert cli.main(['push', 'session', ulid]) == 143
+        parent, child = map(int, pids.read_text().split())
+        assert seen == [parent]
+        def alive(pid):
+            try:
+                return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+            except FileNotFoundError:
+                return False
+        assert not alive(parent) and not alive(child)
+        assert (paths.outbox / ulid).is_dir()
+        lock = store.hold_upload_lock(paths)
+        assert lock is not None
+        lock.close()
+    finally:
+        if pids.exists():                                  # our own children, by the pids we recorded
+            for pid in map(int, pids.read_text().split()):
+                try:
+                    real_killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+
+def test_dead_holder_snapshot_says_the_holder_is_unknown(monkeypatch):
+    paths = store.Paths.from_env()
+    paths.state.mkdir(parents=True, exist_ok=True)
+    (paths.state / 'upload.lock.info').write_text(json.dumps({'pid': 4242, 'started': 1}))
+    def gone(pid, sig):
+        raise ProcessLookupError(pid)
+    monkeypatch.setattr(store.os, 'kill', gone)
+    assert store.upload_holder_snapshot(paths) == '持有者未知（殘留快照）'
+
+
+def test_selected_restores_a_plain_old_entry_and_nothing_else(env):
+    paths = store.Paths.from_env()
+    ulid, other = _stage(paths, 'first'), _stage(paths, 'second')
+    (paths.outbox / ulid).rename(paths.outbox / f'.old-{ulid}')
+    (paths.outbox / other).rename(paths.outbox / f'.old-{other}')
+    assert store.outbox_ulids(paths, {ulid}) == {ulid}
+    assert (paths.outbox / ulid).is_dir() and (paths.outbox / f'.old-{other}').is_dir()
+    assert not (paths.outbox / other).exists()
+
+
+def test_outbox_folders_counts_a_set_aside_entry_once(env):
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    (paths.outbox / ulid).rename(paths.outbox / f'.done-{ulid}')
+    assert list(store.outbox_folders(paths)) == [ulid]
+    (paths.outbox / ulid).mkdir()                          # an edit landed while it was compared
+    assert list(store.outbox_folders(paths)) == [ulid]
+
+
+def test_push_ids_are_upper_cased_and_pull_ids_are_not():
+    from agora import cache as c
+    lower = '01arz3ndektsv4rrffq69g5fav'
+    assert c._split(lower, {}, upper=True) == ('agora', '01ARZ3NDEKTSV4RRFFQ69G5FAV')
+    assert c._split('agora:' + lower, {}, upper=True) == ('agora', '01ARZ3NDEKTSV4RRFFQ69G5FAV')
+    assert c._split(lower, {}) == ('agora', lower)
+    assert c._split('agora:' + lower, {}) == ('agora', lower)
+
+
+def test_sigterm_handler_is_only_installed_for_push(monkeypatch):
+    import signal
+    seen = []
+    monkeypatch.setattr(cli, 'cmd_show_local_only', lambda args: seen.append(signal.getsignal(signal.SIGTERM)) or 0)
+    before = signal.getsignal(signal.SIGTERM)
+    assert cli.main(['show', 'session', '01ARZ3NDEKTSV4RRFFQ69G5FAV', '--local-only']) == 0
+    assert seen == [before] and signal.getsignal(signal.SIGTERM) is before

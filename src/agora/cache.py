@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import signal
 import time
 from datetime import datetime
 from pathlib import Path
@@ -100,7 +99,7 @@ def _arrived_late(session_id: str, agents: dict, staged: set[str], paths: store.
     carries on with the rest, and this one must not fail the whole push (review H1).
     """
     try:
-        kind, ulid = _split(session_id, agents)
+        kind, ulid = _split(session_id, agents, upper=True)
     except ValueError:
         return False
     if kind != "agora" or not store._ULID_NAME.fullmatch(ulid):
@@ -108,26 +107,30 @@ def _arrived_late(session_id: str, agents: dict, staged: set[str], paths: store.
     return ulid not in staged and (paths.outbox / ulid).is_dir()
 
 
-def _split(session_id: str, agents: dict) -> tuple[str, str]:
+def _split(session_id: str, agents: dict, *, upper: bool = False) -> tuple[str, str]:
     """(`agora` or an agent name, the id under it) for one id given to pull or push.
 
     A bare id is an agora one (R5). A bare `ses_…` or a bare uuid is an agent
     session id, and reading it as an agora ULID would go looking for a folder
     that cannot exist and report the session as missing from Drive - so the user
     is told which prefix to write instead (review Q5).
+
+    `upper` (push only, #777 arch 9): a ULID typed in lower case is taken as its upper-case
+    form. Pull keeps the id as it was given, as it always did.
     """
     prefix, sep, bare = session_id.partition(":")
     if not sep:
         if session_id.startswith("ses_") or _UUID.fullmatch(session_id):
             names = " 或 ".join(f"{name}:" for name in agents)
             raise ValueError(f"{session_id} 是 agent 的 session id，請寫前綴（{names}）")
-        upper = session_id.upper()
-        return "agora", upper if store._ULID_NAME.fullmatch(upper) else session_id
+        if upper and store._ULID_NAME.fullmatch(session_id.upper()):
+            return "agora", session_id.upper()
+        return "agora", session_id
     if prefix not in ("agora", *agents):
         raise ValueError(f"看不懂的 id：{session_id}")
     if prefix == "agora":
-        upper = bare.upper()
-        bare = upper if store._ULID_NAME.fullmatch(upper) else bare
+        if upper and store._ULID_NAME.fullmatch(bare.upper()):
+            bare = bare.upper()
     return prefix, bare
 
 
@@ -304,7 +307,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
     seen = set()
     for item in ids:
         try:
-            kind, bare = _split(item, agents)
+            kind, bare = _split(item, agents, upper=True)
             key = (kind, bare)
         except ValueError:
             key = ("invalid", item)
@@ -315,7 +318,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
     selected = set()
     for item in wanted:
         try:
-            kind, ulid = _split(item, agents)
+            kind, ulid = _split(item, agents, upper=True)
             if kind == "agora" and store._ULID_NAME.fullmatch(ulid):
                 selected.add(ulid)
         except ValueError:
@@ -332,13 +335,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             except store.DeadlineExceeded as e:
                 e.holder = store.upload_holder_snapshot(paths)
                 raise
-            # A pending SIGTERM must be raised only after `held` has the handle,
-            # so the surrounding finally can always release a newly acquired lock.
-            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-            try:
-                held = store.hold_upload_lock(paths)
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            held = store.acquire_upload_lock_nb(paths)     # SIGTERM held back until `held` is ours (C-5)
             if held is None:
                 if time.monotonic() - said_at >= WAIT_SAY_EVERY:
                     _line("背景上傳中，還在等…")
@@ -356,15 +353,15 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             held.close()
     if left:
         _line(f"outbox 還有 {len(left)} 筆沒上傳成功")
-    drive.check_deadline("列表")
-    listing = store._listing_with_md5(drive)   # offline: every id here fails, and says so
+    with drive.stage("列表"):
+        listing = store._listing_with_md5(drive)   # offline: every id here fails, and says so
     done = failed = 0
     fresh: "bool | store.StoreError | None" = None     # `_fresh_drive`'s answer, asked at most once
     for k, agora_id in enumerate(wanted, 1):
         store.progress("push", k, len(wanted))
         try:
             drive.check_deadline("本機處理")
-            kind, ulid = _split(agora_id, agents)
+            kind, ulid = _split(agora_id, agents, upper=True)
             if kind == "agora" and not store._ULID_NAME.fullmatch(ulid):
                 raise ValueError(f"無效的 agora session id：{agora_id}")
             if kind != "agora":
@@ -417,7 +414,7 @@ def _revive_count(paths: store.Paths, wanted: list[str], agents: dict) -> int:
     count = 0
     for session_id in wanted:
         try:
-            kind, ulid = _split(session_id, agents)
+            kind, ulid = _split(session_id, agents, upper=True)
         except ValueError:
             continue
         count += (kind == "agora" and bool(store._ULID_NAME.fullmatch(ulid))

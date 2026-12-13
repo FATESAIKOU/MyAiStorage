@@ -43,6 +43,8 @@ from agora.deadline import Deadline
 RCLONE_CALL_TIMEOUT_ENV = "AGORA_RCLONE_CALL_TIMEOUT_SECONDS"
 RCLONE_LIST_TIMEOUT = 300.0
 RCLONE_COPY_TIMEOUT = 1800.0
+#: The rclone commands that move bytes; everything else is a listing or a small call.
+RCLONE_COPY_COMMANDS = frozenset({"copy", "copyto", "move", "moveto"})
 
 SYNC_THROTTLE_S = 300
 #: The words sync's offline line starts with; the interactive mode tells "offline" by them (#491).
@@ -86,11 +88,18 @@ class DeadlineExceeded(StoreError):
     through first. `op` is an internal label only (never printed as a marker line).
     """
 
-    def __init__(self, message: str, *, op: str = "", budget: float = 0.0, elapsed: float = 0.0):
+    def __init__(self, message: str, *, op: str = "", budget: float = 0.0, elapsed: float = 0.0,
+                 holder: str | None = None):
         super().__init__(message)
         self.op = op
         self.budget = budget
         self.elapsed = elapsed
+        self.holder = holder              # who held the upload lock, when the wait for it ran out (#777 C-9)
+
+
+class PushTerminated(BaseException):
+    """SIGTERM during `agora push`: cli turns the signal into this, so it unwinds through the
+    cleanup (lock released, children reaped) and the command exits 143 (#777 C-5)."""
 
 
 def _env_path(var: str, default: str) -> Path:
@@ -640,6 +649,24 @@ def _staging_lock(paths: Paths, *, wait: bool = True, deadline: Deadline | None 
 TERM_GRACE_SECONDS = 2.0
 
 
+def rclone_call_limit(command: str | None) -> float:
+    """The most seconds one rclone `command` may run (C-8): `AGORA_RCLONE_CALL_TIMEOUT_SECONDS` when
+    it is set, else the copy default for copy/move and the listing default for the rest.
+
+    A bad setting is a StoreError. `cli` asks once, before a command starts (InputError there), so
+    it is never read as one item's failure."""
+    raw = os.environ.get(RCLONE_CALL_TIMEOUT_ENV, "")
+    if not raw:
+        return RCLONE_COPY_TIMEOUT if command in RCLONE_COPY_COMMANDS else RCLONE_LIST_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise StoreError(f"{RCLONE_CALL_TIMEOUT_ENV} 必須是有限正數")
+    return value
+
+
 def _communicate(cmd: list[str], timeout: float | None) -> "subprocess.CompletedProcess[bytes]":
     """`subprocess.run` that, on timeout, stops the whole process tree it started (C-4).
 
@@ -652,8 +679,11 @@ def _communicate(cmd: list[str], timeout: float | None) -> "subprocess.Completed
     if hasattr(signal, "pthread_sigmask"):
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     try:
+        # The block is inherited across fork/exec: the child gets the caller's mask back before
+        # exec, or a rclone that ignores TERM would hold `_stop_group` for the whole grace (#777 M-2).
+        restore = None if mask is None else (lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True)
+                                stderr=subprocess.PIPE, start_new_session=True, preexec_fn=restore)
     except BaseException:
         if mask is not None:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -722,15 +752,29 @@ class Drive:
         self.rclone = os.environ.get("AGORA_RCLONE", "rclone")
         self.conf = paths.config / "rclone.conf"
         self.settings_file = paths.config / "config.json"
-        self.stage = None
+        self.stage_now = None            # the push phase in force, see `stage` (#777 C-2)
         self.fetched = 0                  # downloads so far: pull tells a skip from a pull (P3)
         self.settings = json.loads(self.settings_file.read_text()) if self.settings_file.exists() else {}
 
+    @contextlib.contextmanager
+    def stage(self, name: str):
+        """Name the phase the calls inside belong to, for `DeadlineExceeded.op` (#777 C-2).
+
+        Scoped: on the way out the previous name is back, so no later call inherits a phase
+        it never had. Commands that set none keep naming the rclone command they run.
+        """
+        before = self.stage_now
+        self.stage_now = name
+        try:
+            yield
+        finally:
+            self.stage_now = before
+
     def check_deadline(self, stage: str | None = None) -> None:
-        if stage is not None:
-            self.stage = stage
+        """Raise when the command's budget is gone. Only checks: `stage` names the phase in the
+        error and nothing is changed."""
         if self.deadline is not None and self.deadline.expired():
-            raise _deadline_error(self.deadline, self.stage)
+            raise _deadline_error(self.deadline, stage or self.stage_now)
 
     def known_root(self) -> str | None:
         """Return the configured root ID without changing settings or contacting Drive."""
@@ -745,26 +789,16 @@ class Drive:
     def _run(self, *args: str, root: bool = True, timeout: float | None = None) -> str:
         deadline = self.deadline
         if deadline is not None and deadline.expired():     # C-3: before anything, rclone not started
-            raise _deadline_error(deadline, self.stage or (args[0] if args else "rclone"))
+            raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone"))
         cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false"]
         if root:
             try:
                 cmd += ["--drive-root-folder-id", self.folder_id()]
             except DeadlineExceeded as e:
-                if self.stage:
-                    e.op = self.stage
+                if self.stage_now:
+                    e.op = self.stage_now
                 raise
-        default_limit = RCLONE_COPY_TIMEOUT if args and args[0] in ("copy", "copyto", "move", "moveto") else RCLONE_LIST_TIMEOUT
-        raw_limit = os.environ.get(RCLONE_CALL_TIMEOUT_ENV, "")
-        if raw_limit:
-            try:
-                call_limit = float(raw_limit)
-            except ValueError:
-                raise StoreError(f"{RCLONE_CALL_TIMEOUT_ENV} 必須是有限正數") from None
-            if not math.isfinite(call_limit) or call_limit <= 0:
-                raise StoreError(f"{RCLONE_CALL_TIMEOUT_ENV} 必須是有限正數")
-        else:
-            call_limit = default_limit
+        call_limit = rclone_call_limit(args[0] if args else None)
         limit = min(timeout, call_limit) if timeout is not None else call_limit
         deadline_is_limit = False
         if deadline is not None:
@@ -772,7 +806,7 @@ class Drive:
             deadline_is_limit = remaining <= limit
             limit = min(limit, remaining)
             if limit <= 0:
-                raise _deadline_error(deadline, self.stage or (args[0] if args else "rclone"))
+                raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone"))
         try:
             # DEVNULL, and never a prompt: a periodic write-back runs while the agent
             # owns the terminal, and rclone waiting for a password to be typed would
@@ -781,7 +815,7 @@ class Drive:
             proc = _communicate(cmd + list(args), limit)
         except subprocess.TimeoutExpired:   # a look that took too long says nothing either way (#600)
             if deadline is not None and deadline_is_limit:
-                raise _deadline_error(deadline, self.stage or (args[0] if args else "rclone")) from None
+                raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone")) from None
             raise StoreError(f"rclone {args[0]} 超過 {limit:g} 秒沒有回應") from None
         except OSError as e:   # rclone missing or not executable: a Drive problem, not a bad file (R1)
             raise StoreError(f"叫不起 rclone（{self.rclone}）：{e}") from None
@@ -1439,10 +1473,44 @@ def upload_holder_snapshot(paths: Paths) -> str:
         pid, started = data["pid"], data["started"]
         if not isinstance(pid, int) or pid <= 0 or not isinstance(started, (int, float)) or not math.isfinite(started):
             raise ValueError
+        try:
+            os.kill(pid, 0)                # best effort: a pid that is gone left this snapshot behind (#777 arch 4)
+        except ProcessLookupError:
+            return "持有者未知（殘留快照）"
+        except OSError:
+            pass                           # it is there, we just may not signal it
         age = max(0, int(time.time() - started))
         return f"持鎖行程 PID {pid} 存活超過 {age} 秒，可能卡住（快照可能過期；見 docs/design-notes/777-push-deadline.md）"
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return "持有者未知（快照可能過期）"
+
+
+@contextlib.contextmanager
+def _sigterm_blocked():
+    """SIGTERM held back for a few instructions (#777 C-5); a no-op where signals have no mask."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def acquire_upload_lock_nb(paths: Paths):
+    """`hold_upload_lock(paths)` (non-blocking) with SIGTERM held back until the handle is
+    the caller's: a signal between the flock and the return would otherwise leak the lock.
+    A signal that lands in the block is raised on the way out, and the lock is closed first."""
+    held = None
+    try:
+        with _sigterm_blocked():
+            held = hold_upload_lock(paths)
+    except BaseException:
+        if held is not None:
+            held.close()
+        raise
+    return held
 
 
 def hold_upload_lock(paths: Paths, blocking: bool = False):
@@ -1569,22 +1637,13 @@ def outbox_ulids(paths: Paths, selected: set[str] | None = None) -> set[str]:
     by `stage` (design #640)."""
     if not paths.outbox.exists():
         return set()
-    if selected is not None:
-        found = set()
-        for ulid in selected:
-            if not _ULID_NAME.fullmatch(ulid):
-                continue
-            folder = paths.outbox / ulid
-            old = paths.outbox / f".old-{ulid}"
-            if old.exists() and not folder.exists() and not (paths.outbox / f".tmp-{ulid}").exists():
-                old.rename(folder)
-            if folder.is_dir():
-                found.add(ulid)
-        return found
+    wanted = None if selected is None else {u for u in selected if _ULID_NAME.fullmatch(u)}
     for ulid, old in _restorable_old(paths).items():
-        old.rename(paths.outbox / ulid)   # a stage crashed mid-swap: keep the previous complete entry
-    return {p.name for p in paths.outbox.iterdir() if p.is_dir() and not p.name.startswith(".")
-            and (selected is None or p.name in selected)}
+        if wanted is None or ulid in wanted:
+            old.rename(paths.outbox / ulid)   # a stage crashed mid-swap: keep the previous complete entry
+    if wanted is not None:
+        return {u for u in wanted if (paths.outbox / u).is_dir()}
+    return {p.name for p in paths.outbox.iterdir() if p.is_dir() and not p.name.startswith(".")}
 
 
 def outbox_folders(paths: Paths) -> dict[str, Path]:
@@ -1790,13 +1849,13 @@ def _push_session_md_only(drive: Drive, paths: Paths, folder: Path, ulid: str,
     decided from it, so this costs no directed look that main does not make.
     """
     from agora import publish          # function-local: publish imports this module
-    drive.check_deadline("列表")
-    publish.refuse_mirror(drive, paths, ulid, md5_file(folder / "session.md"), listed)   # #695 C-6, managed only
-    drive.check_deadline("copy session.md")
-    drive.upload(folder / "session.md", ulid, "session.md")
+    with drive.stage("列表"):
+        publish.refuse_mirror(drive, paths, ulid, md5_file(folder / "session.md"), listed)   # #695 C-6, managed only
+    with drive.stage("copy session.md"):
+        drive.upload(folder / "session.md", ulid, "session.md")
     _fault("after-session-upload")
-    drive.check_deadline("確認列表")
-    remote = drive.list_one(ulid)
+    with drive.stage("確認列表"):
+        remote = drive.list_one(ulid)
     if remote.get("session.md") != md5_file(folder / "session.md"):
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
 
@@ -1820,8 +1879,8 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
     manifest = raw_segments(raw)
     from agora import publish          # #695 C-6/C-7: the same directed listing decides whether it is managed
     try:
-        drive.check_deadline("列表")
-        on_drive = drive.list_one(ulid)
+        with drive.stage("列表"):
+            on_drive = drive.list_one(ulid)
     except DeadlineExceeded:
         raise
     except StoreError as e:
@@ -1851,17 +1910,17 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
             if path.is_file():
                 os.utime(path, None)
         if needed:
-            drive.check_deadline("copy raw")
-            _copy_batch(drive, paths, [f"{ulid}/{name}" for name in sorted(needed)], source=where)
+            with drive.stage("copy raw"):
+                _copy_batch(drive, paths, [f"{ulid}/{name}" for name in sorted(needed)], source=where)
         _fault("after-segment-upload")
-        drive.check_deadline("copy session.md")
-        _copy_batch(drive, paths, [f"{ulid}/session.md"], source=where)
+        with drive.stage("copy session.md"):
+            _copy_batch(drive, paths, [f"{ulid}/session.md"], source=where)
         _fault("after-session-upload")
     finally:
         shutil.rmtree(where, ignore_errors=True)
-    drive.check_deadline("確認列表")
-    remote = drive.list_one(ulid)
-    drive.check_deadline()
+    with drive.stage("確認列表"):
+        remote = drive.list_one(ulid)
+        drive.check_deadline()
     if remote.get("session.md") != hashlib.md5(data).hexdigest():
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
     if any(remote.get(seg["file"]) != seg["md5"] for seg in manifest):
@@ -2774,7 +2833,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         folder = paths.outbox / ulid
         try:
             base_before = update_base(folder)
-            entries[ulid], documents[ulid] = _entry_for_batch(folder, drive=drive) if drive.deadline else _entry_for_batch(folder)
+            entries[ulid], documents[ulid] = _entry_for_batch(folder, drive=drive)
             raw_block = _raw_block(documents[ulid])
             sent_bases[ulid] = update_base(folder)     # read again after the documents (C-6 snapshot)
             if sent_bases[ulid] != base_before:        # not one snapshot: the base is not known for this entry
@@ -2803,9 +2862,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
     if updates:
         # L7: an update needs its id to still be there, or we would put back what
         # another machine deleted.
-        drive.check_deadline("列表")
-        remote = _listing_with_md5(drive)
-        drive.check_deadline()
+        with drive.stage("列表"):
+            remote = _listing_with_md5(drive)
+            drive.check_deadline()
         if isinstance(remote, StoreError):
             # V6 (PM): not being able to see is not seeing it there either. Sending now
             # could put back what another machine just deleted, so the updates wait for
@@ -2867,9 +2926,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         # and fast now that a pass sends only what each entry names (review N1).
         # What is still left over - one call between this look and the copies - is
         # written down in the design's Risks; the next round's L7 catches it.
-        drive.check_deadline("列表")
-        again = _listing_with_md5(drive)
-        drive.check_deadline()
+        with drive.stage("列表"):
+            again = _listing_with_md5(drive)
+            drive.check_deadline()
         if isinstance(again, dict):
             # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
             # version it was written over, and no other machine may hold its lease. Unmanaged
@@ -3009,9 +3068,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         segment_files = [f"{u}/{seg['file']}" for u in entries for seg in cuts[u]]
         if segment_files:
             try:
-                drive.check_deadline("copy raw")
-                _copy_batch(drive, paths, segment_files, source=batch_dir)
-                drive.check_deadline()
+                with drive.stage("copy raw"):
+                    _copy_batch(drive, paths, segment_files, source=batch_dir)
+                    drive.check_deadline()
             except DeadlineExceeded:
                 raise                  # #744 C-22: inline upload out of budget; entries stay in the outbox
             except StoreError as e:
@@ -3025,9 +3084,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         sessions = list(entries)
         if sessions:
             try:
-                drive.check_deadline("copy session.md")
-                _copy_batch(drive, paths, [f"{u}/session.md" for u in sessions],
-                            source=batch_dir)
+                with drive.stage("copy session.md"):
+                    _copy_batch(drive, paths, [f"{u}/session.md" for u in sessions],
+                                source=batch_dir)
             except DeadlineExceeded:
                 raise
             except StoreError as e:
@@ -3039,9 +3098,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         if batch_dir is not None:
             shutil.rmtree(batch_dir, ignore_errors=True)
 
-    drive.check_deadline("確認列表")
-    remote = _listing_with_md5(drive)
-    drive.check_deadline()
+    with drive.stage("確認列表"):
+        remote = _listing_with_md5(drive)
+        drive.check_deadline()
     listed = isinstance(remote, dict)
     # C-14 (#633): a listing that could not be read is not "Drive has no sessions/"; the
     # two are said differently below. Either way nothing leaves the outbox.
@@ -3131,7 +3190,10 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             say(f"{ulid} 這一輪沒能確認（可能是新版本取代了它），留在 outbox 下一輪再送")
             continue
         try:
-            now_md5, now_raw_name, now_raw = _entry_md5s(done, drive=drive) if drive.deadline else _entry_md5s(done)
+            now_md5, now_raw_name, now_raw = _entry_md5s(done, drive=drive)
+        except DeadlineExceeded:                     # #777 M-1: out of budget while comparing - it goes back as it was
+            _put_back(done, folder)
+            raise
         except (OSError, h.HeaderError) as e:        # R1: one bad entry is not the round's end
             warn(f"{ulid} 驗證不了，留下一次再說：{e}")
             _put_back(done, folder)
