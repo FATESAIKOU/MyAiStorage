@@ -1488,10 +1488,16 @@ def restore_done(paths: Paths, selected: set[str] | None = None) -> None:
     """
     if not paths.outbox.exists():
         return
+    if selected is not None:
+        for ulid in selected:
+            if not _ULID_NAME.fullmatch(ulid):
+                continue
+            done = paths.outbox / f".done-{ulid}"
+            if done.is_dir():
+                _put_back(done, paths.outbox / ulid)
+        return
     for done in paths.outbox.glob(".done-*"):
-        ulid = done.name[len(".done-"):]
-        if selected is None or ulid in selected:
-            _put_back(done, paths.outbox / ulid)
+        _put_back(done, paths.outbox / done.name[len(".done-"):])
 
 
 def _restorable_old(paths: Paths) -> dict[str, Path]:
@@ -1558,9 +1564,19 @@ def outbox_ulids(paths: Paths, selected: set[str] | None = None) -> set[str]:
     by `stage` (design #640)."""
     if not paths.outbox.exists():
         return set()
+    if selected is not None:
+        found = set()
+        for ulid in selected:
+            if not _ULID_NAME.fullmatch(ulid):
+                continue
+            folder = paths.outbox / ulid
+            old = paths.outbox / f".old-{ulid}"
+            if old.exists() and not folder.exists() and not (paths.outbox / f".tmp-{ulid}").exists():
+                old.rename(folder)
+            if folder.is_dir():
+                found.add(ulid)
+        return found
     for ulid, old in _restorable_old(paths).items():
-        if selected is not None and ulid not in selected:
-            continue
         old.rename(paths.outbox / ulid)   # a stage crashed mid-swap: keep the previous complete entry
     return {p.name for p in paths.outbox.iterdir() if p.is_dir() and not p.name.startswith(".")
             and (selected is None or p.name in selected)}
