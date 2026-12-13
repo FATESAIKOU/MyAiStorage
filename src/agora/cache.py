@@ -402,6 +402,8 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             else:
                 _push_mirrored(paths, drive, ulid, listed=listing.get(ulid))
             done += 1
+        except store.DeadlineExceeded:     # #777 C-2: the whole push ran out - not one item's failure
+            raise
         except Exception as e:      # one session must not stop the rest (review K5)
             failed += 1
             _line(f"{agora_id} 傳不上去：{e}")
