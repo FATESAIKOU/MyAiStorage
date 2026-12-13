@@ -377,7 +377,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ## #744 遠端讀寫的期限與退避（設計提案，待非作者審查）
 
-新增葉模組 `src/agora/deadline.py`（單一單調期限，只依賴標準庫）；PR-C 預計新增 `src/agora/backoff.py`（限流退避狀態，只依賴標準庫與 `deadline`）。依賴方向：`deadline`／`backoff` ← `store` ← `lease`、`cli`，無環。`DeadlineExceeded` 在 `store.py`。公開介面新增：`show session <id> --remote`（定向唯讀取得）、退出碼 11／13／14（12 保留給 PR-C）、標記行 `agora-deadline`／`agora-remote-*`，PR-D 預計新增 `status outbox`。細節與契約見 `docs/design-notes/744-deadline-backoff.md`；尚未實作，行數待實作後補。
+新增葉模組 `src/agora/deadline.py`（單一單調期限，只依賴標準庫）；PR-C 預計新增 `src/agora/backoff.py`（限流退避狀態 `<state>/rate-state.json`，只依賴標準庫與 `errors`，不依賴 `store`）、`remote_exit.py`（標記行單一出口與 `RemoteStop`→退出碼）、`show_remote.py`（自 `cli.py` 抽出）。依賴方向：`deadline`、`backoff` ← `store` ← `remote_exit`、`lease`、`background`、`show_remote`、`cli`，無環。`DeadlineExceeded` 在 `store.py`。公開介面新增：`show session <id> --remote`（定向唯讀取得）、退出碼 11／12／13／14（12 為 PR-C 的限流）、標記行 `agora-deadline`／`agora-remote-*`，PR-D 預計新增 `agora outbox status [--json]`（純讀的 outbox 狀態快照，模組 `outbox_status.py`）。細節與契約見 `docs/design-notes/744-deadline-backoff.md`（PR-B）與 `docs/design-notes/744-backoff-status.md`（PR-C、PR-D）；尚未實作，行數待實作後補。
 
 ### Angareion 首讀窗口（#775）
 
