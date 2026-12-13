@@ -16,7 +16,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 10,                      # #728 = 6; #729 publish-results fields = 7; #744 show --local-only = 8; --fingerprint --local-only = 9; remote deadline / --remote = 10
+        "version": 11,                      # #777 push and per-rclone timeout settings
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
