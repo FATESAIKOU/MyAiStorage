@@ -74,14 +74,15 @@ def test_wait_for_lock_uses_remaining_budget_and_reports_holder(monkeypatch, tmp
 def test_owner_and_diagnostic_are_separate_and_snapshot_may_be_stale(monkeypatch):
     paths = store.Paths.from_env()
     monkeypatch.setattr(store.time, 'time', lambda: 1000)
+    monkeypatch.setenv('AGORA_LEASE_OWNER', 'worker-test')
     lock = store.hold_upload_lock(paths)
     try:
         background._record_owner(lock)
         owner = background.uploader_owner(paths)
         data = json.loads((paths.state / 'upload.lock.info').read_text())
         assert data['pid'] > 0 and data['started'] == 1000
-        if owner:
-            assert (paths.state / 'upload.lock').read_text().count('\n') == 1
+        assert owner == 'worker-test'
+        assert (paths.state / 'upload.lock').read_text() == 'agora-uploader-owner/1 worker-test\n'
         monkeypatch.setattr(store.time, 'time', lambda: 1010)
         assert '10 秒' in store.upload_holder_snapshot(paths)
         assert '快照可能過期' in store.upload_holder_snapshot(paths)
@@ -482,3 +483,11 @@ def test_inline_recovery_upload_propagates_shared_deadline(monkeypatch, capsys):
         cli._uploaded(store.Paths.from_env(), '01ARZ3NDEKTSV4RRFFQ69G5FAV', deadline=d, strict_deadline=True)
     assert seen == [d] and caught.value.op == '復原'
     assert 'agora-deadline upload' not in capsys.readouterr().err
+
+
+def test_stale_diagnostic_is_not_evidence_of_a_held_lock():
+    paths = store.Paths.from_env()
+    paths.state.mkdir(parents=True, exist_ok=True)
+    (paths.state / 'upload.lock.info').write_text(json.dumps({'pid': 1, 'started': 1}))
+    assert '快照可能過期' in store.upload_holder_snapshot(paths)
+    assert not store.uploader_is_running(paths)
