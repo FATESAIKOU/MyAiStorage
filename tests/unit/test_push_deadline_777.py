@@ -427,3 +427,13 @@ def test_communicate_always_invokes_cleanup_on_interruption(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         store._communicate(['fake'], 10)
     assert seen == [123456]
+
+
+def test_per_item_deadline_is_not_swallowed(env, monkeypatch):
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    store.upload_batch(store.Drive(paths), paths)
+    monkeypatch.setattr(cache, '_push_mirrored', lambda *a, **kw: (_ for _ in ()).throw(
+        store.DeadlineExceeded('expired', op='copy raw', budget=1, elapsed=1)))
+    with pytest.raises(store.DeadlineExceeded):
+        cache.push(paths, [ulid], {})
