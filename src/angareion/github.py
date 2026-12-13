@@ -519,6 +519,9 @@ class GitHubIssuesBackend:
         recipient: str | None = None,
         mentioned: str | None = None,
         timeout: float | None = None,
+        window: str | None = None,
+        window_cache: ETagCache | None = None,
+        window_scan: dict[str, str] | None = None,
     ) -> bool:
         """Whether there is anything new on any page, without trusting a multi-page ETag (D2/M1/#96, C-11).
 
@@ -526,10 +529,10 @@ class GitHubIssuesBackend:
         cannot be listed is skipped (C-22); the current page's errors propagate.
         """
         for page in pages_to_read(entity, cursor):
-            base = page_base(cursor, page.issue)
+            base = Cursor(at=window) if window is not None else page_base(cursor, page.issue)
             unread = base.position is None and base.at is None
             try:
-                if self._check_page(page, base, recipient=recipient, mentioned=mentioned, timeout=timeout, unread=unread):
+                if self._check_page(page, base, recipient=recipient, mentioned=mentioned, timeout=timeout, unread=unread, cache=window_cache, scan=window_scan, window=window):
                     return True
             except PageUnavailableError:
                 if page.issue == entity.issue:
@@ -545,6 +548,9 @@ class GitHubIssuesBackend:
         mentioned: str | None,
         timeout: float | None,
         unread: bool,
+        cache: ETagCache | None = None,
+        scan: dict[str, str] | None = None,
+        window: str | None = None,
     ) -> bool:
         """One page of `check`: a conditional request while the page's ETag record matches its start.
 
@@ -555,11 +561,15 @@ class GitHubIssuesBackend:
         message, a next page, a full first page, or any unusable state means a full query.
         """
         key = self._etag_key(page, recipient, mentioned)
+        etags = cache if cache is not None else self._etags
+        scans = scan if scan is not None else self._scan_since
+        if window is not None:
+            key += "|window:" + window
         if unread:
             key += "|unread"
         cursor_since_value = cursor_since(base)
         cursor_url = self._full_url(self._listing_url(page, since=cursor_since_value))
-        record = self._etags.get(key)
+        record = etags.get(key)
         same_cursor = record is not None and self._same_cursor(record.cursor, base)
 
         if same_cursor and record is not None and record.url == cursor_url:
@@ -571,7 +581,7 @@ class GitHubIssuesBackend:
             url = cursor_url
         else:
             since = cursor_since_value
-            scan_since = self._scan_since.get(key)
+            scan_since = scans.get(key)
             if scan_since is not None and (since is None or scan_since > since):
                 since = scan_since
             url = self._full_url(self._listing_url(page, since=since))
@@ -600,6 +610,7 @@ class GitHubIssuesBackend:
 
         found = False
         newest_any: str | None = None
+        newest_scoped: str | None = None
         while True:
             page_newest: str | None = None
             for comment in items:
@@ -616,17 +627,15 @@ class GitHubIssuesBackend:
                     continue
                 if page_newest is None or parse_backend_time(created_at) > parse_backend_time(page_newest):
                     page_newest = created_at
+                if newest_scoped is None or parse_backend_time(created_at) > parse_backend_time(newest_scoped):
+                    newest_scoped = created_at
                 if comment_is_new(comment_id, created_at, base):
                     found = True
 
-            if not unread and page_newest is not None:
-                self._scan_since[key] = format_backend_time(
-                    parse_backend_time(page_newest) - timedelta(seconds=CURSOR_SEEN_MARGIN_SECONDS)
-                )
             if found:
                 # A response that contained a new message must never be the
                 # validator for the next "nothing new" answer (#96).
-                self._etags.drop(key)
+                etags.drop(key)
                 return True
             if next_url is None:
                 break
@@ -636,14 +645,18 @@ class GitHubIssuesBackend:
             next_url = self._next_page_url(resp)
             items = self._json(resp, "checking for new messages")
 
+        if not unread and newest_scoped is not None:
+            scans[key] = format_backend_time(
+                parse_backend_time(newest_scoped) - timedelta(seconds=CURSOR_SEEN_MARGIN_SECONDS)
+            )
         if unread and newest_any is not None:
-            self._scan_since[key] = format_backend_time(
+            scans[key] = format_backend_time(
                 parse_backend_time(newest_any) - timedelta(seconds=CURSOR_SEEN_MARGIN_SECONDS)
             )
         if storable:
-            self._etags.put(key, ETagRecord(url=url, cursor=base, etag=first_etag))
+            etags.put(key, ETagRecord(url=url, cursor=base, etag=first_etag))
         else:
-            self._etags.drop(key)
+            etags.drop(key)
         return False
 
     def _listing(self, page: Entity, since: str | None) -> tuple[list[dict[str, Any]], str | None]:
@@ -714,6 +727,9 @@ class GitHubIssuesBackend:
         mentioned: str | None = None,
         new_recipient: bool = False,
         conditional: bool = False,
+        first_read: bool = False,
+        window: str | None = None,
+        explicit_since: bool | None = None,
     ) -> ReadResult:
         """Read the messages after the cursor, oldest first, across every page of the channel.
 
@@ -741,10 +757,10 @@ class GitHubIssuesBackend:
         validators: list[ReadValidator] = []
 
         for page in pages:
-            base = page_base(cursor, page.issue)
+            base = Cursor(at=window) if window is not None else page_base(cursor, page.issue)
             since = cursor_since(base)
             url = self._full_url(self._listing_url(page, since=since))
-            key = self._read_key(page, recipient, mentioned) if validating else None
+            key = self._read_key(page, recipient, mentioned) if validating and not (base.position is None and base.at is not None) else None
             try:
                 known = self._read_etag(key, base, url) if key else None
                 if known is not None:
@@ -752,7 +768,7 @@ class GitHubIssuesBackend:
                 listing = self._fetch_listing(page, since, etag=known[1] if known else None, url=url)
             except PageUnavailableError as error:
                 self._drop_read_validator(key)
-                if page.issue == entity.issue:
+                if first_read or page.issue == entity.issue:
                     raise
                 warnings.append(skipped_page_warning(entity.channel, error.status))
                 continue
@@ -777,6 +793,8 @@ class GitHubIssuesBackend:
                 if meta is None:
                     continue
                 comment_id, created_at = meta
+                if base.position is None and base.at is not None and parse_backend_time(created_at) < parse_backend_time(base.at):
+                    continue
                 # The cursor tracks every message on the page (the backend's
                 # arrival positions); `recipient`/`mentioned` only decide what is returned.
                 entries.append((comment_id, created_at))
@@ -807,9 +825,9 @@ class GitHubIssuesBackend:
         matched.sort(key=lambda pair: pair[0])
         messages = [message for _, message in matched]  # oldest arrival first
 
-        if cursor.position is None and cursor.at is not None:
+        if explicit_since is True or (explicit_since is None and cursor.position is None and cursor.at is not None):
             return ReadResult(messages, cursor, tuple(warnings))  # `--since`: the local cursor must not move
-        new_cursor = cursor_after_read(cursor, [page.issue for page in pages], entries_by_page)
+        new_cursor = cursor_after_read(cursor, [page.issue for page in pages], entries_by_page, window=window)
         return ReadResult(messages, new_cursor, tuple(warnings), tuple(validators))
 
     # -- enumeration (read-only listing for `log`) -----------------------

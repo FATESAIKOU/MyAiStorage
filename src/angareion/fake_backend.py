@@ -291,6 +291,9 @@ class FakeBackend:
         recipient: str | None = None,
         mentioned: str | None = None,
         timeout: float | None = None,
+        window: str | None = None,
+        window_cache=None,
+        window_scan=None,
     ) -> bool:
         self._check_injected_error()
         for page in pages_to_read(entity, cursor):
@@ -301,7 +304,7 @@ class FakeBackend:
                     raise
                 continue  # an older page that cannot be listed is skipped (C-22)
             comments = self._comments_for(page, recipient, mentioned)
-            base = page_base(cursor, page.issue)
+            base = Cursor(at=window) if window is not None else page_base(cursor, page.issue)
             if any(comment_is_new(c.id, c.created_at, base) for c in comments):
                 return True
         return False
@@ -315,6 +318,9 @@ class FakeBackend:
         mentioned: str | None = None,
         new_recipient: bool = False,
         conditional: bool = False,
+        first_read: bool = False,
+        window: str | None = None,
+        explicit_since: bool | None = None,
     ) -> ReadResult:
         # The fake keeps no read validators (#701): `conditional` is accepted so the
         # protocol is the same, and the reply carries no candidates.
@@ -333,12 +339,14 @@ class FakeBackend:
                 # positions); `recipient`/`mentioned` only decide which are returned.
                 all_comments = self._page_comments(page)
             except PageUnavailableError as error:
-                if page.issue == entity.issue:
+                if first_read or page.issue == entity.issue:
                     raise
                 warnings.append(skipped_page_warning(entity.channel, error.status))
                 continue
+            base = Cursor(at=window) if window is not None else page_base(cursor, page.issue)
+            if base.position is None and base.at is not None:
+                all_comments = [c for c in all_comments if comment_is_new(c.id, c.created_at, base)]
             entries_by_page[page.issue] = [(c.id, c.created_at) for c in all_comments]
-            base = page_base(cursor, page.issue)
             matched.extend(
                 c
                 for c in all_comments
@@ -353,9 +361,9 @@ class FakeBackend:
             setattr(comment.message, "received_at", comment.created_at)
             messages.append(comment.message)
 
-        if cursor.position is None and cursor.at is not None:
+        if explicit_since is True or (explicit_since is None and cursor.position is None and cursor.at is not None):
             return ReadResult(messages, cursor, tuple(warnings))  # a `--since` read moves nothing
-        new_cursor = cursor_after_read(cursor, [page.issue for page in pages], entries_by_page)
+        new_cursor = cursor_after_read(cursor, [page.issue for page in pages], entries_by_page, window=window)
         return ReadResult(messages, new_cursor, tuple(warnings))
 
     # -- enumeration (read-only listing for `log`) -----------------------

@@ -279,6 +279,10 @@ def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: st
     return EXIT_OK
 
 
+def _first_read_window_notice(at: str) -> None:
+    sys.stderr.write(f"First read window starts at {at}; older messages: angareion log --since {at}\n")
+
+
 def cmd_wait(
     args: argparse.Namespace,
     config: Config,
@@ -305,6 +309,7 @@ def cmd_wait(
         app.store.entity_for(args.channel)
         _warn(_CHANNEL_READ_WARNING)
     target = _target_from_args(args, config)
+    app.window_notice = _first_read_window_notice
     found = app.wait(target, args.timeout, poll_interval=POLL_INTERVAL_SECONDS, sleeper=sleeper, clock=clock)
     _report_old_cursors(app)
     if found:
@@ -339,6 +344,7 @@ def cmd_read(args: argparse.Namespace, config: Config, app: Angareion, token: st
 
     target = _target_from_args(args, config)
     app.store.ensure_fresh()
+    app.window_notice = _first_read_window_notice
     batch = app.read(target, since=args.since)
     for text in batch.warnings:
         _warn(text)
@@ -630,9 +636,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read new messages, oldest first.",
         description=(
             "Read new messages, oldest first, and move the local cursor. Without --channel "
-            "this is everything addressed to me. A new identity's first read still starts at "
-            "the beginning for its own messages, but older broadcasts count only from the "
-            "backend's time of that read: pass --since to read them."
+            "this is everything addressed to me. A first read defaults to the last 72 hours "
+            "(ANGAREION_FIRST_READ_WINDOW_HOURS; 0 reads from the start). A new identity "
+            "receives broadcasts only from the backend time of its first read. "
+            "Use log --since to find older messages."
         ),
     )
     p_read.add_argument(
