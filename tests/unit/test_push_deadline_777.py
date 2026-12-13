@@ -390,3 +390,17 @@ def test_selected_deleted_update_rescue_does_not_touch_other_entry(env):
     assert not (env / 'agora' / 'sessions' / other).exists()
     uploaded = list((env / 'agora' / 'sessions').iterdir())
     assert len(uploaded) == 1 and uploaded[0].name != old
+
+
+@pytest.mark.parametrize('single,expected', [(5, store.StoreError), (30, store.DeadlineExceeded)])
+def test_short_call_timeout_is_distinct_even_if_cleanup_exhausts_budget(env, monkeypatch, single, expected):
+    import subprocess
+    clock = Clock()
+    drive = store.Drive(store.Paths.from_env(), deadline=deadline.Deadline(10, clock=clock))
+    def timeout(cmd, limit):
+        clock.advance(15)  # includes the time spent reaping after timeout
+        raise subprocess.TimeoutExpired(cmd, limit)
+    monkeypatch.setattr(store, '_communicate', timeout)
+    with pytest.raises(expected) as caught:
+        drive._run('lsjson', 'gdrive:', root=False, timeout=single)
+    assert type(caught.value) is expected
