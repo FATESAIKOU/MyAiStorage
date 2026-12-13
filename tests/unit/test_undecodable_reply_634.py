@@ -443,7 +443,7 @@ def test_t12b_c12_fetch_raw_undecodable_segment_download_is_a_store_error(
 # --- T-13: C-13, pull and push -----------------------------------------------------------------
 
 
-TWO = ("01GXX0000000000000000PULLA", "01GXX0000000000000000PULLB")
+TWO = ("01GXX0000000000000000PQRSA", "01GXX0000000000000000PQRSB")   # valid Crockford ULIDs (no I L O U)
 
 
 def test_t13_c13_pull_undecodable_listing_cannot_reach_for_every_id(
