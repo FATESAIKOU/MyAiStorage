@@ -333,3 +333,60 @@ def test_slow_listing_model_stops_before_later_work(env, monkeypatch):
     assert len(listings) == 3
     assert clock.value == 330
     assert (paths.outbox / ulid).exists()
+
+
+@pytest.mark.parametrize('listing_number', [1, 2])
+def test_expiry_during_either_update_listing_starts_no_copy(env, monkeypatch, listing_number):
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    store.mark_update(paths.outbox / ulid)
+    clock = Clock()
+    drive = store.Drive(paths, deadline=deadline.Deadline(10, clock=clock))
+    listings = []
+    def listing(drive):
+        listings.append(1)
+        if len(listings) == listing_number:
+            clock.advance(10)
+        return {ulid: {'session.md': 'present'}}
+    monkeypatch.setattr(store, '_listing_with_md5', listing)
+    monkeypatch.setattr(store, '_copy_batch', lambda *a, **kw: pytest.fail('copy after expiry'))
+    with pytest.raises(store.DeadlineExceeded) as caught:
+        store.upload_batch(drive, paths, selected={ulid})
+    assert caught.value.op == '列表'
+    assert len(listings) == listing_number
+    assert (paths.outbox / ulid).exists()
+
+
+def test_confirmation_progress_keeps_unprocessed_entry(env, monkeypatch):
+    paths = store.Paths.from_env()
+    first, second = _stage(paths, 'first'), _stage(paths, 'second')
+    clock = Clock()
+    drive = store.Drive(paths, deadline=deadline.Deadline(10, clock=clock))
+    checked = []
+    original = store._entry_md5s
+    def entry(folder, *, drive=None):
+        result = original(folder, drive=drive)
+        checked.append(folder.name.removeprefix('.done-'))
+        clock.advance(10)
+        return result
+    monkeypatch.setattr(store, '_entry_md5s', entry)
+    with pytest.raises(store.DeadlineExceeded):
+        store.upload_batch(drive, paths, selected={first, second})
+    assert len(checked) == 1
+    assert not (paths.outbox / checked[0]).exists()
+    remaining = ({first, second} - set(checked)).pop()
+    assert (paths.outbox / remaining).is_dir()
+
+
+def test_selected_deleted_update_rescue_does_not_touch_other_entry(env):
+    from test_upload_batch import _deleted_on_drive, _kept_header
+    paths = store.Paths.from_env()
+    old = _deleted_on_drive(env, paths)
+    folder = store.stage(paths, _kept_header(old, 'rescued'), '## user\nrescued\n', b'changed')
+    store.mark_update(folder)
+    other = _stage(paths, 'untouched')
+    assert store.upload_batch(store.Drive(paths), paths, selected={old}) == []
+    assert (paths.outbox / other).is_dir()
+    assert not (env / 'agora' / 'sessions' / other).exists()
+    uploaded = list((env / 'agora' / 'sessions').iterdir())
+    assert len(uploaded) == 1 and uploaded[0].name != old
