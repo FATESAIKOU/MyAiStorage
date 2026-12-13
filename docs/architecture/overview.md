@@ -369,3 +369,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 ## #744 遠端讀寫的期限與退避（設計提案，待非作者審查）
 
 新增葉模組 `src/agora/deadline.py`（單一單調期限，只依賴標準庫）；PR-C 預計新增 `src/agora/backoff.py`（限流退避狀態，只依賴標準庫與 `deadline`）。依賴方向：`deadline`／`backoff` ← `store` ← `lease`、`cli`，無環。`DeadlineExceeded` 在 `store.py`。公開介面新增：`show session <id> --remote`（定向唯讀取得）、退出碼 11／13／14（12 保留給 PR-C）、標記行 `agora-deadline`／`agora-remote-*`，PR-D 預計新增 `status outbox`。細節與契約見 `docs/design-notes/744-deadline-backoff.md`；尚未實作，行數待實作後補。
+
+### Angareion 首讀窗口（#775）
+
+`config` 解析首讀窗口；`client` 決定窗口與明示 `--since` 模式，backend 先按原游標選頁，再套窗口。成功首讀為所有退役頁保存窗口下限，有位置的頁保留實際位置；既有游標選頁與 C-22 不變。GitHub 與 Fake 依必填模式區分明示 `--since` 和保存的時間游標。
