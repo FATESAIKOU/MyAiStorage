@@ -437,3 +437,33 @@ def test_per_item_deadline_is_not_swallowed(env, monkeypatch):
         store.DeadlineExceeded('expired', op='copy raw', budget=1, elapsed=1)))
     with pytest.raises(store.DeadlineExceeded):
         cache.push(paths, [ulid], {})
+
+
+def test_sigterm_during_lock_acquisition_closes_lock(env, monkeypatch):
+    import signal
+    paths = store.Paths.from_env()
+    original = store.hold_upload_lock
+    acquired = []
+    def interrupt_after_lock(paths):
+        held = original(paths)
+        acquired.append(held)
+        signal.raise_signal(signal.SIGTERM)
+        return held
+    monkeypatch.setattr(store, 'hold_upload_lock', interrupt_after_lock)
+    assert cli.main(['push', 'session', '01ARZ3NDEKTSV4RRFFQ69G5FAV']) == 143
+    assert acquired[0].closed
+    monkeypatch.setattr(store, 'hold_upload_lock', original)
+    lock = original(paths)
+    assert lock is not None
+    lock.close()
+
+
+def test_config_lock_deadline_keeps_push_phase(env, monkeypatch):
+    drive = store.Drive(store.Paths.from_env(), deadline=deadline.Deadline(10, clock=Clock()))
+    drive.stage = '列表'
+    def fail():
+        raise store.DeadlineExceeded('expired', op='lock', budget=10, elapsed=10)
+    monkeypatch.setattr(drive, 'folder_id', fail)
+    with pytest.raises(store.DeadlineExceeded) as caught:
+        drive._run('lsjson', 'gdrive:sessions')
+    assert caught.value.op == '列表'
