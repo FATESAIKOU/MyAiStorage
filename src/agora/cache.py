@@ -119,9 +119,13 @@ def _split(session_id: str, agents: dict) -> tuple[str, str]:
         if session_id.startswith("ses_") or _UUID.fullmatch(session_id):
             names = " 或 ".join(f"{name}:" for name in agents)
             raise ValueError(f"{session_id} 是 agent 的 session id，請寫前綴（{names}）")
-        return "agora", session_id
+        upper = session_id.upper()
+        return "agora", upper if store._ULID_NAME.fullmatch(upper) else session_id
     if prefix not in ("agora", *agents):
         raise ValueError(f"看不懂的 id：{session_id}")
+    if prefix == "agora":
+        upper = bare.upper()
+        bare = upper if store._ULID_NAME.fullmatch(upper) else bare
     return prefix, bare
 
 

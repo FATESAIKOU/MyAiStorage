@@ -51,7 +51,7 @@ def test_push_only_selected_outbox_and_done_are_touched(drive):
     store.stage(paths, first, '## user\na\n', b'a')
     store.stage(paths, other, '## user\nb\n', b'b')
     (paths.outbox / b).rename(paths.outbox / ('.done-' + b))
-    assert cache.push(paths, [a, 'agora:' + a], {}) == (1, 0)
+    assert cache.push(paths, [a.lower(), 'agora:' + a], {}) == (1, 0)
     assert (sessions_on(drive) / a / 'session.md').exists()
     assert not (sessions_on(drive) / b).exists()
     assert (paths.outbox / ('.done-' + b)).exists()
