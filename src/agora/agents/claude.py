@@ -40,7 +40,7 @@ TITLE_MAX = 60
 # (test-plan 0.1: known-but-skipped types produce no output at all).
 _SILENT_TYPES = frozenset({
     "attachment", "queue-operation", "atis-latch", "last-prompt",
-    "cost-state", "mode", "summary", "meta", "file-history", "system",
+    "cost-state", "mode", "summary", "meta", "file-history", "system", "pr-link",
 })
 # Content-block types inside user/assistant messages, same rule.
 _SILENT_BLOCKS = frozenset({"tool_result", "thinking", "redacted_thinking"})
