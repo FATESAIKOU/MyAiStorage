@@ -293,7 +293,17 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
     that was K1, and it is how another machine's delete gets undone without
     anyone deciding to - so it gets one line and nothing happens (review Q1).
     """
-    wanted = list(dict.fromkeys(ids))   # the same id twice is one job, one line (S2-7)
+    wanted = []
+    seen = set()
+    for item in ids:
+        try:
+            kind, bare = _split(item, agents)
+            key = (kind, bare)
+        except ValueError:
+            key = ("invalid", item)
+        if key not in seen:
+            seen.add(key)
+            wanted.append(item)
     drive = store.Drive(paths, deadline=deadline)
     selected = set()
     for item in wanted:
@@ -304,8 +314,8 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
         except ValueError:
             pass
     # The lock, and wait for it: push is the one command whose contract is "it is on
-    # Drive when this returns" (N2). No timeout - one throttled rclone call alone can
-    # take 50 seconds - but Ctrl-C still gets out, and every 10 seconds it says why.
+    # Drive when this returns" (N2). The shared deadline bounds the wait and work;
+    # every 10 seconds it says why it is still waiting.
     # The lock is taken without blocking, or that saying could never happen (review R7).
     held, said_at = None, time.monotonic()
     while held is None:

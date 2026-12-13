@@ -2764,6 +2764,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         # another machine deleted.
         drive.check_deadline("列表")
         remote = _listing_with_md5(drive)
+        drive.check_deadline()
         if isinstance(remote, StoreError):
             # V6 (PM): not being able to see is not seeing it there either. Sending now
             # could put back what another machine just deleted, so the updates wait for
@@ -2827,6 +2828,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         # written down in the design's Risks; the next round's L7 catches it.
         drive.check_deadline("列表")
         again = _listing_with_md5(drive)
+        drive.check_deadline()
         if isinstance(again, dict):
             # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
             # version it was written over, and no other machine may hold its lease. Unmanaged
