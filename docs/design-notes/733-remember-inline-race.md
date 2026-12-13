@@ -1,36 +1,39 @@
-# #733：先完成本機副本，再交付 outbox
+# #733：發布前從私有暫存建立本機副本
 
-狀態：設計提案，待 PM 審查；僅讀碼，未連真 Drive。建議選 (b)，一個實作 PR。
+狀態：PM 已裁定縮成一個 d、單一實作 PR；待審查具體失敗處理。僅讀碼，未連真 Drive。
 
-## 現況與交錯
+## 問題與範圍
 
-`cmd_edit` 預同步、抓 raw，取得該 session 的 `session_write_lock` 後重讀最新內容、檢查 CAS，再呼叫 `_save(upload=False)`：`stage` 把完整 `.tmp-<ULID>` 換成 `outbox/<ULID>`，接著 `remember` 從該路徑複製 session、raw 至 mirror 並更新 index；放開寫鎖後才 `_uploaded`。`cache.push` 和 `background.run` 使用共同 `upload.lock`；後者在 `AGORA_UPLOAD=inline` 時由呼叫行程同步執行，非阻塞取鎖，失敗就交給現有持鎖者。此鎖不保護上述 `stage`／`remember`。
+`_save` 目前先 `stage` 再從正式 outbox `remember`（`src/agora/cli.py:295`）；另一個 inline uploader 可在兩者之間 claim 並刪除該目錄（`src/agora/store.py:3187`、`:3224`），令 edit 對來源開檔時發生 `FileNotFoundError`。session 寫鎖不涵蓋 uploader。
 
-具體交錯：A 完成自己的 edit，釋放 session 寫鎖並進入 inline uploader，持 `upload.lock`；B 取得 session 寫鎖，`stage` 發布 B 的完整 outbox，尚未執行 `remember`。A 掃到 B，raw 批次成功後送 session.md，遠端列表確認 session 和各段 md5，再將目前 outbox rename 為 `.done-<ULID>`、比對送出快照，符合後刪除 `.done-`。B 的 `copy_atomic(outbox/<ULID>/session.md, mirror/...)` 開啟來源時已不存在，拋 `FileNotFoundError`；rename 到 `.done-` 當下即可觸發，不必等刪除。Drive 已有 B，mirror／index 仍是舊版。兩個 edit 的寫鎖不阻擋 A 的 uploader；A 也可能是獨立的背景上傳者。
+本單在 `stage` 讀取 `stage_base`（`:1323`）後，完整建好並 fsync 私有 `.tmp-<ULID>`（`:1382`～`:1387`），在 swap 前以明確 ULID 從 tmp 執行 `remember`，然後才發布 `outbox/<ULID>`；移除 `_save` 和 `_rescue_deleted`（`:3304`）的發布後 remember。update/base 與 raw manifest 仍隨版本發布，cursor 仍在 swap 後寫。上傳者不掃普通 tmp；M4 的 raw 先於 session、H1 的確認及 claim 比對、lease、L7 和 rebase 都不改，也不把 mirror 完成視為遠端確認。
 
-`tests/unit/test_conformance_730.py` 的 fake rclone、隔離 state 和 inline 模式下，兩子行程 ready 後共同開閘並行 edit；這只保證同時起跑，不保證上述交錯，約 1/10 命中。`_race` 用 `is_remember_race` 容忍 exit 1/2 且 stderr 有 FileNotFoundError 和 `/outbox/`；一般 edit 與 CAS 測試在命中時跳過 mirror／index 斷言，舊新版本並行測試也容忍新版發生此錯。CAS 一勝一敗另有 exit 6；0／3 分別是成功／留待上傳。
+## 失敗與中斷
 
-## 選項與建議
+**行程內例外。** 在 remember 前保留該 ULID 原 mirror 目錄的完整快照（包含 session、所有 raw 及原本不存在的狀態）與 index 該筆及其衍生搜尋資料的原狀；不要讓 remember 清除唯一的舊 raw。對這條路徑使用嚴格 index 寫入：現有 `remember` 在 `sqlite3.Error` 時只留 pending marker 並繼續（`:1755`～`:1765`），此處必須改成傳出錯誤，並保存／還原既有 pending marker 狀態。index 更新使用 SQLite transaction；失敗 rollback，若已提交則在補償 transaction 還原原 row 和搜尋資料。mirror 在同一檔案系統先把新目錄 rename 讓位，再以 rename 把快照放回；原本不存在則移除新目錄。每次 rename 各自原子，但兩次之間目錄可能暫時不存在，不能宣稱整次切換原子。swap 第二次 rename 失敗時先依現有 `stage` 的 `.old-` 回復（`:1411`～`:1427`），再還原 mirror／index；第一次 rename 或 index 失敗也走同一回滾。任何這些例外都向 edit 報錯，不能回報成功。
 
-- (a) 用鎖保護發布到 remember：只在 `remember` 取得 `upload.lock` 已太晚，發布後、取鎖前仍能被清除；必須在發布前取鎖，並涵蓋 mirror 完成。不得持鎖呼叫 inline uploader：它另開同一 flock，非阻塞時會以為已有上傳者，若改阻塞則自鎖死；`_rescue_deleted` 已在 uploader 持鎖下呼叫 `stage`／`remember`，再次取鎖亦有同樣問題。需明確鎖順序與持鎖者介面。等網路鎖也會使 edit 的 session 鎖等待遠端；#777 的 push 等鎖受同一 deadline 約束，不能讓新增等待繞過期限或無限等。現有 `_staging_lock` 是下載快取鎖，uploader 清 outbox 不持有它，單用無效；新增 outbox 鎖須涵蓋發布、claim、清理及 rescue，定鎖序、短臨界區且不能跨遠端呼叫。#695 base 必須在 mirror 更新前取得，lease/base 驗證仍在 publish，不可因本機鎖跳過。
-- (b) **建議**：在 `stage` 建好、fsync 的私有完整 `.tmp-` 上，以明確 ULID 先完成 mirror 和 index，再原子發布 outbox；保留 `stage_base` 在 mirror 改變之前，update marker 與 raw manifest 隨同版本發布，cursor 仍在發布後寫。讓正常寫入、rescue 共用這條路徑，移除 `_save`／rescue 發布後對可消失路徑的 remember。上傳者只掃正式項，不能送出本次新版本直到本機副本就緒；遠端 M4（整批 raw 成功才送 session）及 H1（遠端 md5 和實際送出快照確認，claim 後比對現有版本才清）完全不變，lease、L7、rebase 也不變。不得把本機 mirror 成功當成遠端確認。
-- (c) 捕捉 FileNotFoundError 後假定已送出或從 Drive 補：缺檔也可能是 swap、損壞、刪除或尚未確認，直接成功會掩蓋真錯；遠端查詢可能離線、看到舊版或另一版本，且不能在無版本證據時修復本機。故不選。
+單一 rename 和 SQLite transaction 各自原子，**mirror 與 SQLite 跨系統不是一個原子交易**；回滾期間讀者可能看到中間狀態。快照及還原不得覆蓋其他寫入者的新版本：還原前比對本次寫入的身分／內容，發現已被改寫就保留快照、明確報復原失敗，不假稱回滾成功；回滾 I/O 本身失敗亦明確報錯並保留證據。測試正常可寫磁碟上的完整回滾，以及這些例外；不宣稱在持續 I/O 故障時一定能完成補償。
 
-(b) 的發布順序必須處理失敗及並行，不能只把現有 `remember` 呼叫搬上去：mirror 先寫但發布失敗／中斷時，不得把未排隊的編輯當成功或讓後續讀取誤以為已提交；需保留可恢復的完整版本與明確復原規則，包含 #640 `.old-`＋`.tmp-`、沒有舊 outbox 的初次寫入及 index 失敗。確保完成版本不會被下一次 `stage` 的清理丟棄；可用獨立持久的待發布標記與復原，或等價的原子提交設計，但必須先固定其辨識、恢復及衝突規則。舊 outbox 仍可被 uploader 處理，不能讓舊版 sync／`_index_outbox` 在新 mirror 寫完後覆蓋它；需與所有 mirror 寫入者協調版本順序，或以版本驗證及重試確保最終新版本勝出，不能依賴 edit 寫鎖保護未持該鎖的 sync。raw／header 的一致性及清理也需納入。成功發布並排空後，這次競態的 Drive 已更新但 mirror 落後同時消除；不宣稱跨機其他寫入、舊版程式或一般 I/O 故障都不會造成落後。
+**SIGKILL／斷電：現有路徑的結論。** 這是讀碼推論，尚未做 crash 實測；fsync 不能把 mirror、index 和 outbox 變成跨目錄原子交易。
+
+- `recover_pending` 僅掃 `paths.pending/*.json` 的 continue 記錄（`src/agora/cli.py:2444`、`:2471`～`:2478`），不復原 stage tmp。只有舊正式 outbox 已移到 `.old-`、完整 tmp 存在且正式項不存在才是 F1（`store.py:1592`～`:1609`）：`waiting_ulids` 保護它，`_index_outbox` 會索引 tmp（`:1685`～`:1693`、`:1787`～`:1801`）；下次同 ULID 的 `stage` 才完成 swap（`:1329`～`:1333`、`:1612`～`:1629`）。一般上傳掃描不直接發布 F1。
+- 若中斷在第一次 rename **之前**：舊正式 outbox 仍在，或初次寫入沒有舊項，單獨 tmp 不是 F1；下次 `stage` 會刪 tmp（`:1332`～`:1334`）。有舊 outbox 時，下次成功 sync 的 `_index_outbox` 可用舊版本覆蓋新 mirror/index；uploader 也可能先送舊版本。無 outbox 時，不會因 mirror 較新而自動入列上傳：`_local_ahead` 看的是本輪 index 變化和 waiting，而不是比較 mirror 與 Drive（`:3910`～`:3920`）。若新 index 已提交，且 Drive 是舊版，sync 可下載舊版覆蓋 mirror 並更新 index（`:3967`～`:3968`、`:4006`、`:4043`～`:4050`、`:4059`～`:4086`）。若 index 尚未更新且其 md5 恰等於 Drive，`:4006`～`:4010` 可能跳過下載，留下新 mirror／舊 index／舊 Drive 的靜默不一致；離線或 throttle 也可能保留暫態（`:3954`～`:3978`）。因此不能把這個 crash 一概描述成無害覆蓋。
+
+**本單最小補救。** 在 tmp fsync 後、任何 mirror/index 寫入前，在 tmp 寫入並 fsync 一個內部「remember 已開始、發布結果未明」標記，再 fsync tmp；標記隨 tmp 移入正式 outbox，成功發布並 fsync outbox 後清除。下次 sync（包括 throttle／offline 返回前）及同 ULID 的下一次 stage 清 tmp 前，檢查含標記的 tmp，持有或非阻塞探測既有 session 寫鎖，以免把仍在進行的 stage 當 crash；發現無持鎖者時保留 tmp，明確警告該 ULID 的本機狀態未確認、編輯可能未保存，禁止該 ULID 的後續 stage 清理並報錯，指引用戶核對內容後重做。F1 仍依 #640 規則辨識，不刪證據；帶標記的正式 outbox 表示可能已發布，不能僅憑標記刪除或重送。此標記只提供可見警告與保留證據，不自動判斷或完成發布；必須說明可操作的人工解除方式，且不刪除既有 outbox。已啟動的並行 sync／`_index_outbox` 仍可能覆蓋 mirror；本單不保證所有寫入者的版本次序。crash 發生前命令尚未回報成功，該次編輯可能需使用者核對後重做；這個有限制的結果可接受，但不能靜默宣稱成功。斷電下依賴檔案系統落實 fsync 語意，需測標記順序；不宣稱測試能模擬所有硬體斷電。
 
 ## 可測契約
 
-使用隔離 fixture 和 fake rclone，以行程間事件／測試 hook 精準控制交錯；timeout 只防測試卡死，不作交錯判斷。
+使用隔離 fixture、fake rclone 和事件／hook；timeout 只防卡住，不用牆鐘決定交錯。
 
-- C-1：在 B 完成私有版本但尚未發布時暫停，A inline uploader 完成一輪；A 不得取得 B 版本。放行 B 完成發布再排空；兩命令為 0／3，Drive、mirror、index 都含兩次 edit，outbox 空。對現況於 `stage` 發布後、`remember` 前停 B，強制 A 確認並 claim／清理，B 必然失敗，作紅測試。
-- C-2：暫停舊版本的 sync／`_index_outbox`，讓 B 完成新 mirror 與發布後才放行；排空後 mirror、index、Drive 均為新版本，raw 對應 header，舊副本不能最後覆蓋。再測 uploader 處理舊 outbox 與 B 發布交錯，新版本不得被清除。
-- C-3：在 mirror 完成後、發布前，以及 swap 的各 rename 前後注入中斷／失敗；下次復原可辨識並保留完整新版本、舊版本和既有 update/base 語意，不把未排隊版本回報成功；新版本最終可排隊並上傳。覆蓋原無 outbox、已有 outbox、#640 殘骸；注入真實 I/O 錯誤須報錯，不吞缺檔。
-- C-4：fake Drive 強制 raw 失敗，斷言該批 session 未送；再讓遠端 md5 不符或確認失敗，版本留 outbox；讓確認期間新版本到達，舊版確認只能清自己的快照，新版留待送。驗 lease 拒絕、base/rebase 與 L7 保持原行為。
-- C-5：測救援在已持 upload lock 下完成且不重入死結；正常 inline 與 push 同時執行可完成，push 的 #777 deadline 和等鎖行為不變。用事件控制，不靠睡眠。
-- C-6：移除 `is_remember_race` 及所有新版容忍和 mirror/index 的條件跳過；一般雙 edit、CAS 一勝一敗分別強制驗 Drive、本機及 index。舊版程式仍可能自身失敗或丟更新，舊新並行測試只保留對舊版的既有容忍，不把新版錯誤當可接受。
+- C-1：控制舊實作於發布後、remember 前暫停，令 inline uploader 確認並清掉 outbox，重現 `FileNotFoundError`；新實作在私有 tmp 上完成 remember 後才發布，即使發布後立即清掉，edit 不再因此缺檔，排空後 Drive、mirror、index 含編輯。
+- C-2：分別注入 index 失敗及兩次 swap rename 失敗，涵蓋已有與沒有舊 outbox；斷言報錯、舊 outbox 保留、mirror 含所有原 raw、index／搜尋及 pending marker 恢復原狀，不留下成功回報。另注入還原失敗，斷言明確報錯且保留快照。
+- C-3：在標記持久化後、remember 前及 mirror／index 寫入後、第一次 rename 前以子行程 kill；下次 sync 和 stage 分別警告、保留 tmp，不靜默刪除；涵蓋舊 outbox 有／無、index 尚未／已提交。另測 F1 在兩次 rename 間中斷，維持 #640 的辨識與保留。斷電物理持久性未驗。
+- C-4：移除 `is_remember_race` 和對新版錯誤的容忍／mirror、index 條件跳過；雙 edit、CAS 與舊新版本並行測試驗新版結果，舊版自身既有容忍可保留。既有 M4、H1、lease／rebase／L7 和 rescue 測試繼續通過。
 
-## 實作範圍與決定
+## 檔案與後續
 
-預計修改 `src/agora/store.py`（發布、復原、mirror 協調及 rescue）、`src/agora/cli.py`（保存接線），視選定協調機制再調 `cas_edit.py`；測試以 `tests/unit/test_conformance_730.py`、現有 stage／upload／sync／lease 測試及必要的新隔離測試為主。預期不改 CLI、環境變數、退出碼、公開 Python 介面或 outbox 對外格式；若持久復原標記需要新內部格式，須明定舊版共存及清理。更新 `docs/design.md` 的本機寫入／復原說明及適用的 `openspec/specs/` 規格，實作者先確認現有文件位置；不需變更使用者操作說明，除非實作引入可見行為。
+實作預計涉及 `src/agora/store.py`、`src/agora/cli.py`、`tests/unit/test_conformance_730.py` 及現有 stage／sync 隔離測試；必要時更新本機復原的使用者說明。此設計不要求主 spec 同步或額外 PR。
 
-請 PM 決定是否採 (b) 並接受把發布中斷復原與 mirror 並行保護納入同一 PR；建議採納，先由實作者提出具體持久標記／鎖序或等價協定供審查，再按 C-1～C-6 驗證。若無法在單 PR 明確保證復原和版本次序，先退回補設計，勿以單純調換兩行當完成。
+持久待發布標記加完整自動復原協定，以及 sync／`_index_outbox` 的版本協調均不在本單；**重開條件：實際觀察到上述 (ii) 中斷造成不一致**。目前保守標記是偵測／告警，不是完整待發布協定。
+
+PM 待決：接受未回報成功的中斷編輯可能需要人工核對重做、及並行 sync 的版本次序限制；確認標記的警告文字與人工解除方式足夠可操作。若這個限制不可接受，應另開後續工單，不擴張本 d 的交付。
