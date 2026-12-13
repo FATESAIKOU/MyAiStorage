@@ -1,6 +1,6 @@
-# #744 第三、四步：限流退避（PR-C）與不觸網的 outbox 狀態介面（PR-D）
+# #744 第三、四步：限流退避（PR-C）與不觸網的 outbox 狀態介面（PR-D）（設計已核准、未實作）
 
-狀態：設計提案（作者模式），待非作者審查。接在 `744-deadline-backoff.md`（PR-A／A2／B，已合併；契約 C-1～C-22）之後，契約編號**續編**：PR-C 為 C-23～C-41，PR-D 為 C-42～C-52。本文**取代** `744-deadline-backoff.md` 的「PR-C」「PR-D」兩節（R-1～R-8、S-1～S-5）：檔名（`rate-state.json`）、命令形狀（`agora outbox status`）、標記行格式以本文為準；那兩節已加上取代說明。
+狀態：**設計已核准、未實作**（專案決策 2026-12-13：PR-C／PR-D 不做；重開條件＝真的發生一次 429 退避不足，或換版時因看不出 outbox 狀態而卡住）。接在 `744-deadline-backoff.md`（PR-A／A2／B，已合併；契約 C-1～C-22）之後，契約編號**續編**：PR-C 為 C-23～C-41，PR-D 為 C-42～C-52。本文**取代** `744-deadline-backoff.md` 的「PR-C」「PR-D」兩節（R-1～R-8、S-1～S-5）：檔名（`rate-state.json`）、命令形狀（`agora outbox status`）、標記行格式以本文為準；那兩節已加上取代說明。
 
 證據標記：**確定**＝讀碼可見（附符號名，行號會漂）；**推論**＝由讀碼推得、未實測；**未驗**＝需要真遠端或真 rclone 才知道。本文所有測試都用 repo 隔離 fixture 與 `tests/fakes/fake_rclone.py`，真遠端的配額行為、rclone 的限流輸出格式一律**未驗**。
 
