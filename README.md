@@ -183,6 +183,8 @@ agora show session agora:01K6… --raw
 agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session.md（不同步、不寫本機；逾時 11、連不上 13、遠端沒有 14）
 ```
 
+每次 rclone 呼叫都有上限：列表等操作預設 300 秒，copy／move 預設 1800 秒（可容許約 40 KB/s 的 70 MB 傳輸）。可用 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS` 設定有限正秒數覆寫；逾時後未確認的 outbox 項目保留，下一輪可重試。慢速網路可按需要提高。
+
 **標頭：** 和 MyBrain 筆記一樣是 OKF frontmatter（`type`、`title`、`description`、`tags`、`status`、`generated`、`verified`、`sources`、`stale_after`…），另外有四個實體共通的 `id`、`refs`、`case`，以及系統欄位 `agora`。
 - `import`／`merge`／`continue` 會自動填好需要的欄位，再依序疊上：
   1. `--header-file <yaml>`；

@@ -39,6 +39,11 @@ from pathlib import Path
 from agora import header as h
 from agora.deadline import Deadline
 
+# A slow listing should release the uploader lock; copying large raws gets more time.
+RCLONE_CALL_TIMEOUT_ENV = "AGORA_RCLONE_CALL_TIMEOUT_SECONDS"
+RCLONE_LIST_TIMEOUT = 300.0
+RCLONE_COPY_TIMEOUT = 1800.0
+
 SYNC_THROTTLE_S = 300
 #: The words sync's offline line starts with; the interactive mode tells "offline" by them (#491).
 OFFLINE_NOTE = "連不上 Drive"
@@ -711,7 +716,18 @@ class Drive:
         cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false"]
         if root:
             cmd += ["--drive-root-folder-id", self.folder_id()]
-        limit = timeout
+        default_limit = RCLONE_COPY_TIMEOUT if args and args[0] in ("copy", "copyto", "move", "moveto") else RCLONE_LIST_TIMEOUT
+        raw_limit = os.environ.get(RCLONE_CALL_TIMEOUT_ENV, "")
+        if raw_limit:
+            try:
+                call_limit = float(raw_limit)
+            except ValueError:
+                raise StoreError(f"{RCLONE_CALL_TIMEOUT_ENV} 必須是有限正數") from None
+            if not math.isfinite(call_limit) or call_limit <= 0:
+                raise StoreError(f"{RCLONE_CALL_TIMEOUT_ENV} 必須是有限正數")
+        else:
+            call_limit = default_limit
+        limit = min(timeout, call_limit) if timeout is not None else call_limit
         if deadline is not None:
             limit = deadline.remaining() if limit is None else min(limit, deadline.remaining())
             if limit <= 0:
@@ -725,7 +741,7 @@ class Drive:
         except subprocess.TimeoutExpired:   # a look that took too long says nothing either way (#600)
             if deadline is not None and deadline.expired():
                 raise _deadline_error(deadline, args[0]) from None
-            raise StoreError(f"rclone {args[0]} 超過 {timeout} 秒沒有回應") from None
+            raise StoreError(f"rclone {args[0]} 超過 {limit:g} 秒沒有回應") from None
         except OSError as e:   # rclone missing or not executable: a Drive problem, not a bad file (R1)
             raise StoreError(f"叫不起 rclone（{self.rclone}）：{e}") from None
         try:

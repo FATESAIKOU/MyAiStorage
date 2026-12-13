@@ -119,7 +119,7 @@ def test_c3_timeout_is_min_of_own_limit_and_remaining(env, monkeypatch):
     drive._run("lsjson", "x", root=False)
     assert seen == [3, 6, 6]
     store.Drive(paths)._run("lsjson", "x", root=False)
-    assert seen[-1] is None                              # no deadline: unchanged
+    assert seen[-1] == 300                               # #777: hard per-call ceiling
 
 
 def test_c3_drive_without_deadline_is_unchanged(env):
@@ -247,3 +247,38 @@ def test_c5_deadline_exceeded_is_a_store_error_and_not_not_found():
 ])
 def test_c11_classify_table(message, rc, kind):
     assert store.classify(store.StoreError(message, returncode=rc)) == kind
+
+
+def test_777_rclone_calls_have_hard_limits_without_command_deadline(env, monkeypatch):
+    seen = []
+    def communicate(cmd, timeout):
+        seen.append(timeout)
+        return __import__('subprocess').CompletedProcess(cmd, 0, b'', b'')
+    monkeypatch.setattr(store, '_communicate', communicate)
+    drive = store.Drive(store.Paths.from_env())
+    drive._run('lsjson', 'gdrive:', root=False)
+    drive._run('copy', 'source', 'gdrive:', root=False)
+    assert seen == [300, 1800]
+
+
+def test_777_rclone_limit_honours_override_and_shorter_deadline(env, monkeypatch):
+    seen = []
+    def communicate(cmd, timeout):
+        seen.append(timeout)
+        return __import__('subprocess').CompletedProcess(cmd, 0, b'', b'')
+    monkeypatch.setattr(store, '_communicate', communicate)
+    monkeypatch.setenv('AGORA_RCLONE_CALL_TIMEOUT_SECONDS', '40')
+    clock = Clock()
+    drive = store.Drive(store.Paths.from_env(), deadline=dl.Deadline(25, clock=clock))
+    drive._run('lsjson', 'gdrive:', root=False)
+    assert seen == [25]
+    store.Drive(store.Paths.from_env())._run('lsjson', 'gdrive:', root=False)
+    assert seen[-1] == 40
+
+
+@pytest.mark.parametrize("value", ["bad", "0", "-1", "nan", "inf"])
+def test_777_invalid_rclone_limit_does_not_start_process(env, monkeypatch, value):
+    monkeypatch.setenv("AGORA_RCLONE_CALL_TIMEOUT_SECONDS", value)
+    monkeypatch.setattr(store, "_communicate", lambda *a: pytest.fail("rclone started"))
+    with pytest.raises(store.StoreError, match="AGORA_RCLONE_CALL_TIMEOUT_SECONDS"):
+        store.Drive(store.Paths.from_env())._run("lsjson", "gdrive:", root=False)

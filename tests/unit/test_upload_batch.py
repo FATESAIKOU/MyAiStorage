@@ -2028,3 +2028,29 @@ def test_an_unreadable_look_on_the_second_check_keeps_the_rest_going(env, monkey
     assert "改過了" not in (env / "agora" / "sessions" / x / "session.md").read_text(encoding="utf-8")
     assert (env / "agora" / "sessions" / y / "session.md").is_file()
     assert all(f"sessions/{x}" not in " ".join(c) for c in _sent_since(env, mark))
+
+
+def test_777_background_call_timeout_keeps_outbox_unlocks_and_retries(env, monkeypatch):
+    import subprocess
+
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    real = store._communicate
+    limits = []
+
+    def timed_out_copy(cmd, timeout):
+        if 'copy' in cmd:
+            limits.append(timeout)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return real(cmd, timeout)
+
+    monkeypatch.setattr(store, '_communicate', timed_out_copy)
+    assert background.run(paths) == 0
+    assert limits and all(limit == 1800 for limit in limits)
+    assert (paths.outbox / ulid).is_dir()
+    lock = store.hold_upload_lock(paths)
+    assert lock is not None
+    lock.close()
+    monkeypatch.setattr(store, '_communicate', real)
+    assert background.run(paths) == 0
+    assert not (paths.outbox / ulid).exists()
