@@ -145,7 +145,9 @@ def is_remember_race(code: int, err: str) -> bool:
     """FINDING (#730): `edit` stages into the outbox, and the other process's inline uploader can send
     and clear that outbox folder before `store.remember` copies its session.md into the mirror, so the
     edit dies with FileNotFoundError (exit 2, one "非預期的錯誤" line without AGORA_DEBUG) after Drive already has it. Seen about 1 run in
-    10 with two writers. It is recorded here, not fixed: the fix belongs to its own issue."""
+    10 with two writers. It is recorded here, not fixed: #733 was closed as not planned (a fix needs per-write tmp names and
+    mixed-version handling); reopen it if users see the mirror/Drive mismatch. Checked with a fake Drive only: a later sync
+    restored the mirror and did not overwrite Drive (an index whose md5 already equals Drive's was not restored)."""
     return code in (1, 2) and "FileNotFoundError" in err and "/outbox/" in err
 
 
