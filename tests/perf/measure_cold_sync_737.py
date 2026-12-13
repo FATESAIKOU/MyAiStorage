@@ -100,7 +100,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--sizes: positive integers")
     if not args.delay_list or any(d < 0 or not math.isfinite(d) for d in args.delay_list):
         ap.error("--delays: finite numbers >= 0")
-    if args.reps < 1 or args.kill_n < 0 or args.deadline <= 0 or args.max_seconds <= 0 or args.run_timeout <= 0:
+    if (args.reps < 1 or args.kill_n < 0 or any(not math.isfinite(x) or x <= 0
+            for x in (args.deadline, args.max_seconds, args.run_timeout))):
         ap.error("--reps >= 1, --kill-n >= 0, and positive --deadline/--max-seconds/--run-timeout")
     if args.kill_n and args.kill_n < 4:
         ap.error("--kill-n: 0 (skip) or at least 4 (half of it must be downloaded before the hang)")
@@ -162,7 +163,11 @@ class World:
         self.timing = self.dir / "timing.log"
         self.wrapper = self.dir / "rclone"
 
-    def build(self, *, sessions: int | None = None) -> None:
+    def build(self, clock: Clock, timeout: float, *, sessions: int | None = None) -> None:
+        with clock.limit(timeout):
+            self._build(clock, sessions=sessions)
+
+    def _build(self, clock: Clock, *, sessions: int | None = None) -> None:
         from agora import header as h, store
         self.remote.mkdir(parents=True, exist_ok=True)
         # The wrapper stamps start/end of every call; the fake runs in the background so its pid is on record.
@@ -185,6 +190,7 @@ class World:
             os.environ["AGORA_STATE_DIR"] = str(self.dir / "other" / "state")
             paths = store.Paths.from_env()
             for i in range(sessions if sessions is not None else self.n):
+                clock.check()
                 ulid = h.new_ulid()
                 hdr = {"type": "Session", "title": f"s{i}", "tags": [], "id": f"agora:{ulid}", "refs": [],
                        "case": None,
@@ -302,8 +308,31 @@ class Clock:
         self.max = max_seconds
 
     def check(self) -> None:
-        if time.monotonic() - self.t0 > self.max:
+        if time.monotonic() - self.t0 >= self.max:
             raise Stopped(f"--max-seconds {self.max:g} used up")
+
+    def remaining(self, deadline: float) -> float:
+        self.check()
+        left = min(self.t0 + self.max, deadline) - time.monotonic()
+        if left <= 0:
+            raise Stopped("--run-timeout used up")
+        return left
+
+    @contextlib.contextmanager
+    def limit(self, timeout: float):
+        # Interrupt synchronous staging/upload too, including a blocked subprocess call.
+        deadline = time.monotonic() + timeout
+        def expired(signum, frame):
+            raise Stopped("--max-seconds or --run-timeout used up during build")
+        remaining = self.remaining(deadline)
+        previous = signal.signal(signal.SIGALRM, expired)
+        old_timer = signal.setitimer(signal.ITIMER_REAL, remaining)
+        try:
+            yield
+            self.remaining(deadline)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, *old_timer)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -316,9 +345,23 @@ def run_child(world: World, args, clock: Clock, extra: dict[str, str] | None = N
     clock.check()
     world.reset_logs()
     t0 = time.monotonic()
-    proc = subprocess.run(CMD, env=child_env(extra), capture_output=True, text=True,
-                          timeout=args.run_timeout, cwd=str(REPO), stdin=subprocess.DEVNULL)
-    return summarize(world, proc, time.monotonic() - t0)
+    deadline = t0 + args.run_timeout
+    proc = subprocess.Popen(CMD, env=child_env(extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, cwd=str(REPO), stdin=subprocess.DEVNULL)
+    try:
+        stdout, stderr = proc.communicate(timeout=clock.remaining(deadline))
+        clock.remaining(deadline)
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+        raise
+    result = subprocess.CompletedProcess(CMD, proc.returncode, stdout, stderr)
+    return summarize(world, result, time.monotonic() - t0)
 
 
 def summarize(world: World, proc: subprocess.CompletedProcess, wall: float) -> dict:
@@ -389,11 +432,11 @@ def rerun(world: World, args, clock: Clock) -> dict:
     return row
 
 
-def kill_scenarios(root: Path, args, clock: Clock) -> dict:
+def kill_scenarios(root: Path, args, clock: Clock, worlds: dict[int, World]) -> dict:
     n = args.kill_n
-    world = World(root, n)
+    world = worlds.setdefault(n, World(root, n))
     if not world.remote.exists():
-        world.build()
+        world.build(clock, args.run_timeout)
     world.activate()
     half = n // 2
     dl = str(args.deadline)
@@ -424,27 +467,34 @@ def kill_scenarios(root: Path, args, clock: Clock) -> dict:
     pid = proc.pid
     t0 = time.monotonic()
     reached = False
+    deadline = t0 + args.run_timeout
     try:
-        while time.monotonic() - t0 < min(60.0, args.run_timeout):
+        while time.monotonic() - t0 < 60.0:
+            clock.remaining(deadline)
             if proc.poll() is not None:
                 break
             if staging.exists() and sum(1 for x in staging.rglob("session.md")) >= half:
                 reached = True
                 break
-            time.sleep(0.1)
-        time.sleep(0.5)
+            time.sleep(min(0.1, clock.remaining(deadline)))
+        time.sleep(min(0.5, clock.remaining(deadline)))
+        clock.remaining(deadline)
         if proc.poll() is None:
             os.kill(pid, signal.SIGTERM)
         try:
-            proc.communicate(timeout=15)
+            proc.communicate(timeout=min(15, clock.remaining(deadline)))
+            clock.remaining(deadline)
             term = "exited"
         except subprocess.TimeoutExpired:
+            clock.remaining(deadline)
             os.kill(pid, signal.SIGKILL)
-            proc.communicate(timeout=15)
+            proc.communicate(timeout=clock.remaining(deadline))
+            clock.remaining(deadline)
             term = "ignored SIGTERM for 15 s, SIGKILL"
     except BaseException:
         if proc.poll() is None:
             os.kill(pid, signal.SIGKILL)
+        proc.wait()
         raise
     first = {"rc": proc.returncode, "wall": round(time.monotonic() - t0, 4), "halfway_reached": reached,
              "term": term, **local_state()}
@@ -478,8 +528,8 @@ def tsv(report: dict) -> str:
     return "\n".join(lines)
 
 
-def run(args, root: Path) -> dict:
-    clock = Clock(args.max_seconds)
+def run(args, root: Path, clock: Clock | None = None) -> dict:
+    clock = clock or Clock(args.max_seconds)
     report: dict = {"fake_drive": True, "real_drive_latency_and_quota": "NOT MEASURED",
                     "python": sys.version.split()[0], "args": {k: v for k, v in vars(args).items()
                                                                if k not in ("fake_ok",)},
@@ -489,7 +539,7 @@ def run(args, root: Path) -> dict:
         for n in args.size_list:
             clock.check()
             worlds[n] = World(root, n)
-            worlds[n].build()
+            worlds[n].build(clock, args.run_timeout)
         for delay in args.delay_list:
             for n in args.size_list:
                 worlds[n].activate()
@@ -499,11 +549,12 @@ def run(args, root: Path) -> dict:
             pts = [(c["n"], c["stats"]["wall"]["p50"]) for c in report["grid"] if c["delay_s"] == delay]
             report["linear_fit"][str(delay)] = fit_line(pts)
         if args.kill_n:
-            report["kill"] = kill_scenarios(root, args, clock)
+            report["kill"] = kill_scenarios(root, args, clock, worlds)
+        clock.check()
     except Stopped as e:
         report["stopped"] = str(e)
     except subprocess.TimeoutExpired as e:
-        report["stopped"] = f"child over --run-timeout {args.run_timeout:g}: {e.cmd[-3:]}"
+        report["stopped"] = f"child exceeded remaining --max-seconds or --run-timeout: {e.cmd[-3:]}"
     finally:
         report["leftover_fake_rclone_killed"] = sum(len(reap(w)) for w in worlds.values())
     return report
@@ -514,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.fake_ok:
         print("refused: this script only talks to the fake Drive; pass --i-know-this-is-fake-drive", file=sys.stderr)
         return 2
+    clock = Clock(args.max_seconds)
     base = tempfile.mkdtemp(prefix="cold-sync-737-", dir=args.work_dir)
     root = Path(base).resolve()
     try:
@@ -526,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["FAKE_REMOTE"] = str(probe.dir / "remote")
         os.environ["AGORA_RCLONE"] = str(probe.wrapper)
         assert_isolated(root)
-        report = run(args, root)
+        report = run(args, root, clock)
         out = json.dumps(report, indent=2, ensure_ascii=False)
         print(out)
         print("\n" + tsv(report))

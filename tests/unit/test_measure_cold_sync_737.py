@@ -144,3 +144,86 @@ def test_tsv_has_kill_lines():
         "first": row, "rerun": {**row, "rc": 0, "last_sync": True}, "rerun_from_scratch": False}}}}
     line = [l for l in m.tsv(report).splitlines() if l.startswith("kill")][0]
     assert "first_rc=11" in line and "from_scratch=False" in line
+
+
+def test_build_stops_midway(tmp_path, monkeypatch):
+    from agora import store
+    now = [0.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(store, "stage", lambda *a, **k: now.__setitem__(0, 2.0))
+    monkeypatch.setattr(store, "remember", lambda *a: None)
+    clock = m.Clock(1)
+    with pytest.raises(m.Stopped, match="max-seconds"):
+        m.World(tmp_path, 2).build(clock, 10)
+
+
+def test_last_work_checked_before_success(tmp_path, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(m.World, "build", lambda *a: None)
+    monkeypatch.setattr(m.World, "activate", lambda *a: None)
+    def cell(*args):
+        now[0] = 2.0
+        return []
+    monkeypatch.setattr(m, "run_cell", cell)
+    monkeypatch.setattr(m, "cell_stats", lambda rows: {"wall": {"p50": 0}})
+    args = m.parse_args(["--sizes", "1", "--delays", "0", "--kill-n", "0", "--max-seconds", "1"])
+    assert "max-seconds" in m.run(args, tmp_path)["stopped"]
+
+
+def test_sigterm_wait_respects_remaining_budget_and_cleans_world(tmp_path, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(m.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(m.World, "build", lambda self, *a: self.remote.mkdir(parents=True))
+    monkeypatch.setattr(m.World, "activate", lambda self: None)
+    monkeypatch.setattr(m, "wipe_local", lambda: None)
+    monkeypatch.setattr(m, "run_cell", lambda *a: [])
+    monkeypatch.setattr(m, "cell_stats", lambda rows: {"wall": {"p50": 0}})
+    monkeypatch.setattr(m, "run_child", lambda *a, **k: {"files_copied": 0})
+    monkeypatch.setattr(m, "local_state", lambda: {})
+    killed = []
+    class FakeProc:
+        pid = 987654
+        returncode = None
+        def poll(self): return self.returncode
+        def communicate(self, timeout):
+            assert timeout <= 0.5
+            now[0] += timeout
+            raise m.subprocess.TimeoutExpired("child", timeout)
+        def wait(self): self.returncode = -9
+    proc = FakeProc()
+    monkeypatch.setattr(m.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    reaped = []
+    monkeypatch.setattr(m, "reap", lambda world: reaped.append(world.n) or [])
+    # Make the halfway condition immediately true, so the budget expires in communicate.
+    from agora.store import Paths
+    staging = Paths.from_env().staging
+    staging.mkdir(parents=True, exist_ok=True)
+    for i in range(2):
+        (staging / str(i)).mkdir()
+        (staging / str(i) / "session.md").touch()
+    args = m.parse_args(["--sizes", "1", "--kill-n", "4", "--max-seconds", "1", "--run-timeout", "10"])
+    report = m.run(args, tmp_path)
+    assert report["stopped"] and "max-seconds" in report["stopped"]
+    assert (proc.pid, m.signal.SIGKILL) in killed
+    assert 4 in reaped
+
+
+def test_kill_world_reaped_on_build_exception(tmp_path, monkeypatch):
+    killed = []
+    def build(world, *args):
+        if world.n == 4:
+            raise m.Stopped("controlled failure")
+    monkeypatch.setattr(m.World, "build", build)
+    monkeypatch.setattr(m.World, "activate", lambda self: None)
+    monkeypatch.setattr(m.World, "leftover_pids", lambda self: [43210] if self.n == 4 else [])
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(m, "run_cell", lambda *a: [])
+    monkeypatch.setattr(m, "cell_stats", lambda rows: {"wall": {"p50": 0}})
+    args = m.parse_args(["--sizes", "1", "--kill-n", "4"])
+    report = m.run(args, tmp_path)
+    assert report["stopped"] == "controlled failure"
+    assert killed == [(43210, m.signal.SIGKILL)]
+    assert report["leftover_fake_rclone_killed"] == 1
