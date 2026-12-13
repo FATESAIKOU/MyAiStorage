@@ -98,6 +98,9 @@ def test_unfinished_session_is_not_indexed(remote):  # U-ST-04, U-ST-05
     hdr, _ = h.split_document((remote / "agora" / "sessions" / ulid / "session.md").read_text())
     raw = remote / "agora" / "sessions" / ulid / hdr["agora"]["raw"]["segments"][0]["file"]
     raw.write_text("tampered")
+    # Simulate a different machine with an empty local cache.
+    import shutil
+    shutil.rmtree(paths.cache)
     index = store.sync(paths)
     assert index.search(T("CSV")) == []
 
@@ -159,6 +162,9 @@ def test_mirror_holds_only_session_md_and_one_listing(remote):  # U-ST-13
     paths = store.Paths.from_env()
     for _ in range(3):
         _save(paths, _header())
+    # Sync on a fresh machine downloads only session.md.
+    import shutil
+    shutil.rmtree(paths.cache)
     before = len(calls(remote))
     store.sync(paths)
     new_calls = calls(remote)[before:]
@@ -236,6 +242,8 @@ def test_cold_start_downloads_in_one_batch(remote):  # docs/perf.md
     paths = store.Paths.from_env()
     for _ in range(3):
         _save(paths, _header())
+    import shutil
+    shutil.rmtree(paths.cache)
     before = len(calls(remote))
     index = store.sync(paths)
     new_calls = calls(remote)[before:]
@@ -446,7 +454,7 @@ def test_stage_fsyncs_the_files_it_writes_and_the_folders_around_them(remote, mo
     tmp = paths.outbox / f".tmp-{folder.name}"
     raw_name = store.raw_name(h.agora_of(hdr)["raw"])
     assert {p.name for kind, p in seen if kind == "file" and p.parent == tmp} == \
-        {"session.md", raw_name, store.UPDATE_MARK}, seen
+        {"session.md", raw_name, store.UPDATE_MARK, store._REMEMBER_MARKER}, seen
     assert ("dir", tmp) in seen, "the files, and the names pointing at them, before the swap"
     assert ("dir", paths.outbox) in seen, "and the rename that put them in the outbox"
     assert len(synced) == len(seen), "each of those really reached the disk, not just the call"
@@ -466,6 +474,15 @@ def test_stage_fsyncs_each_written_file_before_the_swap_and_the_outbox_after_it(
     paths = store.Paths.from_env()
     events = []
     real_fsync, real_rename, real_replace = os.fsync, os.rename, os.replace
+    real_write = store._write_file
+    marker_info = []
+
+    def record_write(path, data):
+        real_write(path, data)
+        if path.name == store._REMEMBER_MARKER:
+            marker_info.append(path.stat())
+
+    monkeypatch.setattr(store, "_write_file", record_write)
 
     def fsync(fd):
         info = os.fstat(fd)
@@ -498,8 +515,8 @@ def test_stage_fsyncs_each_written_file_before_the_swap_and_the_outbox_after_it(
     for name, info in written.items():
         assert synced(info), f"{name} never reached the disk"
         assert not stat.S_ISDIR(info.st_mode)
-    assert {(e[1], e[2]) for e in events if e[0] == "fsync" and not e[3]} == \
-        {(info.st_dev, info.st_ino) for info in written.values()}, events
+    assert {(info.st_dev, info.st_ino) for info in written.values()} <= \
+        {(e[1], e[2]) for e in events if e[0] == "fsync" and not e[3]}, events
     assert synced(directory) and synced(outbox) and stat.S_ISDIR(directory.st_mode)
     assert {(e[1], e[2]) for e in events if e[0] == "fsync" and e[3]} == \
         {(directory.st_dev, directory.st_ino), (outbox.st_dev, outbox.st_ino)}, events
@@ -511,10 +528,12 @@ def test_stage_fsyncs_each_written_file_before_the_swap_and_the_outbox_after_it(
                     and (info is None or (e[1], e[2]) == (info.st_dev, info.st_ino)))
 
     swap = first("rename", dst=folder)
+    assert first("fsync", info=marker_info[0]) < swap
     for name, info in written.items():
         assert first("fsync", info=info) < swap, f"{name} was not fsynced before the swap"
     assert first("fsync", info=directory) < swap, "the names were not on disk before the swap"
-    assert first("fsync", info=outbox) > swap, "the outbox rename was not made durable after it"
+    assert any(i > swap and e[:3] == ("fsync", outbox.st_dev, outbox.st_ino)
+               for i, e in enumerate(events)), "the outbox rename was not made durable after it"
 
 
 def test_rclone_never_inherits_the_terminal_and_never_asks_for_a_password(remote, monkeypatch):

@@ -138,7 +138,7 @@ Drive: agora/                              （rclone 內建 client 建立；以 
                               它只隨整個資料夾被 `agora delete` 一起進垃圾桶（搬遷見 docs/migration.md）
 Mac:
   ~/.config/agora/            rclone.conf（rclone 內建 client）、config.json（folder ID）
-  ~/.cache/agora/             鏡像（session.md；用到過的 session 另有整份 raw）＋ index.sqlite（WAL：旁邊會有 -wal／-shm 與 index.lock，要重建就整組刪）＋ pending-index/（import 時索引寫失敗留下的標記，每次 sync 先補，補上就刪）；壞了刪掉重建
+  ~/.cache/agora/             鏡像（session.md；用到過的 session 另有整份 raw）＋ index.sqlite（WAL：旁邊會有 -wal／-shm 與 index.lock，要重建就整組刪）＋ pending-index/（非 stage 的鏡像索引寫失敗留下的標記，每次 sync 先補，補上就刪）；壞了刪掉重建
   ~/.local/state/agora/       outbox/、pending/、cursors/、published/、folder-ids/、unfinished.json ——不能刪；tmp/ 是匯出／快照的暫存
 ```
 
@@ -146,10 +146,12 @@ Mac:
 
 **前景**（import、continue、merge、edit 都一樣，寫完就結束）：
 
-1. 把整個 Session 寫進 outbox（`<state>/outbox/<ULID>/`），**原始檔也放進本機鏡像**（`<cache>/sessions/<ULID>/`，同名同大小就不複製，原子寫入）。本機從此有完整的一份：Drive 壞掉或被刪都不影響這台機器上讀與接續。
+1. 先在 outbox 的私有暫存中寫完整 Session 並同步磁碟，再從暫存更新本機鏡像與索引，最後發布到 `outbox/<ULID>`。**原始檔也放進本機鏡像**（`<cache>/sessions/<ULID>/`，同名同大小就不複製，原子寫入）。本機從此有完整的一份：Drive 壞掉或被刪都不影響這台機器上讀與接續。
 2. 已經在 Drive 上、這次要覆蓋的那一筆，前置一個 `.update` 記號——上傳器那時候已經分不出「這是新的匯入」還是「既有 id 的新版本」（N4）。**寫回一個 Drive 從來沒確認過的 Session，不算更新既有 id**：outbox 裡還留著它沒標記的那一筆，就代表 Drive 沒見過它（離線匯入之後、還沒上傳就 continue／edit／fork 都是這種情況），這次寫入維持新建，上傳時不會因為 Drive 上沒有它而另存（`store.never_confirmed`）。
 3. 啟動背景上傳器（`<state>/upload.lock` 一把鎖、`stdin` 接 DEVNULL、輸出寫 `<state>/upload.log`），指令就回 exit 0。**起不來**才是 exit 3，outbox 照留，訊息仍是「已存進 outbox，之後的指令會自動再送」。測試用 `AGORA_UPLOAD=inline` 在前景跑同一條路徑。
 4. 指令開頭的 `sync` **不在前景上傳**：outbox 或刪除佇列不空就啟動背景、印一行「背景上傳中，N 筆」（N3、N10）。
+
+暫存持久標記在本機更新前寫入，發布並同步 outbox 後清除。行程內失敗會嘗試還原鏡像和索引；若被並行改寫或還原失敗則保留證據並報錯。中斷後殘留標記的暫存會在 sync 告警，後續同 ID stage 拒絕清除它；這不是自動復原，並行 sync 仍可能改寫鏡像。
 
 **背景**（一批固定幾次 rclone，`upload_batch`）：
 
@@ -394,7 +396,7 @@ agora push     session <id>, <id>, ... [--not-exist-upload]
    - A 有 fork 出來的孩子不算分岔：再匯入 A 的來源時，A 仍然原地更新（5.2 的 S7）。
 8. **接續期間定期寫回**：agent 還在跑時，每隔 `--sync-period` 分鐘（間隔從上一輪寫回結束算起）把目前的整份對話寫回接續的那個 Session（`--fork` 一樣適用：寫到 B；其他動作給了也被忽略）。沒給就是 5 分鐘；`0` 就是不自動同步，只有 agent 結束時的寫回。接受小數（`0.5` 是 30 秒）；負數或不是數字在開 agent 之前就拒絕（exit 1）。和上一次成功寫回（或啟動時載入的內容）比，沒有新內容就不寫、不 stage。
    - 定期寫回**不連 Drive**：只看本機索引，目標還在就寫；別台的刪除交給背景上傳發現，背景另存之後，下一輪寫回就沿用那個新 Session。**沿用的搜尋不只在索引**：索引以外，也在 outbox（含上傳器正在比對的 `.done-`）找「只 staged、還沒被 `store.remember` 索引」的另存——同樣是 `relation: continue`、`source` 是這次的 agent session、`parents` 含目前的目標；兩邊都有時取 ULID 較新的那個。途中被刪、背景另存、最後一次、補存，同一段工作只會多出**一個**新 Session，之後的寫回都寫到它。
-   - 最後一次寫回照原本的規則，但一定先確認目標還在（若目標在 outbox 中有未完成的上傳，最多等 15 秒讓其 settle）：和上一輪相同就不必再寫（但仍踢一下背景上傳，exit 照 0／3 的規則給），目標被刪了就照樣另存（工作不能只留在被刪的 Session 裡）；沿用到的另存如果還只在 outbox（stage 完、還沒索引），讀它的 header 直接寫到它，stdout 印的就是沿用後的那個 id。
+   - 最後一次寫回照原本的規則，但一定先確認目標還在（若目標在 outbox 中有未完成的上傳，最多等 15 秒讓其 settle）：和上一輪相同就不必再寫（但仍踢一下背景上傳，exit 照 0／3 的規則給），目標被刪了就照樣另存（工作不能只留在被刪的 Session 裡）；沿用到的另存如果還只在 outbox（例如舊版 stage 完、還沒索引），讀它的 header 直接寫到它，stdout 印的就是沿用後的那個 id。
    - **靜音**：定期寫回在終端機不印任何東西、也不讀鍵盤（rclone 與 `opencode export` 的 stdin 都是 DEVNULL；rclone 加 `--ask-password=false`）。訊息寫到 `<state>/continue.log`（每行有時間與 Session id，大小上限和 `upload.log` 一樣）；失敗只記數、不中斷 agent，下一輪再試。agent 結束後，有失敗過就印「定期寫回失敗 N 次，見 `<state>/continue.log`」。
    - **每輪一個用完即退的子行程（impl-mem-subproc）**：一輪的重活（讀整份 session、解析、轉閱讀版、stage、inline 上傳）在 `python -m agora.round_child` 裡做——新的直譯器、自己的 `sqlite3` 連線、結束即由 OS 收回全部記憶體；常駐的外殼只收一張小 JSON 狀態差異（`last_md5`／`fingerprint`／`target`／`pending`／`first_note`／`wrote`／`collect_failed`）並自己決定結局行，「每輪恰一行」與六種結局的文字都不變。為什麼不用 `fork()`：外殼用過 `sqlite3` 之後（`cmd_continue` 的前置 sync/index 必然用過），macOS 上 fork 出的子行程碰 `sqlite3` 會 SIGSEGV 或挂死，實測非確定性。子行程被殺、當掉、非零退出、回來的狀態壞掉＝這一輪算失敗：不套用任何狀態、強制下輪重看（`collect_failed=True`、`fingerprint=None`），外殼不死也不卡。整輪有死線 `AGORA_ROUND_TIMEOUT`（預設 1800 秒；這是「真卡住」的保險——rclone 本身無死線，逾時殺的是整個 process group，孫行程（rclone、`opencode export`）一起清乾淨；背景上傳器自成新 session，殺不著）。子行程用 `pass_fds` 繼承 pending 鎖的 fd：外殼被 SIGKILL 時，孤兒輪把鎖持到本輪結束，下一條指令的補存因此不會和它同時寫 outbox（已知行為）。`_follow` 在子行程裡真的改 pending 檔名（rename 在盤上生效）；若它死在改名之後、回傳之前，外殼循鎖的 inode 找回新檔名。SIGTERM 落在輪中時：轉給 agent、收乾淨本輪、套用它，然後才做留在外殼的最後一次寫回——outbox 上永遠只有一個寫入者。最後一次寫回與補存留在外殼（行程即將結束，沒有常駐問題）。
    - **同一台機器不能同時接續同一個 Session**：`continue` 一開頭，目標正在接續中（`pending/<ULID>.json` 的鎖有人拿著）就拒絕，exit 4（`EXIT_LOCKED`；3 已經是「還在 outbox」），並在中文說明之前先印一行固定格式 `agora-locked <agora id>`——呼叫方（sidecar）靠它回報 409，不必解析中文（#54）；說明本身會寫出是誰在接續（pending 記錄的 `agent`、`dir`、`started_at`，缺的欄位略過；#90）。拿 `pending/<ULID>.json` 的鎖時再問一次同一個問題，蓋掉開頭檢查之後才拿到鎖的窗口：目的地已被鎖，或 `<ULID>.json.tmp` 已被另一個 `_write_pending` 鎖著（那個名字只有同一個 Session 的 `_write_pending` 在用；開啟時不 truncate，免得毀掉正要 rename 的記錄）就同樣 exit 4，輸的那個不覆蓋贏的記錄、不啟動 agent。`--fork` 的目標是新的，不受影響；被 fork 的 A 正在接續中也可以 fork（A 不會被寫）。

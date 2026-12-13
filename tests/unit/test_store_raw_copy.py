@@ -121,7 +121,7 @@ def test_remember_rewrites_a_same_name_raw_of_another_size():
 def test_remember_clears_the_raws_the_new_header_replaced():
     paths, folder, name = _remember_ready(b'{"x": 1}')
     mirror = paths.mirror / folder.name
-    mirror.mkdir(parents=True)
+    mirror.mkdir(parents=True, exist_ok=True)
     old = mirror / "raw-000000000000.json"
     old.write_bytes(b"old")
     store.remember(paths, folder)
@@ -171,7 +171,9 @@ def test_remember_still_rejects_a_raw_read_text_would_have_rejected():
     `_index_outbox` catches it to skip the session. The byte copy has to keep that
     answer (`copy_atomic(..., utf8=True)`), or a corrupt raw would start being indexed."""
     raw = b'{"x": "\xff not utf-8"}'
-    paths, folder, name = _remember_ready(raw)
+    paths, folder, name = _remember_ready(b"{}")
+    (folder / name).write_bytes(raw)
+    (paths.mirror / folder.name / name).unlink()
     with pytest.raises(UnicodeDecodeError):
         store.remember(paths, folder)
 
@@ -185,7 +187,9 @@ def test_remember_rejects_a_raw_cut_off_inside_a_character_at_eof():
     until the file ends in the middle of a two-byte character, which only the
     decoder's `final=True` at EOF notices. `read_text` rejected it too."""
     raw = b'{"x": "\xc3'
-    paths, folder, name = _remember_ready(raw)
+    paths, folder, name = _remember_ready(b"{}")
+    (folder / name).write_bytes(raw)
+    (paths.mirror / folder.name / name).unlink()
     with pytest.raises(UnicodeDecodeError):
         store.remember(paths, folder)
 

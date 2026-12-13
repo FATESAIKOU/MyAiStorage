@@ -580,13 +580,12 @@ def test_a_rescue_completed_before_claim_is_adopted_not_minted(env, capsys, monk
 
 
 def test_adopt_write_survives_confirmation_rename(env, capsys, monkeypatch):
-    """M-2: adopting a rescue while the holder confirms it - the holder renames
-    outbox/Y mid-read, so the first save raises FileNotFoundError; the retry
-    re-resolves and saves into the same rescue instead of failing the round.
+    """M-2: adopting a rescue while the holder claims its previous outbox version.
+    The new write reads its private staging folder and lands on the same rescue.
 
     Deterministic: a renamer thread moves outbox/Y aside exactly inside the
     adopt write's `remember` (threading.Events, no sleeps), then puts it back
-    once the retry is through.
+    once the new stage is through.
     """
     _, a, _ = _import(capsys)
     ulid = a.split(":")[1]
@@ -606,16 +605,21 @@ def test_adopt_write_survives_confirmation_rename(env, capsys, monkeypatch):
     bid = store.Index(paths()).children(ulid)
     assert len(bid) == 1, f"setup rescued exactly once: {bid}"
     target = paths().outbox / bid[0]
+    # Put an older version back in outbox for the concurrent claim.
+    b_mirror = paths().mirror / bid[0]
+    b_hdr, b_body = h.split_document((b_mirror / "session.md").read_text())
+    b_raw = (b_mirror / store.raw_name(h.agora_of(b_hdr)["raw"])).read_bytes()
+    store.stage(paths(), b_hdr, b_body, b_raw, update=True, kind="continue")
 
     entered, renamed, done = threading.Event(), threading.Event(), threading.Event()
     errors = {}
     real_remember = store.remember
 
-    def gated_remember(p, folder, index=None, ulid_=None):
-        if folder == target and not renamed.is_set():
+    def gated_remember(p, folder, index=None, ulid_=None, **kwargs):
+        if folder == paths().outbox / f".tmp-{bid[0]}" and not renamed.is_set():
             entered.set()
             assert renamed.wait(timeout=30), "renamer never moved outbox/Y aside"
-        return real_remember(p, folder, index, ulid_)
+        return real_remember(p, folder, index, ulid_, **kwargs)
 
     monkeypatch.setattr(store, "remember", gated_remember)
 
@@ -901,13 +905,8 @@ def test_the_recheck_adopt_write_survives_a_collision(env, capsys, monkeypatch):
     assert "ZZ f1 第十一句" in document_of(f"agora:{bid[0]}")
 
 
-def test_a_mint_that_fails_after_staging_is_adopted_next_round(env, capsys, monkeypatch):
-    """F-3 (issue #65 review): a mint whose `remember` collides already staged its new
-    session, so the work is on disk - the next round's resolver adopts that staged Y2
-    (`_staged_as`) instead of minting a Y3 beside it. The collision itself still comes
-    out of the round: this is a mint, not the adopt write M-2 retries. A `stage` that
-    dies mid-swap (only `.tmp-Y2` left) is the known, unhandled sliver.
-    """
+def test_a_mint_that_fails_before_publication_is_retried_without_orphan(env, capsys, monkeypatch):
+    """A failed pre-publication remember leaves no orphan; the next round mints once."""
     a, ulid, agent, drive, hdr, body, raw, exported = _deleted_mid_run(capsys, "ZZ f3 第十二句")
 
     monkeypatch.setattr(cli, "_uploaded", lambda paths_, ulid_: True)
@@ -917,7 +916,7 @@ def test_a_mint_that_fails_after_staging_is_adopted_next_round(env, capsys, monk
 
     def collide_once(p, folder, *args, **kwargs):
         if folder.name not in existing_outbox and not collided:
-            collided.append(folder.name)
+            collided.append(folder.name.removeprefix(".tmp-"))
             raise FileNotFoundError("collision after the mint's stage")
         return real_remember(p, folder, *args, **kwargs)
 
@@ -928,11 +927,12 @@ def test_a_mint_that_fails_after_staging_is_adopted_next_round(env, capsys, monk
         cli._write_one(paths(), cli._Run(paths(), record), exported, agent, check_drive=True)
     minted = collided[0]
     assert minted != ulid
-    assert (paths().outbox / minted).is_dir(), "the minted session stays staged, not lost"
+    assert not (paths().outbox / minted).exists(), "the failed mint was not published"
+    assert store.Index(paths()).header(minted) is None
 
     saved, target, _note = cli._write_one(paths(), cli._Run(paths(), record), exported, agent,
                                           check_drive=True)
-    assert target == f"agora:{minted}", f"the next round adopts the staged mint: {target}"
+    assert target != f"agora:{minted}", f"the failed mint must not be adopted: {target}"
     assert len(_extra_sessions(a)) == 1, "one rescue - no Y3 beside the orphan"
     assert "ZZ f3 第十二句" in document_of(target)
 
@@ -1398,7 +1398,7 @@ def _record(a: str, source_id: str = "ses_a") -> dict:
 
 def _stage_rescue(a: str, *, new_id: str | None = None, parents: list | None = None,
                   source_id: str = "ses_a") -> str:
-    """An uploader's rescue of A as it is between `stage` and `remember`: in the outbox."""
+    """An uploader's completed local rescue of A, waiting in the outbox."""
     ulid = a.split(":")[1]
     hdr = copy.deepcopy(store.Index(paths()).header(ulid))
     new = new_id or h.new_ulid()
@@ -2533,6 +2533,8 @@ def test_recover_pending_keeps_pending_when_sync_fails_and_target_is_unindexed(e
     _, a, _ = _import(capsys)
     b = _stage_rescue(a)
     store.upload_batch(store.Drive(paths()), paths())
+    store.Index(paths()).drop(b)
+    shutil.rmtree(paths().mirror / b)
     assert store.Index(paths()).header(b) is None
 
     # Write a pending record pointing to agora:b
@@ -2565,6 +2567,8 @@ def test_continue_pending_kept_prints_first_note_and_failures(env, capsys, monke
     def fake_final_write(run, agent):
         b = _stage_rescue(a)
         store.upload_batch(store.Drive(paths()), paths())
+        store.Index(paths()).drop(b)
+        shutil.rmtree(paths().mirror / b)
         cli._follow(run, f"agora:{b}")
         run.first_note = "[agora] 目標搬家通知測試"
         run.failures = 3
@@ -2629,6 +2633,8 @@ def test_a_periodic_round_skips_when_the_target_is_not_indexed_here(env, capsys)
     drive = store.Drive(paths())
     assert store.upload_batch(drive, paths()) == [], "the rescue went up in one batch"
     assert on_drive(f"agora:{b}").is_dir(), "B confirmed on Drive first"
+    store.Index(paths()).drop(b)
+    shutil.rmtree(paths().mirror / b)
     assert store.Index(paths()).header(b) is None, "B is not indexed on this machine"
     assert b not in store.outbox_ulids(paths()), "B is not waiting in the outbox either"
 
@@ -2677,6 +2683,8 @@ def test_periodic_round_skip_logs_target_not_indexed_without_failure(env, capsys
     drive = store.Drive(paths())
     assert store.upload_batch(drive, paths()) == [], "the rescue went up in one batch"
     assert on_drive(f"agora:{b}").is_dir(), "B confirmed on Drive first"
+    store.Index(paths()).drop(b)
+    shutil.rmtree(paths().mirror / b)
     assert store.Index(paths()).header(b) is None, "B is not indexed on this machine"
     assert b not in store.outbox_ulids(paths()), "B is not waiting in the outbox either"
 

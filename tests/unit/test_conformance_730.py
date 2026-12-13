@@ -135,18 +135,10 @@ def _race(tmp_path, child: Path, jobs: list[list[str]], **kw) -> list[tuple]:
     _release(go, len(procs))
     results = [_done(p) for p in procs]
     for code, _, err in results:
-        if code in (0, 3, 6) or is_remember_race(code, err):
+        if code in (0, 3, 6):
             continue
         pytest.fail(f"exit {code}:\n{err}", pytrace=False)   # not a known outcome: show the whole stderr
     return results
-
-
-def is_remember_race(code: int, err: str) -> bool:
-    """FINDING (#730): `edit` stages into the outbox, and the other process's inline uploader can send
-    and clear that outbox folder before `store.remember` copies its session.md into the mirror, so the
-    edit dies with FileNotFoundError (exit 2, one "非預期的錯誤" line without AGORA_DEBUG) after Drive already has it. Seen about 1 run in
-    10 with two writers. It is recorded here, not fixed: the fix belongs to its own issue."""
-    return code in (1, 2) and "FileNotFoundError" in err and "/outbox/" in err
 
 
 #: Exit 3 = "saved in the outbox, the upload goes later": an inline uploader that finds another one
@@ -170,16 +162,14 @@ def test_two_processes_editing_one_session_lose_nothing(drive, tmp_path):
     ulid = sid.split(":")[1]
     results = _race(tmp_path, child, [["edit", "session", sid, "--add-tag", "alpha"],
                                       ["edit", "session", sid, "--add-tag", "beta"]])
-    raced = any(is_remember_race(r[0], r[2]) for r in results)
-    assert raced or all(r[0] in SENT_OR_QUEUED for r in results), results
+    assert all(r[0] in SENT_OR_QUEUED for r in results), results
     _drain()
     hdr = _drive_header(drive, ulid)
     assert sorted(hdr["tags"]) == ["alpha", "beta"], hdr["tags"]          # neither edit lost, on Drive
     h.validate(hdr)                                                       # and the header is whole
     assert not store.waiting_ulids(store.Paths.from_env())                # nothing stuck in the outbox
-    if not raced:                                                         # after the race the mirror may lag
-        assert sorted(_header_on_disk(ulid)["tags"]) == ["alpha", "beta"]
-        assert sorted(store.Index(store.Paths.from_env()).header(ulid)["tags"]) == ["alpha", "beta"]
+    assert sorted(_header_on_disk(ulid)["tags"]) == ["alpha", "beta"]
+    assert sorted(store.Index(store.Paths.from_env()).header(ulid)["tags"]) == ["alpha", "beta"]
 
 
 def test_two_cas_edits_from_the_same_base_exactly_one_wins(drive, tmp_path):
@@ -189,14 +179,13 @@ def test_two_cas_edits_from_the_same_base_exactly_one_wins(drive, tmp_path):
     base = ["--expect-tags", "[]"]
     results = _race(tmp_path, child, [["edit", "session", sid, "--add-tag", "alpha", *base],
                                       ["edit", "session", sid, "--add-tag", "beta", *base]])
-    raced = any(is_remember_race(r[0], r[2]) for r in results)
     assert [r[0] for r in results].count(6) == 1, results                 # one is refused (exit 6) ...
-    assert all(r[0] in (*SENT_OR_QUEUED, 6) or is_remember_race(r[0], r[2]) for r in results), results   # ... one writes
+    assert all(r[0] in (*SENT_OR_QUEUED, 6) for r in results), results   # ... one writes
     winner = "alpha" if results[0][0] != 6 else "beta"
     _drain()
     assert _drive_header(drive, ulid)["tags"] == [winner]                 # the loser changed nothing
-    if not raced:
-        assert _header_on_disk(ulid)["tags"] == [winner]
+    assert _header_on_disk(ulid)["tags"] == [winner]
+    assert store.Index(store.Paths.from_env()).header(ulid)["tags"] == [winner]
 
 
 def test_two_processes_importing_different_sessions_into_one_state_keep_both(drive, tmp_path):
@@ -299,7 +288,7 @@ def test_old_and_current_binary_editing_at_once_stay_whole(drive, tmp_path, old_
     with capsys.disabled():
         print(f"\nold+new concurrent edit: exits={[r[0] for r in results]} tags_on_drive={tags}")
     new = results[0]                      # the old binary may die on the shared outbox (any exit, printed above)
-    assert new[0] in SENT_OR_QUEUED or is_remember_race(new[0], new[2]), results
+    assert new[0] in SENT_OR_QUEUED, f"new exit {new[0]}:\n{new[2]}\nold: {results[1]}"
     assert set(tags) <= {"new-side", "old-side"}, tags     # nothing foreign; one, both or (see below) neither
     for hdr in (_header_on_disk(ulid), _drive_header(drive, ulid)):
         h.validate(hdr)

@@ -295,7 +295,6 @@ def _save(paths: store.Paths, hdr: dict, body: str, raw: bytes | Path | None, *,
     folder = store.stage(paths, hdr, body, raw, update=update, kind=kind, plan=plan)
     if kind == "continue":
         fork_ops.hit_test_hook("save_continue_after_stage")
-    store.remember(paths, folder)
     if not upload:
         return hdr["id"], None
     return hdr["id"], _uploaded(paths, folder.name)

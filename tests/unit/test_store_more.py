@@ -185,8 +185,8 @@ def _session_downloads(remote, ulid, before: int = 0):
 def _stuck_session(remote, paths):
     """A session on Drive whose session.md is there and whose raw is not (#119).
 
-    Uploaded without `remember`, like a session another machine wrote: the local
-    index does not know it, so the first sync has to read it and find it unfinished.
+    Simulate a session written on another machine with an empty local cache: the
+    first sync has to read it and find it unfinished.
     Returns (ulid, raw header, raw bytes).
     """
     ulid = _save(paths, _header())
@@ -195,6 +195,7 @@ def _stuck_session(remote, paths):
     raw_path = _on_drive(remote, ulid) / seg["file"]
     data = raw_path.read_bytes()
     raw_path.unlink()
+    shutil.rmtree(paths.cache)  # observe from a fresh local cache
     return ulid, raw, data
 
 
@@ -405,6 +406,7 @@ def test_a_staged_session_the_index_cannot_read_is_not_marked_either(remote, mon
     capsys.readouterr()
     folder = store.stage(paths, _header(), "## user\n還沒上傳\n", None)
     (folder / "session.md").write_text("壞掉的 session.md", encoding="utf-8")
+    store.Index(paths).drop(folder.name)  # emulate an unindexed broken entry
     monkeypatch.setenv("FAKE_RCLONE_FAIL", "copyto")
 
     index = store.sync(paths)

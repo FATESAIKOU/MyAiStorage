@@ -531,7 +531,7 @@ def test_the_rescued_session_is_in_the_local_index_and_mirror(env):
     assert list((paths.mirror / new_id).glob("raw-*")), "the raw too"
     index = store.Index(paths)                                   # and searchable now
     hits = index.search([(("text",), "~=", "救回來的")])
-    assert [hit[0] for hit in hits] == [new_id]
+    assert {hit[0] for hit in hits} == {ulid, new_id}  # the original local write remains searchable too
 
 
 def test_an_entry_that_cannot_be_read_is_quarantined_not_uploaded(env, capsys):

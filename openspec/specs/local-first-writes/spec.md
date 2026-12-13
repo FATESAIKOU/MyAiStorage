@@ -6,6 +6,16 @@
 ### Requirement: 本機保留完整的一份
 import、continue、merge、edit 寫出的每個 Session（包含中斷的接續在下一個指令收尾時寫出的），MUST 在指令結束前把 `session.md` 與標頭 `agora.raw.file` 指到的原始檔都放進本機鏡像。上傳成功之後，鏡像裡的原始檔 MUST 留著；同一個 Session 被取代的舊原始檔 MUST 從鏡像清掉。標頭沒有原始檔的 Session 照它實際有的檔案存。
 
+發布到 outbox 前，MUST 從完整且已同步磁碟的私有暫存建立鏡像與索引；索引失敗 MUST 回報失敗。發布前發生例外時 MUST 嘗試還原原鏡像與索引，遇到並行改寫或還原失敗 MUST 報錯並保留證據。暫存在本機更新前 MUST 持久標記未確認狀態；中斷後下次 sync MUST 告警，且同 ID 的 stage MUST 保留該暫存並拒絕清理。標記不代表遠端確認，也不自動完成發布。
+
+#### Scenario: 發布後立即被上傳器清除
+- **WHEN** 完整版本發布後立即被上傳器確認並移除
+- **THEN** 鏡像與索引已從私有暫存建立，不依賴已移除的 outbox 目錄
+
+#### Scenario: 本機更新中斷
+- **WHEN** 本機更新開始後，發布結果未確認而行程中斷
+- **THEN** 下次 sync 告警並保留帶標記的暫存，使用者核對內容後才能移走暫存並重做
+
 #### Scenario: 救回在這台寫的
 - **WHEN** 在這台 import 一個 Session X，背景上傳完成之後別台機器刪掉了 X，這台同步後執行 `agora push session X --not-exist-upload`
 - **THEN** X 回到 Drive，不會因為「本機沒有原始檔」而拒絕

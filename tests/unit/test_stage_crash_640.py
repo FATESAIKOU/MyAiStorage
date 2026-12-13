@@ -80,7 +80,7 @@ def _on_drive(paths) -> str:
     store.stage(paths, hdr, V1, RAW1)          # no remember: pull is what brings it in
     assert store.upload_batch(store.Drive(paths), paths) == []
     ulid = hdr["id"].split(":", 1)[1]
-    assert cache.pull(paths, [ulid], {}) == (1, 0)
+    assert cache.pull(paths, [ulid], {}) == (0, 0)  # stage already populated the mirror
     return ulid
 
 
@@ -122,6 +122,9 @@ def _crashed(paths, tmp_path: Path) -> tuple[str, str]:
     _stage_v2(paths, ulid)
     v2_md5 = store.md5_file(paths.mirror / ulid / "session.md")
     _crash_at_swap(tmp_path, ulid)
+    # These #640 cases exercise the legacy F1 shape without a #733 marker.
+    (paths.outbox / f".tmp-{ulid}" / store._REMEMBER_MARKER).unlink()
+    store.remember(paths, paths.outbox / f".old-{ulid}", ulid=ulid)
     assert not (paths.outbox / ulid).exists()
     assert _body(paths.outbox / f".old-{ulid}") == V2
     assert _body(paths.outbox / f".tmp-{ulid}") == V3
@@ -226,6 +229,9 @@ def test_t2b_not_exist_delete_does_not_delete_f1(drive, tmp_path, monkeypatch, c
     store.remember(paths, folder)
     v1_md5 = store.md5_file(paths.mirror / ulid / "session.md")
     _crash_at_swap(tmp_path, ulid, V2, RAW2)
+    # Exercise the legacy F1 state, before stage remembered the new version.
+    (paths.outbox / f".tmp-{ulid}" / store._REMEMBER_MARKER).unlink()
+    store.remember(paths, paths.outbox / f".old-{ulid}", ulid=ulid)
     assert not (paths.outbox / ulid).exists()
 
     gone: list[tuple] = []

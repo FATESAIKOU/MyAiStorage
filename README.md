@@ -239,6 +239,8 @@ agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session
 
 不用自己同步：每個指令開頭都會把 outbox 與刪除佇列交給背景上傳器，需要時也會從 Drive 拉新的內容。
 
+如果提示某個 Session「本機狀態未確認」，先核對訊息中暫存目錄的內容、既有 outbox 和雲端版本；備份後將該 `.tmp-<ULID>` 暫存目錄移到 outbox 以外；若 `outbox/<ULID>` 不存在而 `outbox/.old-<ULID>` 存在，先把 `.old-<ULID>` 改名為 `<ULID>`，再重做可能未保存的編輯。不要刪除既有的 `outbox/<ULID>`。這個提示不表示系統已自動判斷或完成發布。
+
 **壓縮：** 用 agent 內建的指令，opencode 是 `/compact`，Claude Code 是 `/compact`。壓縮後的內容會在 agent 結束時存回 Agora。
 
 **已知限制（接續進 opencode 用 Zen 免費模型）：** `continue` 開出來的 opencode session——

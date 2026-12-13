@@ -1294,9 +1294,155 @@ def _previous_raw(paths: Paths, ulid: str, folder: Path) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
+_REMEMBER_MARKER = ".remember-unconfirmed"
+
+
+def _unconfirmed_message(ulid: str, tmp: Path) -> str:
+    return (f"{ulid} 的本機狀態未確認，編輯可能未保存；請核對 {tmp} 的內容及既有 outbox，"
+            f"備份後移走 {tmp}；若 outbox/{ulid} 不存在且有 .old-{ulid}，"
+            f"先將 .old-{ulid} 改名為 {ulid}，再重做編輯（不要刪除既有 outbox）。")
+
+
+def _warn_unconfirmed(paths: Paths, say) -> None:
+    if not paths.outbox.is_dir():
+        return
+    for tmp in sorted(paths.outbox.glob('.tmp-*')):
+        ulid = tmp.name[5:]
+        if not _ULID_NAME.fullmatch(ulid) or not (tmp / _REMEMBER_MARKER).is_file():
+            continue
+        with contextlib.ExitStack() as stack:
+            busy = False
+            for name in ('stage-locks', 'edit-locks'):
+                lock_dir = paths.state / name
+                lock_dir.mkdir(parents=True, exist_ok=True)
+                lock = stack.enter_context(open(lock_dir / f'{ulid}.lock', 'a+'))
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    busy = True
+                    break
+            if not busy and (tmp / _REMEMBER_MARKER).is_file():
+                say(_unconfirmed_message(ulid, tmp))
+
+
+def _tree_state(folder: Path) -> dict | None:
+    if not folder.exists():
+        return None
+    state = {}
+    for path in folder.rglob('*'):
+        name = str(path.relative_to(folder))
+        if path.is_symlink():
+            state[name] = (None, 'symlink:' + os.readlink(path))
+        elif path.is_dir():
+            state[name + '/'] = (None, 'directory')
+        elif path.is_file():
+            state[name] = (path.stat().st_size, md5_file(path))
+        else:
+            raise StoreError(f'不能快照特殊檔案：{path}')
+    return state
+
+
+def _index_state(index: 'Index', ulid: str) -> tuple:
+    return tuple(tuple(index.db.execute(f'SELECT * FROM {table} WHERE ulid=?', (ulid,)).fetchall())
+                 for table in ('sessions', 'fts', 'cloud_missing'))
+
+
+class _StageRemember:
+    """Keep evidence and compensate a failed publication without overwriting newer data."""
+    def __init__(self, paths: Paths, ulid: str, tmp: Path):
+        self.paths, self.ulid, self.tmp = paths, ulid, tmp
+        self.mirror = paths.mirror / ulid
+        self.index = Index(paths)
+        paths.mirror.mkdir(parents=True, exist_ok=True)
+        self.backup = Path(tempfile.mkdtemp(prefix=f'.remember-{ulid}-', dir=paths.mirror))
+        self.before = _tree_state(self.mirror)
+        if self.before is not None:
+            shutil.copytree(self.mirror, self.backup / 'mirror', symlinks=True)
+            if _tree_state(self.mirror) != self.before or _tree_state(self.backup / 'mirror') != self.before:
+                raise StoreError(f'{ulid} mirror 在快照期間被改寫；保留 {self.backup}')
+        self.expected = dict(self.before or {})
+        session = tmp / 'session.md'
+        self.expected['session.md'] = (session.stat().st_size, md5_file(session))
+        raw = h.agora_of(read_entry(tmp)).get('raw') or {}
+        name = raw_name(raw) if raw else None
+        if name and (tmp / name).is_file():
+            source = tmp / name
+            if name not in self.expected or self.expected[name][0] != source.stat().st_size:
+                self.expected[name] = (source.stat().st_size, md5_file(source))
+            self.expected = {k: v for k, v in self.expected.items()
+                             if not (k.startswith('raw-') and '/' not in k and k != name and not k.endswith('.tmp'))}
+        self.before_index = self.after_index = None
+        self.started = False
+
+    def apply(self):
+        self.started = True
+        owner = self
+
+        class TransactionalIndex:
+            def put(self, ulid, md5, header, body):
+                try:
+                    with owner.index._tx():
+                        owner.before_index = _index_state(owner.index, ulid)
+                        owner.after_index = owner.before_index
+                        owner.index.put(ulid, md5, header, body)
+                        owner.after_index = _index_state(owner.index, ulid)
+                except BaseException:
+                    if owner.index.db.in_transaction:
+                        owner.index.db.execute("ROLLBACK")
+                    owner.after_index = owner.before_index
+                    raise
+
+        remember(self.paths, self.tmp, TransactionalIndex(), self.ulid, strict=True)
+
+    def rollback(self):
+        if not self.started:
+            self.discard()
+            return
+        current = _tree_state(self.mirror)
+        # A failed copy can leave an unchanged or partially changed mirror. Only restore
+        # when every changed file is either our intended version or its original value.
+        for key in set(current or {}) | set(self.before or {}) | set(self.expected):
+            value = (current or {}).get(key)
+            if value not in ((self.before or {}).get(key), self.expected.get(key)):
+                raise StoreError(f'mirror 已被其他寫入改動：{key}')
+        if self.before_index is not None:
+            with self.index._tx():
+                if _index_state(self.index, self.ulid) != self.after_index:
+                    raise StoreError('索引已被其他寫入改動')
+                self.index._delete(self.ulid)
+                for table, rows, placeholders in zip(('sessions', 'fts', 'cloud_missing'), self.before_index,
+                                                      ('?,?,?,?,?,?,?', '?,?', '?')):
+                    self.index.db.executemany(f'INSERT INTO {table} VALUES ({placeholders})', rows)
+        if current is not None:
+            moved = self.backup / 'failed-mirror'
+            self.mirror.rename(moved)
+            if _tree_state(moved) != current:
+                if not self.mirror.exists():
+                    moved.rename(self.mirror)
+                raise StoreError('mirror 在還原期間被改寫')
+        if self.before is not None:
+            (self.backup / 'mirror').rename(self.mirror)
+        self.discard()
+
+    def discard(self):
+        shutil.rmtree(self.backup)
+
+
 def stage(paths: Paths, header: dict, body: str,
           raw: bytes | Path | None, *, update: bool = False, kind: str = "",
           plan: dict | None = None) -> Path:
+    """Serialize active stages so recovery probes do not mistake them for crashes."""
+    ulid = header["id"].split(":", 1)[1]
+    lock_dir = paths.state / "stage-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with open(lock_dir / f"{ulid}.lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _stage_locked(paths, header, body, raw, update=update, kind=kind, plan=plan)
+
+
+def _stage_locked(paths: Paths, header: dict, body: str,
+                  raw: bytes | Path | None, *, update: bool = False, kind: str = "",
+                  plan: dict | None = None) -> Path:
     """Write a complete session into the outbox and return its folder.
 
     `raw` may be the whole bytes, or a file path that holds them. When it is a path,
@@ -1329,9 +1475,14 @@ def stage(paths: Paths, header: dict, body: str,
     # previous complete entry in `.old-` and this round's version in `.tmp-`. Put the
     # newest complete one back as the entry, so the version replaced by this call is that
     # one and not the stale `.old-` (design #640 2.4 #1).
+    if (tmp / _REMEMBER_MARKER).exists():
+        raise StoreError(_unconfirmed_message(ulid, tmp))
     _finish_crashed_swap(paths, ulid, folder, tmp, old)
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
+    remembered = None
+    published = False
+    old_moved = False
     try:
         new_cursor = None
         if raw is not None:
@@ -1385,19 +1536,33 @@ def stage(paths: Paths, header: dict, body: str,
             # about to go in, not the one that is there, and before the swap.
             mark_update(tmp, kind, base)
         _fsync_dir(tmp)                    # the files and the names pointing at them
+        _write_file(tmp / _REMEMBER_MARKER, b"unconfirmed\n")
+        _fsync_dir(tmp)
+        _fsync_dir(paths.outbox)
+        _fault("remember-marked")
+        remembered = _StageRemember(paths, ulid, tmp)
+        remembered.apply()
+        _fault("remember-written")
         # Swap in whole, so a crash never leaves an outbox entry without session.md
         # (C4): the old entry is renamed aside, the new one moved in, then the old removed (R6).
         shutil.rmtree(old, ignore_errors=True)
         if folder.exists():
             folder.rename(old)
+            old_moved = True
         _fault("between-swap-renames")     # a crash here leaves `.old-` + `.tmp-` and no entry
         tmp.rename(folder)
+        published = True
         shutil.rmtree(old, ignore_errors=True)
         # `.done-<ULID>` is left alone (review R1): an uploader may be comparing it right
         # now, and what it holds is a version that was current a moment ago - deleting it
         # loses an edit. Whoever finds `outbox/<ULID>` already there drops it instead:
         # `_rename_back` while comparing, `restore_done` when the background takes the lock.
         _fsync_dir(paths.outbox)            # the rename itself, and the entry it removed
+        _fault("remember-published")
+        (folder / _REMEMBER_MARKER).unlink(missing_ok=True)
+        if folder.is_dir():
+            _fsync_dir(folder)
+        remembered.discard()
         if new_cursor is not None:
             # Only now: the version is in the outbox. A cursor written earlier would, after a
             # failed stage, claim a prefix that no manifest on disk describes.
@@ -1408,7 +1573,7 @@ def stage(paths: Paths, header: dict, body: str,
             except OSError as e:
                 warn(f"{ulid} 的 cursor 寫不進去（下一輪整份重切，不影響正確性）：{e}")
         return folder
-    except BaseException:
+    except BaseException as original:
         # A failure before the swap left a staging folder; the old entry is untouched,
         # so the staging folder is only a half-written copy (impl-mem B1b-2). A
         # SIGTERM is a BaseException here (`round_child._exit_on_sigterm` turns it
@@ -1417,12 +1582,23 @@ def stage(paths: Paths, header: dict, body: str,
         # leaving - the round died, but it must not lose the write-back that was
         # already there (#117).
         try:
+            if old_moved and not published and not folder.is_dir() and not old.is_dir():
+                raise StoreError(f"{ulid} outbox 舊版已消失，無法還原；保留 {tmp} 與 "
+                                 f"{remembered.backup if remembered else '快照'}")
             if not folder.is_dir() and old.is_dir():
                 old.rename(folder)
-            elif folder.is_dir():
+            elif folder.is_dir() and old_moved and old.is_dir() and not published:
+                raise StoreError(f"{ulid} outbox 已被並行改寫；保留 {old}、{tmp} 與 "
+                                 f"{remembered.backup if remembered else '快照'}")
+            elif folder.is_dir() and (published or not old_moved):
                 shutil.rmtree(old, ignore_errors=True)
-        except OSError:
-            pass                            # the original failure is the one to report
+        except OSError as e:
+            raise StoreError(f"{ulid} outbox 還原失敗；保留證據：{e}") from original
+        if remembered is not None and not published:
+            try:
+                remembered.rollback()
+            except BaseException as e:
+                raise StoreError(f"{ulid} 本機還原失敗；保留 {tmp} 與 {remembered.backup}: {e}") from original
         shutil.rmtree(tmp, ignore_errors=True)
         raise
 
@@ -1709,7 +1885,7 @@ def _stale_raw_files(mirror: Path, keep_name: str) -> list[Path]:
             if other.name != keep_name and not other.name.endswith(".tmp")]
 
 
-def remember(paths: Paths, folder: Path, index: "Index | None" = None, ulid: str | None = None) -> None:
+def remember(paths: Paths, folder: Path, index: "Index | None" = None, ulid: str | None = None, *, strict: bool = False) -> None:
     """Put a session we just wrote into the local mirror and index right away.
 
     The whole session, not just the reading version: the raw too, so a session written
@@ -1735,6 +1911,8 @@ def remember(paths: Paths, folder: Path, index: "Index | None" = None, ulid: str
     try:
         index_file(index or Index(paths), mirror / "session.md")
     except sqlite3.Error as e:
+        if strict:
+            raise
         # The session is already whole in the outbox and the mirror; the index is a cache, so a
         # lost index write must not turn a saved import into a failed one (#222). A marker is
         # left for `sync` to index it again - before its throttle and offline returns, since
@@ -3296,13 +3474,11 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
                                    {"id": f"agora:{ulid}"}]
     new_hdr["agora"].pop("raw", None)           # stage names the raw and hashes it again
     try:
-        y = stage(paths, new_hdr, body, raw)
-    except OSError as e:
+        stage(paths, new_hdr, body, raw)
+    except (OSError, sqlite3.Error, StoreError) as e:
         say(f"{ulid} 另存新 Session 失敗（{e}）；留在 outbox 等你處理")
         _put_back(done, folder)
         return None
-    remember(paths, y)     # V2: Y is a session of this machine now - mirror and index,
-                           # or it would only exist on Drive (P1 all over again)
     shutil.rmtree(done, ignore_errors=True)   # only the version we claimed; if an edit
                                               # landed in `folder` it stays for the next round
     line = f"{ulid} 已被別台刪除，這次的修改存成了 {new_ulid}"
@@ -3566,7 +3742,7 @@ class Index:
             str(header.get("title") or ""), str(header.get("description") or ""),
             " ".join(map(str, header.get("tags") or [])), " ".join(map(str, header.get("refs") or [])), body,
         ]))
-        with self._tx():
+        with (contextlib.nullcontext() if self.db.in_transaction else self._tx()):
             self._delete(ulid)
             self.db.execute(
                 "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
@@ -3950,6 +4126,7 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
     index. `strict_missing=True` (search --strict, #441) also raises when Drive has no
     `sessions/` at all; a session whose own files cannot be read is never an error.
     """
+    _warn_unconfirmed(paths, warn)
     say = warn      # the interactive mode passes its own sink, not the screen's (review K3)
     index = Index(paths)   # a bumped index is already back from the mirror
     index_pending(paths, index, say)    # local only: before the throttle and offline returns (#222)

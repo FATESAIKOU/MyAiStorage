@@ -10,7 +10,7 @@
 
 ## 失敗與中斷
 
-**行程內例外。** 在 remember 前保留該 ULID 原 mirror 目錄的完整快照（包含 session、所有 raw 及原本不存在的狀態）與 index 該筆及其衍生搜尋資料的原狀；不要讓 remember 清除唯一的舊 raw。對這條路徑使用嚴格 index 寫入：現有 `remember` 在 `sqlite3.Error` 時只留 pending marker 並繼續（`:1755`～`:1765`），此處必須改成傳出錯誤，並保存／還原既有 pending marker 狀態。index 更新使用 SQLite transaction；失敗 rollback，若已提交則在補償 transaction 還原原 row 和搜尋資料。mirror 在同一檔案系統先把新目錄 rename 讓位，再以 rename 把快照放回；原本不存在則移除新目錄。每次 rename 各自原子，但兩次之間目錄可能暫時不存在，不能宣稱整次切換原子。swap 第二次 rename 失敗時先依現有 `stage` 的 `.old-` 回復（`:1411`～`:1427`），再還原 mirror／index；第一次 rename 或 index 失敗也走同一回滾。任何這些例外都向 edit 報錯，不能回報成功。
+**行程內例外。** 在 remember 前保留該 ULID 原 mirror 目錄的完整快照（包含 session、所有 raw 及原本不存在的狀態）與 index 該筆及其衍生搜尋資料的原狀；不要讓 remember 清除唯一的舊 raw。對這條路徑使用嚴格 index 寫入：現有 `remember` 在 `sqlite3.Error` 時只留 pending marker 並繼續（`:1735`～`:1745`），此處必須改成傳出錯誤，並保存／還原既有 pending marker 狀態。index 更新使用 SQLite transaction；失敗 rollback，若已提交則在補償 transaction 還原原 row 和搜尋資料。mirror 在同一檔案系統先把新目錄 rename 讓位，再以 rename 把快照放回；原本不存在則移除新目錄。每次 rename 各自原子，但兩次之間目錄可能暫時不存在，不能宣稱整次切換原子。swap 第二次 rename 失敗時先依現有 `stage` 的 `.old-` 回復（`:1411`～`:1427`），再還原 mirror／index；第一次 rename 或 index 失敗也走同一回滾。任何這些例外都向 edit 報錯，不能回報成功。
 
 單一 rename 和 SQLite transaction 各自原子，**mirror 與 SQLite 跨系統不是一個原子交易**；回滾期間讀者可能看到中間狀態。快照及還原不得覆蓋其他寫入者的新版本：還原前比對本次寫入的身分／內容，發現已被改寫就保留快照、明確報復原失敗，不假稱回滾成功；回滾 I/O 本身失敗亦明確報錯並保留證據。測試正常可寫磁碟上的完整回滾，以及這些例外；不宣稱在持續 I/O 故障時一定能完成補償。
 
