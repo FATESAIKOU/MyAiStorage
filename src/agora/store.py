@@ -137,6 +137,21 @@ def md5_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _md5_deadlined(path: Path, drive: "Drive | None") -> str:
+    if drive is None or drive.deadline is None:
+        return md5_file(path)
+    digest = hashlib.md5()
+    with open(path, "rb") as source:
+        while True:
+            drive.check_deadline("本機處理")
+            chunk = source.read(1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+    drive.check_deadline()
+    return digest.hexdigest()
+
+
 def _fault(point: str) -> None:
     """Crash on purpose at a named point (AGORA_TEST_FAULT), to test recovery."""
     if os.environ.get("AGORA_TEST_FAULT") == point:
@@ -2733,7 +2748,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         folder = paths.outbox / ulid
         try:
             base_before = update_base(folder)
-            entries[ulid], documents[ulid] = _entry_for_batch(folder)
+            entries[ulid], documents[ulid] = _entry_for_batch(folder, drive=drive) if drive.deadline else _entry_for_batch(folder)
             raw_block = _raw_block(documents[ulid])
             sent_bases[ulid] = update_base(folder)     # read again after the documents (C-6 snapshot)
             if sent_bases[ulid] != base_before:        # not one snapshot: the base is not known for this entry
@@ -3090,7 +3105,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             say(f"{ulid} 這一輪沒能確認（可能是新版本取代了它），留在 outbox 下一輪再送")
             continue
         try:
-            now_md5, now_raw_name, now_raw = _entry_md5s(done)
+            now_md5, now_raw_name, now_raw = _entry_md5s(done, drive=drive) if drive.deadline else _entry_md5s(done)
         except (OSError, h.HeaderError) as e:        # R1: one bad entry is not the round's end
             warn(f"{ulid} 驗證不了，留下一次再說：{e}")
             _put_back(done, folder)
@@ -3125,6 +3140,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             confirmed.append((ulid, manifests[ulid], files))
     _fault("after-confirm")        # confirmed and out of the outbox, nothing cleaned yet
     _clean_segments(drive, paths, confirmed, remote, again, say)
+    drive.check_deadline("本機處理")
     return sorted(left)
 
 
@@ -3242,10 +3258,10 @@ def _entry_snapshot(folder: Path) -> tuple[str, str | None, bytes]:
     return hashlib.md5(data).hexdigest(), name, data
 
 
-def _entry_for_batch(folder: Path) -> tuple[tuple[str, str | None, str | None], bytes]:
+def _entry_for_batch(folder: Path, *, drive: Drive | None = None) -> tuple[tuple[str, str | None, str | None], bytes]:
     """The entry as this round reads it, and the session.md bytes those md5s describe."""
     session_md5, name, data = _entry_snapshot(folder)
-    return (session_md5, name, md5_file(folder / name) if name else None), data
+    return (session_md5, name, _md5_deadlined(folder / name, drive) if name else None), data
 
 
 def _outbox_session_md5(folder: Path) -> str | None:
@@ -3256,10 +3272,10 @@ def _outbox_session_md5(folder: Path) -> str | None:
         return None
 
 
-def _entry_md5s(folder: Path) -> tuple[str, str | None, str | None]:
+def _entry_md5s(folder: Path, *, drive: Drive | None = None) -> tuple[str, str | None, str | None]:
     """(session.md md5, the raw's file name and md5 - both None when there is no raw)."""
     session_md5, name, _ = _entry_snapshot(folder)
-    return session_md5, name, md5_file(folder / name) if name else None
+    return session_md5, name, _md5_deadlined(folder / name, drive) if name else None
 
 
 
