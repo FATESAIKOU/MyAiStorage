@@ -13,6 +13,14 @@ from typing import Any
 
 import pytest
 
+# These existing contracts intentionally exercise from-start mode.
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "0")
+
+
 from _angareion_fakes import StaticResolver, entity
 from angareion.backend import Cursor, Target
 from angareion.fake_backend import FakeBackend

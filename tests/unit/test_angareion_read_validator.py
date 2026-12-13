@@ -15,6 +15,14 @@ from typing import Any
 
 import pytest
 
+# These pre-window contracts exercise the documented from-start mode.
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "0")
+
+
 from _angareion_fakes import StaticResolver, entity
 from angareion.backend import BackendError, Cursor, ETagRecord, ReadValidator, RetiredPage, Target
 from angareion.client import Angareion

@@ -632,6 +632,10 @@ class GitHubIssuesBackend:
                 if comment_is_new(comment_id, created_at, base):
                     found = True
 
+            if window is None and not unread and page_newest is not None:
+                scans[key] = format_backend_time(
+                    parse_backend_time(page_newest) - timedelta(seconds=CURSOR_SEEN_MARGIN_SECONDS)
+                )
             if found:
                 # A response that contained a new message must never be the
                 # validator for the next "nothing new" answer (#96).
@@ -645,7 +649,7 @@ class GitHubIssuesBackend:
             next_url = self._next_page_url(resp)
             items = self._json(resp, "checking for new messages")
 
-        if not unread and newest_scoped is not None:
+        if window is not None and not unread and newest_scoped is not None:
             scans[key] = format_backend_time(
                 parse_backend_time(newest_scoped) - timedelta(seconds=CURSOR_SEEN_MARGIN_SECONDS)
             )

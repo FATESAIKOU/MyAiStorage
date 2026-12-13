@@ -21,6 +21,14 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
+# These pre-window contracts exercise the documented from-start mode.
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "0")
+
+
 from _angareion_fakes import FakeGit, StaticResolver, backends_json
 from angareion.backend import (
     BackendError,
@@ -594,6 +602,8 @@ def test_c22_read_warns_once_and_still_prints_the_rest(cli, capsys):
     cli.pages.post(10, 1, at(0), "r1")
     cli.pages.post(20, 2, at(1), "n1")
     cli.pages.refuse(10, 404)
+    from angareion.state import CursorStore, channel_cursor_key
+    CursorStore(cli.state_dir, ME).save(channel_cursor_key("general"), Cursor())
 
     assert cli.run(["read", "--channel", "general", "--json"]) == 0
 
@@ -632,6 +642,11 @@ def test_c22_a_skipped_page_does_not_fail_other_channels(cli, capsys):
     cli.pages.post(30, 3, at(2), "o1", channel="other")
     cli.pages.refuse(10, 404)
 
+    from angareion.state import CursorStore, recipient_cursor_key
+    store = CursorStore(cli.state_dir, ME)
+    store.save(recipient_cursor_key(ME, "general"), Cursor())
+    store.save(recipient_cursor_key(ME, "other"), Cursor())
+
     assert cli.run(["read", "--json"]) == 0
 
     captured = capsys.readouterr()
@@ -648,6 +663,11 @@ def test_c22_every_channel_with_a_skipped_page_warns_in_name_order(cli, capsys):
     cli.pages.post(30, 4, at(1), "a-n1", channel="alpha")
     cli.pages.refuse(10, 404)
     cli.pages.refuse(40, 404)
+
+    from angareion.state import CursorStore, recipient_cursor_key
+    store = CursorStore(cli.state_dir, ME)
+    store.save(recipient_cursor_key(ME, "zeta"), Cursor())
+    store.save(recipient_cursor_key(ME, "alpha"), Cursor())
 
     assert cli.run(["read", "--json"]) == 0
 

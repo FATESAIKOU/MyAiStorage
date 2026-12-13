@@ -71,10 +71,10 @@ def test_docs_explain_a_new_identitys_first_read():
     assert "後端自己的時刻" in text
 
 
-def test_docs_say_the_first_read_rule_leaves_wait_alone():
+def test_docs_say_wait_uses_a_fixed_window_without_committing():
     text = DOCS.read_text(encoding="utf-8")
-    line = next(l for l in text.splitlines() if "`wait` 不受這條影響" in l)
-    assert "不動游標" in line and "舊廣播" in line
+    line = next(line for line in text.splitlines() if "`wait` 不提交游標" in line)
+    assert "固定使用該次窗口" in line and "較晚下限" in line
 
 
 def test_docs_limit_idle_wait_to_agents_nobody_pokes():

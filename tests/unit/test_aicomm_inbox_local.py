@@ -642,3 +642,25 @@ def test_the_parent_cleans_up_its_child_and_dies_by_the_signal(world, tmp_path, 
         time.sleep(0.02)
     else:
         raise AssertionError("the wait child was left behind")
+
+
+def test_first_read_notice_survives_remote_and_merged_json(world, monkeypatch, capsys):
+    notice = "First read window starts at 2026-10-10T12:00:00Z; older messages: angareion log --since 2026-10-10T12:00:00Z\n"
+    theirs = remote(content="窗口內")
+    monkeypatch.setattr(cli, "_angareion", lambda command, input_text=None: (0, remote_json(theirs), notice))
+    result = run_aicomm(["inbox", "--json"], monkeypatch, capsys)
+    assert result.code == 0 and json.loads(result.out)[0]["content"] == "窗口內"
+    assert result.err == notice
+    local(world, content="本機")
+    result = run_aicomm(["inbox", "--json"], monkeypatch, capsys)
+    assert result.code == 0 and {m["content"] for m in json.loads(result.out)} == {"窗口內", "本機"}
+    assert result.err == notice
+
+
+def test_first_read_notice_survives_wait_and_read(world, monkeypatch, capsys):
+    notice = "First read window starts at 2026-10-10T12:00:00Z; older messages: angareion log --since 2026-10-10T12:00:00Z\n"
+    world.setenv("FAKE_ANG_WAIT_ERR", notice)
+    monkeypatch.setattr(cli, "_angareion", lambda command, input_text=None: (0, remote_json(remote()), notice))
+    result = run_aicomm(["inbox", "--wait", "1", "--json"], monkeypatch, capsys)
+    assert result.code == 0 and len(json.loads(result.out)) == 1
+    assert result.err.count(notice) == 2

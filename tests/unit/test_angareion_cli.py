@@ -11,6 +11,14 @@ import sys
 
 import pytest
 
+# These pre-window contracts exercise the documented from-start mode.
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "0")
+
+
 from _angareion_fakes import (
     FakeGit,
     FakeRegistryClient,
@@ -195,9 +203,9 @@ def test_read_help_explains_a_new_identitys_first_read(capsys):
     with pytest.raises(SystemExit):
         parser.parse_args(["read", "--help"])
     out = " ".join(capsys.readouterr().out.split())
-    assert "new identity's first read" in out
-    assert "older broadcasts" in out
-    assert "--since" in out
+    assert "last 72 hours" in out
+    assert "ANGAREION_FIRST_READ_WINDOW_HOURS" in out
+    assert "log --since" in out
 
 
 def test_send_help_says_mention_is_open(capsys):
@@ -1801,3 +1809,11 @@ def test_c8_delete_proceeds_when_the_registry_seam_has_no_all_comments(cli_env, 
     assert run(cli_env, ["channel", "delete", "general"]) == 0
     assert capsys.readouterr().out == "general\n"
     assert len(registry.posted) == 1 and '"action": "unregister"' in registry.posted[0]
+
+
+def test_invalid_first_read_window_is_exit_2_before_cursor_commit(cli_env, monkeypatch, capsys):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "-1")
+    assert run(cli_env, ["read", "--channel", "general", "--json"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "ANGAREION_FIRST_READ_WINDOW_HOURS" in captured.err
+    assert not list(cli_env["config"].state_dir.glob("cursor-*.json"))

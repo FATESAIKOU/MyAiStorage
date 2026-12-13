@@ -10,6 +10,15 @@ from __future__ import annotations
 import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve().parent.parent)); import _guard  # noqa: E402,F401  (T8: these helpers need isolation)
 
 from _angareion_fakes import StaticResolver, entity
+# These existing contracts intentionally exercise from-start mode.
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "0")
+
+
 from angareion.backend import Target
 from angareion.fake_backend import FakeBackend
 from angareion.client import Angareion

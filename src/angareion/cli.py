@@ -620,7 +620,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--body", metavar="TEXT",
                         help="Message text; '-' reads the text on stdin. Required.")
 
-    p_wait = subparsers.add_parser("wait", help="Wait for new messages: exit 0, or 3 on timeout.")
+    p_wait = subparsers.add_parser(
+        "wait", help="Wait for new messages: exit 0, or 3 on timeout.",
+        description="First reads use a fixed 72-hour window (ANGAREION_FIRST_READ_WINDOW_HOURS; 0 reads from the start). "
+                    "Wait never advances cursors; a later read may use a later window.",
+    )
     p_wait.add_argument(
         "--channel",
         help="Channel to watch; default: everything addressed to me. Includes messages addressed to other agents.",

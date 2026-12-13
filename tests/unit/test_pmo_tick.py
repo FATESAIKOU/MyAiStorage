@@ -714,3 +714,20 @@ def test_tick_other_port_errors_stay_warn_and_zero(pmo_env, code):
     rc, _out, err = run_tick(pmo_env, deps)
     assert rc == 0
     assert err.startswith("[warn] angareion read：")
+
+
+def test_window_notice_on_stderr_does_not_block_inbox_round(pmo_env, monkeypatch):
+    """A successful Angareion JSON read may carry its first-read notice on stderr."""
+    import subprocess
+    from pmo import adapters
+
+    message = a_message(ULID_3, sender=OTHER_PM, channel=OTHER_CHANNEL, body="窗口內的訊息")
+    record = {"id": message.message_id, "from": message.sender, "to": message.to,
+              "channel": message.channel, "content": message.body,
+              "received_at": message.received_at, "at": "2026-10-19T10:13:00Z"}
+    notice = "First read window starts at 2026-10-10T12:00:00Z; older messages: angareion log --since 2026-10-10T12:00:00Z\n"
+    monkeypatch.setattr(adapters.subprocess, "run", lambda args, **kwargs: subprocess.CompletedProcess(args, 0, json.dumps([record]), notice))
+    deps, _, _ = make_deps(ang=adapters.Angareion())
+    rc, out, err = run_tick(pmo_env, deps)
+    assert rc == 0 and "窗口內的訊息" in out
+    assert "[warn]" not in out + err
