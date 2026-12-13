@@ -733,7 +733,7 @@ class GitHubIssuesBackend:
         conditional: bool = False,
         first_read: bool = False,
         window: str | None = None,
-        explicit_since: bool | None = None,
+        explicit_since: bool,
     ) -> ReadResult:
         """Read the messages after the cursor, oldest first, across every page of the channel.
 
@@ -744,6 +744,8 @@ class GitHubIssuesBackend:
         current time (the first listing response's `Date`, never the local clock).
         An older page that cannot be listed is skipped with a warning (C-22).
         """
+        if type(explicit_since) is not bool:
+            raise TypeError("explicit_since must be a bool")
         pages = pages_to_read(entity, cursor)
         wants_floor = new_recipient and recipient is not None and mentioned is None
         # Each page validates on its own key and its own start (#767): a channel inside a rollover
@@ -829,9 +831,9 @@ class GitHubIssuesBackend:
         matched.sort(key=lambda pair: pair[0])
         messages = [message for _, message in matched]  # oldest arrival first
 
-        if explicit_since is True or (explicit_since is None and cursor.position is None and cursor.at is not None):
+        if explicit_since:
             return ReadResult(messages, cursor, tuple(warnings))  # `--since`: the local cursor must not move
-        new_cursor = cursor_after_read(cursor, [page.issue for page in pages], entries_by_page, window=window)
+        new_cursor = cursor_after_read(cursor, [page.issue for page in pages], entries_by_page, window=window, retired=[r.issue for r in entity.retired])
         return ReadResult(messages, new_cursor, tuple(warnings), tuple(validators))
 
     # -- enumeration (read-only listing for `log`) -----------------------

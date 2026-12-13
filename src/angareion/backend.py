@@ -392,7 +392,7 @@ def cursor_after_read(
     prev: Cursor,
     to_read: Sequence[int],
     entries_by_page: Mapping[int, list[tuple[int, str]]],
-    *, window: str | None = None,
+    *, window: str | None = None, retired: Sequence[int] = (),
 ) -> Cursor:
     """The cursor after a read across pages (design 542 §2.1, C-10).
 
@@ -405,6 +405,8 @@ def cursor_after_read(
     if window is not None:
         pages = {page: advance_cursor(Cursor(at=window), entries_by_page[page])
                  for page in to_read if page in entries_by_page}
+        for page in retired:
+            pages.setdefault(page, Cursor(at=window))
     return replace(main, pages=pages)
 
 
@@ -544,7 +546,7 @@ class ChannelBackend(Protocol):
         conditional: bool = False,
         first_read: bool = False,
         window: str | None = None,
-        explicit_since: bool | None = None,
+        explicit_since: bool,
     ) -> ReadResult:
         """Read the messages after the cursor (oldest first), and the new cursor.
 

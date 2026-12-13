@@ -209,7 +209,7 @@ def test_fake_backend_injected_failures():
 
     backend.next_error = AuthenticationError("Invalid token")
     with pytest.raises(AuthenticationError):
-        backend.read(general, Cursor())
+        backend.read(general, Cursor(), explicit_since=False)
     assert isinstance(AuthenticationError("x"), BackendError)
     # Once consumed, the next call works.
     assert backend.check(general, Cursor()) is False
@@ -231,7 +231,7 @@ def test_fake_check_and_read_by_entity():
     backend, general = _backend()
 
     assert backend.check(general, Cursor()) is False
-    res = backend.read(general, Cursor())
+    res = backend.read(general, Cursor(), explicit_since=False)
     assert isinstance(res, ReadResult)
     assert res.messages == []
     assert res.cursor == Cursor(pages={10: Cursor()})  # C-15: the one page is recorded, not read yet
@@ -243,7 +243,7 @@ def test_fake_check_and_read_by_entity():
 
     assert backend.check(general, Cursor()) is True
 
-    res = backend.read(general, Cursor())
+    res = backend.read(general, Cursor(), explicit_since=False)
     assert [m.id for m in res.messages] == ["01AAAA", "01BBBB"]
     assert res.cursor.position == "11"
     assert res.cursor.at == "2026-10-10T11:00:00Z"
@@ -252,7 +252,7 @@ def test_fake_check_and_read_by_entity():
 
     # Nothing new once the cursor has been advanced onto that read.
     assert backend.check(general, res.cursor) is False
-    assert backend.read(general, res.cursor).messages == []
+    assert backend.read(general, res.cursor, explicit_since=False).messages == []
 
 
 def test_fake_replication_lag_delivers_the_late_smaller_id():
@@ -260,21 +260,21 @@ def test_fake_replication_lag_delivers_the_late_smaller_id():
     backend, general = _backend()
 
     backend.deliver(general, _make_msg(msg_id="01LATER"), comment_id=100, created_at="2026-10-10T12:00:10Z")
-    first = backend.read(general, Cursor())
+    first = backend.read(general, Cursor(), explicit_since=False)
     assert [m.id for m in first.messages] == ["01LATER"]
 
     # The lagging comment: smaller id, backend time close behind.
     backend.deliver(general, _make_msg(msg_id="01EARLIER"), comment_id=99, created_at="2026-10-10T12:00:05Z")
     assert backend.check(general, first.cursor) is True
 
-    second = backend.read(general, first.cursor)
+    second = backend.read(general, first.cursor, explicit_since=False)
     assert [m.id for m in second.messages] == ["01EARLIER"]
     assert second.cursor.position == "100"  # the position never moves backwards
     assert second.cursor.at == "2026-10-10T12:00:10Z"
     assert set(second.cursor.seen) == {"99", "100"}
 
     # And it does not come back a third time.
-    assert backend.read(general, second.cursor).messages == []
+    assert backend.read(general, second.cursor, explicit_since=False).messages == []
 
 
 def test_fake_edited_comment_does_not_come_back():
@@ -282,10 +282,10 @@ def test_fake_edited_comment_does_not_come_back():
     message = _make_msg(msg_id="01AAAA")
     backend.deliver(general, message, comment_id=10, created_at="2026-10-10T12:00:00Z")
 
-    cursor = backend.read(general, Cursor()).cursor
+    cursor = backend.read(general, Cursor(), explicit_since=False).cursor
     message.content = "edited after being read"  # the backend's updated_at moved; id and time did not
     assert backend.check(general, cursor) is False
-    assert backend.read(general, cursor).messages == []
+    assert backend.read(general, cursor, explicit_since=False).messages == []
 
 
 def test_fake_read_to_me_filters_recipient_and_includes_broadcasts():
@@ -296,12 +296,12 @@ def test_fake_read_to_me_filters_recipient_and_includes_broadcasts():
     backend.deliver(general, _make_msg(channel="general", msg_id="01CCCC", to="other-pm-m1"), comment_id=3, created_at="2026-10-10T10:02:00Z")
     backend.deliver(general, _make_msg(channel="general", msg_id="01DDDD", to=None), comment_id=4, created_at="2026-10-10T10:03:00Z")
 
-    res = backend.read(general, Cursor(), recipient=ME)
+    res = backend.read(general, Cursor(), recipient=ME, explicit_since=False)
     assert [m.id for m in res.messages] == ["01AAAA", "01DDDD"]
     assert backend.check(general, res.cursor, recipient=ME) is False
 
     # A channel target is not filtered by recipient.
-    res_channel = backend.read(general, Cursor())
+    res_channel = backend.read(general, Cursor(), explicit_since=False)
     assert [m.id for m in res_channel.messages] == ["01AAAA", "01CCCC", "01DDDD"]
 
 
@@ -310,6 +310,6 @@ def test_fake_read_unknown_entity_raises_nothing_but_send_does():
     ghost = entity(channel="nope", issue=999)
     # Reading an entity the resolver handed out but the backend never opened:
     # comments are simply empty (the resolver owns existence).
-    assert backend.read(ghost, Cursor()).messages == []
+    assert backend.read(ghost, Cursor(), explicit_since=False).messages == []
     with pytest.raises(ChannelNotFoundError):
         backend.send(ghost, _make_msg(channel="nope"))

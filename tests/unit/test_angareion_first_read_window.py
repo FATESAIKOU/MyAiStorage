@@ -204,7 +204,7 @@ def test_c4_first_selection_and_time_fallback(tmp_path):
     batch = app.read(Target(channel="general"))
     batch.commit()
     saved = store.cursor(channel_cursor_key("general"))
-    assert set(saved.pages) == {9, 10}
+    assert set(saved.pages) == {8, 9, 10}
     assert page_base(saved, 8).at == FLOOR
     assert [p.issue for p in pages_to_read(channel, saved)] == [8, 9, 10]
     old = Message(from_="example-pm-w1", to=ME, channel="general", content="old", id="01J00000000000000000000001")
@@ -404,7 +404,7 @@ def test_first_read_single_page_request_count_before_and_after(tmp_path):
     resolver = StaticResolver([CHANNEL])
     transport = Transport()
     backend = GitHubIssuesBackend(resolver, transport=transport)
-    backend.read(CHANNEL, Cursor(), first_read=True)
+    backend.read(CHANNEL, Cursor(), first_read=True, explicit_since=False)
     before = len(transport.urls)
     app = Angareion(backend, CursorStore(tmp_path, ME), resolver, ME, wall_clock=lambda: NOW)
     app.read(Target(channel="general"))
@@ -551,3 +551,43 @@ def test_c9_finding_message_does_not_advance_wait_scan():
     scan = {}
     assert backend.check(CHANNEL, Cursor(), window=FLOOR, window_cache=MemoryETagCache(), window_scan=scan)
     assert scan == {}
+
+
+def test_unselected_retired_page_keeps_window_with_positioned_main(tmp_path):
+    from dataclasses import replace
+    from angareion.backend import pages_to_read
+    channel = replace(CHANNEL, retired=(
+        RetiredPage(issue=8, until="2026-10-09T12:00:00Z"),
+        RetiredPage(issue=9, until="2026-10-12T12:00:00Z"),
+    ))
+    app, backend, store, _ = setup(tmp_path, channel)
+    old = Message(from_="example-pm-w1", to=ME, channel="general", content="OLD-R8", id="01J00000000000000000000001")
+    backend.deliver(channel, old, comment_id=1, created_at="2026-09-20T12:00:00Z", page=8)
+    deliver(backend, "2026-10-10T13:00:00Z", 2)
+    assert [p.issue for p in pages_to_read(channel, Cursor())] == [9, 10]
+    first = app.read(Target(channel="general"))
+    assert [m.content for m in first.messages] == ["2"]
+    first.commit()
+    saved = store.cursor(channel_cursor_key("general"))
+    assert saved.position == "2"
+    assert [p.issue for p in pages_to_read(channel, saved)] == [8, 9, 10]
+    assert app.read(Target(channel="general")).messages == []
+    assert saved.pages[8] == Cursor(at=FLOOR)
+
+
+def test_backend_read_requires_explicit_boolean_mode(tmp_path):
+    app, backend, store, _ = setup(tmp_path)
+    cursor = Cursor(at=FLOOR)
+    with pytest.raises(TypeError):
+        backend.read(CHANNEL, cursor)
+    for bad in (None, 0, "false"):
+        with pytest.raises(TypeError):
+            backend.read(CHANNEL, cursor, explicit_since=bad)
+    deliver(backend, FLOOR, 2)
+    assert backend.read(CHANNEL, cursor, explicit_since=True).cursor == cursor
+    assert backend.read(CHANNEL, cursor, explicit_since=False).cursor.position == "2"
+    store.save(channel_cursor_key("general"), cursor)
+    app.read(Target(channel="general"), since=FLOOR).commit()
+    assert store.cursor(channel_cursor_key("general")) == cursor
+    app.read(Target(channel="general")).commit()
+    assert store.cursor(channel_cursor_key("general")).position == "2"

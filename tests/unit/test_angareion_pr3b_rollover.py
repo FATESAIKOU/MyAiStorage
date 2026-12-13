@@ -999,7 +999,7 @@ def entity_of(mapping: dict) -> Entity:
 
 def read_once(rig: Rig, channel_entity: Entity) -> list[str]:
     """The ids a reader gets from a fresh cursor (what Angareion.read's backend call returns)."""
-    return [m.id for m in rig.backend.read(channel_entity, Cursor()).messages]
+    return [m.id for m in rig.backend.read(channel_entity, Cursor(), explicit_since=False).messages]
 
 
 def run_writers(jobs) -> tuple[list[BaseException], dict[int, str], list[bool]]:
@@ -1086,12 +1086,12 @@ def test_c18_a_writer_that_cannot_see_the_rollover_opens_a_side_page_and_readers
     assert [p for p in mapping["retired"] if p.get("side")][0]["issue"] == 12
 
     reader_before = entity_of({"issue": NEW, "retired": []})  # a config that only knows the current page
-    first_read = rig.backend.read(reader_before, Cursor())
+    first_read = rig.backend.read(reader_before, Cursor(), explicit_since=False)
     assert [m.id for m in first_read.messages] == [first.id]
 
-    reader_after = rig.backend.read(entity_of(mapping), first_read.cursor)  # the config with the side page
+    reader_after = rig.backend.read(entity_of(mapping), first_read.cursor, explicit_since=False)  # the config with the side page
     assert [m.id for m in reader_after.messages] == [second.id]
-    again = rig.backend.read(entity_of(mapping), reader_after.cursor)
+    again = rig.backend.read(entity_of(mapping), reader_after.cursor, explicit_since=False)
     assert again.messages == []
 
 

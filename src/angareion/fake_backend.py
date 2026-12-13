@@ -320,8 +320,10 @@ class FakeBackend:
         conditional: bool = False,
         first_read: bool = False,
         window: str | None = None,
-        explicit_since: bool | None = None,
+        explicit_since: bool,
     ) -> ReadResult:
+        if type(explicit_since) is not bool:
+            raise TypeError("explicit_since must be a bool")
         # The fake keeps no read validators (#701): `conditional` is accepted so the
         # protocol is the same, and the reply carries no candidates.
         self._check_injected_error()
@@ -361,9 +363,9 @@ class FakeBackend:
             setattr(comment.message, "received_at", comment.created_at)
             messages.append(comment.message)
 
-        if explicit_since is True or (explicit_since is None and cursor.position is None and cursor.at is not None):
+        if explicit_since:
             return ReadResult(messages, cursor, tuple(warnings))  # a `--since` read moves nothing
-        new_cursor = cursor_after_read(cursor, [page.issue for page in pages], entries_by_page, window=window)
+        new_cursor = cursor_after_read(cursor, [page.issue for page in pages], entries_by_page, window=window, retired=[r.issue for r in entity.retired])
         return ReadResult(messages, new_cursor, tuple(warnings))
 
     # -- enumeration (read-only listing for `log`) -----------------------

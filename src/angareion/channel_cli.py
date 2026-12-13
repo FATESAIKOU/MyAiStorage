@@ -264,13 +264,13 @@ def _page_flags(backend: Any, entity: Any, now: str | None, token: str) -> tuple
     recent = [r for r in entity.retired if today - parse_backend_time(r.until) <= FLAG_WINDOW]
     flags: list[str] = []
     try:
-        if any(r.side and backend.read(page_entity(entity, r.issue), Cursor(at=r.until)).messages for r in recent):
+        if any(r.side and backend.read(page_entity(entity, r.issue), Cursor(at=r.until), explicit_since=True).messages for r in recent):
             flags.append("side")
         non_side = [r for r in entity.retired if not r.side]
         if non_side and non_side[-1] in recent:
             last = non_side[-1]
             since = format_backend_time(parse_backend_time(last.until) + PAGE_FILL_WINDOW)
-            if backend.read(page_entity(entity, last.issue), Cursor(at=since)).messages:
+            if backend.read(page_entity(entity, last.issue), Cursor(at=since), explicit_since=True).messages:
                 flags.append("late")
     except BackendError as e:
         sys.stderr.write(

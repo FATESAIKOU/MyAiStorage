@@ -314,5 +314,5 @@ def test_the_cli_runs_on_a_config_without_identity(tmp_path, monkeypatch, capsys
     captured = capsys.readouterr()
     assert ret == 0, captured.err
     assert "missing 'identity'" not in captured.err
-    sent = backend.read(entity(channel="general", issue=10), Cursor()).messages
+    sent = backend.read(entity(channel="general", issue=10), Cursor(), explicit_since=False).messages
     assert [m.from_ for m in sent] == ["mylinuxpool-rev-w1-1"]

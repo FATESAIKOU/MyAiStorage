@@ -237,7 +237,7 @@ class Angareion:
         validators: dict[str, tuple[ReadValidator, ...]] = {}
         for key, entity, scope in targets:
             cursor = snapshot.get(key, Cursor()) if use_local_cursor else Cursor(at=since)
-            scope = dict(scope)
+            scope = dict(scope, explicit_since=not use_local_cursor)
             if first_to_me_read:
                 scope["new_recipient"] = True
             first = use_local_cursor and key not in snapshot
@@ -245,8 +245,6 @@ class Angareion:
                 scope["first_read"] = True
                 if window is not None:
                     scope["window"] = window
-            elif use_local_cursor and cursor.position is None and cursor.at is not None:
-                scope["explicit_since"] = False
             scope.update(_conditional(use_local_cursor and not first_to_me_read and not (first and window is not None)))
             jobs.append((key, entity, cursor, scope))
         notice_lock = threading.Lock()
