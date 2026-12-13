@@ -557,7 +557,8 @@ def checked_real(ready, monkeypatch):
         m.setattr(store, 'copy_atomic', forbidden)
         m.setattr(store, '_config_lock', forbidden)
         for name in dir(store.Drive):
-            if not name.startswith('_') and callable(getattr(store.Drive, name)) and name not in ('known_root', 'list_one', 'folder_id'):
+            # check_deadline only compares the clock and raises (#777); it never reaches Drive
+            if not name.startswith('_') and callable(getattr(store.Drive, name)) and name not in ('known_root', 'list_one', 'folder_id', 'check_deadline'):
                 m.setattr(store.Drive, name, forbidden)
         m.setattr(store.Drive, 'known_root', known)
         m.setattr(store.Drive, 'list_one', listing)
