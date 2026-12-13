@@ -2505,9 +2505,10 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                 continue
             try:
                 saved, _, _ = _final_write(run, load_agent(record["agent"]))
-            except store.DeadlineExceeded:
+            except store.DeadlineExceeded as e:
                 _restore_pending_name(run)
                 if strict_deadline:
+                    e.op = "復原"
                     raise
                 # unsaved, and nothing about it was decided: it stays
                 print(f"[agora] 補存延後：{path.stem}（期限用完，下次再試）", file=sys.stderr)
@@ -4025,6 +4026,8 @@ def _default_deadline_op(args) -> str:
 
 def _default_deadline_id(args) -> str | None:
     """The one session id a marker may name: the command's first, when it is a valid ULID."""
+    if args.action == "push" and len(_split_ids(getattr(args, "ids", None) or [])) != 1:
+        return None
     for value in getattr(args, "ids", None) or []:
         ulid = _ulid_of(value.rstrip(",").strip())
         if store._ULID_NAME.fullmatch(ulid):
