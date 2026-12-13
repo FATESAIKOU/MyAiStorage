@@ -100,8 +100,10 @@ def _arrived_late(session_id: str, agents: dict, staged: set[str], paths: store.
     carries on with the rest, and this one must not fail the whole push (review H1).
     """
     try:
-        ulid = _split(session_id, agents)[1]
+        kind, ulid = _split(session_id, agents)
     except ValueError:
+        return False
+    if kind != "agora" or not store._ULID_NAME.fullmatch(ulid):
         return False
     return ulid not in staged and (paths.outbox / ulid).is_dir()
 
