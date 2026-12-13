@@ -418,7 +418,8 @@ def _revive_count(paths: store.Paths, wanted: list[str], agents: dict) -> int:
             kind, ulid = _split(session_id, agents)
         except ValueError:
             continue
-        count += kind == "agora" and not (paths.outbox / ulid).is_dir()
+        count += (kind == "agora" and bool(store._ULID_NAME.fullmatch(ulid))
+                  and not (paths.outbox / ulid).is_dir())
     return count
 
 
