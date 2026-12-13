@@ -404,3 +404,26 @@ def test_short_call_timeout_is_distinct_even_if_cleanup_exhausts_budget(env, mon
     with pytest.raises(expected) as caught:
         drive._run('lsjson', 'gdrive:', root=False, timeout=single)
     assert type(caught.value) is expected
+
+
+def test_selected_push_leaves_unselected_regular_entry(env):
+    paths = store.Paths.from_env()
+    first, second = _stage(paths, 'first'), _stage(paths, 'second')
+    assert cache.push(paths, [first], {}) == (1, 0)
+    assert not (paths.outbox / first).exists()
+    assert (paths.outbox / second).is_dir()
+    assert not (env / 'agora' / 'sessions' / second).exists()
+
+
+def test_communicate_always_invokes_cleanup_on_interruption(monkeypatch):
+    seen = []
+    class Process:
+        def __init__(self, *args, **kwargs):
+            self.pid = 123456
+        def communicate(self, *, timeout):
+            raise KeyboardInterrupt()
+    monkeypatch.setattr(store.subprocess, 'Popen', Process)
+    monkeypatch.setattr(store, '_stop_group', lambda proc: seen.append(proc.pid))
+    with pytest.raises(KeyboardInterrupt):
+        store._communicate(['fake'], 10)
+    assert seen == [123456]
