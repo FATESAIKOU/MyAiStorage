@@ -1415,7 +1415,7 @@ def upload_holder_snapshot(paths: Paths) -> str:
         if not isinstance(pid, int) or pid <= 0 or not isinstance(started, (int, float)) or not math.isfinite(started):
             raise ValueError
         age = max(0, int(time.time() - started))
-        return f"持鎖行程 PID {pid} 已存活約 {age} 秒，可能卡住（快照可能過期；見 docs/design-notes/777-push-deadline.md）"
+        return f"持鎖行程 PID {pid} 存活超過 {age} 秒，可能卡住（快照可能過期；見 docs/design-notes/777-push-deadline.md）"
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return "持有者未知（快照可能過期）"
 
@@ -1749,9 +1749,12 @@ def _push_session_md_only(drive: Drive, paths: Paths, folder: Path, ulid: str,
     decided from it, so this costs no directed look that main does not make.
     """
     from agora import publish          # function-local: publish imports this module
+    drive.check_deadline("列表")
     publish.refuse_mirror(drive, paths, ulid, md5_file(folder / "session.md"), listed)   # #695 C-6, managed only
+    drive.check_deadline("copy session.md")
     drive.upload(folder / "session.md", ulid, "session.md")
     _fault("after-session-upload")
+    drive.check_deadline("確認列表")
     remote = drive.list_one(ulid)
     if remote.get("session.md") != md5_file(folder / "session.md"):
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
@@ -1776,7 +1779,10 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
     manifest = raw_segments(raw)
     from agora import publish          # #695 C-6/C-7: the same directed listing decides whether it is managed
     try:
+        drive.check_deadline("列表")
         on_drive = drive.list_one(ulid)
+    except DeadlineExceeded:
+        raise
     except StoreError as e:
         if e.returncode == 3 or "directory not found" in str(e):
             on_drive = {}               # the session is not there (a revive): all of it goes
@@ -1797,20 +1803,24 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
         _write_file(target / "session.md", data)
         try:
             if needed:
-                _cut_segments(whole, target, manifest, needed)
+                _cut_segments(whole, target, manifest, needed, drive=drive)
         except ValueError as e:
             raise StoreError(f"{ulid} 切段失敗（{e}），不傳") from None
         for path in where.rglob("*"):
             if path.is_file():
                 os.utime(path, None)
         if needed:
+            drive.check_deadline("copy raw")
             _copy_batch(drive, paths, [f"{ulid}/{name}" for name in sorted(needed)], source=where)
         _fault("after-segment-upload")
+        drive.check_deadline("copy session.md")
         _copy_batch(drive, paths, [f"{ulid}/session.md"], source=where)
         _fault("after-session-upload")
     finally:
         shutil.rmtree(where, ignore_errors=True)
+    drive.check_deadline("確認列表")
     remote = drive.list_one(ulid)
+    drive.check_deadline()
     if remote.get("session.md") != hashlib.md5(data).hexdigest():
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
     if any(remote.get(seg["file"]) != seg["md5"] for seg in manifest):
@@ -2395,7 +2405,8 @@ def _delete_batch(drive: Drive, paths: Paths, names: list[str]) -> None:
 
 
 def _build_batch(paths: Paths, documents: dict[str, bytes],
-                 cuts: dict[str, tuple[Path, list[dict], set[str]]]) -> tuple[Path, dict[str, str]]:
+                 cuts: dict[str, tuple[Path, list[dict], set[str]]], *,
+                 drive: Drive | None = None) -> tuple[Path, dict[str, str]]:
     """This round's batch dir: every entry's session.md (the bytes its md5s were taken
     from, #130) and the segments to send, each cut from the entry's whole raw by the
     sizes the manifest gives and checked against the manifest md5 as it is cut.
@@ -2414,14 +2425,18 @@ def _build_batch(paths: Paths, documents: dict[str, bytes],
     failed: dict[str, str] = {}
     try:
         for ulid, data in documents.items():
+            if drive is not None:
+                drive.check_deadline("本機處理")
             folder = where / ulid
             folder.mkdir(parents=True)
             _write_file(folder / "session.md", data)
         for ulid, (raw_path, manifest, needed) in cuts.items():
+            if drive is not None:
+                drive.check_deadline("本機處理")
             if ulid not in documents:
                 continue
             try:
-                _cut_segments(raw_path, where / ulid, manifest, needed)
+                _cut_segments(raw_path, where / ulid, manifest, needed, drive=drive)
             except (OSError, ValueError) as e:
                 failed[ulid] = str(e)
                 shutil.rmtree(where / ulid, ignore_errors=True)
@@ -2435,7 +2450,7 @@ def _build_batch(paths: Paths, documents: dict[str, bytes],
     return where, failed
 
 
-def _cut_segments(raw_path: Path, into: Path, manifest: list[dict], needed: set[str]) -> None:
+def _cut_segments(raw_path: Path, into: Path, manifest: list[dict], needed: set[str], *, drive: Drive | None = None) -> None:
     """Write the segments named in `needed` into `into`, cut from `raw_path`; ValueError
     on a mismatch.
 
@@ -2446,6 +2461,8 @@ def _cut_segments(raw_path: Path, into: Path, manifest: list[dict], needed: set[
     offset = 0
     with open(raw_path, "rb") as src:
         for seg in manifest:
+            if drive is not None:
+                drive.check_deadline("本機處理")
             size = seg["size"]
             if seg["file"] in needed:
                 if not _is_segment_name(seg["file"]):
@@ -2455,6 +2472,8 @@ def _cut_segments(raw_path: Path, into: Path, manifest: list[dict], needed: set[
                 left = size
                 with open(into / seg["file"], "wb") as out:
                     while left:
+                        if drive is not None:
+                            drive.check_deadline("本機處理")
                         block = src.read(min(left, 1 << 20))
                         if not block:
                             raise ValueError(f"整份 raw 比清單短（缺 {seg['file']}）")
@@ -2933,7 +2952,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             batch_dir, cut_failed = _build_batch(
                 paths, documents,
                 {u: (paths.outbox / u / entries[u][1], manifests[u], {seg["file"] for seg in cuts[u]})
-                 for u in entries if cuts[u]})
+                 for u in entries if cuts[u]}, drive=drive)
         except OSError as e:
             # A full disk is not the round's end either (R1, review N2): every entry stays,
             # and the next round with room tries again.

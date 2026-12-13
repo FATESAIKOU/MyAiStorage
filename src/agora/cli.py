@@ -4169,7 +4169,7 @@ def _main(argv: list[str] | None = None) -> int:
                 raise store._deadline_error(args.deadline, "復原")
             for line in store.take_notices(paths):
                 print(f"[agora] {line}", file=sys.stderr)
-            if waiting := store.outbox_count(paths):
+            if waiting := (len(store.outbox_folders(paths)) if args.action == "push" else store.outbox_count(paths)):
                 print(f"[agora] outbox 有 {waiting} 筆未上傳", file=sys.stderr)
             if queued := store.queued_for_trash(paths):
                 # N10 / design L4: what is still on Drive because a purge failed. Not while
@@ -4200,7 +4200,7 @@ def _main(argv: list[str] | None = None) -> int:
                          getattr(e, "cli_id", None) or _default_deadline_id(args))
         if args.action == "push":
             try:
-                count = str(store.outbox_count(paths))
+                count = str(len(store.outbox_folders(paths)))
             except OSError:
                 count = "unknown"
             holder = f"；{e.holder}" if getattr(e, "holder", None) else ""
