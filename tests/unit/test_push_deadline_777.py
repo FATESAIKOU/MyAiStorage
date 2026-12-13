@@ -467,3 +467,18 @@ def test_config_lock_deadline_keeps_push_phase(env, monkeypatch):
     with pytest.raises(store.DeadlineExceeded) as caught:
         drive._run('lsjson', 'gdrive:sessions')
     assert caught.value.op == '列表'
+
+
+def test_inline_recovery_upload_propagates_shared_deadline(monkeypatch, capsys):
+    clock = Clock()
+    d = deadline.Deadline(10, clock=clock)
+    seen = []
+    def start(paths, *, deadline):
+        seen.append(deadline)
+        clock.advance(10)
+        return background.DEADLINE
+    monkeypatch.setattr(background, 'start', start)
+    with pytest.raises(store.DeadlineExceeded) as caught:
+        cli._uploaded(store.Paths.from_env(), '01ARZ3NDEKTSV4RRFFQ69G5FAV', deadline=d, strict_deadline=True)
+    assert seen == [d] and caught.value.op == '復原'
+    assert 'agora-deadline upload' not in capsys.readouterr().err
