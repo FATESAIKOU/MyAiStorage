@@ -131,8 +131,8 @@ def _stage_after_push_looked(paths, monkeypatch, ulid, title="推送途中才寫
     second upload path was written for."""
     real = store.push_outbox
 
-    def push_outbox_then_stage(drive, paths_, warn=store.warn):
-        left = real(drive, paths_, warn)
+    def push_outbox_then_stage(drive, paths_, warn=store.warn, *, selected=None):
+        left = real(drive, paths_, warn, selected=selected)
         folder = store.stage(paths_, _kept_header(ulid, title), f"## user\n{title}\n", b'{"v": 2}')
         store.remember(paths_, folder)
         return left
@@ -171,9 +171,9 @@ def test_push_sends_a_late_entry_while_holding_the_upload_lock(env, monkeypatch,
     real_batch = store.upload_batch
     held = []
 
-    def spy(drive, paths_, warn=store.warn, notices=False):
+    def spy(drive, paths_, warn=store.warn, notices=False, *, selected=None):
         held.append(store.uploader_is_running(paths_))
-        return real_batch(drive, paths_, warn, notices)
+        return real_batch(drive, paths_, warn, notices, selected=selected)
 
     monkeypatch.setattr(store, "upload_batch", spy)
 
@@ -350,10 +350,10 @@ def test_one_entry_that_cannot_be_verified_does_not_end_the_round(env, monkeypat
     ulids = [_stage(paths, f"第 {i} 個") for i in range(2)]
     broken, real = ulids[0], store._entry_md5s
 
-    def md5s(folder):
+    def md5s(folder, **kw):
         if folder.name == f".done-{broken}":
             raise h.HeaderError("讀不出來了")
-        return real(folder)
+        return real(folder, **kw)
 
     monkeypatch.setattr(store, "_entry_md5s", md5s)
     assert store.upload_batch(store.Drive(paths), paths) == [broken]
@@ -373,13 +373,13 @@ def test_an_edit_that_lands_while_we_compare_is_not_lost(env, monkeypatch, capsy
     hdr = store.read_entry(paths.outbox / ulid)
     real = store._entry_md5s
 
-    def md5s(folder):
+    def md5s(folder, **kw):
         if folder.name.startswith(".done-") and not getattr(md5s, "done", False):
             md5s.done = True
             hdr["title"] = "上傳途中改的"
             store.stage(paths, hdr, "## user\n上傳途中改的\n", b'{"v": 2}')
             store.remember(paths, paths.outbox / ulid)
-        return real(folder)
+        return real(folder, **kw)
 
     monkeypatch.setattr(store, "_entry_md5s", md5s)
     capsys.readouterr()
@@ -2028,3 +2028,29 @@ def test_an_unreadable_look_on_the_second_check_keeps_the_rest_going(env, monkey
     assert "改過了" not in (env / "agora" / "sessions" / x / "session.md").read_text(encoding="utf-8")
     assert (env / "agora" / "sessions" / y / "session.md").is_file()
     assert all(f"sessions/{x}" not in " ".join(c) for c in _sent_since(env, mark))
+
+
+def test_777_background_call_timeout_keeps_outbox_unlocks_and_retries(env, monkeypatch):
+    import subprocess
+
+    paths = store.Paths.from_env()
+    ulid = _stage(paths)
+    real = store._communicate
+    limits = []
+
+    def timed_out_copy(cmd, timeout):
+        if 'copy' in cmd:
+            limits.append(timeout)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return real(cmd, timeout)
+
+    monkeypatch.setattr(store, '_communicate', timed_out_copy)
+    assert background.run(paths) == 0
+    assert limits and all(limit == 1800 for limit in limits)
+    assert (paths.outbox / ulid).is_dir()
+    lock = store.hold_upload_lock(paths)
+    assert lock is not None
+    lock.close()
+    monkeypatch.setattr(store, '_communicate', real)
+    assert background.run(paths) == 0
+    assert not (paths.outbox / ulid).exists()

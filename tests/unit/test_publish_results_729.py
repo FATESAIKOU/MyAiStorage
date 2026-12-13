@@ -284,12 +284,26 @@ def test_c3_another_commands_refused_id_has_a_line_but_no_marker_and_no_exit_eff
     mine = gen.new_session(world, "我的", send=False)
     _lease_held_by_other(world, other)
     gen.edit(world, other, "別的指令留下的修改")
+    before = rows(world)
     capsys.readouterr()
     code = cli.main(["push", "session", f"agora:{mine}"])
     err = capsys.readouterr().err
     assert code == 0, err
     assert not [l for l in err.splitlines() if l.startswith("agora-lease-")]
-    assert pr.latest(rows(world))[f"agora:{other}"]["result"] == "refused"
+    new_rows = rows(world)[len(before):]
+    assert all(row["id"] != f"agora:{other}" for row in new_rows)
+    assert (world.outbox / other).is_dir()
+
+
+def test_c3_the_background_run_records_the_refusal_of_an_unselected_id(world):
+    # review L-1 (#777): the foreground push above no longer touches this id, so its refusal line comes from the background
+    other = gen.new_session(world, "別人的")
+    _lease_held_by_other(world, other)
+    gen.edit(world, other, "別的指令留下的修改")
+    before = rows(world)
+    assert background.run(world, notices=True) == 0
+    got = pr.latest(rows(world)[len(before):])
+    assert got[f"agora:{other}"]["result"] == "refused" and got[f"agora:{other}"]["code"] == "occupied"
 
 
 # --- C-4: atomic append, never an effect on the publish -----------------------------------------

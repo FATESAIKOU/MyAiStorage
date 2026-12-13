@@ -16,7 +16,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 10,                      # #728 = 6; #729 publish-results fields = 7; #744 show --local-only = 8; --fingerprint --local-only = 9; remote deadline / --remote = 10
+        "version": 11,                      # #777 push and per-rclone timeout settings
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -28,6 +28,8 @@ CAPABILITIES_PAYLOAD = {
         "lease_owner_env_name": lease.OWNER_ENV,
         "publish_results_jsonl": True,
         "publish_results_file": publish_results.RESULTS_FILE,
+        "push_deadline_env": deadline.PUSH_ENV,
+        "rclone_call_timeout_env": store.RCLONE_CALL_TIMEOUT_ENV,
         "remote_deadline_env": deadline.REMOTE_ENV,                       # #744 PR-B C-18
         "writeback_sync_deadline_env": deadline.WRITEBACK_SYNC_ENV,
     },

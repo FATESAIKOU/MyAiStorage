@@ -154,11 +154,11 @@ def case_rebase_newer_version(paths, mp):
     real = store._entry_md5s
     state = {"done": False}
 
-    def newer_lands_first(done):
+    def newer_lands_first(done, **kw):
         if not state["done"]:
             state["done"] = True
             store.remember(paths, store.stage(paths, _header(ulid, "較新的版本"), "## user\n較新的版本\n", b'{"v": 3}'))
-        return real(done)
+        return real(done, **kw)
     mp(store, "_entry_md5s", newer_lands_first)
 
 

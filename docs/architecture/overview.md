@@ -85,11 +85,20 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 
 **`memrecall`（#738，設計提案）**：與 `agora` 之間只有**子行程（CLI）邊界**，沒有 import；`agora`、`aicomm` 與啟動管理程式不 import `memrecall`（C-17 以 AST 守門）。套件內部：`cli → {retrieve, indexer, store, graph, agora_cli}`（`agora_cli` 僅為建構並注入 `indexer` 的組合根）；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；`agora_cli` 只用標準庫＋pyyaml（解析 agora 的 yaml header；datetime 一律正規化成 `…T…Z` 字串）。無環。
 
+## agora push 期限與 selected 過濾（#777；設計 `docs/design-notes/777-push-deadline.md`；決策 D-777-1～3）
+
+- **呼叫鏈**：`cli.main` → `_main`（只有 push 裝 SIGTERM 處理：`_terminate_push` 第一次轉成 `store.PushTerminated`，之後忽略 TERM，直到 finally 還原）→ `cache.push(selected)` → `store.acquire_upload_lock_nb`（遮罩 SIGTERM，直到拿到 handle）→ `store.push_outbox`／`upload_batch(selected=)` → `Drive`。`cache` 不碰 `signal`。
+- **Drive 的期限**：`Drive.stage(name)` 是作用域（進出還原），`check_deadline(stage=None)` 只檢查不改狀態；`_run` 每次 rclone 呼叫先取 `rclone_call_limit(args[0])`（列表 300、copy 類 1800，`AGORA_RCLONE_CALL_TIMEOUT_SECONDS` 覆寫），與單次 timeout、剩餘期限取最小；到期由 `_communicate` 收尾自己的子行程群組（TERM→KILL→wait，只碰自己記下的 pgid）。`DeadlineExceeded` 有 `op`、`budget`、`elapsed`、`holder`。
+- **selected 過濾**：`upload_batch(..., selected=None)`，None＝整批（背景與 remember 的預設）；前景 push 只傳指定的 ID，`selected=set()` 什麼都不碰；`restore_done` 與 `outbox_ulids` 只回復選中項（同一個 `_restorable_old` 規則）。
+- **鎖與診斷分開（D-777-3）**：`upload.lock`（flock）是持鎖的唯一證據；`upload.lock.info` 是診斷快照，`upload_holder_snapshot` 只用來說明，pid 已不存在時寫「持有者未知（殘留快照）」。
+- **沒有的**：列表共用、分段續推（待決 P-18、P-19）。
+
 ## 公開介面清單（目前收錄的部分）
 
 - **指令**：`agora = "agora.cli:main"`；`pmo = "pmo.cli:main"`（PMO skill，見下節）；`memrecall = "memrecall.cli:main"`（#738，設計提案：`find`／`neighbors`／`index`／`status`；退出碼 0 含空陣列／2 用法錯／3 記憶層不可用）。
 - **技能**：`skills/session-recall/SKILL.md`（#738，設計提案）。
 - **agent 介面**：`agents/base.py` 的 `Agent`（Protocol）：`export`、`turns`、`native`、`append_native`、`list_sessions`、`last_message`、`search_text`、`summarize`、`start_native`、`collect`；`Exported`（raw 的載體：`raw_file`／`raw_md5`／`raw_size`／`raw`，以及 `turns`；`raw_digest()`、`raw_source()` 統一「有檔用檔、否則 bytes」，#340）；模組函式 `turns_of`、`reading_of`、`reading`。
+- **push 期限（#777）**：環境變數 `AGORA_PUSH_DEADLINE_SECONDS`（前景 push 的總期限，預設 240 秒、最大 86400 秒，到期 exit 11）與 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS`（每次 rclone 呼叫的上限，有限正數；無效值 exit 1）。`agora capabilities` 的 version 是 11，公布 `push_deadline_env`、`rclone_call_timeout_env`。
 - **store**：`Paths`、`StoreError`、`Drive`（`folder_id`、`list_sessions` …）、`Index`、`stage`、`remember`、`index_pending`、`upload_batch`、`push_outbox`、`kick_uploader`、`hold_upload_lock`、`sync`。不變式見 decisions D-1～D-7。`Index` 的「雲端沒有」標記只有增量的 `add_missing(ulids)`／`unmark_missing(ulids)`（#600 起沒有 `mark_missing`，沒有清空整張 `cloud_missing` 的入口）；讀仍是 `cloud_has`、`missing_in_cloud`。`Drive.list_one(ulid, *, timeout=None)`。見下面「agora sync 的缺失確認」。（#602，PR #606）`seen_current(paths, index, ulid, drive=None, *, warn=warn) -> dict | None`、`Index.row(ulid)` 與唯讀的 `Drive.known_root() -> str | None`，見「agora continue 的開啟單查」。
 - **continue 的子行程協議**（在 continue_shell）：stdin 送一份 JSON 狀態，stdout 回一份 JSON payload；round 的 payload 必含 `ROUND_DIFF_KEYS`；load 的錯誤用 `{"err": {"kind", "text"}}` 回報。
 

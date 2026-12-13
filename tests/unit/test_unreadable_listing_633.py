@@ -371,7 +371,7 @@ def _copies(remote: Path) -> int:
 
 # --- T-12 / T-13: pull ---------------------------------------------------------------------------
 
-TWO = ("01GXX0000000000000000PULLA", "01GXX0000000000000000PULLB")
+TWO = ("01GXX0000000000000000PQRSA", "01GXX0000000000000000PQRSB")   # valid Crockford ULIDs (no I L O U)
 
 
 def test_t12_pull_reads_unreadable_as_cannot_reach_for_every_id(env, tmp_path, monkeypatch, capsys):

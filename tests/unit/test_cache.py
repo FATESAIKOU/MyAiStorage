@@ -464,8 +464,8 @@ def test_one_unreadable_id_does_not_stop_the_others(drive, capsys, monkeypatch):
     cache.pull(paths, [wanted], {})
     real = store.push_outbox
 
-    def push_outbox_then_stage(drive_, paths_, warn=store.warn, notices=False):
-        left = real(drive_, paths_, warn, notices)
+    def push_outbox_then_stage(drive_, paths_, warn=store.warn, notices=False, *, selected=None):
+        left = real(drive_, paths_, warn, notices, selected=selected)
         folder = store.stage(paths_, _header("快照之後才寫好的"),
                              "## user\n晚到的那筆\n", b'{"x": 9}')
         store.remember(paths_, folder)

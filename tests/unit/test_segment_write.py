@@ -271,8 +271,8 @@ def test_segments_are_stamped_with_the_current_time_before_they_go_up(env, monke
     ulid, raw = _stage(paths, data_of(2))
     real_cut = store._cut_segments
 
-    def old_files(raw_path, into, manifest, needed):
-        real_cut(raw_path, into, manifest, needed)
+    def old_files(raw_path, into, manifest, needed, *, drive=None):
+        real_cut(raw_path, into, manifest, needed, drive=drive)
         for p in into.iterdir():
             os.utime(p, (946684800, 946684800))                           # the year 2000
 
@@ -313,8 +313,8 @@ def test_push_stamps_the_segments_it_sends_with_the_current_time(env, monkeypatc
     (_drive_folder(env, ulid) / lost).unlink()
     real_cut = store._cut_segments
 
-    def old_files(raw_path, into, manifest, needed):
-        real_cut(raw_path, into, manifest, needed)
+    def old_files(raw_path, into, manifest, needed, *, drive=None):
+        real_cut(raw_path, into, manifest, needed, drive=drive)
         for p in into.iterdir():
             os.utime(p, (946684800, 946684800))
 

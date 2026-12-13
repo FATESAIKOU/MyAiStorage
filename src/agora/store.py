@@ -39,6 +39,13 @@ from pathlib import Path
 from agora import header as h
 from agora.deadline import Deadline
 
+# A slow listing should release the uploader lock; copying large raws gets more time.
+RCLONE_CALL_TIMEOUT_ENV = "AGORA_RCLONE_CALL_TIMEOUT_SECONDS"
+RCLONE_LIST_TIMEOUT = 300.0
+RCLONE_COPY_TIMEOUT = 1800.0
+#: The rclone commands that move bytes; everything else is a listing or a small call.
+RCLONE_COPY_COMMANDS = frozenset({"copy", "copyto", "move", "moveto"})
+
 SYNC_THROTTLE_S = 300
 #: The words sync's offline line starts with; the interactive mode tells "offline" by them (#491).
 OFFLINE_NOTE = "連不上 Drive"
@@ -81,11 +88,18 @@ class DeadlineExceeded(StoreError):
     through first. `op` is an internal label only (never printed as a marker line).
     """
 
-    def __init__(self, message: str, *, op: str = "", budget: float = 0.0, elapsed: float = 0.0):
+    def __init__(self, message: str, *, op: str = "", budget: float = 0.0, elapsed: float = 0.0,
+                 holder: str | None = None):
         super().__init__(message)
         self.op = op
         self.budget = budget
         self.elapsed = elapsed
+        self.holder = holder              # who held the upload lock, when the wait for it ran out (#777 C-9)
+
+
+class PushTerminated(BaseException):
+    """SIGTERM during `agora push`: cli turns the signal into this, so it unwinds through the
+    cleanup (lock released, children reaped) and the command exits 143 (#777 C-5)."""
 
 
 def _env_path(var: str, default: str) -> Path:
@@ -129,6 +143,21 @@ def md5_file(path: Path) -> str:
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _md5_deadlined(path: Path, drive: "Drive | None") -> str:
+    if drive is None or drive.deadline is None:
+        return md5_file(path)
+    digest = hashlib.md5()
+    with open(path, "rb") as source:
+        while True:
+            drive.check_deadline("本機處理")
+            chunk = source.read(1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+    drive.check_deadline()
     return digest.hexdigest()
 
 
@@ -620,6 +649,24 @@ def _staging_lock(paths: Paths, *, wait: bool = True, deadline: Deadline | None 
 TERM_GRACE_SECONDS = 2.0
 
 
+def rclone_call_limit(command: str | None) -> float:
+    """The most seconds one rclone `command` may run (C-8): `AGORA_RCLONE_CALL_TIMEOUT_SECONDS` when
+    it is set, else the copy default for copy/move and the listing default for the rest.
+
+    A bad setting is a StoreError. `cli` asks once, before a command starts (InputError there), so
+    it is never read as one item's failure."""
+    raw = os.environ.get(RCLONE_CALL_TIMEOUT_ENV, "")
+    if not raw:
+        return RCLONE_COPY_TIMEOUT if command in RCLONE_COPY_COMMANDS else RCLONE_LIST_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise StoreError(f"{RCLONE_CALL_TIMEOUT_ENV} 必須是有限正數")
+    return value
+
+
 def _communicate(cmd: list[str], timeout: float | None) -> "subprocess.CompletedProcess[bytes]":
     """`subprocess.run` that, on timeout, stops the whole process tree it started (C-4).
 
@@ -627,9 +674,23 @@ def _communicate(cmd: list[str], timeout: float | None) -> "subprocess.Completed
     a short grace, then KILL, then reap. Only the pid we just started is touched - never
     a name match, never the caller's own group. Raises `TimeoutExpired` after cleaning up.
     """
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, start_new_session=True)
+    # Defer SIGTERM until the newly created process has a handle guarded by cleanup.
+    mask = None
+    if hasattr(signal, "pthread_sigmask"):
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     try:
+        # The block is inherited across fork/exec: the child gets the caller's mask back before
+        # exec, or a rclone that ignores TERM would hold `_stop_group` for the whole grace (#777 M-2).
+        restore = None if mask is None else (lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True, preexec_fn=restore)
+    except BaseException:
+        if mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        raise
+    try:
+        if mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         out, err = proc.communicate(timeout=timeout)
     except BaseException:                  # a timeout, or the caller being interrupted
         _stop_group(proc)
@@ -691,8 +752,29 @@ class Drive:
         self.rclone = os.environ.get("AGORA_RCLONE", "rclone")
         self.conf = paths.config / "rclone.conf"
         self.settings_file = paths.config / "config.json"
+        self.stage_now = None            # the push phase in force, see `stage` (#777 C-2)
         self.fetched = 0                  # downloads so far: pull tells a skip from a pull (P3)
         self.settings = json.loads(self.settings_file.read_text()) if self.settings_file.exists() else {}
+
+    @contextlib.contextmanager
+    def stage(self, name: str):
+        """Name the phase the calls inside belong to, for `DeadlineExceeded.op` (#777 C-2).
+
+        Scoped: on the way out the previous name is back, so no later call inherits a phase
+        it never had. Commands that set none keep naming the rclone command they run.
+        """
+        before = self.stage_now
+        self.stage_now = name
+        try:
+            yield
+        finally:
+            self.stage_now = before
+
+    def check_deadline(self, stage: str | None = None) -> None:
+        """Raise when the command's budget is gone. Only checks: `stage` names the phase in the
+        error and nothing is changed."""
+        if self.deadline is not None and self.deadline.expired():
+            raise _deadline_error(self.deadline, stage or self.stage_now)
 
     def known_root(self) -> str | None:
         """Return the configured root ID without changing settings or contacting Drive."""
@@ -707,15 +789,24 @@ class Drive:
     def _run(self, *args: str, root: bool = True, timeout: float | None = None) -> str:
         deadline = self.deadline
         if deadline is not None and deadline.expired():     # C-3: before anything, rclone not started
-            raise _deadline_error(deadline, args[0] if args else "rclone")
+            raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone"))
         cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false"]
         if root:
-            cmd += ["--drive-root-folder-id", self.folder_id()]
-        limit = timeout
+            try:
+                cmd += ["--drive-root-folder-id", self.folder_id()]
+            except DeadlineExceeded as e:
+                if self.stage_now:
+                    e.op = self.stage_now
+                raise
+        call_limit = rclone_call_limit(args[0] if args else None)
+        limit = min(timeout, call_limit) if timeout is not None else call_limit
+        deadline_is_limit = False
         if deadline is not None:
-            limit = deadline.remaining() if limit is None else min(limit, deadline.remaining())
+            remaining = deadline.remaining()
+            deadline_is_limit = remaining <= limit
+            limit = min(limit, remaining)
             if limit <= 0:
-                raise _deadline_error(deadline, args[0] if args else "rclone")
+                raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone"))
         try:
             # DEVNULL, and never a prompt: a periodic write-back runs while the agent
             # owns the terminal, and rclone waiting for a password to be typed would
@@ -723,9 +814,9 @@ class Drive:
             # timeout, holding the session back (design「不弄亂 agent 的畫面」, P9/P15).
             proc = _communicate(cmd + list(args), limit)
         except subprocess.TimeoutExpired:   # a look that took too long says nothing either way (#600)
-            if deadline is not None and deadline.expired():
-                raise _deadline_error(deadline, args[0]) from None
-            raise StoreError(f"rclone {args[0]} 超過 {timeout} 秒沒有回應") from None
+            if deadline is not None and deadline_is_limit:
+                raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone")) from None
+            raise StoreError(f"rclone {args[0]} 超過 {limit:g} 秒沒有回應") from None
         except OSError as e:   # rclone missing or not executable: a Drive problem, not a bad file (R1)
             raise StoreError(f"叫不起 rclone（{self.rclone}）：{e}") from None
         try:
@@ -741,6 +832,7 @@ class Drive:
                 raise StoreError(_UNREADABLE_REPLY) from None
             raise StoreError(f"rclone {args[0]} 失敗（rc={proc.returncode}）：{err.strip()[-300:]}",
                              returncode=proc.returncode)
+        self.check_deadline()
         # rc=0: stderr is not read at all - a bad byte there must not fail a working run
         # (#634 C-18). Show it one day with "replace", for diagnosis only.
         return out
@@ -1350,6 +1442,77 @@ def queued_for_trash(paths: Paths) -> set[str]:
     return {p.name for p in paths.trash_queue.iterdir() if p.is_file()}
 
 
+class _UploadLock:
+    """File-compatible lock with a separate, best-effort diagnostic snapshot."""
+    def __init__(self, lock, diagnostic: Path):
+        self._lock, self._diagnostic = lock, diagnostic
+
+    def __getattr__(self, name):
+        return getattr(self._lock, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if not self._lock.closed:
+            try:
+                try:
+                    self._diagnostic.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            finally:
+                self._lock.close()
+
+
+def upload_holder_snapshot(paths: Paths) -> str:
+    try:
+        data = json.loads((paths.state / "upload.lock.info").read_text())
+        pid, started = data["pid"], data["started"]
+        if not isinstance(pid, int) or pid <= 0 or not isinstance(started, (int, float)) or not math.isfinite(started):
+            raise ValueError
+        try:
+            os.kill(pid, 0)                # best effort: a pid that is gone left this snapshot behind (#777 arch 4)
+        except ProcessLookupError:
+            return "持有者未知（殘留快照）"
+        except OSError:
+            pass                           # it is there, we just may not signal it
+        age = max(0, int(time.time() - started))
+        return f"持鎖行程 PID {pid} 存活超過 {age} 秒，可能卡住（快照可能過期；見 docs/design-notes/777-push-deadline.md）"
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return "持有者未知（快照可能過期）"
+
+
+@contextlib.contextmanager
+def _sigterm_blocked():
+    """SIGTERM held back for a few instructions (#777 C-5); a no-op where signals have no mask."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def acquire_upload_lock_nb(paths: Paths):
+    """`hold_upload_lock(paths)` (non-blocking) with SIGTERM held back until the handle is
+    the caller's: a signal between the flock and the return would otherwise leak the lock.
+    A signal that lands in the block is raised on the way out, and the lock is closed first."""
+    held = None
+    try:
+        with _sigterm_blocked():
+            held = hold_upload_lock(paths)
+    except BaseException:
+        if held is not None:
+            held.close()
+        raise
+    return held
+
+
 def hold_upload_lock(paths: Paths, blocking: bool = False):
     """The upload lock, or None when somebody else has it.
 
@@ -1370,7 +1533,12 @@ def hold_upload_lock(paths: Paths, blocking: bool = False):
         lock.truncate(0)      # #728 C-5: whatever the previous holder (a crash too) left is not ours
     except OSError:
         pass
-    return lock          # closing the file lets the flock go, so `with` is the protocol
+    diagnostic = paths.state / "upload.lock.info"
+    try:
+        write_atomic(diagnostic, json.dumps({"pid": os.getpid(), "started": time.time()}))
+    except OSError:
+        pass
+    return _UploadLock(lock, diagnostic)
 
 
 def uploader_is_running(paths: Paths) -> bool:
@@ -1382,7 +1550,7 @@ def uploader_is_running(paths: Paths) -> bool:
     return False
 
 
-def restore_done(paths: Paths) -> None:
+def restore_done(paths: Paths, selected: set[str] | None = None) -> None:
     """Put back `.done-<ULID>` folders an uploader left behind, so they go again.
 
     Only by whoever has just taken the upload lock - the background, at the start of
@@ -1392,6 +1560,14 @@ def restore_done(paths: Paths) -> None:
     background starting at the same moment think somebody was running (T3-sec3 R6).
     """
     if not paths.outbox.exists():
+        return
+    if selected is not None:
+        for ulid in selected:
+            if not _ULID_NAME.fullmatch(ulid):
+                continue
+            done = paths.outbox / f".done-{ulid}"
+            if done.is_dir():
+                _put_back(done, paths.outbox / ulid)
         return
     for done in paths.outbox.glob(".done-*"):
         _put_back(done, paths.outbox / done.name[len(".done-"):])
@@ -1453,7 +1629,7 @@ def _finish_crashed_swap(paths: Paths, ulid: str, folder: Path, tmp: Path, old: 
     shutil.rmtree(old, ignore_errors=True)
 
 
-def outbox_ulids(paths: Paths) -> set[str]:
+def outbox_ulids(paths: Paths, selected: set[str] | None = None) -> set[str]:
     """The ULIDs waiting in the outbox. Never touches the upload lock (T3-sec3 R6).
 
     Only an entry named exactly after its ULID counts; a plain `.old-` is put back here,
@@ -1461,8 +1637,12 @@ def outbox_ulids(paths: Paths) -> set[str]:
     by `stage` (design #640)."""
     if not paths.outbox.exists():
         return set()
+    wanted = None if selected is None else {u for u in selected if _ULID_NAME.fullmatch(u)}
     for ulid, old in _restorable_old(paths).items():
-        old.rename(paths.outbox / ulid)   # a stage crashed mid-swap: keep the previous complete entry
+        if wanted is None or ulid in wanted:
+            old.rename(paths.outbox / ulid)   # a stage crashed mid-swap: keep the previous complete entry
+    if wanted is not None:
+        return {u for u in wanted if (paths.outbox / u).is_dir()}
     return {p.name for p in paths.outbox.iterdir() if p.is_dir() and not p.name.startswith(".")}
 
 
@@ -1669,10 +1849,13 @@ def _push_session_md_only(drive: Drive, paths: Paths, folder: Path, ulid: str,
     decided from it, so this costs no directed look that main does not make.
     """
     from agora import publish          # function-local: publish imports this module
-    publish.refuse_mirror(drive, paths, ulid, md5_file(folder / "session.md"), listed)   # #695 C-6, managed only
-    drive.upload(folder / "session.md", ulid, "session.md")
+    with drive.stage("列表"):
+        publish.refuse_mirror(drive, paths, ulid, md5_file(folder / "session.md"), listed)   # #695 C-6, managed only
+    with drive.stage("copy session.md"):
+        drive.upload(folder / "session.md", ulid, "session.md")
     _fault("after-session-upload")
-    remote = drive.list_one(ulid)
+    with drive.stage("確認列表"):
+        remote = drive.list_one(ulid)
     if remote.get("session.md") != md5_file(folder / "session.md"):
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
 
@@ -1696,7 +1879,10 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
     manifest = raw_segments(raw)
     from agora import publish          # #695 C-6/C-7: the same directed listing decides whether it is managed
     try:
-        on_drive = drive.list_one(ulid)
+        with drive.stage("列表"):
+            on_drive = drive.list_one(ulid)
+    except DeadlineExceeded:
+        raise
     except StoreError as e:
         if e.returncode == 3 or "directory not found" in str(e):
             on_drive = {}               # the session is not there (a revive): all of it goes
@@ -1717,20 +1903,24 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
         _write_file(target / "session.md", data)
         try:
             if needed:
-                _cut_segments(whole, target, manifest, needed)
+                _cut_segments(whole, target, manifest, needed, drive=drive)
         except ValueError as e:
             raise StoreError(f"{ulid} 切段失敗（{e}），不傳") from None
         for path in where.rglob("*"):
             if path.is_file():
                 os.utime(path, None)
         if needed:
-            _copy_batch(drive, paths, [f"{ulid}/{name}" for name in sorted(needed)], source=where)
+            with drive.stage("copy raw"):
+                _copy_batch(drive, paths, [f"{ulid}/{name}" for name in sorted(needed)], source=where)
         _fault("after-segment-upload")
-        _copy_batch(drive, paths, [f"{ulid}/session.md"], source=where)
+        with drive.stage("copy session.md"):
+            _copy_batch(drive, paths, [f"{ulid}/session.md"], source=where)
         _fault("after-session-upload")
     finally:
         shutil.rmtree(where, ignore_errors=True)
-    remote = drive.list_one(ulid)
+    with drive.stage("確認列表"):
+        remote = drive.list_one(ulid)
+        drive.check_deadline()
     if remote.get("session.md") != hashlib.md5(data).hexdigest():
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
     if any(remote.get(seg["file"]) != seg["md5"] for seg in manifest):
@@ -2315,7 +2505,8 @@ def _delete_batch(drive: Drive, paths: Paths, names: list[str]) -> None:
 
 
 def _build_batch(paths: Paths, documents: dict[str, bytes],
-                 cuts: dict[str, tuple[Path, list[dict], set[str]]]) -> tuple[Path, dict[str, str]]:
+                 cuts: dict[str, tuple[Path, list[dict], set[str]]], *,
+                 drive: Drive | None = None) -> tuple[Path, dict[str, str]]:
     """This round's batch dir: every entry's session.md (the bytes its md5s were taken
     from, #130) and the segments to send, each cut from the entry's whole raw by the
     sizes the manifest gives and checked against the manifest md5 as it is cut.
@@ -2334,14 +2525,18 @@ def _build_batch(paths: Paths, documents: dict[str, bytes],
     failed: dict[str, str] = {}
     try:
         for ulid, data in documents.items():
+            if drive is not None:
+                drive.check_deadline("本機處理")
             folder = where / ulid
             folder.mkdir(parents=True)
             _write_file(folder / "session.md", data)
         for ulid, (raw_path, manifest, needed) in cuts.items():
+            if drive is not None:
+                drive.check_deadline("本機處理")
             if ulid not in documents:
                 continue
             try:
-                _cut_segments(raw_path, where / ulid, manifest, needed)
+                _cut_segments(raw_path, where / ulid, manifest, needed, drive=drive)
             except (OSError, ValueError) as e:
                 failed[ulid] = str(e)
                 shutil.rmtree(where / ulid, ignore_errors=True)
@@ -2355,7 +2550,7 @@ def _build_batch(paths: Paths, documents: dict[str, bytes],
     return where, failed
 
 
-def _cut_segments(raw_path: Path, into: Path, manifest: list[dict], needed: set[str]) -> None:
+def _cut_segments(raw_path: Path, into: Path, manifest: list[dict], needed: set[str], *, drive: Drive | None = None) -> None:
     """Write the segments named in `needed` into `into`, cut from `raw_path`; ValueError
     on a mismatch.
 
@@ -2366,6 +2561,8 @@ def _cut_segments(raw_path: Path, into: Path, manifest: list[dict], needed: set[
     offset = 0
     with open(raw_path, "rb") as src:
         for seg in manifest:
+            if drive is not None:
+                drive.check_deadline("本機處理")
             size = seg["size"]
             if seg["file"] in needed:
                 if not _is_segment_name(seg["file"]):
@@ -2375,6 +2572,8 @@ def _cut_segments(raw_path: Path, into: Path, manifest: list[dict], needed: set[
                 left = size
                 with open(into / seg["file"], "wb") as out:
                     while left:
+                        if drive is not None:
+                            drive.check_deadline("本機處理")
                         block = src.read(min(left, 1 << 20))
                         if not block:
                             raise ValueError(f"整份 raw 比清單短（缺 {seg['file']}）")
@@ -2593,7 +2792,7 @@ def _warn_legacy_once(paths: Paths, ulid: str, say, notices: bool, corrupt: bool
         pass
 
 
-def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -> list[str]:
+def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *, selected: set[str] | None = None) -> list[str]:
     """Send the whole outbox in a fixed number of rclone calls (spec「一批只連固定幾次 Drive」).
 
     raws first, then session.md: a reader tells a version is finished by its session.md,
@@ -2613,12 +2812,12 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -
     from agora import publish_results   # function-local, like `publish`
     rec = publish_results.ResultRecorder(paths, background=notices)
     try:
-        return _upload_batch(drive, paths, warn, notices, rec)
+        return _upload_batch(drive, paths, warn, notices, rec, selected)
     finally:
         rec.flush()
 
 
-def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[str]:
+def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected: set[str] | None = None) -> list[str]:
     from agora import publish          # function-local: publish imports this module
     say = warn
     left = []
@@ -2627,13 +2826,14 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
     sent_bases = {}         # {ulid: the base the entry was read with} (#695 C-6, publish.rebase_waiting)
     unpaired = set()        # IDs whose marker changed while their documents were read (#695 C-6, J-31)
     manifests = {}          # {ulid: [segment dicts]} of every entry that has a raw
-    started_with = sorted(outbox_ulids(paths))
+    started_with = sorted(outbox_ulids(paths, selected))
     rec.begin(started_with)        # #729: the IDs this round owes a result line
     for ulid in started_with:
+        drive.check_deadline("本機處理")
         folder = paths.outbox / ulid
         try:
             base_before = update_base(folder)
-            entries[ulid], documents[ulid] = _entry_for_batch(folder)
+            entries[ulid], documents[ulid] = _entry_for_batch(folder, drive=drive)
             raw_block = _raw_block(documents[ulid])
             sent_bases[ulid] = update_base(folder)     # read again after the documents (C-6 snapshot)
             if sent_bases[ulid] != base_before:        # not one snapshot: the base is not known for this entry
@@ -2662,7 +2862,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
     if updates:
         # L7: an update needs its id to still be there, or we would put back what
         # another machine deleted.
-        remote = _listing_with_md5(drive)
+        with drive.stage("列表"):
+            remote = _listing_with_md5(drive)
+            drive.check_deadline()
         if isinstance(remote, StoreError):
             # V6 (PM): not being able to see is not seeing it there either. Sending now
             # could put back what another machine just deleted, so the updates wait for
@@ -2709,7 +2911,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         # foreground `push` ends with the edit in Drive rather than still waiting.
         for ulid, new_id in rescued.items():
             if new_id and new_id not in entries and (paths.outbox / new_id).exists():
-                _adopt_entry(paths, new_id, entries, documents, manifests)
+                _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
         # X still in the outbox was not rescued: an edit landed while we were reading it,
         # or we could not read it. Either way it is still waiting - the next round meets
         #「.update 而 Drive 沒有」again - and Y goes up in this one (V1).
@@ -2724,7 +2926,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         # and fast now that a pass sends only what each entry names (review N1).
         # What is still left over - one call between this look and the copies - is
         # written down in the design's Risks; the next round's L7 catches it.
-        again = _listing_with_md5(drive)
+        with drive.stage("列表"):
+            again = _listing_with_md5(drive)
+            drive.check_deadline()
         if isinstance(again, dict):
             # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
             # version it was written over, and no other machine may hold its lease. Unmanaged
@@ -2768,7 +2972,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
                     _forget_folder_record(paths, ulid)
                     entries.pop(ulid, None)
                     if new_id and new_id not in entries and (paths.outbox / new_id).exists():
-                        _adopt_entry(paths, new_id, entries, documents, manifests)
+                        _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
                     if (paths.outbox / ulid).is_dir():
                         left.append(ulid)
                 else:
@@ -2824,7 +3028,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
                     entries.pop(ulid, None)
                     _forget_folder_record(paths, ulid)
                     if new_id and new_id not in entries and (paths.outbox / new_id).exists():
-                        _adopt_entry(paths, new_id, entries, documents, manifests)
+                        _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
                     if (paths.outbox / ulid).is_dir():
                         left.append(ulid)
         # None: Drive has no sessions/ at all - not evidence of a deletion (N12).
@@ -2850,7 +3054,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
             batch_dir, cut_failed = _build_batch(
                 paths, documents,
                 {u: (paths.outbox / u / entries[u][1], manifests[u], {seg["file"] for seg in cuts[u]})
-                 for u in entries if cuts[u]})
+                 for u in entries if cuts[u]}, drive=drive)
         except OSError as e:
             # A full disk is not the round's end either (R1, review N2): every entry stays,
             # and the next round with room tries again.
@@ -2864,7 +3068,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         segment_files = [f"{u}/{seg['file']}" for u in entries for seg in cuts[u]]
         if segment_files:
             try:
-                _copy_batch(drive, paths, segment_files, source=batch_dir)
+                with drive.stage("copy raw"):
+                    _copy_batch(drive, paths, segment_files, source=batch_dir)
+                    drive.check_deadline()
             except DeadlineExceeded:
                 raise                  # #744 C-22: inline upload out of budget; entries stay in the outbox
             except StoreError as e:
@@ -2878,8 +3084,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         sessions = list(entries)
         if sessions:
             try:
-                _copy_batch(drive, paths, [f"{u}/session.md" for u in sessions],
-                            source=batch_dir)
+                with drive.stage("copy session.md"):
+                    _copy_batch(drive, paths, [f"{u}/session.md" for u in sessions],
+                                source=batch_dir)
             except DeadlineExceeded:
                 raise
             except StoreError as e:
@@ -2891,7 +3098,9 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         if batch_dir is not None:
             shutil.rmtree(batch_dir, ignore_errors=True)
 
-    remote = _listing_with_md5(drive)
+    with drive.stage("確認列表"):
+        remote = _listing_with_md5(drive)
+        drive.check_deadline()
     listed = isinstance(remote, dict)
     # C-14 (#633): a listing that could not be read is not "Drive has no sessions/"; the
     # two are said differently below. Either way nothing leaves the outbox.
@@ -2901,6 +3110,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
         remote = {}           # nothing confirmed, so nothing leaves the outbox
     confirmed = []               # (ulid, manifest, the folder's listing) of what left the outbox
     for ulid, (sent_md5, sent_name, sent_raw) in entries.items():
+        drive.check_deadline("本機確認")
         folder = paths.outbox / ulid
         files = remote.get(ulid) or {}
         if files.get("session.md") != sent_md5:
@@ -2980,7 +3190,10 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
             say(f"{ulid} 這一輪沒能確認（可能是新版本取代了它），留在 outbox 下一輪再送")
             continue
         try:
-            now_md5, now_raw_name, now_raw = _entry_md5s(done)
+            now_md5, now_raw_name, now_raw = _entry_md5s(done, drive=drive)
+        except DeadlineExceeded:                     # #777 M-1: out of budget while comparing - it goes back as it was
+            _put_back(done, folder)
+            raise
         except (OSError, h.HeaderError) as e:        # R1: one bad entry is not the round's end
             warn(f"{ulid} 驗證不了，留下一次再說：{e}")
             _put_back(done, folder)
@@ -3015,13 +3228,15 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec) -> list[
             confirmed.append((ulid, manifests[ulid], files))
     _fault("after-confirm")        # confirmed and out of the outbox, nothing cleaned yet
     _clean_segments(drive, paths, confirmed, remote, again, say)
+    drive.check_deadline("本機處理")
     return sorted(left)
 
 
-def _adopt_entry(paths: Paths, ulid: str, entries: dict, documents: dict, manifests: dict) -> None:
+def _adopt_entry(paths: Paths, ulid: str, entries: dict, documents: dict, manifests: dict,
+                 *, drive: Drive | None = None) -> None:
     """Take an outbox entry that appeared during the round (a rescued Y) into this round -
     its manifest too, or its session.md would go up without its segments."""
-    entries[ulid], documents[ulid] = _entry_for_batch(paths.outbox / ulid)
+    entries[ulid], documents[ulid] = _entry_for_batch(paths.outbox / ulid, drive=drive)
     raw_block = _raw_block(documents[ulid])
     if raw_block is not None:
         manifests[ulid] = copy.deepcopy(raw_segments(raw_block))
@@ -3132,10 +3347,10 @@ def _entry_snapshot(folder: Path) -> tuple[str, str | None, bytes]:
     return hashlib.md5(data).hexdigest(), name, data
 
 
-def _entry_for_batch(folder: Path) -> tuple[tuple[str, str | None, str | None], bytes]:
+def _entry_for_batch(folder: Path, *, drive: Drive | None = None) -> tuple[tuple[str, str | None, str | None], bytes]:
     """The entry as this round reads it, and the session.md bytes those md5s describe."""
     session_md5, name, data = _entry_snapshot(folder)
-    return (session_md5, name, md5_file(folder / name) if name else None), data
+    return (session_md5, name, _md5_deadlined(folder / name, drive) if name else None), data
 
 
 def _outbox_session_md5(folder: Path) -> str | None:
@@ -3146,10 +3361,10 @@ def _outbox_session_md5(folder: Path) -> str | None:
         return None
 
 
-def _entry_md5s(folder: Path) -> tuple[str, str | None, str | None]:
+def _entry_md5s(folder: Path, *, drive: Drive | None = None) -> tuple[str, str | None, str | None]:
     """(session.md md5, the raw's file name and md5 - both None when there is no raw)."""
     session_md5, name, _ = _entry_snapshot(folder)
-    return session_md5, name, md5_file(folder / name) if name else None
+    return session_md5, name, _md5_deadlined(folder / name, drive) if name else None
 
 
 
@@ -3183,13 +3398,13 @@ def _put_back(done: Path, folder: Path) -> None:
             shutil.rmtree(done, ignore_errors=True)
 
 
-def push_outbox(drive: Drive, paths: Paths, warn=warn, notices: bool = False) -> list[str]:
+def push_outbox(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *, selected: set[str] | None = None) -> list[str]:
     """Send the outbox in one batch; return the ULIDs still waiting (they stay).
 
     `warn` is where the per-entry failures go when a caller wants its own sink -
     the interactive mode's waiting window, which does not see our stderr (review L5).
     """
-    return upload_batch(drive, paths, warn=warn, notices=notices)
+    return upload_batch(drive, paths, warn=warn, notices=notices, selected=selected)
 
 
 def bad_count(paths: Paths) -> int:

@@ -15,7 +15,7 @@ import pytest
 from agora import cli, store
 from test_segment_write import _stage, data_of, env  # noqa: F401
 
-DEADLINE_RE = re.compile(r"^agora-deadline (show|show-remote|sync|presync|presync-strict|search-strict|lease|upload) "
+DEADLINE_RE = re.compile(r"^agora-deadline (show|show-remote|sync|presync|presync-strict|search-strict|lease|upload|push) "
                          r"(agora:[0-9A-Z]{26} )?budget_seconds=\d+ elapsed_seconds=\d+$")
 OFFLINE_RE = re.compile(r"^agora-remote-offline (agora:[0-9A-Z]{26} )?rc=-?\d+$")
 MISS_RE = re.compile(r"^agora-remote-miss agora:[0-9A-Z]{26}$")
