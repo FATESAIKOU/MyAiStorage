@@ -301,7 +301,8 @@ def _save(paths: store.Paths, hdr: dict, body: str, raw: bytes | Path | None, *,
     return hdr["id"], _uploaded(paths, folder.name)
 
 
-def _uploaded(paths: store.Paths, ulid: str, *, deadline: dl.Deadline | None = None) -> bool:
+def _uploaded(paths: store.Paths, ulid: str, *, deadline: dl.Deadline | None = None,
+              strict_deadline: bool = False) -> bool:
     """Hand the outbox to an uploader and say whether it is on its way.
 
     The last write-back of a continue stages nothing when there is nothing new, and it
@@ -316,6 +317,8 @@ def _uploaded(paths: store.Paths, ulid: str, *, deadline: dl.Deadline | None = N
     with store.terminal_may_be_gone():
         state = background.start(paths, **_kw(deadline=budget))
     if state == background.DEADLINE:
+        if strict_deadline and budget is not None:
+            raise store._deadline_error(budget, "復原")
         # The entry is still in the outbox, nothing was half-sent as done: exit 3, next command resends.
         _deadline_marker("upload", store.DeadlineExceeded("", budget=budget.budget(), elapsed=budget.elapsed()),
                          f"agora:{ulid}")
@@ -1859,7 +1862,11 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
             raise again.cause from None
     if saved[1] is None:
         # The write is staged and the lock is let go: the send is outside the lock now (#684).
-        saved = (saved[0], _uploaded(paths, _ulid_of(saved[0])))
+        if getattr(run, "strict_recovery_deadline", False):
+            uploaded = _uploaded(paths, _ulid_of(saved[0]), deadline=run.deadline, strict_deadline=True)
+        else:
+            uploaded = _uploaded(paths, _ulid_of(saved[0]))
+        saved = (saved[0], uploaded)
     run.last_md5 = md5      # P8: only after `_save` came back
     run.wrote = True
     try:
@@ -2498,6 +2505,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                 store.quarantine(path, paths.pending / ".bad", f"pending {path.name} 壞了：{e}")
                 continue
             run = _Run(paths, record, pending=path, lock=None, deadline=deadline)
+            run.strict_recovery_deadline = strict_deadline
             if deadline is not None and deadline.expired():
                 print(f"[agora] 補存延後：{path.stem}（期限用完，下次再試）", file=sys.stderr)
                 if path.stem == report:
