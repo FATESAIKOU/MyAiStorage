@@ -11,6 +11,14 @@ import sys
 
 import pytest
 
+# These pre-window contracts exercise the documented from-start mode.
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "0")
+
+
 from _angareion_fakes import (
     FakeGit,
     FakeRegistryClient,
@@ -195,9 +203,9 @@ def test_read_help_explains_a_new_identitys_first_read(capsys):
     with pytest.raises(SystemExit):
         parser.parse_args(["read", "--help"])
     out = " ".join(capsys.readouterr().out.split())
-    assert "new identity's first read" in out
-    assert "older broadcasts" in out
-    assert "--since" in out
+    assert "last 72 hours" in out
+    assert "ANGAREION_FIRST_READ_WINDOW_HOURS" in out
+    assert "log --since" in out
 
 
 def test_send_help_says_mention_is_open(capsys):
@@ -254,7 +262,7 @@ def test_send_prints_only_the_message_id(cli_env, capsys):
     assert len(message_id) == 26
     assert captured.err == ""
 
-    messages = cli_env["backend"].read(GENERAL, Cursor()).messages
+    messages = cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages
     assert len(messages) == 1
     assert messages[0].id == message_id
     assert messages[0].content == "Work request"
@@ -266,7 +274,7 @@ def test_send_prints_only_the_message_id(cli_env, capsys):
 def test_send_without_to_is_a_broadcast(cli_env, capsys):
     assert run(cli_env, ["send", "--channel", "general", "--body", "all hands"]) == 0
     capsys.readouterr()
-    message = cli_env["backend"].read(GENERAL, Cursor()).messages[0]
+    message = cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages[0]
     assert message.to is None
 
 
@@ -277,21 +285,21 @@ def test_send_without_body_is_usage_error(cli_env, capsys, monkeypatch):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "--body" in captured.err
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages == []
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages == []
 
 
 def test_send_body_dash_reads_stdin(cli_env, capsys, monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.StringIO("body from stdin"))
     assert run(cli_env, ["send", "--channel", "general", "--to", PM, "--body", "-"]) == 0
     capsys.readouterr()
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages[0].content == "body from stdin"
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages[0].content == "body from stdin"
 
 
 def test_send_urgency_out_of_range_sends_nothing(cli_env, capsys):
     ret = run(cli_env, ["send", "--channel", "general", "--to", PM, "--urgency", "12", "--body", "no"])
     assert ret == 1
     assert "urgency" in capsys.readouterr().err
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages == []
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages == []
 
 
 def test_send_refuses_a_message_that_cannot_be_read_back_and_sends_nothing(cli_env, capsys, monkeypatch):
@@ -302,14 +310,14 @@ def test_send_refuses_a_message_that_cannot_be_read_back_and_sends_nothing(cli_e
     ret = run(cli_env, ["send", "--channel", "general", "--to", PM, "--body", "no"])
     assert ret == 1
     assert "Refusing to send" in capsys.readouterr().err
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages == []
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages == []
 
 
 def test_send_group_address_rejected(cli_env, capsys):
     ret = run(cli_env, ["send", "--channel", "general", "--to", "group=全員", "--body", "hi"])
     assert ret == 1
     assert "AI name" in capsys.readouterr().err
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages == []
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages == []
 
 
 def test_send_at_address_rejected_as_a_phase_3_feature(cli_env, capsys):
@@ -318,7 +326,7 @@ def test_send_at_address_rejected_as_a_phase_3_feature(cli_env, capsys):
     assert ret == 1
     err = capsys.readouterr().err
     assert "group address" in err and "phase 3" in err
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages == []
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages == []
 
 
 @pytest.mark.parametrize("to", ["mypmo-pm", "MyPMO-pm-m1", "mylinuxpool-impl-pm"])
@@ -327,7 +335,7 @@ def test_send_to_an_old_or_wrong_name_is_refused(cli_env, capsys, to):
     ret = run(cli_env, ["send", "--channel", "general", "--to", to, "--body", "hi"])
     assert ret == 1
     assert capsys.readouterr().err
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages == []
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages == []
 
 
 @pytest.mark.parametrize("to", ["mypmo-pm-m1\n", "mypmo-pm-m1\t", "mypmo-pm-m1\r", "mypmo-pm-m1\n "])
@@ -337,14 +345,14 @@ def test_send_to_a_name_with_a_trailing_newline_is_refused(cli_env, capsys, to):
     assert ret == 1
     err = capsys.readouterr().err
     assert "--to" in err and "step 1" in err
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages == []
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages == []
 
 
 def test_send_to_a_name_wrapped_in_spaces_is_still_sent(cli_env, capsys):
     """The one thing `parse_address` forgives: a shell quoting slip."""
     assert run(cli_env, ["send", "--channel", "general", "--to", " mypmo-pm-m1 ", "--body", "hi"]) == 0
     capsys.readouterr()
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages[0].to == "mypmo-pm-m1"
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages[0].to == "mypmo-pm-m1"
 
 
 @pytest.mark.parametrize("value", [" mypmo-pm-m1", "mypmo-pm-m1 ", "\tmypmo-pm-m1", "mypmo-pm-m1\n", "  "])
@@ -379,7 +387,7 @@ def test_send_with_attachments(cli_env, capsys):
          "--ref", "spec=https://example.com/spec", "--body", "attached text"],
     )
     assert ret == 0
-    messages = cli_env["backend"].read(GENERAL, Cursor()).messages
+    messages = cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages
     assert messages[0].attachments == [
         {"name": "data", "inline": "file content 123"},
         {"name": "spec", "ref": "https://example.com/spec"},
@@ -1497,7 +1505,7 @@ def test_the_environment_identity_is_the_from_of_a_sent_message(cli_env, capsys,
     monkeypatch.setenv("ANGAREION_IDENTITY", OTHER_SEAT)
     assert run(cli_env, ["send", "--channel", "general", "--to", PM, "--body", "from another seat"]) == 0
     capsys.readouterr()
-    message = cli_env["backend"].read(GENERAL, Cursor()).messages[0]
+    message = cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages[0]
     assert message.from_ == OTHER_SEAT
     assert message.to == PM
 
@@ -1591,7 +1599,7 @@ def test_send_with_mentions_and_in_reply_to_stores_both(cli_env, capsys):
     )
     assert ret == 0
     capsys.readouterr()
-    message = cli_env["backend"].read(GENERAL, Cursor()).messages[0]
+    message = cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages[0]
     assert message.mentions == ["mypmo-pm-m1", "mylinuxpool-impl-w1-2"]
     assert message.in_reply_to == ULID_X
 
@@ -1610,7 +1618,7 @@ def test_send_refuses_bad_mention_or_in_reply_to(cli_env, capsys, extra):
     ret = run(cli_env, ["send", "--channel", "general", *extra, "--body", "hi"])
     assert ret == 1
     assert capsys.readouterr().err.startswith("Error:")
-    assert cli_env["backend"].read(GENERAL, Cursor()).messages == []
+    assert cli_env["backend"].read(GENERAL, Cursor(), explicit_since=False).messages == []
 
 
 def test_read_mentioned_reads_across_channels_without_broadcasts(cli_env, capsys):
@@ -1639,7 +1647,7 @@ def test_the_backend_clock_is_pinned_so_a_second_boundary_cannot_eat_a_broadcast
     broadcast = Message(from_=PM, to=None, channel="general", content="all", id="01AAAA00000000000000000000")
     pinned = cli_env["backend"]
     assert pinned.deliver(GENERAL, broadcast).created_at == BACKEND_NOW
-    assert [m.id for m in pinned.read(GENERAL, Cursor(), recipient=IDENTITY, new_recipient=True).messages] == [
+    assert [m.id for m in pinned.read(GENERAL, Cursor(), recipient=IDENTITY, new_recipient=True, explicit_since=False).messages] == [
         "01AAAA00000000000000000000"
     ]
 
@@ -1647,7 +1655,7 @@ def test_the_backend_clock_is_pinned_so_a_second_boundary_cannot_eat_a_broadcast
     crossing = FakeBackend(cli_env["store"], clock=lambda: "2026-10-10T12:00:55.000001Z")
     crossing.add_entity("general", number=10)
     crossing.deliver(GENERAL, broadcast, created_at="2026-10-10T12:00:54.999038Z")
-    assert crossing.read(GENERAL, Cursor(), recipient=IDENTITY, new_recipient=True).messages == []
+    assert crossing.read(GENERAL, Cursor(), recipient=IDENTITY, new_recipient=True, explicit_since=False).messages == []
 
 
 @pytest.mark.parametrize("command", ["read", "wait"])
@@ -1801,3 +1809,11 @@ def test_c8_delete_proceeds_when_the_registry_seam_has_no_all_comments(cli_env, 
     assert run(cli_env, ["channel", "delete", "general"]) == 0
     assert capsys.readouterr().out == "general\n"
     assert len(registry.posted) == 1 and '"action": "unregister"' in registry.posted[0]
+
+
+def test_invalid_first_read_window_is_exit_2_before_cursor_commit(cli_env, monkeypatch, capsys):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "-1")
+    assert run(cli_env, ["read", "--channel", "general", "--json"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "ANGAREION_FIRST_READ_WINDOW_HOURS" in captured.err
+    assert not list(cli_env["config"].state_dir.glob("cursor-*.json"))

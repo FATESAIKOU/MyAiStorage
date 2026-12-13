@@ -8,6 +8,14 @@ import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve
 
 import pytest
 
+# These existing contracts intentionally exercise from-start mode.
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "0")
+
+
 from angareion.backend import Cursor, Target
 from angareion.state import CursorStore, _flock, _lock_path_for, channel_cursor_key, recipient_cursor_key
 from test_angareion_read_validator import (

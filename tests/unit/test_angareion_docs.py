@@ -54,27 +54,25 @@ def test_docs_explain_mentions_in_reply_to_and_the_upgrade_order():
     assert "送嚴讀寬" in text
 
 
-def test_docs_say_the_first_mentioned_read_starts_from_the_beginning():
+def test_docs_say_the_first_mentioned_read_uses_the_window():
     text = DOCS.read_text(encoding="utf-8")
-    assert "第一次用 `--mentioned` 沒有游標，會從頭讀" in text
-    assert "先用 `--since`" in text
+    line = next(line for line in text.splitlines() if "**「@ 我的」" in line)
+    assert "首次查詢使用首讀窗口" in line
+    assert "廣播不算" in line
 
 
 def test_docs_explain_a_new_identitys_first_read():
-    """#224: own messages from the start; older broadcasts only from the backend's now."""
     text = DOCS.read_text(encoding="utf-8")
-    assert "新身分的第一次 `read`" in text
-    assert "寄給自己的照舊從頭讀" in text
-    assert "只讀「現在」之後的" in text
-    assert "`--channel` 與 `--mentioned` 的第一次讀不受影響" in text
-    assert "`Date`" in text  # the backend's own time, not this machine's clock
-    assert "後端自己的時刻" in text
+    line = next(line for line in text.splitlines() if "新身分的第一次 `read`" in line)
+    assert "限於首讀窗口" in line
+    assert "後端自己的時刻" in line and "`Date`" in line
+    assert "不套廣播限制" in line and "log --since" in line
 
 
-def test_docs_say_the_first_read_rule_leaves_wait_alone():
+def test_docs_say_wait_uses_a_fixed_window_without_committing():
     text = DOCS.read_text(encoding="utf-8")
-    line = next(l for l in text.splitlines() if "`wait` 不受這條影響" in l)
-    assert "不動游標" in line and "舊廣播" in line
+    line = next(line for line in text.splitlines() if "`wait` 不提交游標" in line)
+    assert "固定使用該次窗口" in line and "較晚下限" in line
 
 
 def test_docs_limit_idle_wait_to_agents_nobody_pokes():
@@ -86,11 +84,8 @@ def test_docs_limit_idle_wait_to_agents_nobody_pokes():
     assert "同一個身分只留一個讀者" in line
 
 
-def test_docs_say_a_corrupt_cursor_file_also_makes_a_new_identity():
-    """A cursor file that is not JSON is no cursor: unread old broadcasts get skipped."""
+def test_docs_say_a_corrupt_cursor_file_uses_the_first_read_window():
     text = DOCS.read_text(encoding="utf-8")
-    line = next(l for l in text.splitlines() if "刪掉游標檔就等於從頭讀" in l)
-    assert "游標檔壞掉（不是合法 JSON）時也當成沒有游標" in line
-    assert "新身分" in line
-    assert "尚未讀的舊廣播會被略過" in line
-    assert "`--since` 補讀" in line
+    line = next(line for line in text.splitlines() if "游標檔壞掉（不是合法 JSON）" in line)
+    assert "首讀窗口" in line and "新身分廣播規則" in line
+    assert "ANGAREION_FIRST_READ_WINDOW_HOURS=0" in line and "log --since" in line

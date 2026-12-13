@@ -364,7 +364,11 @@ def page_base(cursor: Cursor, issue: int) -> Cursor:
     if cursor.pages is None:
         return _plain(cursor)
     own = cursor.pages.get(issue)
-    return _plain(own) if own is not None else Cursor()
+    if own is not None:
+        return _plain(own)
+    if cursor.position is None and cursor.at is not None:
+        return Cursor(at=cursor.at)
+    return Cursor()
 
 
 def pages_after_read(
@@ -388,6 +392,7 @@ def cursor_after_read(
     prev: Cursor,
     to_read: Sequence[int],
     entries_by_page: Mapping[int, list[tuple[int, str]]],
+    *, window: str | None = None, retired: Sequence[int] = (),
 ) -> Cursor:
     """The cursor after a read across pages (design 542 §2.1, C-10).
 
@@ -395,10 +400,14 @@ def cursor_after_read(
     `pages` is `pages_after_read`.
     """
     merged = [entry for page in to_read for entry in entries_by_page.get(page, [])]
-    return replace(
-        advance_cursor(_plain(prev), merged),
-        pages=pages_after_read(prev, to_read, entries_by_page),
-    )
+    main = advance_cursor(_plain(prev) if window is None else Cursor(at=window), merged)
+    pages = pages_after_read(prev, to_read, entries_by_page)
+    if window is not None:
+        pages = {page: advance_cursor(Cursor(at=window), entries_by_page[page])
+                 for page in to_read if page in entries_by_page}
+        for page in retired:
+            pages.setdefault(page, Cursor(at=window))
+    return replace(main, pages=pages)
 
 
 def skipped_page_warning(channel: str, status: int) -> str:
@@ -511,6 +520,9 @@ class ChannelBackend(Protocol):
         recipient: str | None = None,
         mentioned: str | None = None,
         timeout: float | None = None,
+        window: str | None = None,
+        window_cache: ETagCache | None = None,
+        window_scan: dict[str, str] | None = None,
     ) -> bool:
         """Whether there is any new message for the entity right now.
 
@@ -532,6 +544,9 @@ class ChannelBackend(Protocol):
         mentioned: str | None = None,
         new_recipient: bool = False,
         conditional: bool = False,
+        first_read: bool = False,
+        window: str | None = None,
+        explicit_since: bool,
     ) -> ReadResult:
         """Read the messages after the cursor (oldest first), and the new cursor.
 

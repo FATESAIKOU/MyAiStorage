@@ -286,8 +286,8 @@ def test_c15_deliver_lands_on_the_entity_page_and_is_read_only_there():
     fake.deliver(current, _msg(1, "on current"))
     fake.deliver(retired_page, _msg(2, "on retired"))
 
-    assert [m.content for m in fake.read(current, Cursor()).messages] == ["on current"]
-    assert [m.content for m in fake.read(retired_page, Cursor()).messages] == ["on retired"]
+    assert [m.content for m in fake.read(current, Cursor(), explicit_since=False).messages] == ["on current"]
+    assert [m.content for m in fake.read(retired_page, Cursor(), explicit_since=False).messages] == ["on retired"]
 
 
 def test_c15_deliver_with_page_posts_on_that_page_of_the_same_repo():
@@ -296,8 +296,8 @@ def test_c15_deliver_with_page_posts_on_that_page_of_the_same_repo():
     fake.deliver(current, _msg(1, "on current"))
     fake.deliver(current, _msg(2, "on page 12"), page=12)
 
-    assert [m.content for m in fake.read(current, Cursor()).messages] == ["on current"]
-    assert [m.content for m in fake.read(entity(issue=12), Cursor()).messages] == ["on page 12"]
+    assert [m.content for m in fake.read(current, Cursor(), explicit_since=False).messages] == ["on current"]
+    assert [m.content for m in fake.read(entity(issue=12), Cursor(), explicit_since=False).messages] == ["on page 12"]
 
 
 def test_c15_check_page_size_and_listing_see_only_their_page():

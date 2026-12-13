@@ -21,6 +21,14 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
+# These pre-window contracts exercise the documented from-start mode.
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "0")
+
+
 from _angareion_fakes import FakeGit, StaticResolver, backends_json
 from angareion.backend import (
     BackendError,
@@ -202,7 +210,7 @@ def test_c10_read_returns_every_page_in_comment_id_order(pages):
     pages.post(10, 3, at(2), "r2")
     pages.post(20, 4, at(3), "n2")
 
-    result = pages.read(chan(20, old(10, at(0))), Cursor())
+    result = pages.read(chan(20, old(10, at(0))), Cursor(), explicit_since=False)
 
     assert _texts(result.messages) == ["r1", "n1", "r2", "n2"]
     assert set(result.cursor.pages) == {10, 20}
@@ -213,9 +221,9 @@ def test_c10_a_second_read_returns_nothing_and_check_is_false(pages):
     pages.post(10, 1, at(0), "r1")
     pages.post(20, 2, at(1), "n1")
     ent = chan(20, old(10, at(0)))
-    first = pages.read(ent, Cursor())
+    first = pages.read(ent, Cursor(), explicit_since=False)
 
-    assert pages.read(ent, first.cursor).messages == []
+    assert pages.read(ent, first.cursor, explicit_since=False).messages == []
     assert pages.check(ent, first.cursor) is False
 
 
@@ -223,11 +231,11 @@ def test_c10_single_page_channel_keeps_its_page_equal_to_the_main_cursor(pages):
     pages.post(20, 1, at(0), "n1")
     ent = chan(20)
 
-    first = pages.read(ent, Cursor())
+    first = pages.read(ent, Cursor(), explicit_since=False)
 
     assert _texts(first.messages) == ["n1"]
     assert first.cursor.pages == {20: dataclasses.replace(first.cursor, pages=None)}
-    assert pages.read(ent, first.cursor).messages == []
+    assert pages.read(ent, first.cursor, explicit_since=False).messages == []
 
 
 def test_c10_the_first_listing_date_is_the_floor_for_every_page_github(github_pages):
@@ -236,7 +244,7 @@ def test_c10_the_first_listing_date_is_the_floor_for_every_page_github(github_pa
     github_pages.post(10, 1, at(30), "old-broadcast", to=None)
     github_pages.post(20, 2, at(30), "same-time-broadcast", to=None)
 
-    result = github_pages.read(chan(20, old(10, at(0))), Cursor(), recipient=ME, new_recipient=True)
+    result = github_pages.read(chan(20, old(10, at(0))), Cursor(), recipient=ME, new_recipient=True, explicit_since=False)
 
     # The floor is the first listing's Date (10:00) for both pages, so both broadcasts count.
     assert _texts(result.messages) == ["old-broadcast", "same-time-broadcast"]
@@ -246,7 +254,7 @@ def test_c11_check_finds_a_new_message_on_any_page(pages):
     pages.post(10, 1, at(0), "r1")
     pages.post(20, 2, at(1), "n1")
     ent = chan(20, old(10, at(0)))
-    cursor = pages.read(ent, Cursor()).cursor
+    cursor = pages.read(ent, Cursor(), explicit_since=False).cursor
 
     pages.post(10, 3, at(2), "r2")
 
@@ -258,7 +266,7 @@ def test_c11_check_finds_a_new_message_only_on_the_current_page(pages):
     pages.post(10, 1, at(0), "r1")
     pages.post(20, 2, at(1), "n1")
     ent = chan(20, old(10, at(0)))
-    cursor = pages.read(ent, Cursor()).cursor
+    cursor = pages.read(ent, Cursor(), explicit_since=False).cursor
     assert pages.check(ent, cursor) is False
 
     pages.post(20, 3, at(2), "n2")
@@ -302,11 +310,11 @@ def test_c11_new_cursor_retired_page_listing_is_bounded_github(github_pages):
 def test_c11_the_etag_of_one_page_survives_a_read_of_another_github(github_pages):
     github_pages.post(10, 1, at(0), "r1")
     ent = chan(20, old(10, at(0)))
-    cursor = github_pages.read(ent, Cursor()).cursor
+    cursor = github_pages.read(ent, Cursor(), explicit_since=False).cursor
     assert github_pages.check(ent, cursor) is False  # stores the old page's etag
 
     github_pages.post(20, 2, at(1), "n1")
-    cursor = github_pages.read(ent, cursor).cursor  # only the current page moves
+    cursor = github_pages.read(ent, cursor, explicit_since=False).cursor  # only the current page moves
     assert github_pages.check(ent, cursor) is False  # n1 was just read; the old page still answers 304
 
     assert "If-None-Match" in github_pages.listing.requests_to(10)[-1]["headers"]
@@ -332,7 +340,7 @@ def test_c11_a_read_from_the_start_does_not_narrow_a_cursor_read_window_github(g
 def test_c12_read_after_rollover_gives_each_new_message_once(pages):
     pages.post(10, 1, at(0), "m1")
     pages.post(10, 2, at(1), "m2")
-    before = pages.read(chan(10), Cursor())
+    before = pages.read(chan(10), Cursor(), explicit_since=False)
     assert _texts(before.messages) == ["m1", "m2"]
 
     # The rollover is at 10:05. The old page takes two more messages, the new page three.
@@ -343,10 +351,10 @@ def test_c12_read_after_rollover_gives_each_new_message_once(pages):
     pages.post(20, 6, at(6, 3), "n2")
     pages.post(20, 7, at(6, 4), "n3")
 
-    result = pages.read(after_rollover, before.cursor)
+    result = pages.read(after_rollover, before.cursor, explicit_since=False)
 
     assert _texts(result.messages) == ["m3", "m4", "n1", "n2", "n3"]
-    assert pages.read(after_rollover, result.cursor).messages == []
+    assert pages.read(after_rollover, result.cursor, explicit_since=False).messages == []
 
 
 def test_c12_a_reader_past_the_grace_period_does_not_ask_the_old_page_github(github_pages):
@@ -354,7 +362,7 @@ def test_c12_a_reader_past_the_grace_period_does_not_ask_the_old_page_github(git
     github_pages.post(20, 2, "2026-11-25T11:00:00Z", "new")
     cursor = Cursor(position="1", at="2026-11-25T11:00:00Z", seen=[])  # 11:00 is past 10:00 two days on
 
-    result = github_pages.read(chan(20, old(10, "2026-11-23T10:00:00Z")), cursor)
+    result = github_pages.read(chan(20, old(10, "2026-11-23T10:00:00Z")), cursor, explicit_since=False)
 
     assert _texts(result.messages) == ["new"]
     assert github_pages.listing.requests_to(10) == []
@@ -369,7 +377,7 @@ def test_c22_an_older_page_that_cannot_be_listed_is_skipped_with_a_warning(pages
     pages.post(20, 2, at(1), "n1")
     pages.refuse(10, status)
 
-    result = pages.read(chan(20, old(10, at(0))), Cursor())
+    result = pages.read(chan(20, old(10, at(0))), Cursor(), explicit_since=False)
 
     assert _texts(result.messages) == ["n1"]
     assert result.warnings == (skipped_page_warning("general", status),)
@@ -385,26 +393,26 @@ def test_c22_the_skip_warning_has_no_prefix_and_names_no_issue():
 def test_c22_a_read_page_that_fails_then_recovers_without_resending(pages):
     pages.post(10, 1, at(0), "r0")
     ent = chan(20, old(10, at(0)))
-    first = pages.read(ent, Cursor())
+    first = pages.read(ent, Cursor(), explicit_since=False)
     assert _texts(first.messages) == ["r0"]
 
     pages.post(10, 2, at(1), "r1")
     pages.post(10, 3, at(1, 1), "r2")
     pages.post(20, 4, at(3), "n1")
     pages.refuse(10, 404)
-    second = pages.read(ent, first.cursor)
+    second = pages.read(ent, first.cursor, explicit_since=False)
     assert _texts(second.messages) == ["n1"]
     assert second.cursor.pages[10] == first.cursor.pages[10]  # the skipped page keeps its place
 
     pages.recover(10)
-    third = pages.read(ent, second.cursor)
+    third = pages.read(ent, second.cursor, explicit_since=False)
     assert _texts(third.messages) == ["r1", "r2"]
-    assert pages.read(ent, third.cursor).messages == []
+    assert pages.read(ent, third.cursor, explicit_since=False).messages == []
 
 
 def test_c22_an_unread_page_that_fails_is_read_from_the_start_after_recovery(pages):
     pages.post(20, 10, at(5), "p1")
-    first = pages.read(chan(20), Cursor())
+    first = pages.read(chan(20), Cursor(), explicit_since=False)
     assert _texts(first.messages) == ["p1"]
 
     pages.post(5, 1, at(0), "s1")
@@ -412,35 +420,35 @@ def test_c22_an_unread_page_that_fails_is_read_from_the_start_after_recovery(pag
     pages.post(5, 3, at(0, 2), "s3")
     ent = chan(20, old(5, "2026-11-25T09:00:00Z"))
     pages.refuse(5, 404)
-    second = pages.read(ent, first.cursor)
+    second = pages.read(ent, first.cursor, explicit_since=False)
     assert second.messages == []
     assert second.cursor.pages[5] == Cursor()  # never read, so it starts empty
 
     pages.recover(5)
-    third = pages.read(ent, second.cursor)
+    third = pages.read(ent, second.cursor, explicit_since=False)
     assert _texts(third.messages) == ["s1", "s2", "s3"]
-    assert pages.read(ent, third.cursor).messages == []
+    assert pages.read(ent, third.cursor, explicit_since=False).messages == []
 
 
 def test_c22_an_old_cursor_without_pages_keeps_the_retired_page_at_the_main_cursor(pages):
     pages.post(10, 1, at(0), "r0")
-    first = pages.read(chan(10), Cursor())
+    first = pages.read(chan(10), Cursor(), explicit_since=False)
     old_file_cursor = dataclasses.replace(first.cursor, pages=None)  # the three columns only
 
     pages.post(10, 2, at(1), "r1")
     pages.post(20, 3, at(2), "n1")
     ent = chan(20, old(10, at(0)))
     pages.refuse(10, 404)
-    second = pages.read(ent, old_file_cursor)
+    second = pages.read(ent, old_file_cursor, explicit_since=False)
     assert _texts(second.messages) == ["n1"]
     assert second.cursor.pages[10] == Cursor(
         position=old_file_cursor.position, at=old_file_cursor.at, seen=list(old_file_cursor.seen)
     )
 
     pages.recover(10)
-    third = pages.read(ent, second.cursor)
+    third = pages.read(ent, second.cursor, explicit_since=False)
     assert _texts(third.messages) == ["r1"]  # r0 is not sent again
-    assert pages.read(ent, third.cursor).messages == []
+    assert pages.read(ent, third.cursor, explicit_since=False).messages == []
 
 
 def test_c22_a_current_page_that_cannot_be_listed_still_fails(github_pages):
@@ -448,7 +456,7 @@ def test_c22_a_current_page_that_cannot_be_listed_still_fails(github_pages):
     github_pages.refuse(20, 404)
 
     with pytest.raises(BackendError) as caught:
-        github_pages.read(chan(20, old(10, at(0))), Cursor())
+        github_pages.read(chan(20, old(10, at(0))), Cursor(), explicit_since=False)
 
     assert str(caught.value) == "Failed to read messages: HTTP 404"  # the same text as before PR-2c
 
@@ -459,7 +467,7 @@ def test_c22_a_rate_limit_on_an_older_page_is_not_skipped(pages):
     pages.rate_limit(10)
 
     with pytest.raises(RateLimitError):
-        pages.read(chan(20, old(10, at(0))), Cursor())
+        pages.read(chan(20, old(10, at(0))), Cursor(), explicit_since=False)
 
 
 def test_c22_a_network_failure_on_an_older_page_is_not_skipped(pages):
@@ -468,7 +476,7 @@ def test_c22_a_network_failure_on_an_older_page_is_not_skipped(pages):
     pages.network_down(10)
 
     with pytest.raises(BackendError) as caught:
-        pages.read(chan(20, old(10, at(0))), Cursor())
+        pages.read(chan(20, old(10, at(0))), Cursor(), explicit_since=False)
 
     assert not isinstance(caught.value, PageUnavailableError)
 
@@ -482,7 +490,7 @@ def test_c22_a_server_error_on_an_older_page_is_not_skipped(pages, tmp_path, sta
     ent = chan(20, old(10, at(0)))
 
     with pytest.raises(BackendError) as read_error:
-        pages.read(ent, Cursor())
+        pages.read(ent, Cursor(), explicit_since=False)
     with pytest.raises(BackendError) as check_error:
         pages.check(ent, Cursor())
     with pytest.raises(BackendError) as sync_error:
@@ -498,27 +506,27 @@ def test_c22_a_server_error_on_an_older_page_is_not_skipped(pages, tmp_path, sta
 @pytest.mark.parametrize("side", [False, True])
 def test_c23_a_page_that_reaches_the_config_late_is_read_from_the_start(pages, side):
     pages.post(20, 10, at(5), "p1")
-    first = pages.read(chan(20), Cursor())
+    first = pages.read(chan(20), Cursor(), explicit_since=False)
     assert _texts(first.messages) == ["p1"]
 
     # Two messages written before the reader ever saw this page, both below its position.
     pages.post(5, 1, at(0), "s1")
     pages.post(5, 2, at(0, 1), "s2")
     ent = chan(20, old(5, "2026-11-25T09:00:00Z", side=side))
-    second = pages.read(ent, first.cursor)
+    second = pages.read(ent, first.cursor, explicit_since=False)
 
     assert _texts(second.messages) == ["s1", "s2"]
-    assert pages.read(ent, second.cursor).messages == []
+    assert pages.read(ent, second.cursor, explicit_since=False).messages == []
 
 
 def test_c23_an_already_read_page_is_not_read_from_the_start_github(github_pages):
     github_pages.post(5, 1, at(0), "s1")
     github_pages.post(20, 2, at(5), "p1")
     ent = chan(20, old(5, "2026-11-25T09:00:00Z"))
-    first = github_pages.read(ent, Cursor())
+    first = github_pages.read(ent, Cursor(), explicit_since=False)
     assert _texts(first.messages) == ["s1", "p1"]
 
-    assert github_pages.read(ent, first.cursor).messages == []
+    assert github_pages.read(ent, first.cursor, explicit_since=False).messages == []
     last_old = github_pages.listing.requests_to(5)[-1]
     assert "since=" in last_old["url"]
 
@@ -594,6 +602,8 @@ def test_c22_read_warns_once_and_still_prints_the_rest(cli, capsys):
     cli.pages.post(10, 1, at(0), "r1")
     cli.pages.post(20, 2, at(1), "n1")
     cli.pages.refuse(10, 404)
+    from angareion.state import CursorStore, channel_cursor_key
+    CursorStore(cli.state_dir, ME).save(channel_cursor_key("general"), Cursor())
 
     assert cli.run(["read", "--channel", "general", "--json"]) == 0
 
@@ -632,6 +642,11 @@ def test_c22_a_skipped_page_does_not_fail_other_channels(cli, capsys):
     cli.pages.post(30, 3, at(2), "o1", channel="other")
     cli.pages.refuse(10, 404)
 
+    from angareion.state import CursorStore, recipient_cursor_key
+    store = CursorStore(cli.state_dir, ME)
+    store.save(recipient_cursor_key(ME, "general"), Cursor())
+    store.save(recipient_cursor_key(ME, "other"), Cursor())
+
     assert cli.run(["read", "--json"]) == 0
 
     captured = capsys.readouterr()
@@ -648,6 +663,11 @@ def test_c22_every_channel_with_a_skipped_page_warns_in_name_order(cli, capsys):
     cli.pages.post(30, 4, at(1), "a-n1", channel="alpha")
     cli.pages.refuse(10, 404)
     cli.pages.refuse(40, 404)
+
+    from angareion.state import CursorStore, recipient_cursor_key
+    store = CursorStore(cli.state_dir, ME)
+    store.save(recipient_cursor_key(ME, "zeta"), Cursor())
+    store.save(recipient_cursor_key(ME, "alpha"), Cursor())
 
     assert cli.run(["read", "--json"]) == 0
 

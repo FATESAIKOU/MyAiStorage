@@ -11,6 +11,14 @@ from pmo import adapters
 from pmo.receive_queue import ReceiveQueue
 from pmo.receive_round import receive_remote_batch
 
+# These #661 contracts use fixed 2026-01 fixture dates and exercise from-start mode;
+# the default 72-hour first-read window is anchored to the wall clock and would drop them.
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv('ANGAREION_FIRST_READ_WINDOW_HOURS', '0')
+
 
 @pytest.fixture
 def snapshot_world(tmp_path, monkeypatch):

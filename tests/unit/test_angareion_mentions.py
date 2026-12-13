@@ -13,6 +13,14 @@ from typing import Any
 
 import pytest
 
+# These existing contracts intentionally exercise from-start mode.
+
+
+@pytest.fixture(autouse=True)
+def _from_start(monkeypatch):
+    monkeypatch.setenv("ANGAREION_FIRST_READ_WINDOW_HOURS", "0")
+
+
 from _angareion_fakes import StaticResolver, entity
 from angareion.backend import Cursor, Target
 from angareion.fake_backend import FakeBackend
@@ -343,8 +351,8 @@ def test_github_read_filters_by_mention(tmp_path):
     backend = GitHubIssuesBackend(
         StaticResolver([GENERAL]), token="fake_token", transport=transport, etag_cache=FileETagCache(tmp_path, ME)
     )
-    assert [m.id for m in backend.read(GENERAL, Cursor(), mentioned=ME).messages] == ["01BBBB"]
-    assert [m.id for m in backend.read(GENERAL, Cursor(), recipient=ME).messages] == ["01AAAA", "01BBBB"]
+    assert [m.id for m in backend.read(GENERAL, Cursor(), mentioned=ME, explicit_since=False).messages] == ["01BBBB"]
+    assert [m.id for m in backend.read(GENERAL, Cursor(), recipient=ME, explicit_since=False).messages] == ["01AAAA", "01BBBB"]
 
 
 def test_the_at_me_etag_is_not_shared_with_the_channel_target(tmp_path):

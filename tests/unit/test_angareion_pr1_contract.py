@@ -80,7 +80,7 @@ def test_c1_primary_rate_limit_is_a_rate_limit_error_sent_once():
     transport = Transport()
     transport.set_route("GET", LIST_URL, HttpResponse(403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1793000000"}, _json({"message": "API rate limit exceeded"})))
     with pytest.raises(RateLimitError) as excinfo:
-        _github(transport).read(GENERAL, Cursor())
+        _github(transport).read(GENERAL, Cursor(), explicit_since=False)
     err = excinfo.value
     assert err.kind == "primary"
     assert err.reset_at is not None and err.reset_at.endswith("Z") and "T" in err.reset_at
@@ -94,7 +94,7 @@ def test_c1_retry_after_is_secondary_with_the_seconds():
     transport = Transport()
     transport.set_route("GET", LIST_URL, HttpResponse(403, {"retry-after": "60"}, _json({"message": "slow down"})))
     with pytest.raises(RateLimitError) as excinfo:
-        _github(transport).read(GENERAL, Cursor())
+        _github(transport).read(GENERAL, Cursor(), explicit_since=False)
     assert excinfo.value.kind == "secondary"
     assert excinfo.value.retry_after == 60
     assert "retry after 60s" in str(excinfo.value)
@@ -106,7 +106,7 @@ def test_c1_secondary_text_in_the_body_is_a_secondary_rate_limit():
     transport = Transport()
     transport.set_route("GET", LIST_URL, HttpResponse(403, {}, _json({"message": "You have exceeded a secondary rate limit."})))
     with pytest.raises(RateLimitError) as excinfo:
-        _github(transport).read(GENERAL, Cursor())
+        _github(transport).read(GENERAL, Cursor(), explicit_since=False)
     assert excinfo.value.kind == "secondary"
     assert excinfo.value.retry_after is None
 
@@ -115,14 +115,14 @@ def test_c1_a_429_with_retry_after_is_a_rate_limit_too():
     transport = Transport()
     transport.set_route("GET", LIST_URL, HttpResponse(429, {"retry-after": "5"}, _json({"message": "Too Many Requests"})))
     with pytest.raises(RateLimitError, match="HTTP 429"):
-        _github(transport).read(GENERAL, Cursor())
+        _github(transport).read(GENERAL, Cursor(), explicit_since=False)
 
 
 def test_c1_primary_header_wins_over_a_retry_after():
     transport = Transport()
     transport.set_route("GET", LIST_URL, HttpResponse(403, {"x-ratelimit-remaining": "0", "retry-after": "60"}, _json({"message": "limit"})))
     with pytest.raises(RateLimitError) as excinfo:
-        _github(transport).read(GENERAL, Cursor())
+        _github(transport).read(GENERAL, Cursor(), explicit_since=False)
     assert excinfo.value.kind == "primary"
 
 
@@ -130,7 +130,7 @@ def test_c1_a_plain_403_is_a_backend_error_and_not_a_rate_limit():
     transport = Transport()
     transport.set_route("GET", LIST_URL, HttpResponse(403, {}, _json({"message": "Resource not accessible"})))
     with pytest.raises(BackendError) as excinfo:
-        _github(transport).read(GENERAL, Cursor())
+        _github(transport).read(GENERAL, Cursor(), explicit_since=False)
     assert not isinstance(excinfo.value, RateLimitError)
     assert "HTTP 403" in str(excinfo.value) and "not retrying" in str(excinfo.value)
     assert "secondary rate limit?" not in str(excinfo.value)

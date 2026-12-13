@@ -219,11 +219,11 @@ def test_read_filters_recipient_and_includes_broadcasts():
     )
     backend = _backend(transport)
 
-    result = backend.read(GENERAL, Cursor(), recipient=ME)
+    result = backend.read(GENERAL, Cursor(), recipient=ME, explicit_since=False)
     assert [m.id for m in result.messages] == ["01AAAA", "01CCCC"]
     assert all(m.received_at for m in result.messages)
 
-    result_channel = backend.read(GENERAL, Cursor())
+    result_channel = backend.read(GENERAL, Cursor(), explicit_since=False)
     assert [m.id for m in result_channel.messages] == ["01AAAA", "01BBBB", "01CCCC"]
 
 
@@ -248,7 +248,7 @@ def test_read_follows_pagination():
             json.dumps([_comment(_make_msg(msg_id="01BBBB"), comment_id=102, created_at="2026-10-10T12:00:02Z")]).encode("utf-8"),
         ),
     )
-    result = _backend(transport).read(GENERAL, Cursor())
+    result = _backend(transport).read(GENERAL, Cursor(), explicit_since=False)
     assert [m.id for m in result.messages] == ["01AAAA", "01BBBB"]
     assert result.cursor.position == "102"
 
@@ -261,7 +261,7 @@ def test_read_refuses_a_pagination_link_off_host():
         HttpResponse(200, {"link": '<https://evil.example.com/x>; rel="next"'}, b"[]"),
     )
     with pytest.raises(BackendError, match="pagination link outside"):
-        _backend(transport).read(GENERAL, Cursor())
+        _backend(transport).read(GENERAL, Cursor(), explicit_since=False)
 
 
 def test_new_reader_takes_old_broadcasts_only_from_the_response_date_header():
@@ -286,7 +286,7 @@ def test_new_reader_takes_old_broadcasts_only_from_the_response_date_header():
     )
     backend = _backend(transport)
 
-    result = backend.read(GENERAL, Cursor(), recipient=ME, new_recipient=True)
+    result = backend.read(GENERAL, Cursor(), recipient=ME, new_recipient=True, explicit_since=False)
     assert [m.id for m in result.messages] == ["01TOME", "01SAMEBC"]
     # The cursor still covers every message on the entity, so nothing re-appears later.
     assert result.cursor.position == "103"
@@ -306,7 +306,7 @@ def test_without_the_new_reader_flag_every_broadcast_still_counts():
             ).encode("utf-8"),
         ),
     )
-    assert [m.id for m in _backend(transport).read(GENERAL, Cursor(), recipient=ME).messages] == ["01OLDBC"]
+    assert [m.id for m in _backend(transport).read(GENERAL, Cursor(), recipient=ME, explicit_since=False).messages] == ["01OLDBC"]
 
 
 def test_new_reader_without_a_date_header_falls_back_to_every_broadcast():
@@ -325,7 +325,7 @@ def test_new_reader_without_a_date_header_falls_back_to_every_broadcast():
     )
     assert [
         m.id
-        for m in _backend(transport).read(GENERAL, Cursor(), recipient=ME, new_recipient=True).messages
+        for m in _backend(transport).read(GENERAL, Cursor(), recipient=ME, new_recipient=True, explicit_since=False).messages
     ] == ["01OLDBC"]
 
 
@@ -345,7 +345,7 @@ def test_new_reader_with_an_unparsable_date_header_falls_back_to_every_broadcast
     )
     assert [
         m.id
-        for m in _backend(transport).read(GENERAL, Cursor(), recipient=ME, new_recipient=True).messages
+        for m in _backend(transport).read(GENERAL, Cursor(), recipient=ME, new_recipient=True, explicit_since=False).messages
     ] == ["01OLDBC"]
 
 
@@ -371,7 +371,7 @@ def test_a_mention_of_me_in_an_old_broadcast_still_counts_for_a_new_reader():
     )
     assert [
         m.id
-        for m in _backend(transport).read(GENERAL, Cursor(), recipient=ME, new_recipient=True).messages
+        for m in _backend(transport).read(GENERAL, Cursor(), recipient=ME, new_recipient=True, explicit_since=False).messages
     ] == ["01MENTION"]
 
 
@@ -387,7 +387,7 @@ def test_read_since_is_inclusive_and_moves_nothing():
         ),
     )
     since = Cursor(at="2026-10-10T12:00:00Z")
-    result = _backend(transport).read(GENERAL, since)
+    result = _backend(transport).read(GENERAL, since, explicit_since=True)
     assert [m.id for m in result.messages] == ["01AAAA"]
     assert result.cursor == since  # `--since` never moves the cursor
 
@@ -497,22 +497,22 @@ def test_backend_errors_401_403_non_json_and_redirect():
     transport = FakeTransport()
     transport.set_route("GET", COMMENTS_URL, HttpResponse(401, {}, b'{"message": "bad credentials"}'))
     with pytest.raises(AuthenticationError):
-        _backend(transport).read(GENERAL, Cursor())
+        _backend(transport).read(GENERAL, Cursor(), explicit_since=False)
 
     transport = FakeTransport()
     transport.set_route("GET", COMMENTS_URL, HttpResponse(403, {}, b'{"message": "secondary rate limit"}'))
     with pytest.raises(BackendError, match="not retrying"):
-        _backend(transport).read(GENERAL, Cursor())
+        _backend(transport).read(GENERAL, Cursor(), explicit_since=False)
 
     transport = FakeTransport()
     transport.set_route("GET", COMMENTS_URL, HttpResponse(200, {}, b"<html>proxy login page</html>"))
     with pytest.raises(BackendError, match="non-JSON"):
-        _backend(transport).read(GENERAL, Cursor())
+        _backend(transport).read(GENERAL, Cursor(), explicit_since=False)
 
     transport = FakeTransport()
     transport.set_route("GET", COMMENTS_URL, HttpResponse(302, {"location": "https://evil.example.com"}, b""))
     with pytest.raises(BackendError, match="redirected"):
-        _backend(transport).read(GENERAL, Cursor())
+        _backend(transport).read(GENERAL, Cursor(), explicit_since=False)
 
 
 def test_the_token_never_leaks_into_errors():
@@ -521,7 +521,7 @@ def test_the_token_never_leaks_into_errors():
     transport.set_route("GET", COMMENTS_URL, HttpResponse(403, {}, f'{{"message": "{secret}"}}'.encode("utf-8")))
     backend = GitHubIssuesBackend(StaticResolver([GENERAL]), token=secret, transport=transport)
     with pytest.raises(BackendError) as excinfo:
-        backend.read(GENERAL, Cursor())
+        backend.read(GENERAL, Cursor(), explicit_since=False)
     assert secret not in str(excinfo.value)
 
 
@@ -550,5 +550,16 @@ def test_509_read_skips_a_deep_flow_comment_and_delivers_the_rest():
     )
     backend = _backend(transport)
 
-    result = backend.read(GENERAL, Cursor(), recipient=ME)
+    result = backend.read(GENERAL, Cursor(), recipient=ME, explicit_since=False)
     assert [m.id for m in result.messages] == ["01AAAA", "01CCCC"]
+
+
+def test_read_requires_explicit_boolean_since_before_request():
+    transport = FakeTransport()
+    backend = _backend(transport)
+    with pytest.raises(TypeError):
+        backend.read(GENERAL, Cursor())
+    for invalid in (None, 0, "false"):
+        with pytest.raises(TypeError):
+            backend.read(GENERAL, Cursor(), explicit_since=invalid)
+    assert transport.recorded_requests == []

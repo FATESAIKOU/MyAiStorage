@@ -11,9 +11,12 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import time
+import threading
+from datetime import datetime, timezone
 from typing import Any, Callable, NamedTuple
 
-from angareion.backend import BackendRef, ChannelBackend, Cursor, Entity, EntityResolver, ETagCache, ReadValidator, Target
+from angareion.backend import BackendRef, ChannelBackend, Cursor, Entity, EntityResolver, ETagCache, MemoryETagCache, ReadValidator, Target
+from angareion.config import first_read_window
 from angareion.messages import Message, received_at_key
 from angareion.rollover import PageWriter
 from angareion.state import CursorStore, channel_cursor_key, mention_cursor_key, recipient_cursor_key
@@ -62,6 +65,8 @@ class Angareion:
         identity: str,
         writer: PageWriter | None = None,
         read_validators: ETagCache | None = None,
+        wall_clock: Callable[[], datetime] | None = None,
+        window_notice: Callable[[str], None] | None = None,
     ):
         self.backend = backend
         self.cursors = cursors
@@ -70,6 +75,8 @@ class Angareion:
         self.writer = writer
         # #701: where a committed read's validators are confirmed (the same cache the backend reads).
         self.read_validators = read_validators
+        self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self.window_notice = window_notice
 
     def _commit(self, changes: dict[str, tuple[Cursor, Cursor]], validators: dict[str, tuple[ReadValidator, ...]]) -> None:
         """Move the cursors under the identity lock, then confirm the validators of the keys that moved (#701 C-R5, C-R13).
@@ -149,15 +156,42 @@ class Angareion:
         so a hung request fails after at most 30 seconds and a short remaining
         time still gets a fair 5 seconds.
         """
-        if timeout is not None and timeout <= 0:
-            return self.check(target)
+        snapshot = self.cursors._load()
+        if target.channel is not None:
+            entity = self.store.entity_for(target.channel)
+            jobs = [(channel_cursor_key(entity.channel), entity, {})]
+        else:
+            jobs = [(key, entity, scope) for entity in self.store.entities()
+                    for key, scope in [self._scope(target, entity)]]
+        window = first_read_window(self.wall_clock()) if any(key not in snapshot for key, _, _ in jobs) else None
+        memory_cache = MemoryETagCache()
+        scan: dict[str, str] = {}
+        notified = False
 
+        def poll(budget: float | None = None) -> bool:
+            nonlocal notified
+            if window is None:
+                return self.check(target, timeout=budget)
+            for key, entity, scope in jobs:
+                cursor = self.cursors.cursor(key) if key in snapshot else Cursor()
+                options = dict(scope)
+                if key not in snapshot and window is not None:
+                    if not notified and self.window_notice is not None:
+                        self.window_notice(window)
+                        notified = True
+                    options.update(window=window, window_cache=memory_cache, window_scan=scan)
+                if self.backend.check(entity, cursor, timeout=budget, **options):
+                    return True
+            return False
+
+        if timeout is not None and timeout <= 0:
+            return poll()
         deadline = None if timeout is None else clock() + timeout
         while True:
             budget = None
             if deadline is not None:
                 budget = min(CHECK_TIMEOUT_CAP_SECONDS, max(CHECK_TIMEOUT_FLOOR_SECONDS, deadline - clock()))
-            if self.check(target, timeout=budget):
+            if poll(budget):
                 return True
             if deadline is None:
                 sleeper(poll_interval)
@@ -175,46 +209,46 @@ class Angareion:
 
         A "to me" read with no "to me" cursor at all (a new identity that has
         never read its inbox) is marked `new_recipient` for every channel: the
-        backend then reads messages addressed to me from the start but a plain
-        broadcast only from the backend's current time (#224). The first read
-        records an entry for every channel, so later broadcasts (even in a
-        channel that was empty then) arrive as usual. `--channel` and "@ me"
-        keep reading from the start, as documented.
+        backend then reads messages addressed to me within the first-read window,
+        but a plain broadcast only from the backend's current time (#224). The
+        first read records an entry for every channel, so later broadcasts arrive
+        as usual. `--channel` and "@ me" use the window without that restriction.
 
         The caller must call `commit()` — and only after the messages have
         actually been delivered (printed and flushed) — so a broken stdout
         does not lose them.
         """
         use_local_cursor = since is None
-
+        snapshot = self.cursors._load() if use_local_cursor else {}
         if target.channel is not None:
             entity = self.store.entity_for(target.channel)
-            key = channel_cursor_key(entity.channel)
-            cursor = self.cursors.cursor(key) if use_local_cursor else Cursor(at=since)
-            result = self.backend.read(entity, cursor, **_conditional(use_local_cursor))
-
-            def commit_channel() -> None:
-                if use_local_cursor:
-                    self._commit({key: (cursor, result.cursor)}, {key: result.validators})
-
-            return ReadBatch(result.messages, commit_channel, result.warnings)
-
+            targets = [(channel_cursor_key(entity.channel), entity, {})]
+        else:
+            targets = [(key, entity, scope) for entity in self.store.entities()
+                       for key, scope in [self._scope(target, entity)]]
+        first_to_me_read = (use_local_cursor and target.recipient is not None
+                            and not any(key.startswith("to:") for key in snapshot))
+        needs_window = use_local_cursor and any(key not in snapshot for key, _, _ in targets)
+        window = first_read_window(self.wall_clock()) if needs_window else None
+        jobs: list[tuple[str, Entity, Cursor, dict[str, Any]]] = []
+        warned: list[tuple[str, tuple[str, ...]]] = []
         messages: list[Message] = []
         updates: dict[str, Cursor] = {}
         validators: dict[str, tuple[ReadValidator, ...]] = {}
-        first_to_me_read = (
-            use_local_cursor and target.recipient is not None and not self.cursors.has_to_me_cursor()
-        )
-        jobs: list[tuple[str, Entity, Cursor, dict[str, Any]]] = []
-        warned: list[tuple[str, tuple[str, ...]]] = []
-        for entity in self.store.entities():
-            key, scope = self._scope(target, entity)
-            cursor = self.cursors.cursor(key) if use_local_cursor else Cursor(at=since)
+        for key, entity, scope in targets:
+            cursor = snapshot.get(key, Cursor()) if use_local_cursor else Cursor(at=since)
+            scope = dict(scope, explicit_since=not use_local_cursor)
             if first_to_me_read:
-                scope = {**scope, "new_recipient": True}
-            # A first "to me" read is never conditional (#701 C-R3).
-            scope = {**scope, **_conditional(use_local_cursor and not first_to_me_read)}
+                scope["new_recipient"] = True
+            first = use_local_cursor and key not in snapshot
+            if first:
+                scope["first_read"] = True
+                if window is not None:
+                    scope["window"] = window
+            scope.update(_conditional(use_local_cursor and not first_to_me_read and not (first and window is not None)))
             jobs.append((key, entity, cursor, scope))
+        notice_lock = threading.Lock()
+        notified = False
         starts: dict[str, Cursor] = {key: cursor for key, _, cursor, _ in jobs}
 
         # The entity reads do not depend on one another, so fetch them
@@ -222,7 +256,13 @@ class Angareion:
         # keeps the error picked out the same as a sequential read and the
         # final sort below independent of completion order.
         def read_job(job: tuple[str, Entity, Cursor, dict[str, Any]]) -> tuple[str, Entity, Any]:
+            nonlocal notified
             key, entity, cursor, scope = job
+            if "window" in scope and self.window_notice is not None:
+                with notice_lock:
+                    if not notified:
+                        self.window_notice(scope["window"])
+                        notified = True
             return key, entity, self.backend.read(entity, cursor, **scope)
 
         if len(jobs) <= 1:
@@ -243,7 +283,8 @@ class Angareion:
                 warned.append((entity.channel, result.warnings))
 
         # Oldest first across channels: by the backend time (as an instant, #510), then channel/name.
-        messages.sort(key=lambda m: (received_at_key(getattr(m, "received_at", None)), m.channel, m.id))
+        if target.channel is None:
+            messages.sort(key=lambda m: (received_at_key(getattr(m, "received_at", None)), m.channel, m.id))
 
         def commit_recipient() -> None:
             self._commit({key: (starts[key], cursor) for key, cursor in updates.items()}, validators)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import json
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,21 @@ IDENTITY_ENV = "ANGAREION_IDENTITY"
 
 class ConfigError(ValueError):
     """Raised when configuration is invalid or missing."""
+
+
+def first_read_window(now: datetime | None = None) -> str | None:
+    """Resolve the first-read lower bound only when a target needs it."""
+    value = os.environ.get("ANGAREION_FIRST_READ_WINDOW_HOURS", "72")
+    if not value or not value.isascii() or not value.isdecimal():
+        raise ConfigError("ANGAREION_FIRST_READ_WINDOW_HOURS must be a non-negative integer")
+    try:
+        hours = int(value)
+        if hours == 0:
+            return None
+        instant = (now or datetime.now(timezone.utc)) - timedelta(hours=hours)
+        return instant.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    except (OverflowError, ValueError) as exc:
+        raise ConfigError("ANGAREION_FIRST_READ_WINDOW_HOURS is out of range") from exc
 
 
 class TokenError(ConfigError):
