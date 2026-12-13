@@ -2852,7 +2852,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         # foreground `push` ends with the edit in Drive rather than still waiting.
         for ulid, new_id in rescued.items():
             if new_id and new_id not in entries and (paths.outbox / new_id).exists():
-                _adopt_entry(paths, new_id, entries, documents, manifests)
+                _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
         # X still in the outbox was not rescued: an edit landed while we were reading it,
         # or we could not read it. Either way it is still waiting - the next round meets
         #「.update 而 Drive 沒有」again - and Y goes up in this one (V1).
@@ -2913,7 +2913,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                     _forget_folder_record(paths, ulid)
                     entries.pop(ulid, None)
                     if new_id and new_id not in entries and (paths.outbox / new_id).exists():
-                        _adopt_entry(paths, new_id, entries, documents, manifests)
+                        _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
                     if (paths.outbox / ulid).is_dir():
                         left.append(ulid)
                 else:
@@ -2969,7 +2969,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                     entries.pop(ulid, None)
                     _forget_folder_record(paths, ulid)
                     if new_id and new_id not in entries and (paths.outbox / new_id).exists():
-                        _adopt_entry(paths, new_id, entries, documents, manifests)
+                        _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
                     if (paths.outbox / ulid).is_dir():
                         left.append(ulid)
         # None: Drive has no sessions/ at all - not evidence of a deletion (N12).
@@ -3170,10 +3170,11 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
     return sorted(left)
 
 
-def _adopt_entry(paths: Paths, ulid: str, entries: dict, documents: dict, manifests: dict) -> None:
+def _adopt_entry(paths: Paths, ulid: str, entries: dict, documents: dict, manifests: dict,
+                 *, drive: Drive | None = None) -> None:
     """Take an outbox entry that appeared during the round (a rescued Y) into this round -
     its manifest too, or its session.md would go up without its segments."""
-    entries[ulid], documents[ulid] = _entry_for_batch(paths.outbox / ulid)
+    entries[ulid], documents[ulid] = _entry_for_batch(paths.outbox / ulid, drive=drive)
     raw_block = _raw_block(documents[ulid])
     if raw_block is not None:
         manifests[ulid] = copy.deepcopy(raw_segments(raw_block))
