@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -371,13 +372,17 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             if isinstance(listing, store.StoreError):
                 from agora import publish      # #695 C-7: a lease seen here makes this 8, not just failed
                 publish.unverified_if_seen(paths, [ulid])
+                rc = listing.returncode if listing.returncode is not None else -1
+                print(f"agora-remote-offline agora:{ulid} rc={rc}", file=sys.stderr)
                 raise store.StoreError(f"連不上 Drive：{listing}")
             if ulid in staged:
                 if ulid in left:
+                    print(f"agora-upload-failed agora:{ulid}", file=sys.stderr)
                     raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
             elif (paths.outbox / ulid).is_dir():
                 # sent in the same lock a moment ago, so if it is still here that round
                 # did not get through - and it was verified before it was deleted (H1)
+                print(f"agora-upload-failed agora:{ulid}", file=sys.stderr)
                 raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
             elif listing is None or ulid not in listing:
                 if not not_exist_upload:
@@ -486,6 +491,8 @@ def _push_back(paths: store.Paths, drive: store.Drive, ulid: str,
             "Drive 上找不到 sessions/，不能確定它真的不在，這次不傳；稍後重試")
     look = store._directed_look(drive, ulid) if not fresh else store._Look(False, {})
     if look.there is None:
+        rc = look.error.returncode if look.error is not None and look.error.returncode is not None else -1
+        print(f"agora-remote-offline agora:{ulid} rc={rc}", file=sys.stderr)
         raise store.StoreError(
             f"Drive 上查不動 {ulid}（{look.error}），不能確定它不在，這次不傳；下一次再試")
     if look.there:
