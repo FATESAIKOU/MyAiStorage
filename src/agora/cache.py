@@ -295,6 +295,24 @@ def _pull_agora(paths: store.Paths, drive: store.Drive, index: store.Index,
 
 
 
+DIRECTED_PUSH_MAX = 16
+
+
+def _can_skip_listing(paths: store.Paths, selected: set[str], staged: set[str],
+                      not_exist_upload: bool) -> bool:
+    """Return True only when every selected session can safely use directed look."""
+    if not_exist_upload or not (1 <= len(selected) <= DIRECTED_PUSH_MAX):
+        return False
+    trash = store.queued_for_trash(paths)
+    for ulid in selected:
+        if (ulid in staged
+                or (paths.outbox / ulid).is_dir()
+                or ulid in trash
+                or not (paths.mirror / ulid / "session.md").is_file()):
+            return False
+    return True
+
+
 def push(paths: store.Paths, ids: list[str], agents: dict, *,
          not_exist_upload: bool = False, deadline=None) -> tuple[int, int]:
     """`agora push session <agora id>…`: send the given sessions to Drive; (pushed, failed).
@@ -354,8 +372,12 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             held.close()
     if left:
         _line(f"outbox 還有 {len(left)} 筆沒上傳成功")
-    with drive.stage("列表"):
-        listing = store._listing_with_md5(drive)   # offline: every id here fails, and says so
+    skip_listing = _can_skip_listing(paths, selected, staged, not_exist_upload)
+    if not skip_listing:
+        with drive.stage("列表"):
+            listing = store._listing_with_md5(drive)   # offline: every id here fails, and says so
+    else:
+        listing = None
     done = failed = 0
     fresh: "bool | store.StoreError | None" = None     # `_fresh_drive`'s answer, asked at most once
     for k, agora_id in enumerate(wanted, 1):
@@ -370,36 +392,51 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                 raise ValueError(f"push 只吃 agora 的 session id，收到 {agora_id}")
             if ulid in store.queued_for_trash(paths):   # M5/N10: on its way to the trash
                 raise store.StoreError(f"{agora_id} 正在刪除，不能 push")
-            if isinstance(listing, store.StoreError):
-                from agora import publish      # #695 C-7: a lease seen here makes this 8, not just failed
-                publish.unverified_if_seen(paths, [ulid])
-                raise store.StoreError(f"連不上 Drive：{listing}") from listing
-            if ulid in staged:
-                if ulid in left:
-                    raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
-            elif (paths.outbox / ulid).is_dir():
-                # sent in the same lock a moment ago, so if it is still here that round
-                # did not get through - and it was verified before it was deleted (H1)
-                raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
-            elif listing is None or ulid not in listing:
-                if not not_exist_upload:
+            if skip_listing:
+                with drive.stage("列表"):
+                    look = store._directed_look(drive, ulid)
+                if look.there is None:
+                    from agora import publish
+                    publish.unverified_if_seen(paths, [ulid])
+                    rc = look.error.returncode if look.error is not None else None
+                    raise store.StoreError(
+                        f"連不上 Drive：{look.error}", returncode=rc
+                    ) from look.error
+                if not look.there or not look.files:
                     _absent(paths, ulid, "沒有傳")
                     continue
-                if listing is None:
-                    if fresh is None:
-                        # once per push; the refusal is remembered so the other ids do not ask again
-                        try:
-                            _fresh_drive(drive, _revive_count(paths, wanted, agents))
-                            fresh = True
-                        except store.DeadlineExceeded:
-                            raise
-                        except store.StoreError as e:
-                            fresh = e
-                    if isinstance(fresh, store.StoreError):
-                        raise fresh
-                _push_back(paths, drive, ulid, listing, fresh=fresh is True)
+                _push_mirrored(paths, drive, ulid, listed=look.files, listed_is_directed=True)
             else:
-                _push_mirrored(paths, drive, ulid, listed=listing.get(ulid))
+                if isinstance(listing, store.StoreError):
+                    from agora import publish      # #695 C-7: a lease seen here makes this 8, not just failed
+                    publish.unverified_if_seen(paths, [ulid])
+                    raise store.StoreError(f"連不上 Drive：{listing}")
+                if ulid in staged:
+                    if ulid in left:
+                        raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
+                elif (paths.outbox / ulid).is_dir():
+                    # sent in the same lock a moment ago, so if it is still here that round
+                    # did not get through - and it was verified before it was deleted (H1)
+                    raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
+                elif listing is None or ulid not in listing:
+                    if not not_exist_upload:
+                        _absent(paths, ulid, "沒有傳")
+                        continue
+                    if listing is None:
+                        if fresh is None:
+                            # once per push; the refusal is remembered so the other ids do not ask again
+                            try:
+                                _fresh_drive(drive, _revive_count(paths, wanted, agents))
+                                fresh = True
+                            except store.DeadlineExceeded:
+                                raise
+                            except store.StoreError as e:
+                                fresh = e
+                        if isinstance(fresh, store.StoreError):
+                            raise fresh
+                    _push_back(paths, drive, ulid, listing, fresh=fresh is True)
+                else:
+                    _push_mirrored(paths, drive, ulid, listed=listing.get(ulid))
             done += 1
         except store.DeadlineExceeded:     # #777 C-2: the whole push ran out - not one item's failure
             raise
@@ -529,7 +566,8 @@ def _push_back(paths: store.Paths, drive: store.Drive, ulid: str,
 
 
 def _push_mirrored(paths: store.Paths, drive: store.Drive, ulid: str, *,
-                   need_raw: bool = False, listed: dict | None = None) -> None:
+                   need_raw: bool = False, listed: dict | None = None,
+                   listed_is_directed: bool = False) -> None:
     """One session up from the mirror: the two files its header names.
 
     `need_raw` is for putting back a session Drive no longer has: there the raw is
@@ -544,4 +582,4 @@ def _push_mirrored(paths: store.Paths, drive: store.Drive, ulid: str, *,
         raw = h.agora_of(hdr).get("raw")
         if store.raw_kind(raw) == "chunks" and not (paths.mirror / ulid / store.raw_name(raw)).is_file():
             raise store.StoreError(f"標頭指到的 {store.raw_name(raw)} 本機沒有，不傳半套")
-    store.push_mirror(drive, paths, ulid, hdr, listed)
+    store.push_mirror(drive, paths, ulid, hdr, listed, listed_is_directed=listed_is_directed)

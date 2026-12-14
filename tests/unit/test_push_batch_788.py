@@ -38,9 +38,10 @@ def test_push_selected_in_mirror_not_in_outbox_skips_confirm_listing(drive):
 
     # Before #788 fix, _upload_batch ran _listing_with_md5 even with empty entries,
     # causing 2 full listings (1 from cache.push + 1 from _upload_batch).
-    # After fix, only cache.push does a full listing (1).
+    # #788 left 1 (cache.push's own); #789 then removes that one too for a mirror id
+    # that can be pushed from a directed look, so a full listing is 0 here.
     full = _full_listings(_calls(drive))
-    assert len(full) == 1, f'expected 1 full listing (before fix: 2), got {full}'
+    assert full == [], f'#789: directed push should do no full listing, got {full}'
 
 
 def test_push_selected_in_outbox_still_confirms_and_keeps_md5_mismatch(drive, monkeypatch):
