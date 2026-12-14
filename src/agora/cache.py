@@ -408,11 +408,15 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
         except Exception as e:      # one session must not stop the rest (review K5)
             failed += 1
             if kind == "agora" and store._ULID_NAME.fullmatch(ulid):
+                from agora import publish      # #792: a lease refusal is not an upload failure
                 offline = _offline_error(e)
                 if offline is not None:
                     rc = offline.returncode if offline.returncode is not None else -1
                     print(f"agora-remote-offline agora:{ulid} rc={rc}", file=sys.stderr)
-                if (ulid in staged and ulid in left) or (paths.outbox / ulid).is_dir():
+                # A refused id (7/8) keeps only its lease marker: "upload failed" would send a
+                # retry at a version the lease gate just said not to retry (review 792-2 中-1).
+                if ulid not in publish.REFUSED and (
+                        (ulid in staged and ulid in left) or (paths.outbox / ulid).is_dir()):
                     print(f"agora-upload-failed agora:{ulid}", file=sys.stderr)
             _line(f"{agora_id} 傳不上去：{e}")
     drive.check_deadline("本機處理")
@@ -421,7 +425,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
 
 
 def _offline_error(exc: BaseException) -> store.StoreError | None:
-    """Return the underlying offline StoreError if `exc` (or its __cause__) is one."""
+    """Return the first offline `StoreError` along `exc`'s `__cause__` chain."""
     cur: BaseException | None = exc
     while cur is not None:
         if isinstance(cur, store.StoreError) and store.classify(cur) == "offline":

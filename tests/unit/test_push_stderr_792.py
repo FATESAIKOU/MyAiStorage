@@ -1,10 +1,13 @@
 import _guard  # noqa: F401
 import re
+import shutil
 
 import pytest
 
-from agora import cache, cli, fingerprint, header as h, lease, store
-from test_lease_exit_695 import _edit_here, _header, _new, _run, machine, world  # noqa: F401
+from agora import cache, cli, fingerprint, header as h, lease, publish, store
+from test_lease_exit_695 import (  # noqa: F401
+    ME, NOW, OTHER, _edit_here, _header, _new, _run, _write_lease, machine, world,
+)
 
 
 OFFLINE_LINE_RE = re.compile(r"^agora-remote-offline agora:([0-9A-Z]{26}) rc=-?\d+$")
@@ -69,7 +72,6 @@ def test_push_directed_look_failure_prints_remote_offline(world, tmp_path, monke
     u2 = _new(a)
     cache.pull(a, [u1, u2], {})
     # Remove u2 from Drive so listing does not have u2, then fail directed look for u2.
-    import shutil
     for p in world.rglob(u2):
         if p.is_dir():
             shutil.rmtree(p)
@@ -188,7 +190,6 @@ def test_push_fresh_drive_refusal_prints_remote_offline_and_exits_2(
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})
-    import shutil
     # Remove sessions/ on Drive so listing is None and --not-exist-upload calls _fresh_drive.
     for p in world.rglob("sessions"):
         if p.is_dir():
@@ -237,8 +238,8 @@ def test_push_outbox_and_whole_listing_failure_prints_both_lines(
     code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
     assert code == cli.EXIT_ERROR == 2, err
     lines = err.splitlines()
-    assert any(OFFLINE_LINE_RE.fullmatch(line) and ulid in line for line in lines), err
-    assert f"agora-upload-failed agora:{ulid}" in lines, err
+    assert lines.count(f"agora-remote-offline agora:{ulid} rc=1") == 1, err
+    assert lines.count(f"agora-upload-failed agora:{ulid}") == 1, err
 
 
 def test_push_deadline_exceeded_does_not_print_remote_offline_and_exits_11(
@@ -260,3 +261,99 @@ def test_push_deadline_exceeded_does_not_print_remote_offline_and_exits_11(
     assert code == cli.EXIT_DEADLINE == 11, err
     assert not any(line.startswith("agora-remote-offline ") for line in err.splitlines()), err
     assert not any(line.startswith("agora-upload-failed ") for line in err.splitlines()), err
+
+
+def test_push_occupied_refusal_prints_no_upload_failed(world, tmp_path, monkeypatch, capsys):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _write_lease(world, ulid, OTHER, NOW + 300)
+    _edit_here(a, ulid)
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_LEASE_CONFLICT == 7, err
+    lines = err.splitlines()
+    assert f"agora-lease-conflict agora:{ulid}" in lines, err
+    assert not any(line.startswith("agora-upload-failed ") for line in lines), err
+
+
+def test_push_lost_refusal_prints_no_upload_failed(world, tmp_path, monkeypatch, capsys):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _write_lease(world, ulid, ME, NOW - 30)        # expired 30 s ago; still inside the slack
+    _edit_here(a, ulid)
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_LEASE_CONFLICT == 7, err
+    lines = err.splitlines()
+    assert f"agora-lease-conflict agora:{ulid}" in lines, err
+    assert not any(line.startswith("agora-upload-failed ") for line in lines), err
+
+
+def test_push_stale_base_refusal_prints_no_upload_failed(world, tmp_path, monkeypatch, capsys):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    lease.mark_seen(a, ulid)                       # managed, so the base check applies
+    b = machine(tmp_path, "b", monkeypatch)
+    cache.pull(b, [ulid], {})
+    folder = store.stage(b, _header(ulid, "B 先"), "## user\nB 先\n", b'{"v": 2}',
+                         update=True, kind="continue")
+    store.remember(b, folder)
+    assert store.upload_batch(store.Drive(b), b) == []
+    a = machine(tmp_path, "a", monkeypatch)
+    _edit_here(a, ulid)                            # built on the version Drive no longer has
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_LEASE_CONFLICT == 7, err
+    lines = err.splitlines()
+    assert f"agora-lease-conflict agora:{ulid}" in lines, err
+    assert not any(line.startswith("agora-upload-failed ") for line in lines), err
+
+
+def test_push_fresh_drive_directed_sessions_look_failure_prints_remote_offline_and_keeps_rc(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    # No sessions/ at all: the listing is None, so --not-exist-upload asks `_fresh_drive`.
+    for p in world.rglob("sessions"):
+        if p.is_dir():
+            shutil.rmtree(p)
+            break
+    # The root and both --dirs-only listings still answer; only the look at sessions/ itself fails.
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "gdrive:sessions/")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL_RC", "7")
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", "--not-exist-upload", f"agora:{ulid}")
+    assert code == cli.EXIT_ERROR == 2, err
+    offline_lines = [line for line in err.splitlines() if line.startswith("agora-remote-offline ")]
+    assert offline_lines == [f"agora-remote-offline agora:{ulid} rc=7"], err
+
+
+def test_push_late_outbox_entry_prints_upload_failed_from_is_dir_only(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+
+    def late_push_outbox(drive, paths, warn=store.warn, notices=False, *, selected=None):
+        _edit_here(a, ulid)        # lands after push's staged/left snapshot
+        return []
+
+    monkeypatch.setattr(store, "push_outbox", late_push_outbox)
+    monkeypatch.setattr(store, "upload_batch", lambda *args, **kwargs: [])
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_ERROR == 2, err
+    lines = err.splitlines()
+    assert lines.count(f"agora-upload-failed agora:{ulid}") == 1, err
+    assert not any(line.startswith("agora-remote-offline ") for line in lines), err
