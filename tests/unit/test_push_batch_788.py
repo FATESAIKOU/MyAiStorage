@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 from agora import cache, cli, deadline, header as h, store
@@ -129,9 +128,15 @@ def test_retry_after_partial_upload_new_vs_update(drive, monkeypatch):
         except store.DeadlineExceeded:
             pass
 
-    # Clear copies.log to observe what the retry sends
+    # Clear calls.log and copies.log to observe what the retry sends
+    (drive.parent / 'calls.log').unlink()
     (drive.parent / 'copies.log').unlink()
     assert cache.push(paths, [u_new], {}) == (1, 0)
+    # M1: new session retry's copy call must include --ignore-times
+    retry_calls = [json.loads(c) for c in _calls(drive)]
+    copy_calls = [c for c in retry_calls if 'copy' in c]
+    assert copy_calls and all('--ignore-times' in c for c in copy_calls), copy_calls
+
     retry_new_copies = _copies(drive)
     files_sent = [f for row in retry_new_copies for f in row['files']]
     names = [f.get('path') or f.get('name') or '' for f in files_sent]
@@ -150,21 +155,24 @@ def test_retry_after_partial_upload_new_vs_update(drive, monkeypatch):
     store.stage(paths, h_upd, '## user\nv2\n', raw_v2)
     (paths.outbox / u_upd / '.update').touch()
 
-    now[0] = 0.0
-    d2 = deadline.Deadline(1.0, clock=lambda: now[0])
+    # M2: .update interrupted with only 1 of 2 new segments landed on Drive
+    def partial_raw_then_fail(drv, p, files, **kw):
+        if any(not f.endswith('/session.md') for f in files):
+            assert len(files) >= 2, files
+            orig_copy(drv, p, files[:1], **kw)
+            raise store.StoreError('simulated partial segment upload')
+        orig_copy(drv, p, files, **kw)
+
     with monkeypatch.context() as m:
-        m.setattr(store, '_copy_batch', expire_after_raw)
-        try:
-            cache.push(paths, [u_upd], {}, deadline=d2)
-        except store.DeadlineExceeded:
-            pass
+        m.setattr(store, '_copy_batch', partial_raw_then_fail)
+        assert cache.push(paths, [u_upd], {}) == (0, 1)
 
     (drive.parent / 'copies.log').unlink()
     assert cache.push(paths, [u_upd], {}) == (1, 0)
     retry_upd_copies = _copies(drive)
     upd_files_sent = [f for row in retry_upd_copies for f in row['files']]
     upd_names = [f.get('path') or f.get('name') or '' for f in upd_files_sent]
-    # .update retry only sends session.md (segments were already on Drive from the interrupted run)
+    # .update retry only sends the 1 remaining missing segment + session.md
     assert sum(1 for n in upd_names if n.endswith('.md')) == 1
-    assert sum(1 for n in upd_names if not n.endswith('.md')) == 0
+    assert sum(1 for n in upd_names if not n.endswith('.md')) == 1
     assert all(f['size'] > 0 for f in upd_files_sent)

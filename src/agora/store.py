@@ -3099,7 +3099,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             shutil.rmtree(batch_dir, ignore_errors=True)
 
     if not entries:
-        return left
+        return sorted(left)
     with drive.stage("確認列表"):
         remote = _listing_with_md5(drive)
         drive.check_deadline()

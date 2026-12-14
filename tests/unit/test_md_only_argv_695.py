@@ -1,7 +1,8 @@
-"""#695 J-695-35: an unmanaged session with no raw (a merge) pushes the same rclone calls as main.
+"""#695 J-695-35: an unmanaged session with no raw (a merge) pushes the expected rclone calls.
 
-Only `cache` and `store` are used here, nothing from #695, so the same file runs against main's
-source to pin the expected argv (the list below was recorded that way). The calls are read from
+自 #788 起與 main 不同：少一次確認整庫列表，不是協定差異。
+
+Only `cache` and `store` are used here, nothing from #695. The calls are read from
 the fake rclone's log; the per-machine `--config` path is normalised to `<CONF>`, the rest is as
 rclone was called. Nothing reaches real Drive.
 """
@@ -22,11 +23,10 @@ FAKE = Path(__file__).resolve().parent.parent / "fakes" / "fake_rclone.py"
 
 _BASE = ["--config", "<CONF>", "--ask-password=false", "--drive-root-folder-id", "agora"]
 
-#: What main calls for one edited mirror push of an unmanaged, raw-less session, in order (`<T>` is
-#: the test's temp dir, `<ULID>` the session): two whole listings, the session.md copy, then the
-#: one directed look after it. Recorded by running this file against main's source (J-695-35).
+#: What is called for one edited mirror push of an unmanaged, raw-less session, in order (`<T>` is
+#: the test's temp dir, `<ULID>` the session): one whole listing (自 #788 起與 main 不同：少一次確認整庫列表，不是協定差異),
+#: the session.md copy, then the one directed look after it.
 MAIN_MD_ONLY_PUSH: list[list[str]] = [
-    _BASE + ["lsjson", "gdrive:sessions", "-R", "--fast-list", "--hash"],
     _BASE + ["lsjson", "gdrive:sessions", "-R", "--fast-list", "--hash"],
     _BASE + ["copyto", "<T>/a/cache/sessions/<ULID>/session.md", "gdrive:sessions/<ULID>/session.md"],
     _BASE + ["lsjson", "gdrive:sessions/<ULID>", "--hash", "--files-only"],
