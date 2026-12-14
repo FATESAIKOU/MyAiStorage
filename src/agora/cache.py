@@ -360,6 +360,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
     fresh: "bool | store.StoreError | None" = None     # `_fresh_drive`'s answer, asked at most once
     for k, agora_id in enumerate(wanted, 1):
         store.progress("push", k, len(wanted))
+        kind = ulid = ""
         try:
             drive.check_deadline("本機處理")
             kind, ulid = _split(agora_id, agents, upper=True)
@@ -372,17 +373,15 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             if isinstance(listing, store.StoreError):
                 from agora import publish      # #695 C-7: a lease seen here makes this 8, not just failed
                 publish.unverified_if_seen(paths, [ulid])
-                rc = listing.returncode if listing.returncode is not None else -1
-                print(f"agora-remote-offline agora:{ulid} rc={rc}", file=sys.stderr)
-                raise store.StoreError(f"連不上 Drive：{listing}")
+                raise store.StoreError(
+                    f"連不上 Drive：{listing}", returncode=listing.returncode
+                ) from listing
             if ulid in staged:
                 if ulid in left:
-                    print(f"agora-upload-failed agora:{ulid}", file=sys.stderr)
                     raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
             elif (paths.outbox / ulid).is_dir():
                 # sent in the same lock a moment ago, so if it is still here that round
                 # did not get through - and it was verified before it was deleted (H1)
-                print(f"agora-upload-failed agora:{ulid}", file=sys.stderr)
                 raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
             elif listing is None or ulid not in listing:
                 if not not_exist_upload:
@@ -408,10 +407,27 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             raise
         except Exception as e:      # one session must not stop the rest (review K5)
             failed += 1
+            if kind == "agora" and store._ULID_NAME.fullmatch(ulid):
+                offline = _offline_error(e)
+                if offline is not None:
+                    rc = offline.returncode if offline.returncode is not None else -1
+                    print(f"agora-remote-offline agora:{ulid} rc={rc}", file=sys.stderr)
+                if (ulid in staged and ulid in left) or (paths.outbox / ulid).is_dir():
+                    print(f"agora-upload-failed agora:{ulid}", file=sys.stderr)
             _line(f"{agora_id} 傳不上去：{e}")
     drive.check_deadline("本機處理")
     return done, failed
 
+
+
+def _offline_error(exc: BaseException) -> store.StoreError | None:
+    """Return the underlying offline StoreError if `exc` (or its __cause__) is one."""
+    cur: BaseException | None = exc
+    while cur is not None:
+        if isinstance(cur, store.StoreError) and store.classify(cur) == "offline":
+            return cur
+        cur = cur.__cause__
+    return None
 
 
 def _revive_count(paths: store.Paths, wanted: list[str], agents: dict) -> int:
@@ -449,7 +465,7 @@ def _fresh_drive(drive: store.Drive, count: int) -> None:
     except store.DeadlineExceeded:
         raise
     except store.StoreError as e:
-        raise store.StoreError(refuse.format(why=e)) from None
+        raise store.StoreError(refuse.format(why=e), returncode=e.returncode) from e
     except ValueError as e:
         raise store.StoreError(refuse.format(why=f"Drive 的回應讀不懂：{e}")) from None
     if any(isinstance(e, dict) and e.get("Name") == "sessions" for e in children):
@@ -462,7 +478,8 @@ def _fresh_drive(drive: store.Drive, count: int) -> None:
     if store._folder_state(look) != "gone":
         why = (f"直接查 sessions/ 也失敗（{look.error}）" if look.there is None
                else "直接查 sessions/ 還找得到它")
-        raise store.StoreError(refuse.format(why=why))
+        rc = look.error.returncode if look.error is not None else None
+        raise store.StoreError(refuse.format(why=why), returncode=rc) from look.error
     _line(f"Drive 上沒有 sessions/，將建立並上傳 {count} 個")
 
 
@@ -491,10 +508,11 @@ def _push_back(paths: store.Paths, drive: store.Drive, ulid: str,
             "Drive 上找不到 sessions/，不能確定它真的不在，這次不傳；稍後重試")
     look = store._directed_look(drive, ulid) if not fresh else store._Look(False, {})
     if look.there is None:
-        rc = look.error.returncode if look.error is not None and look.error.returncode is not None else -1
-        print(f"agora-remote-offline agora:{ulid} rc={rc}", file=sys.stderr)
+        rc = look.error.returncode if look.error is not None else None
         raise store.StoreError(
-            f"Drive 上查不動 {ulid}（{look.error}），不能確定它不在，這次不傳；下一次再試")
+            f"Drive 上查不動 {ulid}（{look.error}），不能確定它不在，這次不傳；下一次再試",
+            returncode=rc,
+        ) from look.error
     if look.there:
         if look.files:
             raise store.StoreError(

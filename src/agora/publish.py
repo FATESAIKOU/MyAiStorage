@@ -88,8 +88,9 @@ def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5:
     Raises LeaseError (a StoreError, so the existing failure paths keep working). An unmanaged
     session, or one with no session on Drive, is the existing rules' business (no change).
     """
+    errors: dict[str, lease.LeaseError] = {}
     try:
-        managed, remote, code = lease.gate(drive, paths, [(ulid, listed)])[ulid]
+        managed, remote, code = lease.gate(drive, paths, [(ulid, listed)], errors=errors)[ulid]
     except (OSError, ValueError):
         REFUSED[ulid] = "unverified"
         raise lease.LeaseError("unverified") from None
@@ -97,7 +98,8 @@ def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5:
         code = "unverified"
     if code is not None:
         REFUSED[ulid] = code
-        raise lease.LeaseError(code)
+        # `from errors.get(ulid)`: a failed look stays the cause, so push can still say offline (#792)
+        raise lease.LeaseError(code) from errors.get(ulid)
 
 
 def _seen_here(paths: store.Paths, ulid: str) -> bool:

@@ -3,11 +3,16 @@ import re
 
 import pytest
 
-from agora import cache, cli, fingerprint, lease, store
-from test_lease_exit_695 import _edit_here, _new, _run, machine, world  # noqa: F401
+from agora import cache, cli, fingerprint, header as h, lease, store
+from test_lease_exit_695 import _edit_here, _header, _new, _run, machine, world  # noqa: F401
 
 
 OFFLINE_LINE_RE = re.compile(r"^agora-remote-offline agora:([0-9A-Z]{26}) rc=-?\d+$")
+
+
+@pytest.fixture(autouse=True)
+def _fake_rclone_is_offline(monkeypatch):
+    monkeypatch.setattr(store, "OFFLINE_WORDS", store.OFFLINE_WORDS + ("injected failure",))
 
 
 def test_push_offline_without_mark_prints_remote_offline_and_exits_2(world, tmp_path, monkeypatch, capsys):
@@ -98,3 +103,160 @@ def test_capabilities_reports_push_machine_readable_failures():
     caps = fingerprint.capabilities_payload()["capabilities"]
     assert caps["version"] == 12
     assert caps["push_machine_readable_failures"] is True
+
+
+def test_push_chunked_list_one_failure_without_mark_prints_remote_offline_and_exits_2(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    # Directed list_one for `ulid` fails after whole-library listing succeeds.
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", f"sessions/{ulid}")
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_ERROR == 2, err
+    offline_lines = [line for line in err.splitlines() if line.startswith("agora-remote-offline ")]
+    assert len(offline_lines) == 1, err
+    m = OFFLINE_LINE_RE.fullmatch(offline_lines[0])
+    assert m and m.group(1) == ulid, err
+
+
+def test_push_chunked_list_one_failure_with_mark_prints_remote_offline_and_exits_8(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    lease.mark_seen(a, ulid)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", f"sessions/{ulid}")
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_LEASE_UNVERIFIED == 8, err
+    offline_lines = [line for line in err.splitlines() if line.startswith("agora-remote-offline ")]
+    assert len(offline_lines) == 1, err
+    m = OFFLINE_LINE_RE.fullmatch(offline_lines[0])
+    assert m and m.group(1) == ulid, err
+    assert f"agora-lease-unverified agora:{ulid}" in err.splitlines()
+
+
+def test_push_md_only_managed_directed_look_failure_prints_remote_offline_and_exits_8(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    # A merge has no raw at all: the push is session.md alone, through `lease._look`.
+    ulid = h.new_ulid()
+    folder = store.stage(a, _header(ulid, "只有 md"), "## user\n只有 md\n", None)
+    store.remember(a, folder)
+    assert store.upload_batch(store.Drive(a), a) == []
+    cache.pull(a, [ulid], {})
+    lease.mark_seen(a, ulid)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", f"sessions/{ulid}")
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_LEASE_UNVERIFIED == 8, err
+    offline_lines = [line for line in err.splitlines() if line.startswith("agora-remote-offline ")]
+    assert len(offline_lines) == 1, err
+    m = OFFLINE_LINE_RE.fullmatch(offline_lines[0])
+    assert m and m.group(1) == ulid, err
+    assert f"agora-lease-unverified agora:{ulid}" in err.splitlines()
+
+
+def test_push_mirror_copy_failure_prints_remote_offline_and_exits_2(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_ERROR == 2, err
+    offline_lines = [line for line in err.splitlines() if line.startswith("agora-remote-offline ")]
+    assert len(offline_lines) == 1, err
+    m = OFFLINE_LINE_RE.fullmatch(offline_lines[0])
+    assert m and m.group(1) == ulid, err
+
+
+def test_push_fresh_drive_refusal_prints_remote_offline_and_exits_2(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    import shutil
+    # Remove sessions/ on Drive so listing is None and --not-exist-upload calls _fresh_drive.
+    for p in world.rglob("sessions"):
+        if p.is_dir():
+            shutil.rmtree(p)
+            break
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "--dirs-only")
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", "--not-exist-upload", f"agora:{ulid}")
+    assert code == cli.EXIT_ERROR == 2, err
+    offline_lines = [line for line in err.splitlines() if line.startswith("agora-remote-offline ")]
+    assert len(offline_lines) == 1, err
+    m = OFFLINE_LINE_RE.fullmatch(offline_lines[0])
+    assert m and m.group(1) == ulid, err
+
+
+def test_push_non_offline_store_error_does_not_print_remote_offline(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    # rc=0 undecodable reply -> classify() returns "other", not "offline"
+    monkeypatch.setattr(
+        store,
+        "_listing_with_md5",
+        lambda drive: store.StoreError("rclone 的輸出不是可解碼的 UTF-8 文字（讀不懂，沒有定論）"),
+    )
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_ERROR == 2, err
+    assert not any(line.startswith("agora-remote-offline ") for line in err.splitlines()), err
+
+
+def test_push_outbox_and_whole_listing_failure_prints_both_lines(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _edit_here(a, ulid)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_ERROR == 2, err
+    lines = err.splitlines()
+    assert any(OFFLINE_LINE_RE.fullmatch(line) and ulid in line for line in lines), err
+    assert f"agora-upload-failed agora:{ulid}" in lines, err
+
+
+def test_push_deadline_exceeded_does_not_print_remote_offline_and_exits_11(
+    world, tmp_path, monkeypatch, capsys
+):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    monkeypatch.setattr(
+        store,
+        "_push_chunked",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            store.DeadlineExceeded("逾時", op="列表", budget=1.0, elapsed=2.0)
+        ),
+    )
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_DEADLINE == 11, err
+    assert not any(line.startswith("agora-remote-offline ") for line in err.splitlines()), err
+    assert not any(line.startswith("agora-upload-failed ") for line in err.splitlines()), err
