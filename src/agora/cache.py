@@ -294,7 +294,6 @@ def _pull_agora(paths: store.Paths, drive: store.Drive, index: store.Index,
     store.index_file(index, paths.mirror / ulid / "session.md")   # searchable again
 
 
-
 DIRECTED_PUSH_MAX = 16
 
 
