@@ -373,9 +373,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             if isinstance(listing, store.StoreError):
                 from agora import publish      # #695 C-7: a lease seen here makes this 8, not just failed
                 publish.unverified_if_seen(paths, [ulid])
-                raise store.StoreError(
-                    f"連不上 Drive：{listing}", returncode=listing.returncode
-                ) from listing
+                raise store.StoreError(f"連不上 Drive：{listing}") from listing
             if ulid in staged:
                 if ulid in left:
                     raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
@@ -469,7 +467,7 @@ def _fresh_drive(drive: store.Drive, count: int) -> None:
     except store.DeadlineExceeded:
         raise
     except store.StoreError as e:
-        raise store.StoreError(refuse.format(why=e), returncode=e.returncode) from e
+        raise store.StoreError(refuse.format(why=e)) from e
     except ValueError as e:
         raise store.StoreError(refuse.format(why=f"Drive 的回應讀不懂：{e}")) from None
     if any(isinstance(e, dict) and e.get("Name") == "sessions" for e in children):
@@ -512,10 +510,8 @@ def _push_back(paths: store.Paths, drive: store.Drive, ulid: str,
             "Drive 上找不到 sessions/，不能確定它真的不在，這次不傳；稍後重試")
     look = store._directed_look(drive, ulid) if not fresh else store._Look(False, {})
     if look.there is None:
-        rc = look.error.returncode if look.error is not None else None
         raise store.StoreError(
-            f"Drive 上查不動 {ulid}（{look.error}），不能確定它不在，這次不傳；下一次再試",
-            returncode=rc,
+            f"Drive 上查不動 {ulid}（{look.error}），不能確定它不在，這次不傳；下一次再試"
         ) from look.error
     if look.there:
         if look.files:

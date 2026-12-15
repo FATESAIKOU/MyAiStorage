@@ -101,6 +101,26 @@ def test_push_outbox_still_present_prints_upload_failed(world, tmp_path, monkeyp
     assert failed_lines == [f"agora-upload-failed agora:{ulid}"], err
 
 
+def test_push_outbox_batch_upload_failure_prints_upload_failed_not_remote_offline(
+    world, tmp_path, monkeypatch, capsys
+):
+    # 現況，#797 會改：outbox 批次的 copy 失敗被 upload_batch 吞成「仍在 outbox」，
+    # 到不了 push 的逐 id 出口，所以只有 upload-failed、沒有 remote-offline。
+    # （`injected failure` 由 autouse fixture 加進 OFFLINE_WORDS，copy 的 stderr 帶離線字樣。）
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _edit_here(a, ulid)                    # 這筆進 outbox，交給批次上傳
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")
+    capsys.readouterr()
+
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == cli.EXIT_ERROR == 2, err
+    lines = err.splitlines()
+    assert lines.count(f"agora-upload-failed agora:{ulid}") == 1, err
+    assert not any(line.startswith("agora-remote-offline ") for line in lines), err
+
+
 def test_capabilities_reports_push_machine_readable_failures():
     caps = fingerprint.capabilities_payload()["capabilities"]
     assert caps["version"] == 12

@@ -205,7 +205,7 @@ agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session
 |---|---|
 | 0 | 成功 |
 | 1 | 做不到：找不到 id、沒有訊息可匯入、merge 少於兩個、delete 沒加 `--yes`、有子 Session、delete 有正在接續的而跳過（全部都被鎖住也是，訊息說明沒有刪除任何東西；背景上傳器起不來時仍是 3） |
-| 2 | 錯誤：標頭、Drive、agent 匯出失敗或非預期的錯誤，以及指令用法錯誤。`agora push` 失敗時每個受影響 id 另印機器行（不改 exit code）：離線為 `agora-remote-offline agora:<ULID> rc=<n>`（涵蓋整庫與定向列表、以及鏡像 push 的 copy；outbox 批次逐筆上傳的 copy 失敗沒有這一行，只有下一個 marker），entry 仍留在 outbox 且不是租約拒絕時印 `agora-upload-failed agora:<ULID>`；租約拒絕的 id 只留它的 `agora-lease-*`。租約 marker 之後另印一行 JSON `{"id": "agora:<ULID>", "code": "<occupied／lost／stale-base／unverified>"}` |
+| 2 | 錯誤：標頭、Drive、agent 匯出失敗或非預期的錯誤，以及指令用法錯誤。`agora push` 失敗時每個受影響 id 另印機器行（不改 exit code）：離線為 `agora-remote-offline agora:<ULID> rc=<n>`（涵蓋整庫與定向列表、以及鏡像 push 的 copy；outbox 批次逐筆上傳的 copy 失敗沒有這一行，只有下一個 marker），entry 仍留在 outbox 且不是租約拒絕時印 `agora-upload-failed agora:<ULID>`；租約拒絕的 id 不印 `agora-upload-failed`（仍可能印 `agora-remote-offline` 與 `agora-lease-*`）。租約 marker 為 `agora-lease-conflict agora:<ULID>`（exit 7）或 `agora-lease-unverified agora:<ULID>`（exit 8）；同一輪兩者都有時 exit 8 優先於 7，之後另印一行 JSON `{"id": "agora:<ULID>", "code": "<occupied／lost／stale-base／unverified>"}` |
 | 3 | 還在 outbox（背景上傳器起不來，或 `AGORA_UPLOAD=inline` 時這一輪沒送完） |
 | 4 | 這個 Session 正在接續中（同一台機器有另一個 `continue` 在寫回它）：說明之前先印一行 `agora-locked <agora id>`，呼叫方用它分辨（409）；`--fork` 不受影響 |
 | 5 | `continue` 的 agent 子行程死掉（`returncode != 0`，130／143／-2／-15 除外，見下）：寫回照做，stderr 印一行 `agora-agent-failed rc=<原碼>`；寫回成功回 5，寫回失敗回 3（同樣印那一行） |
