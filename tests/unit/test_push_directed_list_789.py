@@ -107,7 +107,7 @@ def test_c1_skip_listing_and_list_one_counts_unmanaged_and_managed(world, tmp_pa
 
 
 def test_c1_mixed_fallback_conditions(world, tmp_path, monkeypatch):
-    """C-1(c,d,e,f,g): 混合無 mirror/staged/outbox/trash/超限/0筆退回整庫；無效id仍略過。"""
+    """C-1(c,d,e,f,g): 混合無 mirror/trash/超限退回整庫；無效id、0筆有效id都不列（#787 C-1(b2)）。"""
     a = _machine(tmp_path, "a", monkeypatch)
     u_ok = _new_chunked(a, "ok")
 
@@ -116,10 +116,13 @@ def test_c1_mixed_fallback_conditions(world, tmp_path, monkeypatch):
     assert cache.push(a, [u_ok, "bad-id"], {}) == (1, 1)
     assert _count_whole(_calls(tmp_path)[before:]) == 0
 
-    # (e) 0 valid agora ULIDs -> does not skip
+    # (e) 0 valid agora ULIDs -> #787 C-1(b2)：一筆能查的都沒有，整庫列表也不列了。
+    #     判斷契約不動：`_can_skip_listing` 仍然回 False（#799 C-1(e)），變的是 push
+    #     不再拿一次沒有使用者可讀的列表。
     before = len(_calls(tmp_path))
     assert cache.push(a, ["bad-id"], {}) == (0, 1)
-    assert _count_whole(_calls(tmp_path)[before:]) == 1
+    assert _count_whole(_calls(tmp_path)[before:]) == 0
+    assert cache._can_skip_listing(a, set(), set(), False) is False
 
     # (c1) valid mirror + no mirror session.md -> fallback to whole listing
     u_no_mirror = h.new_ulid()
@@ -128,8 +131,9 @@ def test_c1_mixed_fallback_conditions(world, tmp_path, monkeypatch):
     assert _count_whole(_calls(tmp_path)[before:]) == 1
 
     # (c2) no mirror + in outbox -> fallback to whole listing. `u_outbox` has no mirror
-    # `session.md`, so what refuses here is the "no mirror" check, not the outbox one; the
-    # outbox check itself is test_c1_outbox_entry_falls_back_to_whole_listing below.
+    # `session.md`, so what refuses here is the "no mirror" check; "in the outbox" is no
+    # longer a refusal reason (#787 C-1) - the per-id guard below decides it
+    # (test_c1_outbox_entry_arrived_late_skips_listing_and_is_not_pushed).
     u_outbox = h.new_ulid()
     (a.outbox / u_outbox).mkdir(parents=True, exist_ok=True)
     before = len(_calls(tmp_path))
@@ -158,12 +162,13 @@ def test_c1_mixed_fallback_conditions(world, tmp_path, monkeypatch):
     assert _count_whole(_calls(tmp_path)[before:]) == 1
 
 
-def test_c1_outbox_entry_falls_back_to_whole_listing(world, tmp_path, monkeypatch, capsys):
-    """C-1(c): 有效 mirror，但 outbox 內有該 ulid（目錄裡有東西）-> 退回整庫列表，這一筆不送。
+def test_c1_outbox_entry_arrived_late_skips_listing_and_is_not_pushed(world, tmp_path, monkeypatch, capsys):
+    """C-1(h')（前身 #799 review S2-2）：快照之後才 stage 進來的版本 ⇒ 不列整庫、不上傳。
 
-    `push` 的 outbox 快照（`store.outbox_ulids`）在送出之前，`_can_skip_listing` 在送出之後
-    才再看一次 outbox。這裡讓另一個行程在 `_arrived_late` 檢查完的那一刻 stage 同一筆進來
-    （快照之後、`_can_skip_listing` 之前），正是那條守門要擋下來的情境。
+    方向改了（#787 C-1）：以前 `_can_skip_listing` 一看到 `outbox/<ULID>` 就退回整庫列表；
+    現在略過判斷不再讀 outbox，改由逐筆的 `store.waiting_ulids` 在送出前擋下（這正是
+    push_outbox 快照看不到、另一個行程在 `_arrived_late` 之後才放進來的版本）。
+    整庫列表 0 次、定向列表 0 次，Drive 一個位元組都不動。
     """
     a = _machine(tmp_path, "a", monkeypatch)
     u = _new_chunked(a, "outbox-late")
@@ -189,16 +194,23 @@ def test_c1_outbox_entry_falls_back_to_whole_listing(world, tmp_path, monkeypatc
     assert cache.push(a, [u], {}) == (0, 1)
     made = _calls(tmp_path)[before:]
     assert answered == [False], answered
-    assert _count_whole(made) == 1, made        # 退回整庫列表，只列一次
-    assert _count_list_one(made, u) == 0, made  # 沒有走定向列表
+    assert _count_whole(made) == 0, made        # 不再退回整庫列表（#787 C-1）
+    assert _count_list_one(made, u) == 0, made  # 也沒有走定向列表：逐筆守門先擋下
     err = capsys.readouterr().err
     assert "還沒上傳成功，仍在 outbox" in err, err
     assert f"agora-upload-failed agora:{u}" in err, err
     assert (a.outbox / u / "session.md").is_file()   # 排隊中的那一版還在，沒有被送出去
 
 
-def test_c1_staged_entry_falls_back_to_whole_listing(world, tmp_path, monkeypatch, capsys):
-    """C-1(c): 有效 mirror，但 ulid 在 staged -> 退回整庫列表（快照在送出之後仍然擋下略過）。"""
+def test_c1_staged_entry_is_published_once_and_not_pushed_again(world, tmp_path, monkeypatch, capsys):
+    """C-1（S2）：ulid 在 staged、這一輪 outbox 已把它送上去 ⇒ 不再列整庫、也不做 mirror push。
+
+    方向改了（#787 C-1）：以前「在 push 開始的快照裡」是退回整庫列表的理由，理由是
+    「退回整庫才不會用 mirror 的舊版蓋掉剛送上去的新版」；現在的理由是「這一輪已發布
+    ⇒ 不做 look、也不做 mirror push」（H1 已在它離開 outbox 前驗過 md5，而
+    `_push_chunked` 會無條件重送整份 session.md）。剩下的整庫列表只有 update 自己那
+    3 次（送出前、copy 前、確認），cache.push 自己 0 次。
+    """
     a = _machine(tmp_path, "a", monkeypatch)
     u = _new_chunked(a, "staged")
     # 同一筆的新版本排進 outbox（`.update`：對 Drive 上已有的版本做修改），這一輪 push 送出它
@@ -210,12 +222,13 @@ def test_c1_staged_entry_falls_back_to_whole_listing(world, tmp_path, monkeypatc
     before = len(_calls(tmp_path))
     assert cache.push(a, [u], {}) == (1, 0)
     made = _calls(tmp_path)[before:]
-    # 這一輪送出去了、outbox 清空；staged 是送出前的快照，仍然讓略過模式退回去
+    # 這一輪送出去了、outbox 清空
     assert not (a.outbox / u).exists()
-    # 上傳那一輪自己的 3 次列表（.update：送出前、copy 前、確認）＋ 退回的整庫列表 1 次
-    assert _count_whole(made) == 4, made
+    # update 自己那 3 次；第 4 次會是 cache.push 自己的（#787 C-1 之後沒有了）
+    assert _count_whole(made) == 3, made
+    # 本輪已發布 ⇒ 沒有 look、沒有 mirror push（也就沒有第二次 session.md 的 copy）
     assert _count_list_one(made, u) == 0, made
-    # 退回整庫列表之後才不會拿 mirror 的舊版蓋掉剛送上去的新版
+    # 雲端是剛送上去的新版，不是 mirror 的舊版
     assert "v2" in (world / "agora" / "sessions" / u / "session.md").read_text(encoding="utf-8")
 
 
