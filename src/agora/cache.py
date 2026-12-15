@@ -299,15 +299,20 @@ DIRECTED_PUSH_MAX = 16
 
 def _can_skip_listing(paths: store.Paths, selected: set[str], staged: set[str],
                       not_exist_upload: bool) -> bool:
-    """Return True only when every selected session can safely use directed look."""
+    """Return True only when every selected session can safely use directed look.
+
+    `staged` - the outbox as it was taken before this round's send - is no longer a
+    refusal reason (#787 C-1): that snapshot cannot tell "still waiting" from "this
+    round published it", and refusing every staged id kept push on the whole listing
+    for its two most common paths (import and an append). What is really waiting is
+    asked per id, at the moment of the decision, in the loop below
+    (`store.waiting_ulids`); the snapshot only says which ids the outbox pass took.
+    """
     if not_exist_upload or not (1 <= len(selected) <= DIRECTED_PUSH_MAX):
         return False
     trash = store.queued_for_trash(paths)
     for ulid in selected:
-        if (ulid in staged
-                or (paths.outbox / ulid).is_dir()
-                or ulid in trash
-                or not (paths.mirror / ulid / "session.md").is_file()):
+        if ulid in trash or not (paths.mirror / ulid / "session.md").is_file():
             return False
     return True
 
@@ -372,10 +377,12 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
     if left:
         _line(f"outbox 還有 {len(left)} 筆沒上傳成功")
     skip_listing = _can_skip_listing(paths, selected, staged, not_exist_upload)
-    if not skip_listing:
+    if selected and not skip_listing:
         with drive.stage("列表"):
             listing = store._listing_with_md5(drive)   # offline: every id here fails, and says so
     else:
+        # #787 C-1(b2): with no valid id there is nothing a listing could answer - every id
+        # given is rejected before it would be read - so Drive is not listed at all.
         listing = None
     done = failed = 0
     fresh: "bool | store.StoreError | None" = None     # `_fresh_drive`'s answer, asked at most once
@@ -392,13 +399,21 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             if ulid in store.queued_for_trash(paths):   # M5/N10: on its way to the trash
                 raise store.StoreError(f"{agora_id} 正在刪除，不能 push")
             if skip_listing:
-                if (paths.outbox / ulid).is_dir():
-                    # #799 中-2: staged after `_can_skip_listing` had answered (another process's
-                    # `stage`, cli.py:295-298 - the mirror only catches up in the `remember` that
-                    # follows it). Drive has never confirmed this version, so the mirror is not
-                    # what to send: the whole-listing branch says exactly this at cache.py:416
-                    # (review S2-2). Its `ulid in staged` half needs no counterpart here, because
-                    # `_can_skip_listing` already refuses an id that was in the snapshot.
+                if ulid in staged and ulid not in left:
+                    # #787 C-1: this round's outbox pass published this version and Drive's
+                    # own md5 verified it before the entry left the outbox (H1), so there is
+                    # nothing to send here. A look plus `_push_mirrored` would put the mirror's
+                    # copy up as well - the second 39.5 MB of the design's §1.2 - and the
+                    # mirror may well be the older one. The whole-listing branch answers the
+                    # same for `ulid in staged` (cache.py:421-423).
+                    done += 1
+                    continue
+                if (ulid in staged and ulid in left) or _waiting(paths, ulid):
+                    # #799 review S2-2 / #787 C-1(h'): Drive has not confirmed this version -
+                    # this round's pass left it waiting, a `stage` landed after the snapshot,
+                    # or an uploader set it aside as `.done-` to compare right now (the three
+                    # shapes `waiting_ulids` knows, design #613). Sending its mirror would put
+                    # an unconfirmed - and possibly older - version over the cloud.
                     raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
                 with drive.stage("列表"):
                     look = store._directed_look(drive, ulid)
@@ -458,7 +473,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                 # A refused id (7/8) keeps only its lease marker: "upload failed" would send a
                 # retry at a version the lease gate just said not to retry (review 792-2 中-1).
                 if ulid not in publish.REFUSED and (
-                        (ulid in staged and ulid in left) or (paths.outbox / ulid).is_dir()):
+                        (ulid in staged and ulid in left) or _waiting(paths, ulid)):
                     print(f"agora-upload-failed agora:{ulid}", file=sys.stderr)
             _line(f"{agora_id} 傳不上去：{e}")
     drive.check_deadline("本機處理")

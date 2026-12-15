@@ -246,9 +246,14 @@ def test_push_non_offline_store_error_does_not_print_remote_offline(
     assert not any(line.startswith("agora-remote-offline ") for line in err.splitlines()), err
 
 
-def test_push_outbox_and_whole_listing_failure_prints_both_lines(
+def test_push_outbox_listing_failure_is_not_re_listed_and_prints_upload_failed(
     world, tmp_path, monkeypatch, capsys
 ):
+    # 方向改了（#787 C-1）：staged 的 id 不再讓 push 重列整庫，所以 outbox 那一輪的
+    # 列表失敗（V6）不會在 push 裡再失敗一次、也不會變成 remote-offline；它和 copy
+    # 失敗一樣被 upload_batch 吞成「仍在 outbox」，push 只印 upload-failed（與
+    # test_push_outbox_batch_upload_failure_prints_upload_failed_not_remote_offline
+    # 同一個方向）。離線的機器可讀出口仍由略過模式的逐筆 look 覆蓋（C-7）。exit 2 不變。
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})
@@ -259,8 +264,9 @@ def test_push_outbox_and_whole_listing_failure_prints_both_lines(
     code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
     assert code == cli.EXIT_ERROR == 2, err
     lines = err.splitlines()
-    assert lines.count(f"agora-remote-offline agora:{ulid} rc=1") == 1, err
     assert lines.count(f"agora-upload-failed agora:{ulid}") == 1, err
+    assert not any(line.startswith("agora-remote-offline ") for line in lines), err
+    assert (a.outbox / ulid).is_dir(), "the entry waits in the outbox"
 
 
 def test_push_deadline_exceeded_does_not_print_remote_offline_and_exits_11(
