@@ -74,7 +74,7 @@ def test_push_selected_in_outbox_still_confirms_and_keeps_md5_mismatch(drive, mo
     # The confirmation is the directed look, exactly once for the one entry. A whole
     # listing is only what cache.push itself still does before PR-1 (#815) lands.
     assert looks == [uid], f'directed confirmation expected once, got {looks}'
-    assert len(_full_listings(_calls(drive))) <= 1, _full_listings(_calls(drive))
+    assert len(_full_listings(_calls(drive))) == 1, _full_listings(_calls(drive))
 
 
 def test_push_lock_held_by_other_process_hits_deadline_exit_11(drive, monkeypatch, capsys):

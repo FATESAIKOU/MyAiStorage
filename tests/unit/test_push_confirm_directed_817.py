@@ -17,12 +17,17 @@ Every call is the fake rclone (`tests/fakes/fake_rclone.py`); counts come from i
 """
 
 import json
+import os
+import shutil
 import sys
+import time
 from pathlib import Path
 
+import pytest
+
 from agora import lease, publish, store
-from test_segment_write import (FAKE, _drive_folder, _stage, _update_session,  # noqa: F401
-                                data_of, env)
+from test_segment_write import (FAKE, _drive_folder, _drive_names, _log, _stage,  # noqa: F401
+                                _update_session, data_of, env)
 
 
 def _calls(env: Path) -> list[list[str]]:
@@ -87,10 +92,14 @@ def test_c2_confirmation_is_directed_and_keeps_md5_gate(env, monkeypatch):
 
 def test_c3_update_confirmation_uses_one_flat_listing(env):
     """C-3: an update round takes the IDs from one `--dirs-only` call (the spec's source),
-    makes no `--stat` call, and invents no `folder_id_of`."""
+    makes no `--stat` call, and invents no `folder_id_of`; a round without an update
+    makes no flat listing at all."""
     paths = store.Paths.from_env()
     ulid, _ = _stage(paths, data_of(2))
-    assert store.upload_batch(store.Drive(paths), paths) == []      # a new session: no flat listing
+    before = len(_calls(env))
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    made = _calls(env)[before:]
+    assert _flat(made) == [], f"沒有 update 的回合 0 次一層列表：{made}"
     _update_session(paths, env, ulid, "第二版")
     before = len(_calls(env))
 
@@ -173,3 +182,178 @@ def test_c6_cloud_newer_same_answer_directed_and_whole(env, monkeypatch):
     assert publish.refuse(drive, paths, [(ulid, whole.get(ulid))], set()) == {ulid: "unverified"}
     assert publish.refuse(drive, paths, [(ulid, None)], set()) == {ulid: "unverified"}
     assert store.md5_file(cloud) == cloud_md5
+
+
+# --- C-2(a): the confirmation look has its own budget ------------------------------------------
+
+
+def _slow_look(monkeypatch, ulid: str, seconds: int) -> None:
+    """Make one `lsjson gdrive:sessions/<ULID>` (the confirmation look) take `seconds`."""
+    monkeypatch.setenv("FAKE_RCLONE_DELAY_MATCH", f"sessions/{ulid}")
+    monkeypatch.setenv("FAKE_RCLONE_DELAY_SECONDS", str(seconds))
+    monkeypatch.setenv("FAKE_RCLONE_DELAY_COUNT", "1")
+
+
+def test_c2_slow_but_successful_look_still_confirms(env, monkeypatch):
+    """C-2(a): the confirmation look may take its own 60 seconds; the sync budget is not it.
+
+    A 3-second look with `AGORA_LOOK_TIMEOUT_SECONDS=1` (the speculative look's cap) still
+    confirms: the entry leaves the outbox, Drive keeps exactly what was sent, there is one
+    look and no second copy."""
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(2))
+    sent_md5 = store.md5_file(paths.outbox / ulid / "session.md")
+    monkeypatch.setenv("AGORA_LOOK_TIMEOUT_SECONDS", "1")
+    _slow_look(monkeypatch, ulid, 3)
+    before = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    made = _calls(env)[before:]
+    assert len(_looks(made, ulid)) == 1, f"確認恰一次定向查詢：{made}"
+    assert ulid not in store.outbox_ulids(paths)
+    assert store.md5_file(_drive_folder(env, ulid) / "session.md") == sent_md5
+    sessions_sent = [row for row in _log(env, "copies.log")
+                     if any(f["name"].endswith("/session.md") for f in row["files"])]
+    assert len(sessions_sent) == 1, f"沒有第二次 copy：{sessions_sent}"
+
+
+def test_c2_look_over_its_own_cap_waits(env, monkeypatch):
+    """C-2(a) fail closed: with `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS=1`, a 3-second look is
+    a look that said nothing; the entry stays and the existing words are said."""
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(2))
+    sent_md5 = store.md5_file(paths.outbox / ulid / "session.md")
+    monkeypatch.setenv("AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS", "1")
+    _slow_look(monkeypatch, ulid, 3)
+    said: list[str] = []
+
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert left == [ulid] and ulid in store.outbox_ulids(paths)
+    assert any(f"{ulid} 沒能確認，留在 outbox 下一輪再試" in s and "超過 1 秒" in s
+               for s in said), said
+    # the copy did land; only the confirmation gave up
+    assert store.md5_file(_drive_folder(env, ulid) / "session.md") == sent_md5
+
+
+def test_c2_bad_confirm_look_timeout_is_a_setting_error(env, monkeypatch):
+    """C-2(a): a bad `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS` is a setting error, not "not seen"."""
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(2))
+    monkeypatch.setenv("AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS", "abc")
+
+    with pytest.raises(store.StoreError) as info:
+        store.upload_batch(store.Drive(paths), paths)
+
+    assert "AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS" in str(info.value)
+    assert (paths.outbox / ulid).is_dir(), "設定錯不是「這筆沒了」"
+
+
+# --- C-2(b): the cleanup's ModTimes come from the confirmation look ----------------------------
+
+
+def _old_orphan(env: Path, ulid: str, age: float) -> str:
+    name = "seg-0099-0000-aaaaaaaaaaaa.part"
+    folder = _drive_folder(env, ulid)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(b"o")
+    old = time.time() - age
+    os.utime(folder / name, (old, old))
+    return name
+
+
+def test_c2_new_session_round_cleans_an_old_orphan(env):
+    """C-2(b): a new-session round (no `.update`) dates the segments from its own
+    confirmation look, so an orphan past the grace period goes in one batch delete."""
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(2))
+    orphan = _old_orphan(env, ulid, 7200)
+    before = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    made = _calls(env)[before:]
+    assert orphan not in _drive_names(env, ulid)
+    assert len([c for c in made if "delete" in c]) == 1, f"一次批次刪除：{made}"
+    assert "session.md" in _drive_names(env, ulid)
+
+
+def test_c2_new_session_round_keeps_a_fresh_orphan(env):
+    """C-2(b): inside `AGORA_RAW_ORPHAN_GRACE` it is another machine's, not ours to remove."""
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(2))
+    orphan = _old_orphan(env, ulid, 1)
+    before = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    made = _calls(env)[before:]
+    assert orphan in _drive_names(env, ulid), "寬限期內不刪"
+    assert not [c for c in made if "delete" in c], f"沒有東西要刪就不發 delete：{made}"
+
+
+def test_c2_list_one_carries_modtimes(env):
+    """C-2(b) shape: `list_one` is still the `{name: md5}` dict, and `.mtimes` has the dates."""
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(1))
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    files = store.Drive(paths).list_one(ulid)
+
+    assert isinstance(files, dict) and files == dict(files)
+    assert "session.md" in files.mtimes
+    assert files["session.md"] == store.md5_file(_drive_folder(env, ulid) / "session.md")
+
+
+# --- C-2(c): one failed look does not stop the other entry -------------------------------------
+
+
+def test_c2_one_failed_look_does_not_stop_the_other_entry(env, monkeypatch):
+    """C-2(c): two new sessions, one look fails - that one waits, the other still leaves."""
+    paths = store.Paths.from_env()
+    bad, _ = _stage(paths, data_of(1), "會被查失敗的")
+    good, _ = _stage(paths, data_of(1), "照常確認的")
+    real = store.Drive.list_one
+
+    def one_fails(self, looked_at, **kw):
+        if looked_at == bad:
+            raise store.StoreError("rclone lsjson 失敗（rc=1）：injected", returncode=1)
+        return real(self, looked_at, **kw)
+
+    monkeypatch.setattr(store.Drive, "list_one", one_fails)
+    said: list[str] = []
+
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert left == [bad], f"只有那一筆等下一輪：{left}"
+    assert bad in store.outbox_ulids(paths)
+    assert good not in store.outbox_ulids(paths), "另一筆照常離開 outbox"
+    assert any(f"{bad} 沒能確認" in s for s in said), said
+    assert (_drive_folder(env, good) / "session.md").is_file()
+
+
+# --- C-2(d): a folder that is not there says so ------------------------------------------------
+
+
+def test_c2_folder_absent_says_so(env, monkeypatch):
+    """C-2(d): a confirmation look that finds the folder gone is not an md5 mismatch; it
+    stays in the outbox (fail closed) with words that say what was seen."""
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(1))
+    real_copy = store._copy_batch
+
+    def copy_then_vanish(drive, p, names, **kw):
+        real_copy(drive, p, names, **kw)
+        if any(n.endswith("/session.md") for n in names):
+            shutil.rmtree(_drive_folder(env, ulid))
+
+    monkeypatch.setattr(store, "_copy_batch", copy_then_vanish)
+    monkeypatch.setenv("FAKE_RCLONE_NOT_FOUND_RC", "3")
+    said: list[str] = []
+
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert left == [ulid] and ulid in store.outbox_ulids(paths)
+    assert any(f"{ulid} 的資料夾不在 Drive 上" in s for s in said), said
+    assert not any("Drive 的 md5 與本機不符" in s for s in said), said

@@ -402,7 +402,10 @@ def test_an_ordinary_update_round_looks_only_to_confirm(world, tmp_path, monkeyp
     _edit(a, ulid, "正常更新")
     looks: list[str] = []
     real = store._directed_look
+    real_confirmation = store._confirmation_look
     monkeypatch.setattr(store, "_directed_look", lambda drive, u: looks.append(u) or real(drive, u))
+    monkeypatch.setattr(store, "_confirmation_look",
+                        lambda drive, u: looks.append(u) or real_confirmation(drive, u))
     assert _publish(a)[0] == []
     assert looks == [ulid], f"只有確認那一次定向查詢，租約檢查沒有加：{looks}"
 

@@ -141,7 +141,7 @@ def test_timeout_each_phase_keeps_unconfirmed_outbox(env, monkeypatch, phase):
     drive = store.Drive(paths, deadline=d)
     calls = []
     real_copy, real_listing = store._copy_batch, store._listing_with_md5
-    real_look = store._directed_look
+    real_look = store._confirmation_look
     def copy(drive, paths, names, **kw):
         calls.append(drive.stage_now)
         if drive.stage_now == phase:
@@ -161,7 +161,7 @@ def test_timeout_each_phase_keeps_unconfirmed_outbox(env, monkeypatch, phase):
         return real_look(drive, looked_at)
     monkeypatch.setattr(store, '_copy_batch', copy)
     monkeypatch.setattr(store, '_listing_with_md5', listing)
-    monkeypatch.setattr(store, '_directed_look', look)
+    monkeypatch.setattr(store, '_confirmation_look', look)
     with pytest.raises(store.DeadlineExceeded) as caught:
         store.upload_batch(drive, paths, selected={ulid})
     assert caught.value.op == phase
@@ -364,7 +364,7 @@ def test_slow_listing_model_stops_before_later_work(env, monkeypatch):
         clock.advance(110)
         return store._Look(True, {'session.md': 'present'})
     monkeypatch.setattr(store, '_listing_with_md5', list_slow)
-    monkeypatch.setattr(store, '_directed_look', look_slow)
+    monkeypatch.setattr(store, '_confirmation_look', look_slow)
     monkeypatch.setattr(store, '_ids_of', lambda *a: {ulid: 'folder'})
     monkeypatch.setattr(store, '_copy_batch', lambda *a, **kw: None)
     with pytest.raises(store.DeadlineExceeded):

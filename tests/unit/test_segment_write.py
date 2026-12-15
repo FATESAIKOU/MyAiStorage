@@ -884,9 +884,15 @@ def test_the_folder_id_is_written_before_the_copies_and_dropped_once_confirmed(e
 
 def test_confirmation_listing_that_loses_the_folder_does_not_revive_a_purged_session(env, monkeypatch):
     """#166: another machine purges the folder before our copy and our copies re-create it; the
-    confirmation listing then loses the folder, so the round stops at the md5 check and never
-    compares IDs. The next round used to see an ordinary live folder and carry on - undoing the
-    delete. The ID written before the copies gives it away."""
+    confirmation then finds the folder gone, so the round never confirms and never compares IDs.
+    The next round used to see an ordinary live folder and carry on - undoing the delete. The
+    ID written before the copies gives it away.
+
+    Where exactly it stops today: the confirmation's directed look does not lose the folder,
+    but the `--dirs-only` ID query does, because the fake's `FAKE_RCLONE_OMIT` filters that
+    listing too (#817 note; the fake's own docstring says it should only affect `-R`, which is
+    left for its own ticket). So the round stops at the folder-ID check, not the md5 check;
+    the assertions below do not care which of the two stopped it."""
     paths = store.Paths.from_env()
     ulid, _ = _stage(paths, data_of(2))
     store.upload_batch(store.Drive(paths), paths)

@@ -122,6 +122,10 @@ def _purge_raises_deadline(monkeypatch):
 
 
 def _purged_before_the_copy(paths, env, monkeypatch):
+    """A round whose folder is purged before the copies land; `FAKE_RCLONE_OMIT` then keeps the
+    round from confirming. It stops at the folder-ID query today, not the md5 check: the fake's
+    `FAKE_RCLONE_OMIT` also filters the `--dirs-only` listing (#817 note; its own docstring says
+    it should only affect `-R`, left for its own ticket). Either way this round is not confirmed."""
     ulid, _ = _stage(paths, data_of(2))
     store.upload_batch(store.Drive(paths), paths)
     _update_session(paths, env, ulid, "改過", data_of(2, tag=5))

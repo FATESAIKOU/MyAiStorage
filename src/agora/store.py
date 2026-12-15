@@ -33,7 +33,7 @@ import tempfile
 import time
 import unicodedata
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from agora import header as h
@@ -743,6 +743,20 @@ def classify(err: StoreError) -> str:
     return "other"
 
 
+class _Files(dict):
+    """`{file name: md5}`, and each file's Drive `ModTime` (#787 C-2(b)).
+
+    Exactly the `{name: md5}` a plain `dict` is, so every existing reader and any test
+    double that returns a plain dict still satisfies `Drive.list_one`'s interface; a
+    reader that needs the times uses `getattr(files, "mtimes", {})` and keeps undated
+    files, which is the safe direction (no time means no deletion).
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.mtimes: dict[str, str] = {}        # {file name: ModTime}; undated names are absent
+
+
 class Drive:
     """Thin wrapper over rclone. Never reads the token; rclone refreshes it."""
 
@@ -928,6 +942,10 @@ class Drive:
     def list_one(self, ulid: str, *, timeout: float | None = None) -> dict[str, str]:
         """{file name: md5} of `sessions/<ulid>`, one session folder's file list, as read from rclone.
 
+        The return value is `_Files`: still the `{name: md5}` mapping, and each file's
+        Drive `ModTime` in `.mtimes` (#787 C-2(b); a file rclone did not date is simply
+        not in there). The signature and the `{name: md5}` meaning are unchanged.
+
         rclone exited 0 but its output is not the file list this reads (not JSON, a
         non-list, an entry without a usable `Name`, a `Hashes` that is neither absent,
         null nor an object, a non-string md5, or JSON nested too deep): StoreError
@@ -940,7 +958,7 @@ class Drive:
             entries = json.loads(out or "[]")
             if not isinstance(entries, list):
                 raise ValueError("not a list")
-            files: dict[str, str] = {}
+            files = _Files()
             for e in entries:
                 if not isinstance(e, dict):
                     raise ValueError("entry is not an object")
@@ -954,6 +972,8 @@ class Drive:
                 if not isinstance(md5, str):
                     raise ValueError("md5 is not a string")
                 files[name] = md5
+                if isinstance(e.get("ModTime"), str) and e["ModTime"]:
+                    files.mtimes[name] = e["ModTime"]
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             raise StoreError("rclone lsjson 的回應讀不懂（不是檔案清單的 JSON）") from None
         return files
@@ -2149,17 +2169,21 @@ class _Look:
     `there` is True when rclone listed the folder, False when it says the folder
     itself is not there (rc=3, or the words older rclone builds print), and None when
     the look failed and says nothing either way. `files` is empty unless `there` is
-    True, and an empty `files` is not proof of anything (V6).
+    True, and an empty `files` is not proof of anything (V6). `mtimes` is
+    `{file name: ModTime}` for what rclone dated (#787 C-2(b)); a name it did not
+    date is simply not in there, and an undated segment is kept, never deleted.
     """
     there: bool | None
     files: dict[str, str]
     error: StoreError | None = None
+    mtimes: dict[str, str] = field(default_factory=dict)
 
 
 #: #600: how much of one sync may go to asking Drive about sessions the listing left out.
 MISSING_LOOKS_MAX = 30        # at most this many directed looks in one round
 MISSING_LOOK_BUDGET_S = 20    # ... or this many seconds, whichever comes first
 LOOK_TIMEOUT_S = 10           # one directed look gives up after this long (a failed look, not a deletion)
+CONFIRM_LOOK_TIMEOUT_S = 60   # one confirmation look gives up after this long (#787 C-2(a)): its cost is a resend
 MISSING_CURSOR = "missing-look"       # <state>/: the last ULID asked, so the next round carries on after it
 MISSING_LOCK = "missing-look.lock"    # <state>/: only one process asks at a time
 
@@ -2179,24 +2203,37 @@ def look_timeout() -> int:
     return _env_positive_int("AGORA_LOOK_TIMEOUT_SECONDS", LOOK_TIMEOUT_S)
 
 
+def confirm_look_timeout() -> int:
+    """`AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`: seconds one confirmation look may take (default 60).
+
+    Its own setting, not `AGORA_LOOK_TIMEOUT_SECONDS`: that budget guards a speculative
+    look whose failure costs a round, while a failed confirmation look sends the whole
+    version again (#787 C-2(a), design §6). Still bounded: the background uploader has
+    no deadline of its own (design §1).
+    """
+    return _env_positive_int("AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS", CONFIRM_LOOK_TIMEOUT_S)
+
+
 def _tick() -> float:
     """The clock the look budget runs on; a test swaps it."""
     return time.monotonic()
 
 
-def _directed_look(drive: Drive, ulid: str) -> _Look:
+def _look_at(drive: Drive, ulid: str, timeout: float | None) -> _Look:
     """One look at `sessions/<ulid>`: the one place that tells「不存在」from a failed look.
 
-    rclone says a folder is not there with rc=3 (and, in builds that do not set the
-    status, with "directory not found"). Everything else that goes wrong is a look
-    that failed, never a deletion: not seeing is not seeing it gone (V6). That includes
-    rclone exiting 0 with output `list_one` cannot read (#607 C-4), and output that is
-    not decodable text: `Drive._run` answers a StoreError for it, so this is a failed
-    look too (#634 C-1, C-8).
+    `timeout` is the caller's: how much a failed look of this kind costs decides its
+    budget (`_directed_look` for the speculative ones, `_confirmation_look` for #787's
+    confirmation). rclone says a folder is not there with rc=3 (and, in builds that do
+    not set the status, with "directory not found"). Everything else that goes wrong is
+    a look that failed, never a deletion: not seeing is not seeing it gone (V6). That
+    includes rclone exiting 0 with output `list_one` cannot read (#607 C-4), and output
+    that is not decodable text: `Drive._run` answers a StoreError for it, so this is a
+    failed look too (#634 C-1, C-8).
     """
-    timeout = look_timeout()  # a bad value is a setting error: raise, never "not seen"
     try:
-        return _Look(True, drive.list_one(ulid, timeout=timeout))
+        files = drive.list_one(ulid, timeout=timeout)
+        return _Look(True, files, None, getattr(files, "mtimes", {}))
     except DeadlineExceeded:
         raise                       # #744 C-5: the command's budget is gone - not "failed", never "gone"
     except StoreError as e:
@@ -2204,6 +2241,23 @@ def _directed_look(drive: Drive, ulid: str) -> _Look:
         if e.returncode == 3 or "directory not found" in str(e):
             return _Look(False, {}, e)
         return _Look(None, {}, e)
+
+
+def _directed_look(drive: Drive, ulid: str) -> _Look:
+    """A speculative look (#600's missing check, #152/#155, leases, `cache.push`).
+
+    Its failure only means "find out next round", so it may take `look_timeout()`.
+    """
+    return _look_at(drive, ulid, look_timeout())   # a bad value is a setting error: raise, never "not seen"
+
+
+def _confirmation_look(drive: Drive, ulid: str) -> _Look:
+    """The look that confirms a push (#787 C-2): one `list_one`, `confirm_look_timeout()`.
+
+    Same reading as `_directed_look`; only the budget is its own, because a failed
+    confirmation look costs the whole version again.
+    """
+    return _look_at(drive, ulid, confirm_look_timeout())   # a bad value is a setting error too
 
 
 def _folder_state(look: _Look) -> str:
@@ -3128,23 +3182,24 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
     # folder the bytes this round sent (H1) - and `list_one` answers exactly that for one id.
     # The recursive listing it replaces read every session folder to answer the same
     # question about a handful, and cost `RCLONE_LIST_TIMEOUT` once per round on a slow Drive.
-    looked = {}                  # {ulid: {file name: md5}} from that folder's directed look
+    looked = {}                  # {ulid: _Look} from that folder's confirmation look
     unconfirmed = {}             # {ulid: the error} of a look that said nothing either way
     with drive.stage("確認列表"):
         for ulid in entries:
             drive.check_deadline("本機確認")
-            look = _directed_look(drive, ulid)
+            look = _confirmation_look(drive, ulid)      # its own budget (#787 C-2(a))
             drive.check_deadline()          # out of budget in this phase, if it is gone now
             if look.there is None:
                 unconfirmed[ulid] = look.error
             else:
-                looked[ulid] = look.files
-    # The cleanup that follows reads its ModTimes from the round's last whole listing: a
-    # directed look carries none, and a segment it cannot date is kept, never deleted on a
-    # guess. What no listing had is unknown to it for the same reason.
+                looked[ulid] = look
+    # The cleanup below dates each segment by this round's confirmation look (#787 C-2(b)):
+    # a segment it cannot date is kept, never deleted on a guess, and a name the look did
+    # not carry is unknown to it for the same reason. `again` (an update round's listing)
+    # is no longer the source; it still serves the previous-manifest comparison.
     remote = _Listing()
-    remote.mtimes = getattr(again, "mtimes", {})
-    remote.update(looked)
+    remote.update({u: look.files for u, look in looked.items()})
+    remote.mtimes = {u: look.mtimes for u, look in looked.items() if look.mtimes}
     ids_after = None             # {ulid: folder ID} now; read once, only if an update needs it
     confirmed = []               # (ulid, manifest, the folder's listing) of what left the outbox
     for ulid, (sent_md5, sent_name, sent_raw) in entries.items():
@@ -3155,6 +3210,12 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             # (V6, #633 C-14: an unreadable answer is not "Drive has no sessions/").
             left.append(ulid)
             say(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試：{unconfirmed[ulid]}")
+            continue
+        if ulid in looked and looked[ulid].there is False:
+            # Not the md5 gate: rclone said the folder itself is not there (#787 C-2(d)).
+            # Still fail closed; the words say what was actually seen.
+            left.append(ulid)
+            say(f"{ulid} 的資料夾不在 Drive 上，這一輪確認不了，留在 outbox 下一輪再試")
             continue
         files = remote.get(ulid) or {}
         if files.get("session.md") != sent_md5:
