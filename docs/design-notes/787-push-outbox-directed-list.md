@@ -1,6 +1,6 @@
 # #787：push 的兩條常用路徑也改走定向列表（outbox／staged 上傳、背景上傳的確認列表）
 
-狀態：設計提案 **v4**，待（非作者）審查。架構師只讀程式碼、只跑假 rclone；未連線、未量測真 Drive，未改任何實作碼。
+狀態：設計提案 **v5**，待（非作者）審查。架構師只讀程式碼、只跑假 rclone；未連線、未量測真 Drive，未改任何實作碼。
 本檔回答 PMO 的四個問題（①兩條常用路徑能不能走定向列表、②不違反 #799 的條件、③等鎖／背景上傳持鎖、
 ④「追加 2 行重寫整份」是否在本單範圍）。
 
@@ -48,27 +48,52 @@ w4 的唯讀探針證明 `rclone lsjson gdrive:sessions/<ULID> --stat` 回傳的
 - **批次 > K 筆**：確認維持**單次整庫列檔**（＝`main` 的形狀），主 spec 那句「固定幾次」對大批次原樣成立。
 - **K 就是 `cache` 既有的 `DIRECTED_PUSH_MAX`（16，D-68）**，同一個數、同一個理由；v4 把它移到 `store`（`DIRECTED_BATCH_MAX`）當唯一來源，
   `cache.DIRECTED_PUSH_MAX` 只留成別名（依賴方向：`cache → store`，`store` 不 import `cache`）。**不新開環境變數**（D-68 已決）。
-- **主 spec 只動小批次那一半**：`Requirement` 的 MUST 對 >K 不變；≤K 的例外與 Scenario 重寫成可直接貼的 delta（**附錄 A**）。
-  `session-sync` 不需改（C-11 讓 >K 分支的清理仍有 ModTime 可用，孤兒段 Scenario 照舊成立）。
+- **主 spec 只動小批次那一半**：`Requirement` 的 MUST 對 N ≥17 不變；N ≤16 的例外與 Scenario 重寫成可直接貼的 delta（**附錄 A**）。
+  `session-sync` 不需改（C-11 讓 N ≥17 分支的清理仍有 ModTime 可用，孤兒段 Scenario 照舊成立）。
 
 v4 的三個判斷點（細節在 §6 C-9～C-13 與 §10 第 13～16 條）：
 
 1. **筆數怎麼算**：算「**這一階段要問 Drive 的那幾筆**」，不是 `selected`、也不是本輪開始時的筆數。確認段算 `len(entries)`
    （update 與新 session **合計**，不另設 quota；早退的壞 entry／舊格式／切段失敗不算；救援出來的 Y 算）。
    送出前的存在檢查與 copy 前狀態（PR-3）**只算 update**（新 session 不需要問），所以同一輪的兩段可以落在不同分支——這是刻意的，不是 bug（§6 C-13）。
-   `--not-exist-upload` 的 id **不在這個計數裡**：它們不經確認段，走 `_push_back` → `_push_chunked` 自己的確認（C-5 不動），帶旗標的 push 仍整庫列檔一次。
-2. **>K 的確認分支怎麼取資料**：一次 `_listing_with_md5`（＝`main`）。H1 的 md5 判準不變；**清理的 ModTime 由這個 listing 帶回**
+   `--not-exist-upload` 的 id **不在這個計數裡**：它們不經確認段，走 `_push_back` → `_push_chunked`／`_push_session_md_only` 自己的確認（C-5 不動），帶旗標的 push 仍整庫列檔一次。
+2. **N ≥17 的確認分支怎麼取資料**：一次 `_listing_with_md5`（＝`main`）。H1 的 md5 判準不變；**清理的 ModTime 由這個 listing 帶回**
    （`list_sessions_with_ids` 已經在填 `.mtimes`，`store.py:931-932`）；**`ids_after` 由 listing 的 `.ids` 來，只有 listing 沒帶目錄項時才補一次
    `--dirs-only`**（既有的 `_ids_of`，`store.py:2131-2148`）——這一條與 PR-2 的 `folder_ids()` 不同，因為這一支本來就有 listing，
    照主 spec `:132`「listing 有目錄 ID 就不算新呼叫」。
-3. **PR-3 的同一條分岔**：≤K 則 copy 前那兩次整庫列檔改成逐筆 look（C-4），`ids_before` 用該回合一次 `folder_ids()`；>K 則**兩次整庫列檔照舊**
+3. **PR-3 的同一條分岔**：U ≤16 則 copy 前那兩次整庫列檔改成逐筆 look（C-4），`ids_before` 用該回合一次 `folder_ids()`；U ≥17 則**兩次整庫列檔照舊**
    （`ids_before` 由 listing 的 `.ids` 來）。因此 **`_ids_of` 不能刪**——v3 §4／§8 說「PR-3 刪掉 `_ids_of`」是錯的，v4 更正（§6 C-13、§8）。
 
 改到的段落：開頭狀態、本段、§2 的 D 列、§3.1 的 D、§4（新增常數／helper、更正 `_ids_of`）、§5（SRP／ISP 各一句）、
-§6（C-2 與 C-2(a)～(d) 加上「只在 ≤K 分支」、C-3／C-4 改成兩分支、新增 C-9～C-13）、§7（一句）、
+§6（C-2 與 C-2(a)～(d) 加上「只在該階段走逐筆那一支」、C-3／C-4 改成兩分支、新增 C-9～C-13）、§7（一句）、
 §8（PR-2／PR-3 兩列與兩張表、v4 追加清單、既有測試影響）、§9（積壓 N 筆那句與邊界表）、§10（新增第 13～16 條）、
 新增**附錄 A**（主 spec delta，可直接貼）與**附錄 B**（要同步的檔案清單，PM 收尾）。
 **PR-1、PR-4 的範圍與契約不動。**
+
+**v5 修訂（2026-12-16，回應 v4 的複審 `MyAiStorage-team/REVIEW-787-v4.md` 的 3 條中與 5 條低）**
+
+v5 不改方向（N ≤16 逐筆、N ≥17 一次整庫），只把 v4 內部互相矛盾的「哪一段用哪個筆數」釘死、把次數上界算對、
+把附錄 A 的語氣統一。三條中：
+
+- **中-1 混合回合**：判準一律是「**那一段**要問的筆數」——送出前看這一輪的 update 筆數 U（C-13），
+  確認看 `len(entries)` N（C-9(c)）。所以 U=1、N=17 的回合是「送出前 2 次 look、確認 1 次整庫」，
+  不是「3 次整庫」。v4 的 C-11(e)／§8 表／§9／§10 第 14 條與 `ARCH-787-v4.md:73,81` 的「3 次整庫、≥900 秒」
+  是錯的；v5 全部改成：今天（`915e6055`）W=2／F=1／L=17，PR-3 之後 W=1／F=1／L=2，約 **477～541 秒**
+  （§8.1 的本輪探針；PR-3 之後的次數是依 C-13／C-11 的推論，分岔尚未實作）。
+- **中-2 次數上界**：附錄 A-3 重算。PR-3 的逐筆送出前是每筆 update 2 次 look，所以 N ≤16 的回合上限是
+  `2U＋N＋5`（U ≤ N ≤ 16，最壞 U=N=16 的 **53** 次），不是 A-1／A-3 原本寫的 18／21；U=2、N=2 就已 10～11 次，
+  超過主 spec `local-first-writes:135` 現有的 9。A-3 老實寫成「小批次例外：N 與 U 的線性上界」。
+- **中-3 語氣**：A-1 的 MAY 拿掉。N ≤16 **MUST** 逐筆定向、N ≥17 **MUST** 一次整庫，與 A-2／A-4 同一個語氣。
+
+五條低：行號（`store.py:3136→3190`、`2753→2807`、`3145-3146→3196-3199`；複審說的
+`2159-2160→2157-2159` 是誤報，2159-2160 正是 `except DeadlineExceeded:`／`raise`，v5 保留這個號並在
+`ARCH-787-v5.md` 記明）、「既有 11 條」→12 條、§8 `--not-exist-upload` 那一列的 L 與備註（改成每個復活的 id
+2～3 次）、D-68 的文字（原文是「`cache` 模組常數 16」，搬成 `store.DIRECTED_BATCH_MAX` 後要改字）、
+「逐筆判讀迴圈不動」→「迴圈內不動，迴圈外多一個錯誤判讀」。另外核到複審沒列的兩處（v4 檔的 `:374`、`:399`），
+一併更正（見 `ARCH-787-v5.md`）。
+
+本輪探針（§8.1）是自己在假 rclone 上重跑的（不沿用前人）：17 筆含 1 筆 update 的同一輪是
+W=2、F=1、L=17、copy=2；17 筆全為新 session 是 W=0、F=0、L=17。沒有跑整套 pytest（本單只有 docs）。
 
 **結論（先講判斷）**
 
@@ -176,9 +201,9 @@ S4：整庫 0（不變）
 |---|---|---|---|---|---|
 | A | `cache.py:375-379`（`cache.push`） | 每個指定 id「雲端有沒有它」（K1 不復活）、離線訊號、孤兒補完 | `store._directed_look(ulid)`（#799 已實作） | 是 | 無新增；見 §2.1 |
 | B | `store.py:2865-2880`（update 第一列） | ①資料夾還在、裡面還有 `session.md`（L7 防復活）②裡面有沒有 `lease.json` ③列不出來就讓 update 等下輪（V6） | `_directed_look(ulid)`；`sessions/` 整個不見的歧義用 `_directed_look(drive, "")` | 是（比整庫更準） | 需要新規則分辨「folder 不在」與「`sessions/` 不在」，見 C-4 |
-| C | `store.py:2932-2943`（update 第二列） | ①貼著 copy 的防復活窗口 ②給 `publish.refuse` 的雲端 session.md md5（#695 C-6 租約／base）③`on_drive` 給段去重（`store.py:3042-3049`）④`ids_before`（#164 purge 偵測） | **≤K：**同一筆的 `_directed_look(ulid)`（md5／檔名）＋ 該回合一次共用的 `drive.folder_ids()`（資料夾 ID，C-3）；**>K：**照舊整庫列檔（C-13） | 是 | 資料夾 ID 只能從父層列舉拿，實測 53 秒（C-3）；拿不到就等；>K 的分支維持 300 秒級（C-13） |
-| D | `store.py:3106-3109`（確認列） | ①每筆 session.md 的 md5 是否就是剛送的那份（H1，決定它能不能離開 outbox）②每筆檔案的 `ModTime`（清理孤兒段的寬限期，C-2(b)）③update 的 `ids_after`（#164） | **≤K：**`store._confirmation_look(ulid)`（v3：md5＋ModTime，自己的上限 C-2(a)）＋ 該回合一次 `drive.folder_ids()`（ID，C-3）；**>K：**一次 `_listing_with_md5`（md5＋ModTime＋`.ids`，C-11） | 是 | **≤K：**每筆 1 次定向查詢（上限 60 秒，C-2(a)）；update 另加一次一層列表（53 秒級）；呼叫數＝2＋N，有常數上界。**>K：**一次整庫列檔（≤`RCLONE_LIST_TIMEOUT`，300 秒，`store.py:44`）；沒有 ID 時最多再補一次 `--dirs-only`（C-11） |
-| E | `store.py:2131-2148` 的 `_ids_of` → `drive.folder_ids()`（`store.py:935-940`，一層 `--dirs-only`） | 補齊整庫列表沒帶到的資料夾 ID | **≤K：**不需要（沒有整庫列表可補，直接就是那一次 `folder_ids()`，與 C／D 同一回合共用）；**>K：**仍由它補（`store.py:2131-2148`，listing 沒帶目錄項時恰一次） | 是 | 一層列表實測 53 秒（`--fast-list` 版約 2 分鐘），不能留在「每個 update 回合兩次以上」之外的地方 |
+| C | `store.py:2932-2943`（update 第二列） | ①貼著 copy 的防復活窗口 ②給 `publish.refuse` 的雲端 session.md md5（#695 C-6 租約／base）③`on_drive` 給段去重（`store.py:3042-3049`）④`ids_before`（#164 purge 偵測） | **U ≤16：**同一筆的 `_directed_look(ulid)`（md5／檔名）＋ 該回合一次共用的 `drive.folder_ids()`（資料夾 ID，C-3）；**U ≥17：**照舊整庫列檔（C-13） | 是 | 資料夾 ID 只能從父層列舉拿，實測 53 秒（C-3）；拿不到就等；U ≥17 的分支維持 300 秒級（C-13） |
+| D | `store.py:3106-3109`（確認列） | ①每筆 session.md 的 md5 是否就是剛送的那份（H1，決定它能不能離開 outbox）②每筆檔案的 `ModTime`（清理孤兒段的寬限期，C-2(b)）③update 的 `ids_after`（#164） | **N ≤16：**`store._confirmation_look(ulid)`（v3：md5＋ModTime，自己的上限 C-2(a)）＋ 該回合一次 `drive.folder_ids()`（ID，C-3）；**N ≥17：**一次 `_listing_with_md5`（md5＋ModTime＋`.ids`，C-11） | 是 | **N ≤16：**每筆 1 次定向查詢（上限 60 秒，C-2(a)）＋ 1 次一層列表（53 秒級，只有 update 回合）；呼叫數＝N＋1，有常數上界（N ≤16）。**N ≥17：**一次整庫列檔（≤`RCLONE_LIST_TIMEOUT`，300 秒，`store.py:44`）；沒有 ID 時最多再補一次 `--dirs-only`（C-11） |
+| E | `store.py:2131-2148` 的 `_ids_of` → `drive.folder_ids()`（`store.py:935-940`，一層 `--dirs-only`） | 補齊整庫列表沒帶到的資料夾 ID | **U ≤16：**不需要（沒有整庫列表可補，直接就是那一次 `folder_ids()`，與 C／D 同一回合共用）；**U ≥17：**仍由它補（`store.py:2131-2148`，listing 沒帶目錄項時恰一次） | 是 | 一層列表實測 53 秒（`--fast-list` 版約 2 分鐘），不能留在「每個 update 回合兩次以上」之外的地方 |
 
 不在本設計範圍（同樣會列整庫、但不在 push 路徑）：`cache.pull`（`cache.py:178`）、`store.sync`（`store.py:3975`）、
 `delete_session` 的 purge 後確認（`store.py:4206`）、`cli.py:441,604`、`migrate.py:475`。它們各有自己的期限與語意，
@@ -212,7 +237,7 @@ S4：整庫 0（不變）
 ### 3.1 選定：逐點把整庫列表換成「同一位置、同一判斷」的定向查詢（fail closed）
 
 - A：見 §2.1（C-1）。不動 `--not-exist-upload`（`cache.py:428-444`、`_fresh_drive`、`_push_back` 全部照舊，C-5）。
-- B／C：**≤K 時**每個 update 一筆 `store._directed_look`（**>K 時照舊用那兩次整庫列檔**，C-13）
+- B／C：**這一輪的 update 筆數 U ≤16 時**每個 update 一筆 `store._directed_look`（**U ≥17 時照舊用那兩次整庫列檔**，C-13）
   - `there is True and files` ⇒ 照現行流程（存在檢查、`lease.json` 判斷、`publish.refuse` 的 base／租約、段去重）。
   - `there is False`（rc=3／"directory not found"）⇒ 再問一次 `_directed_look(drive, "")`（就是
     `_fresh_drive` 用的同一招，`cache.py:523-526`）：
@@ -222,14 +247,14 @@ S4：整庫 0（不變）
     - `sessions/` 的 look 失敗 ⇒ 這一筆等下一輪（fail closed）。
   - `there is True and not files`（空資料夾）⇒ V6：不是證據，這一筆等下一輪。
   - `there is None` ⇒ 等下一輪（現行 V6 的同一句話）。
-- D：**依 C-9 分兩支**。≤K（`directed_batch(len(entries))`）時每筆 `store._confirmation_look(ulid)`（v3：與 `_directed_look` 同一套判讀，只換上限）取 md5
+- D：**依 C-9 分兩支（判的是 `len(entries)` 的 N，不是 update 的 U）**。N ≤16 時每筆 `store._confirmation_look(ulid)`（v3：與 `_directed_look` 同一套判讀，只換上限）取 md5
   （H1 的判準不變：只有 md5 相符才離開 outbox）**與 ModTime**（清理的寬限期要用，C-2(b)）；上限是
   `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`（預設 60 秒），不是 sync 的 `AGORA_LOOK_TIMEOUT_SECONDS`（10 秒，C-2(a)）。
-  update 的 `ids_after` 用該回合一次的 `drive.folder_ids()` 做 #164 的 ID 比較（C-3，v2 改）。
-  >K 時一支 `_listing_with_md5`（C-11）：H1 的 md5、清理用的 `.mtimes`、`ids_after` 的 `.ids` 都從這一份來（listing 沒帶目錄項時才 `_ids_of` 補一次 `--dirs-only`）；
+  N ≤16 的 update 回合，`ids_after` 用該回合一次的 `drive.folder_ids()` 做 #164 的 ID 比較（C-3，v2 改）。
+  N ≥17 時一支 `_listing_with_md5`（C-11）：H1 的 md5、清理用的 `.mtimes`、`ids_after` 的 `.ids` 都從這一份來（listing 沒帶目錄項時才 `_ids_of` 補一次 `--dirs-only`）；
   沒有 60 秒的 look，失敗語意與 `main` 相同（列不出來 ⇒ 每一筆都留著，說「列不出 Drive 的檔案…」）。
-- E：`_ids_of` 在 update 路徑不再「先看 listing 再看缺多少」——**≤K 分支**（PR-3 之後沒有 listing）直接就是那一次 `drive.folder_ids()`
-  （與 C／D 共用同一回合的那一次）；**>K 分支**仍由 listing 的 `.ids` 回答，缺的才由 `_ids_of` 補一次 `--dirs-only`（C-13）。
+- E：`_ids_of` 在 update 路徑不再「先看 listing 再看缺多少」——**U ≤16 的分支**（PR-3 之後送出前沒有 listing）直接就是那一次 `drive.folder_ids()`
+  （與 C／D 共用同一回合的那一次）；**U ≥17 的分支**仍由 listing 的 `.ids` 回答，缺的才由 `_ids_of` 補一次 `--dirs-only`（C-13）。
 
 ### 3.2 「單一資料夾的 ID」怎麼拿（v2：不新增 `folder_id_of`，回到主 spec 既有的那一次一層列表）
 
@@ -371,7 +396,7 @@ def confirm_look_timeout() -> int:
     """`AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`: 一筆確認 look 的上限（預設 60）。"""
 
 def _look_at(drive: Drive, ulid: str, timeout: float | None) -> "_Look":
-    """一次定向 look 的唯一判讀處（不在／還在／不確定，`store.py:2187-2206`）；
+    """一次定向 look 的唯一判讀處（不在／還在／不確定，`store.py:2222-2243`）；
     `timeout` 由呼叫端決定，是「這一種 look 失敗一次要付多少代價」的函式。"""
 
 def _directed_look(drive: Drive, ulid: str) -> "_Look":
@@ -395,20 +420,22 @@ class _Files(dict):              # `Drive.list_one` 的回傳型別：仍是 {�
   `lease.py:196`、`:281`、`store.py:2264`、`:2316`、`:2406`、`:4264`）一個都不用改，測試裡
   `monkeypatch.setattr(store, "_directed_look", ...)`（`tests/unit/test_folder_id_edges.py:128`、
   `tests/unit/test_writeback_deadline_744.py:354`）也照舊有效。
-- `_confirmation_look` 只被確認階段（`store.py:3136`）使用；它是 `_look_at` 的**薄包裝**，判讀只有一份
-  （`store.py:2188` 的「the one place that tells『不存在』from a failed look」那句話仍然成立）。
+- `_confirmation_look` 只被確認階段（`store.py:3190`）使用；它是 `_look_at` 的**薄包裝**，判讀只有一份
+  （`store.py:2223` 的「the one place that tells『不存在』from a failed look」那句話仍然成立）。
   **v4**：PR-3 落地後它也被送出前的兩處檢查使用（那些 look 失敗的代價同樣是「下一輪重送整個版本」），
   名字沿用（PR-2 已落地、審查已對照過這個名字）；改名成 `_push_look` 是純churn，不做（§3.3）。
-- `_clean_segments` 讀時間的方式不變（`getattr(remote, "mtimes", {})`，`store.py:2753`），變的只有
+- `_clean_segments` 讀時間的方式不變（`getattr(remote, "mtimes", {})`，`store.py:2807`），變的只有
   `remote.mtimes` 的來源（確認的 look 帶回來的，C-2(b)）；`_Listing` 與它的 `.mtimes` 保留（sync 路徑仍用）。
 
 - 資料夾 ID 的呼叫點（模組私有，不算新介面）：
-  - **≤K 分支**：PR-2 的確認段對「這一輪還有 entry 的 update」呼叫一次 `drive.folder_ids()`，結果就是 `ids_after`；
-    PR-3 把送出前那一格（`_ids_of(drive, again, staying, say)`，`store.py:3062`）也改成同樣一次 `drive.folder_ids()`。
-  - **>K 分支**：`ids_after`／`ids_before` 由那一份整庫 listing 的 `.ids` 來（`main` 的形狀），
+  - **確認段 N ≤16**：PR-2 對「這一輪還有 entry 的 update」呼叫一次 `drive.folder_ids()`，結果就是 `ids_after`；
+    PR-3 把送出前那一格（`_ids_of(drive, again, staying, say)`，`store.py:3062`）也改成同樣一次 `drive.folder_ids()`
+    （送出前那一格只看 U；U ≤16 才走這條）。
+  - **確認段 N ≥17**：`ids_after` 由那一份整庫 listing 的 `.ids` 來（`main` 的形狀），
     只有 listing 沒帶目錄項時才由 `_ids_of` 補一次 `--dirs-only`（`store.py:2131-2148`）。
+    **送出前的 `ids_before` 不看 N、只看 U**（U ≤16 走上面那一次 `folder_ids()`；U ≥17 由送出前那份 listing 的 `.ids`）。
     因此 **`_ids_of` 不刪**：v3 §4／§8 的「PR-3 刪掉 `_ids_of`」在 v4 更正——它正是主 spec `:132`
-    「listing 沒帶目錄 ID 時補一次」的那個函式，>K 分支仍需要它。
+    「listing 沒帶目錄 ID 時補一次」的那個函式，U ≥17 的送出前與 N ≥17 的確認仍需要它。
 - 既有簽名不改：`store._listing_with_md5`、`drive.list_one`、`drive.folder_ids`、`_push_chunked`、
   `_push_session_md_only`、`publish.refuse`、`lease.gate` 全部照原樣；`upload_batch`／`push_outbox`
   的對外簽名不變。**v3**：`drive.list_one` 的**簽名與 `{檔名: md5}` 語意都不變**（`store.py:928`），只是回傳
@@ -418,11 +445,13 @@ class _Files(dict):              # `Drive.list_one` 的回傳型別：仍是 {�
 - `cache._can_skip_listing(paths, selected, staged, not_exist_upload)` 的**簽名不變**，語意改為 §2.1
   （`staged` 由「排除條件」變成「本輪已發布的候選」，逐筆在迴圈裡決定）；`cache.push` 的略過分支補上
   「在快照且不在 `left`」那一支。**v4**：`cache.DIRECTED_PUSH_MAX` 只剩別名（`= store.DIRECTED_BATCH_MAX`，
-  值仍是 16，D-68 的文字照舊成立），`_can_skip_listing` 判的是 `len(selected)`、讀的是 `store` 那一個常數
-  （單一來源；依賴方向 `cache → store`）。
+  值仍是 16）。**v5 更正**：D-68 的原文寫「`cache` 模組常數 16」（`decisions.md:131`），常數搬到 `store` 之後
+  這句話就不再字面成立，要改成「`store.DIRECTED_BATCH_MAX`（`cache.DIRECTED_PUSH_MAX` 是別名）」——數字與理由
+  不變，只是位置改名（附錄 B 的 D-68 那一列）。`_can_skip_listing` 判的是 `len(selected)`、讀的是 `store`
+  那一個常數（單一來源；依賴方向 `cache → store`）。
 - 模組各做什麼、不做什麼：
   - `cache.push`：決定「要不要整庫列表」與「這一筆要不要做 mirror push」；**不做**遠端狀態判讀（仍是 `store` 的）。
-  - `store._upload_batch`：每一筆的遠端狀態由這一輪選定的來源取得（≤K 逐筆定向、>K 一次整庫，C-9）；**不做**「猜不到就上傳」的選擇（fail closed 不變）。
+  - `store._upload_batch`：每一筆的遠端狀態由這一輪選定的來源取得（該階段 ≤16 逐筆定向、≥17 一次整庫，C-9）；**不做**「猜不到就上傳」的選擇（fail closed 不變）。
   - `store.Drive`：只負責把 rclone 的一種查法包成一個有意義的答案（`list_one`／`folder_ids`）。
 
 ---
@@ -434,8 +463,10 @@ class _Files(dict):              # `Drive.list_one` 的回傳型別：仍是 {�
   不擴張成「順便做遠端判讀」。**v3**：`_look_at` 只回答「這一次 look 看到什麼」，**上限由呼叫端決定**
   （`_directed_look`／`_confirmation_look` 各自一行），失敗的代價屬於呼叫端，不屬於 look 本身。
   **v4**：`directed_batch()` 只回答「這一階段要不要逐筆問」，不決定問什麼、也不碰 Drive；兩個分支的交會點是
-  同一個 `_Listing`（`remote`，`store.py:3200-3202`）與同一個逐筆判讀迴圈（`store.py:3205-3290`），
-  所以「選哪一支」不會各自長出一套 H1／#164／清理規則。
+  同一個 `_Listing`（`remote`，`store.py:3200-3204`）與同一個逐筆判讀迴圈（`store.py:3205-3290`），
+  所以「選哪一支」不會各自長出一套 H1／#164／清理規則。**v5 措辭更正**：交會的是「**迴圈內**的判讀」不動；
+  N ≥17 的 listing 失敗與 `sessions/` 不在要分成兩種判讀（`main` 的兩句話），那一段在迴圈**外**先寫進
+  `unconfirmed`／一個同等的位置，迴圈本身不多一個 `if`（C-11(b)）。
 - **OCP**：以新增函式與可選參數擴充，`upload_batch`／`push_outbox` 的呼叫端（`background.run`、`cache.push`、
   `remember`）不需修改。
 - **LSP**：`_Look.files` 與 `drive.list_one(ulid)` 同為 `{檔名: md5}`（#799 §SOLID 的同一條）；
@@ -445,8 +476,10 @@ class _Files(dict):              # `Drive.list_one` 的回傳型別：仍是 {�
   `drive.folder_ids()` 回的 `{ULID: ID}` 沿用現行語意：某一筆不在結果裡就是「拿不到 ID」，該筆 fail closed。
 - **ISP**：`folder_ids()` 是既有函式，只有 update 回合呼叫；不需要 ID 的路徑（新 session 的確認、`--not-exist-upload`）
   不碰它。**v3**：只有確認階段呼叫 `confirm_look_timeout()`；sync 路徑讀不到這個變數、也不受它影響。
-  **v4**：`confirm_look_timeout()` 只在 ≤K 分支被讀（>K 分支連環境變數都不看），所以「確認 look 的上限」
-  不會影響那一支的 300 秒整庫列表；`DIRECTED_BATCH_MAX` 由兩個分支共用一個判斷函式，不是各自一個常數。
+  **v4**：`confirm_look_timeout()` 只在確認段走逐筆那一支（N ≤16）被讀；確認段走整庫那一支（N ≥17）不看它，
+  所以「確認 look 的上限」不會影響那一支的 300 秒整庫列表。**v5 更正**：混合回合（U ≤16、N ≥17）的
+  送出前那 2U 次 look 仍是 `_confirmation_look`、仍會讀這個變數——「不看」只限確認段那一支（C-11(b)）。
+  `DIRECTED_BATCH_MAX` 由兩個階段共用一個判斷函式，不是各自一個常數。
 - **DIP**：`cache` 仍只透過 `store` 的函式談 Drive，不新增對 `Drive` 私有方法的依賴。
 - 不符合處：`_upload_batch` 已經很長（`store.py:2823-...`），本設計會讓它在 update 前段多幾行分支。
   建議把「copy 前狀態」整段抽成 `_prepare_updates(...)`（C-4 的 PR 內完成），
@@ -476,14 +509,14 @@ class _Files(dict):              # `Drive.list_one` 的回傳型別：仍是 {�
   輸入：`cache.push(paths, ["bad-id"], {})`。輸出：不產生任何整庫列表（`listing` 沒有任何使用者），
   `(0, 1)` 與現行錯誤訊息不變。`_can_skip_listing` 本身仍回 `False`（#799 C-1(e) 的判斷契約不動）。
   轉紅測試：`test_c1b2_invalid_only_push_does_no_listing`。
-- **C-2（≤K：確認改為逐筆定向，H1 判準不變；>K 的形狀見 C-11）**
+- **C-2（N ≤16：確認改為逐筆定向，H1 判準不變；N ≥17 的形狀見 C-11）**
   輸入：一輪 copy 之後仍在 `entries` 的每一筆（新 session 與 update 都算），且 `len(entries) <= DIRECTED_BATCH_MAX`（C-9）。
   輸出：不再呼叫 `_listing_with_md5`；對每筆呼叫一次 `_confirmation_look(ulid)`（＝一次定向 look）；
   `session.md` 的 md5 與送出的快照相同才離開 outbox（不符則留在 outbox 並印現行那句話）；
   被別台改壞的檔案（假 rclone 在 copy 後竄改）仍留在 outbox。
   轉紅測試：`test_c2_confirmation_is_directed_and_keeps_md5_gate`（沿用
   `tests/unit/test_push_batch_788.py::test_push_selected_in_outbox_still_confirms_and_keeps_md5_mismatch` 的竄改手法）。
-- **C-2(a)（≤K 分支：確認 look 的上限是它自己的 60 秒，不是 sync 的 10 秒。v3 新增）**
+- **C-2(a)（N ≤16 的確認分支：確認 look 的上限是它自己的 60 秒，不是 sync 的 10 秒。v3 新增）**
   輸入：一筆新 session 的確認 look 花掉 3 秒才成功，且 `AGORA_LOOK_TIMEOUT_SECONDS=1`（sync 的上限故意調到很小）；
   另一組是 `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS=1` 配 3 秒的 look。
   輸出：前者**照樣確認成功**（離開 outbox、Drive 的 session.md 就是送上去的那一版、該回合
@@ -498,12 +531,12 @@ class _Files(dict):              # `Drive.list_one` 的回傳型別：仍是 {�
   `test_c2_look_over_its_own_cap_waits`、`test_c2_bad_confirm_look_timeout_is_a_setting_error`。
   （3 秒的 look 用假 rclone 的 `FAKE_RCLONE_DELAY_MATCH=sessions/<ULID>` ＋ `FAKE_RCLONE_DELAY_SECONDS=3`，
   `tests/fakes/fake_rclone.py:98-101`；`FAKE_RCLONE_DELAY_COUNT=1` 只延遲那一次，不動 copy。）
-- **C-2(b)（≤K 分支：清理的時間來源是確認 look 帶回來的 ModTime；新 session 的回合也要清。v3 新增；>K 分支見 C-11(c)）**
+- **C-2(b)（N ≤16 的確認分支：清理的時間來源是確認 look 帶回來的 ModTime；新 session 的回合也要清。v3 新增；N ≥17 見 C-11(c)）**
   輸入：不帶 `.update` 的一輪（新 session）在同一個 ULID 的 Drive 資料夾裡留著一個 7200 秒前的孤兒 `seg-0099-…`
   （`os.utime` 設舊，`tests/fakes/fake_rclone.py:33-35`），再跑一輪 `upload_batch`；以及同一個安排但孤兒只放了 1 秒。
   輸出：前者**在這一輪就被清掉**（`delete` 的 argv 含那個檔名，恰一次批次刪除），與 update 回合今天的行為相同；
   後者**不被刪**（在 `AGORA_RAW_ORPHAN_GRACE` 內）。`remote.mtimes` 來自這一輪的確認 look，
-  **不再**來自 `again`（`store.py:3145-3146` 的註解要改成事實）；沒有時間的檔名一律保留（不猜）。
+  **不再**來自 `again`（`store.py:3196-3199` 的註解要改成事實）；沒有時間的檔名一律保留（不猜）。
   新 session 的回合**沒有**前一版 manifest 的保護（`again` 是 `None`），與 `main` 相同——新 session 本來就沒有前一版。
   轉紅測試：`test_c2_new_session_round_cleans_an_old_orphan`、
   `test_c2_new_session_round_keeps_a_fresh_orphan`；既有的三條 update 回合清理測試
@@ -511,32 +544,34 @@ class _Files(dict):              # `Drive.list_one` 的回傳型別：仍是 {�
   `test_cleanup_does_not_trust_a_record_that_no_longer_matches_drive`、
   `test_upload_batch.py::test_obsolete_segments_are_cleaned_even_when_the_entry_still_holds_the_old_raw`）
   **不得修改**、必須保持綠。
-- **C-2(c)（≤K 分支：一筆的 look 失敗不擋其他筆。v3 補測試）**
+- **C-2(c)（N ≤16 的確認分支：一筆的 look 失敗不擋其他筆。v3 補測試）**
   輸入：同一輪兩筆新 session，其中一筆的 `list_one` 拋 `StoreError`（替身只對那一個 ULID 失敗，另一筆走真的）。
   輸出：失敗那筆留在 outbox 並印「沒能確認」那句；**另一筆照常確認、離開 outbox**（不是整批 return、也不是中止迴圈）。
   轉紅測試：`test_c2_one_failed_look_does_not_stop_the_other_entry`（把失敗後 `break`、或整批
   `return sorted(set(left) | set(entries))` 都會紅）。
-- **C-2(d)（≤K 分支：資料夾不在與 md5 不符說不同的話。v3 新增，只改訊息）**
+- **C-2(d)（N ≤16 的確認分支：資料夾不在與 md5 不符說不同的話。v3 新增，只改訊息）**
   輸入：確認 look 回「資料夾不在」（假 rclone 的 `FAKE_RCLONE_NOT_FOUND_RC=3`，`tests/fakes/fake_rclone.py:435-437`）。
   輸出：留在 outbox（fail closed，與今天相同），但訊息說明**資料夾不在 Drive 上**（可能是被刪、或整個
   `sessions/` 不在），不再借用「Drive 的 md5 與本機不符」那句（PR-2 引進的誤導；本條只改字，不改行為與 exit 碼）。
   轉紅測試：`test_c2_folder_absent_says_so`。
-- **C-3（update 的資料夾 ID：≤K 用既有的 `drive.folder_ids()`，>K 用整庫 listing 的 `.ids`；拿不到就等；不新增 `folder_id_of`）**
+- **C-3（update 的資料夾 ID：U ≤16 用既有的 `drive.folder_ids()`，U ≥17 用整庫 listing 的 `.ids`；拿不到就等；不新增 `folder_id_of`）**
   輸入：一回合含 update（送出前一次、確認一次），假 rclone 分別回目錄 ID／完全不回
-  （`FAKE_RCLONE_NO_DIR_ID=all`）。
+  （`FAKE_RCLONE_NO_DIR_ID=all`）。U＝這一輪的 update 筆數、N＝這一輪要確認的 `len(entries)`（U ≤ N）。
   輸出：回 ID ⇒ 照 #164 做 before／after 比較（`I1 ≠ I2` 才進 `_recreated_by_us`）；**0** 次 `--stat`。
-  分支與次數（C-9；PR-2＋PR-3 都落地之後）：
-  - **≤K**（送出前段的 update 筆數 ≤16、確認段 `len(entries)` ≤16）：一層列表恰 **2** 次（送出前一次、確認一次）、
-    整庫列表 **0** 次；沒有 update 的回合一層列表 0 次。
-  - **>K**：一層列表 **0** 次（ID 由整庫 listing 的 `.ids` 來）；listing 沒帶目錄項時，**每個階段恰 1 次**
-    `--dirs-only` 補查（`_ids_of`，`store.py:2131-2148`）；整庫列表次數見 C-11、C-13。
+  分支與次數（C-9；PR-2＋PR-3 都落地之後；**送出前那一段看 U、確認那一段看 N**）：
+  - **U ≤16、N ≤16**：一層列表恰 **2** 次（送出前 `ids_before`、確認 `ids_after` 各一次）、
+    整庫列表 **0** 次；沒有 update 的回合（U=0）一層列表 0 次。
+  - **U ≤16、N ≥17（混合）**：送出前 `ids_before` 那一次 `--dirs-only` 恰 **1** 次；確認的
+    `ids_after` 由整庫 listing 的 `.ids` 來（listing 沒帶目錄項時補 **1** 次 `--dirs-only`）；整庫列表 **1** 次（確認）。
+  - **U ≥17（此時 N ≥17）**：預設一層列表 **0** 次（ID 由整庫 listing 的 `.ids` 來）；listing 沒帶目錄項時，
+    送出前與確認**各 1 次** `--dirs-only` 補查（`_ids_of`，`store.py:2131-2148`）；整庫列表 **3** 次（C-11、C-13）。
   送出前拿不到某筆 ID ⇒ 該筆留在 outbox、印現行「拿不到資料夾 ID，沒辦法偵測 copy 期間被刪，這筆更新留在
   outbox 等下一次」、**不上傳**；確認時拿不到 ⇒ 不當成功（留在 outbox，現行「確認時拿不到資料夾 ID…」那句）。
   `store.py` 不新增 `folder_id_of`；`tests/fakes/fake_rclone.py` 不改。
-  轉紅測試：`test_c3_updates_use_two_flat_listings`（≤K）、`test_c3_no_dir_ids_waits_without_whole_listing`
-  （≤K fail closed；用既有的 `FAKE_RCLONE_NO_DIR_ID=all`；§3.2.1 的探針已跑過這條路：拿不到 ID ⇒ 留在 outbox）、
-  `test_c9_over_k_update_ids_come_from_the_listing`（>K：0 次一層、1 次補查）。
-- **C-4（≤K 分支：copy 前的兩次整庫列表改為逐筆定向；`sessions/` 不在的歧義要分辨。>K 見 C-13）**
+  轉紅測試：`test_c3_updates_use_two_flat_listings`（U≤16、N≤16）、`test_c3_no_dir_ids_waits_without_whole_listing`
+  （N ≤16 fail closed；用既有的 `FAKE_RCLONE_NO_DIR_ID=all`；§3.2.1 的探針已跑過這條路：拿不到 ID ⇒ 留在 outbox）、
+  `test_c9_over_k_update_ids_come_from_the_listing`（U≥17：0 次一層、1 次補查）。
+- **C-4（U ≤16 分支：copy 前的兩次整庫列表改為逐筆定向；`sessions/` 不在的歧義要分辨。U ≥17 見 C-13）**
   輸入：一筆 update，Drive 狀態分別是「資料夾在且有 session.md」「資料夾在但沒有 session.md」
   「資料夾不在、`sessions/` 在」「資料夾不在、`sessions/` 也不在」「look 失敗」。
   輸出（依序）：走原流程／走 `really_gone` 的孤兒結論（當成不在、rescue 成新 id）／rescue 成新 id／
@@ -571,7 +606,8 @@ class _Files(dict):              # `Drive.list_one` 的回傳型別：仍是 {�
 ### 6.1 v4 新增的契約：批次大小的分岔（C-9～C-13）
 
 以下五條是 v4 的唯一新行為。C-9 是判準，C-10／C-11 是確認段的兩支，C-12 是這次複審低-1 的測試缺口（行為已對、沒有測試釘住），
-C-13 是 PR-3 的同一條分岔。**C-2～C-4 的既有句子在 v4 只多一個前提「在 ≤K 分支」，判準本身不動。**
+C-13 是 PR-3 的同一條分岔。**C-2～C-4 的既有句子在 v4 只多一個前提「該階段走逐筆那一支」；v5 把「哪一段看哪個筆數」寫死在每一條**
+（送出前看 update 筆數 U、確認看 `len(entries)` 的 N，C-9(c)、C-13）。
 
 - **C-9（K 的來源與判準：單一常數、單一函式、算「這一階段要問的筆數」）**
   輸入：任意回合。
@@ -582,12 +618,13 @@ C-13 是 PR-3 的同一條分岔。**C-2～C-4 的既有句子在 v4 只多一�
   `directed_batch(0) is True`、`directed_batch(16) is True`、`directed_batch(17) is False`。
   (c) 確認段的 `count` 是那一輪**確認的 entries 數**：update 與新 session **合計**（不各給一個 quota），
   早退的不算（壞 entry、升級前舊格式、切段失敗），救援出來的 Y 算。**不是** `selected`，也不是本輪開始時的筆數。
-  (d) `--not-exist-upload` 的 id **不進**這個計數：它們不經確認段（走 `_push_back` → `_push_chunked` 自己的確認，C-5 不動）；
+  (d) `--not-exist-upload` 的 id **不進**這個計數：它們不經確認段（走 `_push_back` → `_push_chunked`／`_push_session_md_only` 自己的確認，C-5 不動）；
   帶旗標的 push 仍整庫列檔一次（`cache.py:381-382`），那一輪的 outbox entries 照 C-9(b) 決定自己的確認分支。
   轉紅測試：`test_c9_directed_batch_boundaries`、`test_c9_default_k_is_sixteen_and_shared_with_cache`、
-  `test_c9_count_is_entries_not_selected`（一輪 3 筆 update ＋ 20 筆新 session：確認段仍走整庫，因為 23 > 16；
-  同一輪送出前段只問 3 筆 update ⇒ 走定向，C-13——這條同時釘住「兩段可以不同支」）。
-- **C-10（≤K 的確認分支＝PR-2 已落地的形狀，含等號邊界）**
+  `test_c9_count_is_entries_not_selected`（一輪 3 筆 update ＋ 20 筆新 session：確認段走整庫，因為 N=23 > 16；
+  同一輪送出前只問 U=3 筆 update ⇒ 走定向，C-13——整輪因此是 **W=1（確認）、L=2U=6（送出前）、F=1（`ids_before`）**；
+  這條同時釘住「兩段可以不同支」）。
+- **C-10（N ≤16 的確認分支＝PR-2 已落地的形狀，含等號邊界）**
   輸入：一輪恰好 `DIRECTED_BATCH_MAX` 筆新 session（16 筆；邊界用 `monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 2)`
   ＋ 2／3 筆做等價驗，不強迫每條測試都擺 17 個資料夾）。
   輸出：整庫列表 **0** 次、定向 look 恰 **N** 次、N 筆全部離開 outbox；`confirm_look_timeout()` 未設時回 **60**
@@ -595,46 +632,59 @@ C-13 是 PR-3 的同一條分岔。**C-2～C-4 的既有句子在 v4 只多一�
   **等號在這一支**：16 筆仍逐筆，17 筆才換支（C-11）。
   轉紅測試：`test_c9_at_k_entries_still_confirms_one_by_one`（把判準改成 `<` 就紅）、
   `test_c9_confirm_look_default_is_sixty`（把預設改成 5 就紅——複審低-5 的缺口）。
-- **C-11（>K 的確認分支：單次整庫列檔；ModTime 與 IDs 都由它來）**
+- **C-11（N ≥17 的確認分支：單次整庫列檔；ModTime 與 IDs 都由它來）**
   輸入：一輪 `DIRECTED_BATCH_MAX + 1` 筆（17 筆全為新 session）；另一輪 17 筆含 1 筆 update
   （做法：先把 1 筆上傳，再把它的新版與 16 筆新 session 一起放進 outbox——同一輪看到 17 筆 entry、U=1）。
   輸出：
-  (a) 確認恰 **1** 次整庫列表（argv 同時含 `lsjson` 與 `-R`）、**0** 次定向 look；H1 判準不變
+  (a) **確認段**恰 **1** 次整庫列表（argv 同時含 `lsjson` 與 `-R`）、**0** 次定向 look；H1 判準不變
   （把其中一筆的 `session.md` 在 copy 後竄改 ⇒ 那一筆留在 outbox 並印現行那句，其餘 16 筆離開）。
+  **整輪的定向 look 另計**：新 session 的回合（U=0）是 0 次，混合回合（U ≤16、N ≥17）是送出前的 **2U** 次（C-13）。
   (b) 失敗語意沿用 `main`：listing 失敗（rc≠0／輸出讀不懂）或 `sessions/` 不在 ⇒ **每一筆**都留在 outbox，
   措辭是 `main` 的兩句（「列不出 Drive 的檔案，…沒能確認，留在 outbox 下一輪再試：…」／
   「Drive 上沒有 sessions/ 可以確認，…留在 outbox」，`origin/main:src/agora/store.py` 的確認段）。
-  這一支**不看** `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`（設成壞值也不影響它）——60 秒是 look 的預算，不是 listing 的。
+  **確認段不看** `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`（設成壞值也不影響它）——60 秒是 look 的預算，不是 listing 的。
+  **但混合回合的送出前那 2U 次 look 是 `_confirmation_look`，仍會讀它**（C-13）：壞值在那裡照 C-2(a) 拋 `StoreError`。
   (c) 清理照常：`remote.mtimes` 由這份 listing 帶回（`list_sessions_with_ids` 已填 `.mtimes`，`store.py:931-932`），
-  所以 **C-2(b)「每個確認成功的回合都清」不因分支改變**：>K 的新 session 回合，7200 秒前的孤兒段在確認後被一次批次刪除，
+  所以 **C-2(b)「每個確認成功的回合都清」不因分支改變**：N ≥17 的新 session 回合，7200 秒前的孤兒段在確認後被一次批次刪除，
   1 秒前的不刪。
   (d) update 的 `ids_after` 由 listing 的 `.ids`；`FAKE_RCLONE_NO_DIR_ID=1`（只讓整庫 listing 不帶目錄項）時恰
   **1** 次 `--dirs-only` 補查；補不到 ⇒ 那一筆留在 outbox、印現行那句（fail closed 不變）。
-  (e) 有 update 的 >K 回合整庫列表 **3** 次（送出前存在檢查、copy 前、確認；PR-3 之後仍是 3）、一層列表 **0** 次。
-  轉紅測試：`test_c9_over_k_entries_uses_one_whole_listing`（拿掉分岔 ⇒ 17 次 look、0 次整庫 ⇒ 紅）、
+  (e) **整輪的整庫次數＝確認這 1 次 ＋ 送出前那一段自己的次數（C-13）**，不要再把兩段相加成一個常數：
+  - 新 session 的回合（U=0）：整庫 **1** 次（確認）、定向 look **0** 次、一層列表 **0** 次。
+  - 混合回合（U ≤16、N ≥17；上面「17 筆含 1 筆 update」就是）：整庫 **1** 次（確認）、定向 look **2U** 次
+    （存在檢查＋copy 前，U=1 時 2 次）、一層列表 **1** 次（`ids_before`；listing 沒帶目錄項時 `ids_after` 再多 1 次補查）。
+  - U ≥17 的回合（此時 N ≥17）：整庫 **3** 次（送出前 2 次＋確認 1 次）、定向 look **0** 次、一層列表 **0** 次
+    （listing 沒帶目錄項時送出前與確認各 1 次補查）。
+  轉紅測試：`test_c9_over_k_entries_uses_one_whole_listing`（拿掉分岔 ⇒ 17 次 look、0 次整庫 ⇒ 紅；U=0 的形狀）、
+  混合回合（U=1、N=17）由 C-13 的 `test_c13_mixed_round_stages_differ` 釘住（整輪 W=1／F=1／L=2，§8.1 的 v5 探針就是這個形狀）、
   `test_c9_over_k_keeps_the_md5_gate`、`test_c9_over_k_listing_failure_leaves_every_entry`、
   `test_c9_over_k_round_cleans_an_old_orphan`（拿掉 `.mtimes` 的來源 ⇒ 不清 ⇒ 紅）、
   `test_c9_over_k_update_ids_come_from_the_listing`。
 - **C-12（#744 C-5：`DeadlineExceeded` 必須穿過 look 與確認段；複審低-1 的缺口）**
-  輸入：`drive.list_one` 拋 `store.DeadlineExceeded("…", op="確認列表")`（替身）；>K 分支是 `list_sessions_with_ids` 拋。
+  輸入：`drive.list_one` 拋 `store.DeadlineExceeded("…", op="確認列表")`（替身）；N ≥17 分支是 `list_sessions_with_ids` 拋。
   輸出：`_look_at` **原樣拋出**（不變成 `_Look(None, {}, e)`）；`_directed_look` 與 `_confirmation_look` 都一樣；
   `upload_batch` 原樣拋出 `DeadlineExceeded`（**不是**被當成 StoreError 的「連不上」），那一筆仍在 outbox，
-  `publish-results.jsonl` 照 `finally` 寫完；>K 分支的 `_listing_with_md5` 也原樣拋（`store.py:2159-2160`）。
+  `publish-results.jsonl` 照 `finally` 寫完；N ≥17 分支的 `_listing_with_md5` 也原樣拋（`store.py:2159-2160`）。
   轉紅測試：`test_c12_look_at_lets_a_deadline_through`（parametrize 兩個 wrapper；把 `except DeadlineExceeded: raise`
   改成吞掉就紅）、`test_c12_deadline_in_confirmation_look_is_not_a_failed_look`（端到端；斷言型別與 `op`）。
 - **C-13（PR-3 的同一條分岔：copy 前那兩次整庫列表）**
-  輸入：一輪含 update 的回合，分別是「update 筆數 ≤16」與「>16」（等價驗可用 `monkeypatch` 把常數調成 2 ＋ 3 筆 update）。
+  輸入：一輪含 update 的回合，分別是「update 筆數 U ≤16」與「U ≥17」（等價驗可用 `monkeypatch` 把常數調成 2 ＋ 3 筆 update）。
   輸出：
-  - **≤K**：copy 前那兩次整庫列表改成逐筆 look——每一筆 update 各 **2** 次 `_confirmation_look`（存在檢查、copy 前狀態），
-    判讀與 C-4 的五種狀態完全相同；`ids_before` 用該回合**一次** `drive.folder_ids()`；整庫 **0** 次、
-    一層列表恰 **2** 次（送出前＋確認）。一輪 1 筆 update ⇒ 定向 look 3 次（2＋確認 1）。
-  - **>K**：兩次整庫列表**照舊**（L7 存在檢查、copy 前；`main` 的形狀），`ids_before` 由 listing 的 `.ids`
-    （缺時 `_ids_of` 補一次 `--dirs-only`）；一層列表 0 次；確認走 C-11。
-  - 判準與 C-9 同一個 `directed_batch()`；這一支的 `count` 是**這一輪的 update 筆數**（新 session 不需要問）。
-  - `_ids_of` **保留**（>K 與 C-11(d) 仍用它）；`store` 不新增 `folder_id_of`；假 rclone 不改。
-  轉紅測試：`test_c13_updates_at_k_use_directed_looks_and_two_flat_listings`、
+  - **U ≤16**：copy 前那兩次整庫列表改成逐筆 look——每一筆 update 各 **2** 次 `_confirmation_look`（存在檢查、copy 前狀態），
+    判讀與 C-4 的五種狀態完全相同；`ids_before` 用該回合**一次** `drive.folder_ids()`；送出前整庫 **0** 次。
+    整輪的一層列表與 look 還要加確認段（C-2／C-11）：**N ≤16** 時是 look `2U＋N`、一層列表 **2**（送出前＋確認）；
+    **N ≥17（混合）** 時是 look `2U`、一層列表 **1**（送出前）＋整庫 **1**（確認）。一輪 1 筆 update、N=1 ⇒
+    定向 look 3 次（2＋確認 1）。
+  - **U ≥17**：兩次整庫列表**照舊**（L7 存在檢查、copy 前；`main` 的形狀），`ids_before` 由 listing 的 `.ids`
+    （缺時 `_ids_of` 補一次 `--dirs-only`）；一層列表 **0** 次（上面的補查除外）；確認走 C-11（整庫 1 次）。
+  - 判準與 C-9 同一個 `directed_batch()`；這一支的 `count` 是**這一輪的 update 筆數 U**（新 session 不需要問），
+    與確認段看 N **互不相干**——同一輪可以送出前走定向、確認走整庫（C-9(c)、§10 第 15 條）。
+  - `_ids_of` **保留**（U ≥17 與 C-11(d) 仍用它）；`store` 不新增 `folder_id_of`；假 rclone 不改。
+  轉紅測試：`test_c13_updates_at_k_use_directed_looks`（U ≤16；N ≤16 時整輪一層列表 2 次）、
   `test_c13_updates_over_k_keep_the_two_whole_listings`、`test_c13_over_k_ids_fallback_is_one_flat_listing`
-  （`FAKE_RCLONE_NO_DIR_ID=1`：整庫 listing 不帶目錄項 ⇒ 恰好 1 次補查，不是每筆一次）。
+  （`FAKE_RCLONE_NO_DIR_ID=1`：整庫 listing 不帶目錄項 ⇒ 恰好 1 次補查，不是每筆一次）、
+  `test_c13_mixed_round_stages_differ`（U=1、N=17：送出前 2 次 look、確認 1 次整庫、一層列表 1 次；
+  今天 `915e6055` 的同一輪是 W=2／F=1／L=17，§8.1 的 v5 探針）。
 
 ---
 
@@ -644,11 +694,13 @@ C-13 是 PR-3 的同一條分岔。**C-2～C-4 的既有句子在 v4 只多一�
 → 收掉；`while` 迴圈在 outbox 還有東西時再來一輪）。一筆 update 的一輪在現況是 **3 次整庫列表**（S3），
 每次上限 300 秒（`store.py:44,652-667`）；實測「持鎖者存活 346 秒」正好是這個形狀。
 
-- 定向化之後（C-2／C-3／C-4，**只在 ≤K 的回合**；>K 見 C-11／C-13）：一筆 update 從 3 次整庫（最多 900 秒）降到
+- 定向化之後（C-2／C-3／C-4，**只在該階段筆數 ≤16 時**；否則見 C-11／C-13）：一筆 update 的回合（U=N=1）從 3 次整庫（最多 900 秒）降到
   3～4 次定向 look（約 12～16 秒；每次的上限是 60 秒，最壞 3～4 × 60 秒，§9）**＋ 2 次一層列表**
   （送出前一次、確認一次；實測 53 秒／次 ⇒ 約 106 秒），合計**約 118～122 秒**（推論，未實測）。
   持鎖時間因此是「那 118～122 秒 ＋ copy 本身」（43 MB 約 180 秒，推論見 §9）。
-  **>16 筆的 update 回合沒有這個改善**：它仍是 3 次整庫（見 §9 的邊界表）——那是為了讓主 spec 的
+  **大批次要分兩種**（v5 更正）：**U ≥17** 的 update 回合沒有這個改善，仍是 3 次整庫；**U ≤16、N ≥17 的混合回合**
+  只改善送出前那兩次（2 次整庫 → 2U 次 look ＋ 1 次一層列表），確認仍是 1 次整庫 ⇒ 整輪 1 次整庫、
+  約 **477～541 秒**（U=1，推論），不是 3 次整庫、也不是「沒有改善」。兩者都是為了讓主 spec 的
   「固定幾次」對大批次原樣成立（v4 裁定），代價寫在 §10 第 14 條。
 - 因此 `push` 的等待從「可能 900 秒以上」變成「約 118～122 秒 ＋ 持鎖者的 copy」。實測的 240 秒期限在
   「43 MB copy ≈180 秒 ＋ 118～122 秒」下**不會過**（推論），以 116 秒的 copy 算才剛好落在 234～238 秒的邊緣；
@@ -668,8 +720,8 @@ C-13 是 PR-3 的同一條分岔。**C-2～C-4 的既有句子在 v4 只多一�
 | PR | 內容 | 契約 | 動到的檔案 | 預期整庫列表次數（S1／S2／S3） | 風險 |
 |---|---|---|---|---|---|
 | PR-1 | `cache.push` 略過判斷改讀「此刻的 outbox」，略過分支補「本輪已發布」；逐筆守門改用 `waiting_ulids`；無有效 id 不列 | C-1、C-1(h')、C-1(b2) | `cache.py`、`tests/unit/test_push_directed_list_789.py`（改 1 個既有測試） | 1／3／3 | 低（已用假 rclone 實跑驗證序列，§1.2） |
-| PR-2 | 確認列依 C-9 分兩支：**≤K** 逐筆 `_confirmation_look`（md5＋ModTime，上限 60 秒，C-2(a)～(d)）；**>K** 一次整庫列檔（md5＋`.mtimes`＋`.ids`，C-11）；update 的 `ids_after`：≤K 用 `drive.folder_ids()`（該回合一次）、>K 用 listing 的 `.ids`（缺了才 `_ids_of` 補一次） | C-2、C-2(a)～(d)、C-3、C-6、**C-9、C-10、C-11、C-12** | `store.py`、`cache.py`（`DIRECTED_PUSH_MAX` 改成 `store.DIRECTED_BATCH_MAX` 的別名）、新測試檔、`README.md`（新變數一行；**不動假 rclone**） | ≤K：1／2／2（整庫）＋ 0／1／1（一層）；>K 見下方 v4 表 | 中（一層列表實測 53 秒／次，吃預算；確認 look 上限 60 秒見 §10 第 10 條；>K 的 300 秒與邊界不對稱見 §10 第 13～14 條） |
-| PR-3 | copy 前兩次整庫列表依 C-9 分兩支：**≤K** 改逐筆 look（每一筆 update 2 次 `_confirmation_look`）、`ids_before` 用一次 `drive.folder_ids()`；**>K** 兩次整庫列檔照舊、`ids_before` 由 listing 的 `.ids`；`_prepare_updates` 抽出；`sessions/` 不在的歧義規則；**`_ids_of` 保留**（v4 更正：>K 分支仍用它） | C-3、C-4、C-5、C-6、**C-9、C-13** | `store.py`、新測試檔 | ≤K：0（整庫）＋ 0／2／2（一層）；>K：0／3／3（整庫，含確認；有 update 的回合）＋ 0（一層） | 中高（`upload_batch` 最敏感的一段；>K 分支等於不改行為，風險集中在 ≤K） |
+| PR-2 | 確認列依 C-9 分兩支：**N ≤16** 逐筆 `_confirmation_look`（md5＋ModTime，上限 60 秒，C-2(a)～(d)）；**N ≥17** 一次整庫列檔（md5＋`.mtimes`＋`.ids`，C-11）；update 的 `ids_after`：N ≤16 用 `drive.folder_ids()`（該回合一次）、N ≥17 用 listing 的 `.ids`（缺了才 `_ids_of` 補一次） | C-2、C-2(a)～(d)、C-3、C-6、**C-9、C-10、C-11、C-12** | `store.py`、`cache.py`（`DIRECTED_PUSH_MAX` 改成 `store.DIRECTED_BATCH_MAX` 的別名）、新測試檔、`README.md`（新變數一行；**不動假 rclone**） | N ≤16：1／2／2（整庫）＋ 0／1／1（一層）；N ≥17 見下方 v4 表 | 中（一層列表實測 53 秒／次，吃預算；確認 look 上限 60 秒見 §10 第 10 條；N ≥17 的 300 秒與邊界不對稱見 §10 第 13～14 條） |
+| PR-3 | copy 前兩次整庫列表依 C-9 分兩支：**U ≤16** 改逐筆 look（每一筆 update 2 次 `_confirmation_look`）、`ids_before` 用一次 `drive.folder_ids()`；**U ≥17** 兩次整庫列檔照舊、`ids_before` 由 listing 的 `.ids`；`_prepare_updates` 抽出；`sessions/` 不在的歧義規則；**`_ids_of` 保留**（v4 更正：U ≥17 分支仍用它） | C-3、C-4、C-5、C-6、**C-9、C-13** | `store.py`、新測試檔 | U ≤16、N ≤16：0（整庫）＋ 0／2／2（一層）；U ≤16、N ≥17（混合）：1 次整庫（確認）＋1 次一層（送出前）＋2U 次 look；U ≥17：0／3／3（整庫，含確認）＋0（一層） | 中高（`upload_batch` 最敏感的一段；U ≥17 分支等於不改行為，風險集中在 U ≤16） |
 | PR-4 | 略過分支與 `_push_chunked`／`_push_session_md_only`：Drive md5 相同時不重傳 session.md | C-8 | `store.py`、新測試檔 | 0／0／0（只減 copy，不動列表） | 低 |
 
 一層列表（`lsjson gdrive:sessions --dirs-only`）次數，只列有 update 的回合；沒有 update 的回合一律 0：
@@ -680,20 +732,23 @@ C-13 是 PR-3 的同一條分岔。**C-2～C-4 的既有句子在 v4 只多一�
 | S2 追加（1 筆 update） | 0 | 0 | 1（確認） | 2（送出前＋確認） |
 | S3 背景（1 筆 update） | 0 | 0 | 1（確認） | 2（送出前＋確認） |
 
-**v4：批次大小的分岔（C-9）。** 上表是 ≤16 筆的回合（S1～S3 都只有 1 筆，不受影響）；>K 的回合走另一支，次數如下
+**v4：批次大小的分岔（C-9）。** 上表是各階段 ≤16 筆的回合（S1～S3 都只有 1 筆，不受影響）；任一階段 ≥17 的回合走另一支，次數如下
 （W＝整庫遞迴列表、L＝定向 look、F＝`--dirs-only` 一層列表；含 PR-2＋PR-3 都落地之後的形狀，U＝update 筆數、N＝確認筆數）：
 
 | 回合 | W | L | F | 備註 |
 |---|---|---|---|---|
 | 新 session，N ≤16（S1） | 0 | 1 | 0 | `cache.push` 略過（PR-1）＋確認 1 次 look |
 | 新 session，N ≥17 | 1 | 0 | 0 | 確認一次整庫（C-11）；**與 `main` 相同** |
-| update，N ≤16（S2／S3） | 0 | 2U＋N | 2（U>0） | 送出前 2U、確認 N；2 次一層列表 |
-| update，N ≥17 | 3 | 0 | 0（listing 沒帶目錄項時 1） | 送出前 2 次＋確認 1 次整庫；**與 `main` 相同** |
-| `--not-exist-upload` 的 push | 1（`cache.push` 自己） | N（確認）＋每個被復活的 id 1 次 | 0 | 旗標的整庫列檔不動（C-5）；被復活的 id 走 `_push_back` → `_push_chunked` 自己的確認（C-8 可省掉 copy，不省 look） |
+| update，U ≤16、N ≤16（S2／S3） | 0 | 2U＋N | 2（U>0） | 送出前 2U、確認 N；2 次一層列表 |
+| update，U ≤16、N ≥17（混合） | 1 | 2U | 1 | 送出前 2U 次 look＋1 次一層列表（`ids_before`）；確認 1 次整庫；listing 沒帶目錄項時 `ids_after` 再多 1 次補查 |
+| update，U ≥17（此時 N ≥17） | 3 | 0 | 0（listing 沒帶目錄項時最多 2） | 送出前 2 次＋確認 1 次整庫；**與 `main` 相同** |
+| `--not-exist-upload` 的 push | 1（`cache.push` 自己） | N（確認）＋每個被復活的 id **2～3** 次 | 0 | 旗標的整庫列檔不動（C-5）。被復活的 id 走 `_push_back`（自己的 1 次 look）→ `_push_session_md_only`（用那份 look、再 1 次確認 look＝2 次）或 `_push_chunked`（自己 1 次 look ＋ 1 次確認 look＝3 次）；C-8 省 copy，**不省 look** |
 
-> 邊界不對稱（誠實記下）：N=16、U=1 的 update 回合是「2 次一層列表（106 秒）＋18 次 look（≈74 秒）」，
-> N=17 的同一種回合是「3 次整庫（≥900 秒或被 `RCLONE_LIST_TIMEOUT` 夾住）」。次數是**保證**（主 spec 的「固定幾次」），
-> 秒數才是目的；這個不對稱是 v4 裁定的代價，寫在 §10 第 14 條，調 K 要一起改主 spec 的數字。
+> 邊界不對稱（v5 重寫）：N=16、U=1 的 update 回合是「2 次一層列表（106 秒）＋18 次 look（≈74 秒）＋copy
+> ⇒ 約 296～360 秒」；N=17、U=1 的**混合**回合不是「3 次整庫」，是「1 次整庫（≥300 秒）＋2 次 look（≈8 秒）
+> ＋1 次一層列表（53 秒）＋copy ⇒ 約 **477～541 秒**」（§8.1 的 v5 探針＋§9 的推論）。只有 U ≥17 的回合才是
+> 「3 次整庫（≥600～900 秒）」。次數是**保證**（主 spec 的「固定幾次」），秒數才是目的；這個不對稱是 v4
+> 裁定的代價，寫在 §10 第 14 條，調 K 要一起改主 spec 的數字。
 
 #### 8.1 v4 的本輪探針（假 rclone；HEAD `915e6055`，分岔尚未實作）
 
@@ -715,18 +770,37 @@ N=17 筆新 session，同一輪：
   整庫的 argv 原樣：`… lsjson gdrive:sessions -R --fast-list --hash`
 ```
 
+**v5 重跑（2026-12-16，本設計作者自己跑；不沿用複審的數字）**：同一套隔離與計數方式，探針在 repo 外
+（`/tmp/opencode/probe787v5.py`），完整原樣輸出在 `MyAiStorage-team/ARCH-787-v5.md`。兩個回合（各自的假 Drive）：
+
+```
+17 筆新 session，同一輪 upload_batch：
+  whole(-R)=0  flat(dirs-only)=0  directed looks=17  copies=2
+17 筆 entry 含 1 筆 update（先把 1 筆上傳，再把它的新版與 16 筆新 session 一起放進 outbox；U=1、N=17）：
+  whole(-R)=2  flat(dirs-only)=1  directed looks=17  copies=2
+  argv 順序：lsjson gdrive:sessions -R --fast-list --hash ×2（送出前）→ copy ×2
+             → 17 次 lsjson gdrive:sessions/<ULID> --hash --files-only（確認）
+             → lsjson gdrive:sessions --dirs-only ×1（PR-2 的 ids_after）
+  list_sessions_with_ids()：ids=17、mtimes=17；與 folder_ids() 對同一 ULID 同一個 ID = True
+```
+
+→ 今天（`915e6055`）的混合回合就是 **W=2／F=1／L=17**。**PR-3 之後的 W=1／F=1／L=2 是依 C-13／C-11 的推論**
+（分岔要在 `src/` 實作才量得到，本輪沒改 `src/`）：送出前那 2 次整庫換成該筆 update 的 2 次 look；`ids_before`
+換成那一次 `--dirs-only`（今天那 1 次是 PR-2 的 `ids_after`，PR-3 之後 `ids_after` 改由確認 listing 的 `.ids` 來）；
+確認仍舊 1 次整庫。
+
 同一支探針也確認了 C-11 資料來源的兩個前提（假 rclone）：
 
-- `list_sessions_with_ids()` 的 `.ids` 有 **17** 筆、`.mtimes` 有 17 個資料夾的 `session.md`（>K 分支的 ID 與時間**都**
+- `list_sessions_with_ids()` 的 `.ids` 有 **17** 筆、`.mtimes` 有 17 個資料夾的 `session.md`（N ≥17 分支的 ID 與時間**都**
   從這一份來，不需要新呼叫）；
 - 它與 `folder_ids()` 對同一個 ULID 回**同一個** ID（`<名字>#<序號>`），所以「送出前從 listing 拿、確認從 listing 拿」與
   「兩邊都從 `--dirs-only` 拿」在 #164 的比較上等價（C-13 的跨支比較成立）；
 - `FAKE_RCLONE_NO_DIR_ID=1`（只讓整庫 listing 不帶目錄項）時，**每個階段恰 1 次** `--dirs-only` 補查——
   C-11(d)／C-13 的 fallback 次數用既有的 fake 就驗得到，不必改假 rclone。
 
-> 未量到（推論）：**一次積壓 17 筆 update** 的回合（要先把 17 筆都上傳、再逐筆改；本輪探針沒做）。
+> 未量到（推論）：**一次積壓 17 筆 update（U=17、N=17）** 的回合（要先把 17 筆都上傳、再逐筆改；本輪探針沒做）。
 > 它的 3 次整庫是「`main` 的兩次＋`main` 的確認一次」，程式路徑與上面 1 筆 update 的回合相同，差別只在筆數沒有觸發分岔；
-> PR-3 落地時應補上這個樣本。
+> PR-3 落地時應補上這個樣本。（U=1、N=17 的混合回合已在 v5 量到，見上面。）
 
 - PR-1 可以第一時間合（它單獨就把「剛 import」那條的 2 次整庫降到 1 次、把「追加」從 4 降到 3）。
 - **PR-2 的前提已經不需要探針**（v2）：真 Drive 探針由 w4 做完（唯讀），結論是 `--stat` 不回資料夾 ID
@@ -753,9 +827,12 @@ N=17 筆新 session，同一輪：
     見 §10 第 12 條）。
 - **PR-2 的 v4 追加（同一個 PR／或緊接的 PR-2b，回應複審中-1 與低-1～低-5）**：
   - `store.py`：新增 `DIRECTED_BATCH_MAX = 16` 與 `directed_batch(count)`（C-9）；確認段依它分兩支
-    （≤K＝今天的逐筆 look；>K＝一支 `_listing_with_md5`，C-11）；`remote` 仍是同一個 `_Listing`、
-    逐筆判讀迴圈不動（§5 SRP）；>K 的 `ids_after` 用 listing 的 `.ids`＋`_ids_of` 補查。
-  - `cache.py`：`DIRECTED_PUSH_MAX = 16` 改成 `DIRECTED_PUSH_MAX = store.DIRECTED_BATCH_MAX`（別名，D-68 的文字照舊成立）。
+    （N ≤16＝今天的逐筆 look；N ≥17＝一支 `_listing_with_md5`，C-11）；`remote` 仍是同一個 `_Listing`、
+    **迴圈內**的逐筆判讀不動，N ≥17 的 listing 失敗／`sessions/` 不在另在**迴圈外**寫成 `main` 的兩種判讀
+    （§5 SRP、C-11(b)）；N ≥17 的 `ids_after` 用 listing 的 `.ids`＋`_ids_of` 補查。
+  - `cache.py`：`DIRECTED_PUSH_MAX = 16` 改成 `DIRECTED_PUSH_MAX = store.DIRECTED_BATCH_MAX`。**v5 更正**：
+    D-68 的文字要跟著改（原文「`cache` 模組常數 16」→「`store.DIRECTED_BATCH_MAX`（`cache` 別名）」），
+    數字與理由不變；不寫「照舊成立」。
   - 低-1（`_look_at` 的 `except DeadlineExceeded: raise`，`store.py:2237-2238` 沒有測試釘住）⇒ C-12 的兩條測試
     （`test_c12_look_at_lets_a_deadline_through`、`test_c12_deadline_in_confirmation_look_is_not_a_failed_look`）。
     這是**補測試、不改程式**；把它吞掉會讓 `cache.push` 把逾時當「連不上」（exit 2／7）而不是 exit 11。
@@ -776,11 +853,12 @@ N=17 筆新 session，同一輪：
   - `tests/unit/test_push_batch_788.py::test_push_selected_in_outbox_still_confirms_and_keeps_md5_mismatch`
     的竄改手法沿用，但確認改為定向（C-2），斷言改成 list_one 次數與 outbox 內容。
   - **v4**：`tests/unit/test_push_directed_list_789.py:153-162` 的 (f)（17 筆 mirror ⇒ `cache.push` 整庫 1 次）**不變**——
-    那一輪的 17 筆全在 mirror、沒有 outbox entry，確認段不會跑。變的是「有 outbox entry 的 >K push 回合」：
+    那一輪的 17 筆全在 mirror、沒有 outbox entry，確認段不會跑。變的是「有 outbox entry、N ≥17 的 push 回合」：
     `cache.push` 的整庫 1 次 ＋ 確認的整庫 1 次 ＝ 2 次（`main` 的 S1 也是 2 次），這一條要由 C-9 的新測試釘住，
     不得把 (f) 的斷言改成 2（它沒有 entry）。
-  - **v4**：`tests/unit/test_push_confirm_directed_817.py` 的既有 11 條**全部在 ≤K**（1～2 筆），斷言不用改；
-    新檔（或同檔新增）的是 C-9～C-12 那幾條，`_whole`／`_looks`／`_flat` 三個 helper 沿用。
+  - **v4**：`tests/unit/test_push_confirm_directed_817.py` 的既有 **12 條**（複審低-2 核到 12 個 `def test_`；
+    v4 寫 11 是錯的）**全部在 N ≤16**（1～2 筆），斷言不用改；
+    新檔（或同檔新增）的是 C-9～C-13 那幾條，`_whole`／`_looks`／`_flat` 三個 helper 沿用。
   - `tests/unit/test_background_list_hang_785.py`（#785 的「列表卡住就終止並放鎖」）不受影響，必須保持綠。
 
 ---
@@ -810,11 +888,15 @@ N=17 筆新 session，同一輪：
     **推論結論：在這台 Drive 上過不了 240 秒**；只有「copy 剛好 116 秒」那一端才勉強在邊緣。
   - S3 背景上傳（1 筆 update）：同 S2 ⇒ 持鎖時間由「300 秒 ×3 起」降到「copy ＋ 約 118～122 秒」，
     前景 push 的等待因此仍可能回 exit 11（等待語意與 C-7 不變）。
-  - 一個 update 積壓 N 筆的回合（**v4：看 N 落在哪一支**）：
-    - **N ≤16**：一層列表仍是 2 次（不分 N）；look 是 2U＋N 次（U=N 時 3N；推論）；N=16 時約 48 次 × 4.1 秒 ≈ 197 秒
+  - 一個 update 積壓的回合（**v5：送出前看 U、確認看 N，兩段可以不同支**）：
+    - **U ≤16、N ≤16**：一層列表仍是 2 次（不分 N）；look 是 2U＋N 次（U=N 時 3N；推論）；N=16 時約 48 次 × 4.1 秒 ≈ 197 秒
       ＋ copy ⇒ 超過單次 push 期限但不影響其他命令的結果（每筆獨立、fail closed）；這是 §7 建議另開單的背景分段動機。
-    - **N ≥17**：確認一次整庫（≥300 秒）＋送出前兩次整庫（有 update 時）⇒ 與 `main` 同一個量級（≥600～900 秒），
-      一層列表 0 次。**v4 沒有改善這一支**，這是「主 spec 的固定幾次對大批次不變」的代價（§10 第 14 條）；
+    - **U ≤16、N ≥17（混合）**：送出前 2U 次 look ＋ 1 次一層列表（53 秒）、確認 1 次整庫（≥300 秒）。
+      U=1 時約 300＋8＋53＋copy（116～180）⇒ **477～541 秒**（v5 探針＋推論）；U=16、N=17 時約
+      32 次 look（≈131 秒）＋53＋300＋copy ⇒ 約 600～664 秒。**這一支不是「沒有改善」**：整庫由 `main` 的
+      3 次降到 1 次（送出前那兩次換成 look）。
+    - **U ≥17（此時 N ≥17）**：3 次整庫 ⇒ 與 `main` 同一個量級（≥600～900 秒），一層列表 0 次。
+      **v4 沒有改善這一支**，這是「主 spec 的固定幾次對大批次不變」的代價（§10 第 14 條）；
       要改善只有兩條路：調大 K（改 code ＋改主 spec 的數字）或改格式（§9.1 第 1 條）。
 - **v3：確認 look 的上限從 10 秒改成 60 秒（C-2(a)）**。正常情況的期望值不變（實測 4.1 秒，遠低於兩個上限），
   變的是**慢但成功**的那一端：4.1～60 秒之間成功的 look 現在會確認（舊上限下會判「沒能確認」而下一輪重送 39.5 MB）；
@@ -845,10 +927,12 @@ N=17 筆新 session，同一輪：
   4. **（PM 決定）240 秒期限與「update 也要在期限內成功」是否都要維持**：兩者同時要，只有第 1 條可行；
      若允許 update 走「在期限內明確回錯」，本設計的 PR-3 已經把它從 900 秒級降到 118～122 秒＋copy。
 
-**v4：上面全部是 ≤16 筆的回合。** >16 筆的回合走整庫（C-11／C-13），所以：
-- 首次 push 的 >16 筆（一次匯入 17 筆以上）⇒ 確認 1 次整庫（≥300 秒），240 秒內**不成立**；這是 `main` 的既成形狀，
+**v5：上面全部是「各階段筆數 ≤16」的回合。** 超過 16 筆的回合要分兩種，不能一句話帶過：
+- 首次 push 的 N ≥17（一次匯入 17 筆以上、U=0）⇒ 確認 1 次整庫（≥300 秒），240 秒內**不成立**；這是 `main` 的既成形狀，
   不是本設計的退化（`main` 對 17 筆也是 1 次整庫）。若 PM 要在期限內，只有「調大 K」或「把匯入分批」兩條路。
-- update 的 >16 筆回合 ⇒ 3 次整庫，與 `main` 相同、比 ≤16 差；**這一支沒有任何改善**，原因與代價見 §10 第 14 條。
+- update 的回合：**U ≤16、N ≥17（混合）**只改善送出前（2 次整庫 → 2U 次 look ＋ 1 次一層列表），確認仍 1 次整庫，
+  整輪 1 次整庫（U=1 約 477～541 秒）；**U ≥17** 才是 3 次整庫、與 `main` 相同、**這一支沒有任何改善**。
+  兩者的原因與代價見 §10 第 14 條。
 
 
 ---
@@ -921,13 +1005,19 @@ N=17 筆新 session，同一輪：
     `tests/unit/test_segment_write.py:885` 與 `tests/unit/test_deadline_review1_744.py:154` 是靠這個副作用
     停在「資料夾 ID 查詢」那一關（現有斷言仍成立）。**本 PR 只改 docstring 寫明現況，不動 fake**；
     要不要把 OMIT 收斂成只影響 `-R`（那兩條測試會變成第一輪就 purge＋另存）→ **另開 d 級單，PM 排**。
-13. **（v4 新增）兩支的「說法」不同，而判決相同**：`sessions/` 整個不在時，≤K 的確認逐筆說「…的資料夾不在 Drive 上，這一輪確認不了」
-    （C-2(d)），>K 的確認說「Drive 上沒有 sessions/ 可以確認，…留在 outbox」（`main` 的句子）。兩句都為真、都 fail closed、
+13. **（v4 新增）兩支的「說法」不同，而判決相同**：`sessions/` 整個不在時，N ≤16 的確認逐筆說「…的資料夾不在 Drive 上，這一輪確認不了」
+    （C-2(d)），N ≥17 的確認說「Drive 上沒有 sessions/ 可以確認，…留在 outbox」（`main` 的句子）。兩句都為真、都 fail closed、
     exit 碼與 marker 不變（C-7），但同一個 Drive 狀態會因**筆數**換一句話。**接受**（每句都說出它實際看到的東西）；
     若 PM 要統一措辭，那是兩支各改一次字、不動行為，另開 d 級或併 PR-3 的訊息整理。→ **PM 確認可接受**。
-14. **（v4 新增）邊界不對稱：16 筆與 17 筆的回合成本差一個數量級**。≤16 的 update 回合是「2 次一層列表（106 秒）＋3N 次 look」；
-    ≥17 是「3 次整庫（每一次都可能吃滿 `RCLONE_LIST_TIMEOUT`＝300 秒，`store.py:44`）」——秒數上 17 筆比 16 筆差，
-    次數上 17 筆反而更好（固定 3 次）。這是裁定「主 spec 對大批次不變」的直接後果，不是實作可以兩全的地方。
+14. **（v4 新增；v5 更正）邊界不對稱：確認 16 筆與 17 筆的回合成本差一個數量級，但「整輪幾次整庫」要分 U。**
+    - **U ≤16、N ≤16**（S2／S3 的形狀）：2 次一層列表（106 秒）＋（2U＋N）次 look（U=N=16 時 48 次 ≈197 秒；
+      U=1、N=16 是 18 次 ≈74 秒）＋copy ⇒ U=1 時約 296～360 秒。
+    - **U ≤16、N ≥17（混合）**：整庫只有確認那 **1** 次（≥300 秒）＋2U 次 look ＋1 次一層列表（53 秒）＋copy
+      ⇒ U=1 時約 **477～541 秒**。**不是 3 次整庫、也不是 ≥900 秒**（v4 的 C-11(e)／§8 表／本條原本寫錯）。
+    - **U ≥17（此時 N ≥17）**：3 次整庫（每一次都可能吃滿 `RCLONE_LIST_TIMEOUT`＝300 秒，`store.py:44`）⇒ ≥600～900 秒；
+      次數上固定 3 次。
+    同一 U=1 的比較是 296～360 → 477～541 秒，17 筆確實比 16 筆差；但只有 U ≥17 才是「3 次整庫、次數固定」。
+    這是裁定「主 spec 對大批次不變」的直接後果，不是實作可以兩全的地方。
     **觸發條件很窄**：outbox 積壓 >16 筆（正常 import／edit 是 1～3 筆），主要出現在「離線很久之後一次補傳」。
     → **PM 決定**：(a) 接受（本設計的建議；理由：主路徑不受影響，且次數保證優先）；
     (b) 調大 K（同時改 `DIRECTED_BATCH_MAX` 與主 spec 的數字，是一次保證變更）；
@@ -949,14 +1039,16 @@ N=17 筆新 session，同一輪：
 壞天氣下確認階段的最壞總時長（60 秒 × 筆數）。**v4**：一次積壓 17 筆 update 的回合沒有實跑（§8.1 的推論）；
 真 Drive 上「整庫 >300 秒」與「16 次定向查詢約 66 秒」在同一時刻的對比沒有量（兩者是不同時刻的樣本）；K=16 是否為
 最佳邊界沒有量測依據（它是 D-68 為了 `cache.push` 選的數，本設計沿用，不是為 `upload_batch` 重新算的）——
-若 PM 要為這個門檻找依據，那是驗收門檻（PM 定）而不是設計缺口。
+若 PM 要為這個門檻找依據，那是驗收門檻（PM 定）而不是設計缺口。**v5**：混合回合（U=1、N=17）在假 rclone 上量到
+今天的 W=2／F=1／L=17（§8.1），PR-3 之後的 W=1／F=1／L=2 仍是**推論**（分岔未實作）；U ≥17 的回合仍未實跑；
+真 Drive 上沒有一個 17 筆 entry 的回合樣本（秒數 477～541 是拿 300／53／4.1 秒三個既有樣本相加的推論）。
 
 ---
 
 ## 附錄 A：主 spec 的 delta（可直接貼進 openspec；PM 收尾）
 
 > 只改 `openspec/specs/local-first-writes/spec.md` 的「一批只連固定幾次 Drive」一節。**`session-sync` 不改**：
-> C-11(c) 讓 >K 分支的清理仍有 listing 的 `ModTime` 可用，`:263-265` 的孤兒段 Scenario 在兩支都成立。
+> C-11(c) 讓 N ≥17 分支的清理仍有 listing 的 `ModTime` 可用，`:263-265` 的孤兒段 Scenario 在兩支都成立。
 
 ### A-1 `:126-128`（Requirement 的頭一句）
 
@@ -973,7 +1065,7 @@ N=17 筆新 session，同一輪：
 ```
 ### Requirement: 一批只連固定幾次 Drive
 
-背景上傳一批 Session 時，MUST 只用有常數上界的 rclone 次數：**這一輪要確認的 Session 超過 16 筆時，MUST 只用固定幾次；不超過 16 筆時，第 3 步（確認）MAY 改成每筆一次定向查詢（次數上界 2＋筆數，筆數 ≤16）**（2026-12-16 本人裁定）：
+背景上傳一批 Session 時，MUST 只用固定幾次 rclone；**唯一的例外是第 3 步的「逐筆確認那一支」（要確認的 Session 不超過 16 筆）：那一支的次數與筆數成線性，上界是 `2U＋N＋5`（U＝這一輪的更新筆數、N＝要確認的筆數，U ≤ N ≤ 16，最壞 53 次），細項見下面「更新路徑」那一段。這一輪要確認的 Session 不超過 16 筆時，第 3 步（確認）MUST 逐筆定向查詢；超過 16 筆時，MUST 一次整庫列檔**（2026-12-16 本人裁定）：
 ```
 
 ### A-2 `:132`（第 3 步的頭一句與 ID 補查那句）
@@ -987,7 +1079,7 @@ N=17 筆新 session，同一輪：
 **改成**
 
 ```
-3. 確認並驗 md5：**這一輪要確認的 Session 不超過 16 筆時，逐筆定向查詢（`lsjson gdrive:sessions/<ULID>`，每筆一次）；超過 16 筆時，一次整庫列檔**；分段的一併驗 manifest 裡的每一個段，並帶「這個 ULID 的資料夾 ID」，與送出前相同才算沒被刪（「被別台刪掉」的兩種證據）；**逐筆那一支沒有整庫 listing，送出前與確認 MUST 各用一次 `lsjson gdrive:sessions --dirs-only` 取 ID；整庫那一支的 listing 若沒有目錄 ID，MUST 各補一次同樣的呼叫；送出前補不到 MUST NOT 送那一筆更新；確認時補不到 MUST NOT 當成成功（留在 outbox）**；
+3. 確認並驗 md5：**這一輪要確認的 Session 不超過 16 筆時，MUST 逐筆定向查詢（`lsjson gdrive:sessions/<ULID>`，每筆一次）；超過 16 筆時，MUST 一次整庫列檔**；分段的一併驗 manifest 裡的每一個段，並帶「這個 ULID 的資料夾 ID」，與送出前相同才算沒被刪（「被別台刪掉」的兩種證據）；**送出前取 ID 只看這一輪的更新筆數、與第 3 步的確認筆數無關：更新不超過 16 筆時 MUST 用一次 `lsjson gdrive:sessions --dirs-only`；更新超過 16 筆時由送出前那兩次整庫列檔帶，沒有目錄 ID 時 MUST 補一次同樣的呼叫。確認時（有更新時）：逐筆那一支 MUST 用一次上述的 `--dirs-only` 取 `ids_after`；整庫那一支由那份 listing 帶，沒有目錄 ID 時 MUST 補一次同樣的呼叫。送出前補不到 MUST NOT 送那一筆更新；確認時補不到 MUST NOT 當成成功（留在 outbox）**；
 ```
 
 ### A-3 `:135`（更新路徑的那一段後面加一句）
@@ -995,7 +1087,7 @@ N=17 筆新 session，同一輪：
 **在「只有 listing 沒帶目錄項時，送出前與確認各多一次 `--dirs-only`——更新路徑的 rclone 次數上限因此從 7 變 9，只有一邊缺是 8」之後加：**
 
 ```
-**逐筆那一支（不超過 16 筆）的次數上界另計**：2 次 copy（段、`session.md`；沒有段要送時 1 次）＋確認每筆 1 次＋有更新時 2 次一層列表＋最多 1 次批次刪除；整庫列檔 0 次。`push --not-exist-upload` 的整庫列檔與逐筆定向查詢照舊，不受這一支影響。
+**逐筆那一支（要確認的 Session 不超過 16 筆）的次數上界另計，而且與筆數成線性（小批次例外）**：2 次 copy（段、`session.md`；沒有段要送時 1 次）＋ 2 × 這一輪的更新筆數 U（送出前的存在檢查與 copy 前狀態各一次）＋ 這一輪要確認的筆數 N（每筆一次）＋ 有更新時 2 次一層列表 ＋ 最多 1 次批次刪除；整庫列檔 0 次（租約等既有呼叫不因這一支改變，不計入這個增量；比的是 copy／定向查詢／一層列表／整庫列檔／批次刪除這幾種）。因此上限是 `2U＋N＋5`（U ≤ N ≤ 16）：最壞是 16 筆更新同時確認（U=N=16）的 **53** 次；沒有 update 的新 session 批次是 `N＋3`（N ≤ 16，最多 19 次）。U=2、N=2 就是 10～11 次，已經超過上面那組「7／8／9」——**這一支不套用那組固定值**，這是 2026-12-16 為了避開 300 秒級整庫列檔所接受的例外；那組值只適用整庫那一支。**混合回合（更新不超過 16 筆、要確認的超過 16 筆）**：送出前走逐筆、確認走整庫，上限是 `2U＋6`（2 次 copy ＋ 2U 次定向查詢 ＋ 1 次一層列表 ＋ 1 次整庫列檔 ＋ 最多 1 次補查 ＋ 最多 1 次批次刪除；U ≤ 16 時最多 38 次）。`push --not-exist-upload` 的整庫列檔與逐筆定向查詢照舊，不受這一支影響。
 ```
 
 ### A-4 `:137-139`（Scenario 重寫）
@@ -1015,8 +1107,8 @@ N=17 筆新 session，同一輪：
 - **WHEN** 匯入三個 Session，背景上傳完成
 - **THEN** 背景上傳用了 2 次 copy 與 3 次定向查詢（共 5 次 rclone），沒有整庫列檔；不得用一次整庫列檔代替（那正是這一支要避開的 300 秒級成本）
 
-#### Scenario: 匯入十七個（超過 16 筆）
-- **WHEN** 匯入十七個 Session，背景上傳完成
+#### Scenario: 匯入十七個（超過 16 筆，全部是新 Session）
+- **WHEN** 匯入十七個 Session（沒有更新既有的），背景上傳完成
 - **THEN** 背景上傳用了 2 次 copy 與 1 次整庫列檔（共 3 次 rclone），沒有逐筆定向查詢
 ```
 
@@ -1024,7 +1116,7 @@ N=17 筆新 session，同一輪：
 
 - `:141-143`「其中一個沒傳好」：兩支都還是逐筆判 md5，只有那一筆留在 outbox，字面成立。
 - `:55`／`:65`（「被別台刪掉」要先定向查詢、確認階段的 purge 判準）：兩支都做同一件事，字面成立；
-  >K 分支的 `ids_after` 來源是 listing 的 `.ids`（原本就是這條的來源），沒有新語意。
+  N ≥17 的整庫分支 `ids_after` 來源是 listing 的 `.ids`（原本就是這條的來源），沒有新語意。
 - `session-sync:245-251`、`:263-265`：清理的範圍與孤兒段 Scenario 都不變（C-11(c)）。
 
 ---
@@ -1034,9 +1126,9 @@ N=17 筆新 session，同一輪：
 | 檔案／位置 | 要改什麼 | 誰 |
 |---|---|---|
 | `openspec/specs/local-first-writes/spec.md:126-128`、`:132`、`:135`、`:137-139` | 附錄 A 的 delta（可直接貼） | PM（主 spec 不在架構師的 commit 清單） |
-| `docs/design.md:161` | 「確認時再記一次——purge 後同名重建…」與「列表沒帶目錄 ID 時，送出前與確認各補一次 `lsjson gdrive:sessions --dirs-only`」改成兩支：≤16 筆逐筆定向查詢（ID 由送出前與確認各一次 `--dirs-only`）；>16 筆一次整庫列檔（ID 由 listing 帶，缺了才補一次） | PM（本單指示不動該檔） |
-| `docs/architecture/decisions.md` D-68 | 補一句：同一個 16（`store.DIRECTED_BATCH_MAX`）也是 `upload_batch` 確認段與 PR-3 送出前檢查的門檻；`cache.DIRECTED_PUSH_MAX` 是別名；`--not-exist-upload` 不在這個計數裡 | 架構師（下一次交付）／PM |
+| `docs/design.md:161` | 「確認時再記一次——purge 後同名重建…」與「列表沒帶目錄 ID 時，送出前與確認各補一次 `lsjson gdrive:sessions --dirs-only`」改成兩段各自分岔：確認 N ≤16 逐筆定向查詢（ID 由確認那一次 `--dirs-only`）、N ≥17 一次整庫列檔（ID 由 listing 帶，缺了才補一次）；送出前只看 U：U ≤16 用一次 `--dirs-only`、U ≥17 由整庫 listing 帶（缺了才補一次） | PM（本單指示不動該檔） |
+| `docs/architecture/decisions.md` D-68 | 改字＋補一句：原文「`cache` 模組常數 16」改成「`store.DIRECTED_BATCH_MAX`（`cache.DIRECTED_PUSH_MAX` 是別名）」；同一個 16 也是 `upload_batch` 確認段（N）與 PR-3 送出前檢查（U）的門檻，兩個階段各自看自己的筆數；`--not-exist-upload` 不在這個計數裡 | 架構師（下一次交付）／PM |
 | `docs/architecture/decisions.md` D-41 | 記 v3 的局部修訂：確認 look 有自己的 60 秒上限（`AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`），上限仍在 `_look_at`（模組層），`list_one` 不收 timeout 語意；並記 #744 C-5 的 `_look_at` 測試（C-12） | 架構師（下一次交付）／PM |
-| `docs/architecture/overview.md:94` | `cache.push` 的定向列表那條後面補一句：`upload_batch` 的確認與 PR-3 的送出前檢查依同一個 16 分岔（≤16 逐筆、>16 一次整庫） | 架構師（下一次交付）／PM |
+| `docs/architecture/overview.md:94` | `cache.push` 的定向列表那條後面補一句：`upload_batch` 的確認（看 N）與 PR-3 的送出前檢查（看 U）依同一個 16 分岔（該階段 ≤16 逐筆、≥17 一次整庫，兩段可以不同支） | 架構師（下一次交付）／PM |
 | `README.md` | 已在 PR-2 的 `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS` 一行（不變） | 實作（PR-2） |
 | `openspec/specs/session-sync/spec.md` | **不改**（附錄 A-5 的理由） | — |
