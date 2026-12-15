@@ -96,8 +96,8 @@ def test_c2_confirmation_is_directed_and_keeps_md5_gate(env, monkeypatch):
 
     made = _calls(env)[before:]
     assert left == [ulid] and ulid in store.outbox_ulids(paths)
-    assert len(_looks(made, ulid)) == 1, f"確認恰一次定向查詢：{made}"
-    assert len(_whole(made)) == 2, f"只有送出前那兩次整庫列表：{made}"
+    assert len(_looks(made, ulid)) == 3, f"送出前 2 次、確認 1 次定向查詢：{made}"
+    assert len(_whole(made)) == 0, f"C-13 之後 update 回合 0 次整庫列表：{made}"
     assert any(f"{ulid} Drive 的 md5 與本機不符（session.md 或 raw），留在 outbox" in s
                for s in said), said
     assert (_drive_folder(env, ulid) / "session.md").read_text(encoding="utf-8") == \
@@ -123,8 +123,8 @@ def test_c3_update_confirmation_uses_one_flat_listing(env):
     assert store.upload_batch(store.Drive(paths), paths) == []
 
     made = _calls(env)[before:]
-    assert len(_flat(made)) == 1, f"update 回合恰一次一層列表（確認）：{made}"
-    assert len(_whole(made)) == 2, f"整庫列表只剩送出前那兩次：{made}"
+    assert len(_flat(made)) == 2, f"送出前 ids_before 與確認各一次一層列表：{made}"
+    assert len(_whole(made)) == 0, f"C-13 之後 update 回合 0 次整庫列表：{made}"
     assert not any("--stat" in c for c in made), f"不呼叫 --stat：{made}"
     assert not hasattr(store, "folder_id_of"), "不新增 folder_id_of"
 
@@ -132,14 +132,24 @@ def test_c3_update_confirmation_uses_one_flat_listing(env):
 def test_c3_confirmation_without_ids_does_not_confirm(env, monkeypatch):
     """C-3 fail closed: the copy went up but the confirmation cannot read a folder ID.
     Whether the folder was purged meanwhile is then unknown, so nothing leaves the outbox
-    and the reason is said - and no whole listing is made to work around it."""
+    and the reason is said - and no whole listing is made to work around it.
+
+    PR-3 (C-13): the pre-copy `ids_before` reads the same flat listing, so the failure is
+    pinned on the *second* call - that is the confirmation's; the first one is the round's
+    `ids_before` and has to succeed for the copies to happen at all."""
     paths = store.Paths.from_env()
     ulid, _ = _stage(paths, data_of(2))
     assert store.upload_batch(store.Drive(paths), paths) == []
     _update_session(paths, env, ulid, "第二版")
 
+    real_ids = store.Drive.folder_ids
+    seen = {"n": 0}
+
     def unreadable(self):
-        raise store.StoreError("--dirs-only 讀不懂")
+        seen["n"] += 1
+        if seen["n"] >= 2:
+            raise store.StoreError("--dirs-only 讀不懂")
+        return real_ids(self)
 
     monkeypatch.setattr(store.Drive, "folder_ids", unreadable)
     before = len(_calls(env))
@@ -149,8 +159,9 @@ def test_c3_confirmation_without_ids_does_not_confirm(env, monkeypatch):
 
     made = _calls(env)[before:]
     assert left == [ulid] and ulid in store.outbox_ulids(paths)
-    assert len(_whole(made)) == 2, f"確認不該退回整庫列表：{made}"
-    assert len(_looks(made, ulid)) == 1, f"確認仍是那一次定向查詢：{made}"
+    assert seen["n"] == 2, f"送出前一次、確認一次：{seen}"
+    assert len(_whole(made)) == 0, f"確認不該退回整庫列表：{made}"
+    assert len(_looks(made, ulid)) == 3, f"送出前 2 次與確認那一次定向查詢：{made}"
     assert any("讀資料夾 ID 失敗" in s for s in said), said
     assert any("確認時拿不到資料夾 ID" in s for s in said), said
     # The copy itself did go up; what is missing is the ID that would make it a success.
@@ -414,10 +425,10 @@ def test_c9_count_is_entries_not_selected(env, monkeypatch):
     """C-9(c): the confirmation counts the entries *it* has to ask about, not the ids it was given.
 
     A round of 3 updates and 20 new sessions has 23 entries, so its confirmation keeps the one
-    whole listing. The same round's pre-copy stage would only have to ask about those 3 updates
-    - which is `directed_batch(3) is True` - but that stage's shape belongs to PR-3 (C-13) and
-    is not asserted here; this pins the count the confirmation's own judgement is fed (23, not
-    3 and not the round's starting count)."""
+    whole listing. The same round's pre-copy stage only has to ask about those 3 updates - a
+    `directed_batch(3) is True` - and PR-3 (C-13) shows it: 2 looks per update, one flat
+    listing for `ids_before`, no whole listing. So the round is W=1, F=1, L=6 and the two
+    stages really do take different branches (C-9(c), §10 item 15)."""
     paths = store.Paths.from_env()
     olds = [_stage(paths, data_of(1), "第一版")[0] for _ in range(3)]
     assert store.upload_batch(store.Drive(paths), paths) == []
@@ -435,6 +446,12 @@ def test_c9_count_is_entries_not_selected(env, monkeypatch):
     assert len(_whole(stage)) == 1, f"23 筆：確認恰一次整庫列表：{stage}"
     assert not [c for c in stage if "lsjson" in c and any(f"gdrive:sessions/{u}" in c for u in [*olds, *fresh])], \
         f"確認 0 次定向 look：{stage}"
+    # C-13 (PR-3): the pre-copy stage is the other branch - directed, because U = 3.
+    assert len(_whole(made)) == 1 and len(_whole(stage)) == 1, f"整輪只有確認那一次：{made}"
+    assert sum(len(_looks(made, u)) for u in olds) == 6, f"送出前 2U 次定向 look：{made}"
+    assert not [c for c in made
+                if "lsjson" in c and any(f"gdrive:sessions/{u}" in c for u in fresh)], made
+    assert len(_flat(made)) == 1, f"ids_before 那一次一層列表：{made}"
     assert store.outbox_ulids(paths) == set()
 
 

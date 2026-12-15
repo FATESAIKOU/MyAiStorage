@@ -224,11 +224,11 @@ def test_c1_staged_entry_is_published_once_and_not_pushed_again(world, tmp_path,
     made = _calls(tmp_path)[before:]
     # 這一輪送出去了、outbox 清空
     assert not (a.outbox / u).exists()
-    # update 自己的 2 次整庫列表（送出前、copy 前；PR-3 才拿掉）；確認（C-2）改定向 1 次；
-    # cache.push 自己不再列整庫（#787 C-1）
-    assert _count_whole(made) == 2, made
-    # 本輪已發布 ⇒ 沒有第二次 look、沒有 mirror push（也就沒有第二次 session.md 的 copy）
-    assert _count_list_one(made, u) == 1, made
+    # C-13（PR-3）之後 update 的送出前兩段改逐筆定向，整庫 0 次；cache.push 自己也不列整庫
+    assert _count_whole(made) == 0, made
+    # 本輪已發布 ⇒ 沒有第二次 look、沒有 mirror push（也就沒有第二次 session.md 的 copy）；
+    # 這 3 次是送出前的存在檢查與 copy 前狀態各一次、加送出後的確認
+    assert _count_list_one(made, u) == 3, made
     # 雲端是剛送上去的新版，不是 mirror 的舊版
     assert "v2" in (world / "agora" / "sessions" / u / "session.md").read_text(encoding="utf-8")
 

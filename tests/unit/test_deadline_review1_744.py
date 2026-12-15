@@ -125,10 +125,10 @@ def _purge_raises_deadline(monkeypatch):
 
 
 def _purged_before_the_copy(paths, env, monkeypatch):
-    """A round whose folder is purged before the copies land; `FAKE_RCLONE_OMIT` then keeps the
-    round from confirming. It stops at the folder-ID query today, not the md5 check: the fake's
-    `FAKE_RCLONE_OMIT` also filters the `--dirs-only` listing (#817 note; its own docstring says
-    it should only affect `-R`, left for its own ticket). Either way this round is not confirmed."""
+    """A round whose folder is purged before the copies land, so the copies re-create it.
+
+    The caller decides how that round is kept from confirming; either way its record of the
+    folder ID it aimed at is already on disk, which is what a later round compares."""
     ulid, _ = _stage(paths, data_of(2))
     store.upload_batch(store.Drive(paths), paths)
     _update_session(paths, env, ulid, "改過", data_of(2, tag=5))
@@ -157,12 +157,20 @@ def test_purge_of_our_own_recreated_folder_lets_the_deadline_through(env, monkey
 def test_purge_across_rounds_lets_the_deadline_through(env, monkeypatch):
     paths = store.Paths.from_env()
     ulid, real_copy = _purged_before_the_copy(paths, env, monkeypatch)
-    monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)                  # round one cannot confirm
-    monkeypatch.setenv("FAKE_RCLONE_OMIT_FROM", "3")
+    # C-13 (#787): round one cannot confirm because the confirmation's folder-ID read loses
+    # the re-created folder (`ids_before` must work - that is what writes the record).
+    real_ids = store.Drive.folder_ids
+    reads = {"n": 0}
+
+    def second_without_ids(self):
+        reads["n"] += 1
+        return real_ids(self) if reads["n"] == 1 else {}
+
+    monkeypatch.setattr(store.Drive, "folder_ids", second_without_ids)
     assert store.upload_batch(store.Drive(paths), paths) == [ulid]
+    assert reads["n"] == 2, reads
     monkeypatch.setattr(store, "_copy_batch", real_copy)
-    monkeypatch.delenv("FAKE_RCLONE_OMIT")
-    monkeypatch.delenv("FAKE_RCLONE_OMIT_FROM")
+    monkeypatch.setattr(store.Drive, "folder_ids", real_ids)
     _purge_raises_deadline(monkeypatch)
     with pytest.raises(store.StoreError) as e:
         store.upload_batch(store.Drive(paths), paths)
