@@ -959,20 +959,53 @@ PR-3 的送出前那一段用「替身」量（PR-3 未實作；替身只在副�
        （子行程被殺、鎖放掉、下一輪重送成功）一條沒少。
     **不可以**把 `-R` 換成定向 look：那是一支 `lsjson`，但上限變成 `look_timeout()` 的 10 秒（確認 look 是 60 秒），
     `seen[0][1] == 300` 就不再是同一件事，等於把 #785 守的對象換掉。
-  - **v7／中-1：PR-3（C-13）會連動的測試清單（`檔案::測試名`；數字是本輪在 `d817-pr2` 實跑的斷言值）**。
+  - **v7／中-1：PR-3（C-13）會連動的測試清單（`檔案::測試名`；數字是本輪在 `d817-pr2` 實跑的斷言值）**
+    （**v8**：第四輪複審中-1／低-1／低-2 補列：兩條 `Counter` pin、`:1698` 的 `looks == [ulid]`、三條「第 1 次
+    `list_one` 就是確認」的替身、`folder_ids` 替身掛錯測試的更正、`test_t11` 的訊息）。
     C-13 把 U ≤16 的「送出前那兩次整庫列表」換成逐筆 look、`ids_before` 換成該回合一次 `drive.folder_ids()`
     （§6 C-3／C-4／C-13），所以整庫次數、look 次數、`--dirs-only` 次數與「哪一個呼叫失敗」會一起變。
-    **一律改數字或改注入點，不刪測試、不把 `==` 放寬成 `>=`**：
+    **一律改數字或改注入點，不刪測試、不把 `==` 放寬成 `>=`**。
+    **本清單是 PR-3 動工前的估計（部分為推論）；PR-3 實作者要在動工時對全 `tests/unit` 實跑一次整庫／`lsjson`
+    計數斷言（grep＋整檔跑），以實跑為準回補本節。**
     - 整庫 `2` → `0`、定向 look `1` → `3`（U=1、N=1：存在檢查＋copy 前＋確認）：
       `tests/unit/test_push_directed_list_789.py::test_c1_staged_entry_is_published_once_and_not_pushed_again`（`:229`／`:231`）、
       `tests/unit/test_push_outbox_directed_787.py::test_c1_append_path_no_whole_listing_and_one_copy`（`:100`／`:102`）、
       `tests/unit/test_push_confirm_directed_817.py::test_c2_confirmation_is_directed_and_keeps_md5_gate`（`:99`／`:100`）、
-      `::test_c3_confirmation_without_ids_does_not_confirm`（`:152`／`:153`）。
+      `::test_c3_confirmation_without_ids_does_not_confirm`（`:152`／`:153`；**先把它的 `folder_ids` 替身改成
+      只在第二次失敗**才成立，見下面「`folder_ids` 替身」那一條）、
+      `tests/unit/test_upload_batch.py::test_a_confirmation_that_loses_a_file_is_not_a_deletion`（`:1698`
+      `looks == [ulid]`；與下面 `:1859` 是同一個斷言的同形測試，今天卻被 `:1009` 的保綠 blanket 蓋住——它的 spy
+      套在 `Drive.list_one` 上，PR-3 的兩個送出前 look 也會被數到，所以這一條是必紅，不是「只需保綠」）。
     - 一層列表 `1` → `2`（送出前 `ids_before` 也改走 `folder_ids()`；與 C-3 的「整輪 2 次」一致）、同一條的整庫 `2` → `0`：
       `tests/unit/test_push_confirm_directed_817.py::test_c3_update_confirmation_uses_one_flat_listing`（`:126`／`:127`）。
-      這一條的 `folder_ids` 替身今天「每次都失敗」；PR-3 之後送出前也會呼叫它，所以要像
-      `test_unreadable_listing_633.py::test_t11b…` 那樣把失敗限定在**第二次**（`nth=2`），否則會停在送出前
-      （「拿不到資料夾 ID，沒辦法偵測 copy 期間被刪」那句），訊息與次數都不同。
+    - **`folder_ids` 替身要改成「只在第二次失敗」**：今天「每次都失敗」的替身**不在**上一條（那一條用的是真的
+      `folder_ids()` 加假 rclone），而在同一檔的 `test_c3_confirmation_without_ids_does_not_confirm`（`:141-144`：
+      `def unreadable(self): raise store.StoreError("--dirs-only 讀不懂")` ＋
+      `monkeypatch.setattr(store.Drive, "folder_ids", unreadable)`）。PR-3 之後送出前的 `ids_before` 也會呼叫
+      `folder_ids()`，always-raise 會**停在送出前**（`store.py:3081`「拿不到資料夾 ID，沒辦法偵測 copy 期間被刪」，
+      只會有 2 次 look、也不會出現它斷言的「確認時拿不到資料夾 ID」），根本到不了確認。要像
+      `test_unreadable_listing_633.py::test_t11b…` 那樣把失敗限定在**第二次**（`nth=2`），`:152`／`:153` 的 3 次 look
+      才成立。（推論；PR-3 未實作。）
+    - **精確計數 pin（釘整個 `Counter`，四類一起變）**：兩條的註解自己就寫了那 2 次 `full` 是 PR-3 的
+      （`test_recover_only_608.py:258-259`「2 full (the two pre-copy listings of the finished update, PR-3's)」、
+      `test_recover_pending_608.py:110-113` 同義）。C-13 之後那幾輪每筆 U=1 ⇒ 送出前 0 次整庫、兩個送出前 look、
+      `ids_before` 多一次一層列表：
+      `tests/unit/test_recover_only_608.py::test_t10_search_with_other_pending_records`（`:261`
+      `Counter({"full": 10, "directed": 10, "flat": 5, "other": 10})`；推論：每筆 `full` 2 → 0、定向 look 2 → 4、
+      `flat` 1 → 2，整個 Counter 變成 `full 0／directed 20／flat 10／other 10`）、
+      `tests/unit/test_recover_pending_608.py::test_b_target_has_its_own_pending_first_open`（`:114`
+      `Counter({"full": 2, "directed": 3, "flat": 1, "other": 2})`；推論：那 2 次整庫（`store.py:2960`／`:3024`）
+      換成 2 次 look ⇒ `full` 0、定向 look 5（`:111-113` 的那三次＋兩個送出前 look）、
+      `flat` 2（`ids_before`＋確認）、`other` 2 不變）。
+    - **以「第 1 次 `list_one` 就是確認」定位的三條替身**（依 C-4／C-13 與現行程式的**推論**，PR-3 未實作、沒有實跑紅燈）：
+      C-13 之後 U ≤16 的回合會先有「存在檢查」與「copy 前」兩次 look，第 1 次不再是確認；這些替身會把空／失敗／rc=3
+      注入到錯的呼叫，斷言（`left == [ulid]`、「直接查是空的」／「直接查也失敗」／「矛盾」）落到別的路徑——
+      **要改 `nth=3` 或改注入點，不能只留在保綠 blanket**：
+      `tests/unit/test_upload_batch.py::test_an_id_change_with_an_empty_directed_look_does_not_purge`
+      （`:1732-1759`，替身在 `:1743-1747`「the confirmation is the round's first directed look」）、
+      `::test_an_id_change_with_a_failed_directed_look_does_not_purge`（`:1762-1789`，`:1772-1778`「call 1 is the
+      confirmation」）、`::test_an_id_change_with_a_not_found_look_waits_for_the_next_round`（`:1791-1817`，
+      替身在 `:1801-1807`「call 1 is the confirmation」）。
     - `tests/unit/test_lease_publish_695.py::test_an_ordinary_update_round_looks_only_to_confirm`（`:410`）與
       `tests/unit/test_upload_batch.py::test_a_normal_update_round_confirms_with_one_directed_look`（`:1859`）的
       `looks == [ulid]` → 3 次（同樣是存在檢查＋copy 前＋確認）；要改的是「一輪有幾次 look」，不是把間諜只留在確認段。
@@ -990,6 +1023,14 @@ PR-3 的送出前那一段用「替身」量（PR-3 未實作；替身只在副�
       `tests/unit/test_cli_sync.py::test_an_offline_deletion_is_adopted_once_the_uploader_frees_it`。
       它們守的判準（看不到 ≠ 不在、fail closed、exit 8／3、不 purge）**不變**，換的只是「哪一個呼叫失敗」；
       「列不出 Drive 的檔案，N 筆更新留在 outbox」那句今天是講整庫列表，改走 look 之後要有對應的說法（C-4 的五種狀態）。
+    - **訊息本身會變**（低-2，推論；不是計數斷言，grep 抓不到）：
+      `tests/unit/test_unreadable_listing_633.py::test_t11_folder_ids_unreadable_before_the_copies_fails_closed`
+      （`:335-348`）的 `:347` 釘「補查資料夾 ID 失敗」，那是 `_ids_of` 的字（`store.py:2144`），靠 `:338` 的
+      `_reply(..., match=DIRS_ONLY, nth=1)` 讓送出前那次 `--dirs-only` 失敗。C-13 把送出前的 `ids_before` 改成直接
+      `drive.folder_ids()`（§6 C-13），這條路徑上就沒有 `_ids_of` 的「補查」那句（PR-2 的 ≤K 用字已經是
+      「讀資料夾 ID 失敗」，`store.py:3290`），重鋪時要看它變成哪一句（大概是 `store.py:3081` 的「拿不到資料夾 ID」）。
+      同檔的 `test_t11b_folder_ids_unreadable_at_confirmation_keeps_the_update`（`:354` 的 `nth=2`）在 PR-3 之後
+      「送出前 1 次＋確認 1 次」剛好還是第二次，但要一起核它失敗的仍是確認那一次。
     - **前提消失、要重新表達（今天用 `FAKE_RCLONE_OMIT` 讓整庫列表漏掉活著的資料夾）**：C-13 之後送出前沒有整庫列表，
       「列表漏了它」不再是可能的形狀，必須改由 look 表達（`FAKE_RCLONE_FAIL=<ulid>`、rc=3、空回覆；同形狀的既有測試見
       `test_a_directed_look_that_comes_back_empty_waits`、`test_a_directed_look_that_says_rc3_is_a_deletion`）：
@@ -1006,7 +1047,8 @@ PR-3 的送出前那一段用「替身」量（PR-3 未實作；替身只在副�
       （今天已經停在資料夾 ID 查詢，見低-2；PR-3 之後換成 look／`folder_ids` 的組合，重鋪時一起看「下一輪不復活」那半）、
       `::test_a_vanished_sessions_folder_must_not_make_the_recovery_look_like_a_purge`。
     - **只需保綠、不得改弱**（同一個探針量到：下列每一條的 update 迴圈都在 `2960`／`3024` 各走一次，但沒有斷言那兩次的次數）：
-      `tests/unit/test_upload_batch.py`（其餘 update 迴圈）、`tests/unit/test_lease_publish_695.py`、
+      `tests/unit/test_upload_batch.py`（其餘 update 迴圈；**不含** `:1698` 與 `:1732`／`:1762`／`:1791`——
+      那四條有精確次數或不靠次數的注入點，見上）、`tests/unit/test_lease_publish_695.py`、
       `tests/unit/test_segment_write.py`、`tests/unit/test_segment_incremental.py`（全檔）、`tests/unit/test_cli_sync.py`、
       `tests/unit/test_folder_id_edges.py`（6 條）、`tests/unit/test_writes_final.py`（4 條）、
       `tests/unit/test_unmanaged_same_as_main_695.py`（4 條）、`tests/unit/test_push_stderr_792.py`（其餘）、
