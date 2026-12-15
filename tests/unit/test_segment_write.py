@@ -909,7 +909,8 @@ def test_confirmation_listing_that_loses_the_folder_does_not_revive_a_purged_ses
     monkeypatch.setattr(store, "_copy_batch", purge_first)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)                  # the confirmation lists no such folder
     monkeypatch.setenv("FAKE_RCLONE_OMIT_FROM", "3")
-    assert store.upload_batch(store.Drive(paths), paths) == [ulid], "round one stops at the md5 check"
+    assert store.upload_batch(store.Drive(paths), paths) == [ulid], \
+        "round one stops at the folder-ID query"
     monkeypatch.setattr(store, "_copy_batch", real)
     monkeypatch.delenv("FAKE_RCLONE_OMIT")
     monkeypatch.delenv("FAKE_RCLONE_OMIT_FROM")

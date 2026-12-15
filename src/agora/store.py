@@ -2184,6 +2184,10 @@ MISSING_LOOKS_MAX = 30        # at most this many directed looks in one round
 MISSING_LOOK_BUDGET_S = 20    # ... or this many seconds, whichever comes first
 LOOK_TIMEOUT_S = 10           # one directed look gives up after this long (a failed look, not a deletion)
 CONFIRM_LOOK_TIMEOUT_S = 60   # one confirmation look gives up after this long (#787 C-2(a)): its cost is a resend
+#: #787 C-9 (D-68): a stage that has to ask Drive about at most this many entries asks one by
+#: one; more than this and that stage keeps `main`'s single whole listing. Part of the promise,
+#: not a setting: there is no environment variable for it (D-68).
+DIRECTED_BATCH_MAX = 16
 MISSING_CURSOR = "missing-look"       # <state>/: the last ULID asked, so the next round carries on after it
 MISSING_LOCK = "missing-look.lock"    # <state>/: only one process asks at a time
 
@@ -2212,6 +2216,18 @@ def confirm_look_timeout() -> int:
     no deadline of its own (design §1).
     """
     return _env_positive_int("AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS", CONFIRM_LOOK_TIMEOUT_S)
+
+
+def directed_batch(count: int) -> bool:
+    """`count <= DIRECTED_BATCH_MAX` (#787 C-9): may this stage ask Drive one entry at a time?
+
+    `count` is how many things *this stage* has to ask Drive about - the confirmation's
+    `len(entries)` (updates and new sessions together), the pre-copy stages' number of
+    updates - never `selected`, and never the count the round started with. The constant
+    is read here, at call time, so a test can lower it and walk the boundary; it is not a
+    setting (D-68: the limit is part of the promise, so it has no environment variable).
+    """
+    return count <= DIRECTED_BATCH_MAX
 
 
 def _tick() -> float:
@@ -3178,28 +3194,48 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
 
     if not entries:
         return sorted(left)
-    # C-2 (#817): the confirmation asks one question per entry - is the session.md in that
-    # folder the bytes this round sent (H1) - and `list_one` answers exactly that for one id.
-    # The recursive listing it replaces read every session folder to answer the same
-    # question about a handful, and cost `RCLONE_LIST_TIMEOUT` once per round on a slow Drive.
+    # C-9 (#817): the shape of the confirmation follows the number of entries it has to ask
+    # Drive about. Up to `DIRECTED_BATCH_MAX` it asks one directed question per entry - is the
+    # session.md in that folder the bytes this round sent (H1) - and `list_one` answers exactly
+    # that for one id; the recursive listing it replaces read every session folder to answer
+    # the same question about a handful, and cost `RCLONE_LIST_TIMEOUT` once per round on a
+    # slow Drive. Above it the round keeps `main`'s one whole listing (C-11), whose md5s,
+    # ModTimes and folder IDs answer the same three questions in a fixed number of calls
+    # (spec「一批只連固定幾次 Drive」).
+    directed = directed_batch(len(entries))
     looked = {}                  # {ulid: _Look} from that folder's confirmation look
     unconfirmed = {}             # {ulid: the error} of a look that said nothing either way
-    with drive.stage("確認列表"):
-        for ulid in entries:
-            drive.check_deadline("本機確認")
-            look = _confirmation_look(drive, ulid)      # its own budget (#787 C-2(a))
-            drive.check_deadline()          # out of budget in this phase, if it is gone now
-            if look.there is None:
-                unconfirmed[ulid] = look.error
-            else:
-                looked[ulid] = look
-    # The cleanup below dates each segment by this round's confirmation look (#787 C-2(b)):
-    # a segment it cannot date is kept, never deleted on a guess, and a name the look did
-    # not carry is unknown to it for the same reason. `again` (an update round's listing)
-    # is no longer the source; it still serves the previous-manifest comparison.
-    remote = _Listing()
-    remote.update({u: look.files for u, look in looked.items()})
-    remote.mtimes = {u: look.mtimes for u, look in looked.items() if look.mtimes}
+    if directed:
+        with drive.stage("確認列表"):
+            for ulid in entries:
+                drive.check_deadline("本機確認")
+                look = _confirmation_look(drive, ulid)      # its own budget (#787 C-2(a))
+                drive.check_deadline()          # out of budget in this phase, if it is gone now
+                if look.there is None:
+                    unconfirmed[ulid] = look.error
+                else:
+                    looked[ulid] = look
+        # The cleanup below dates each segment by this round's confirmation look (#787 C-2(b)):
+        # a segment it cannot date is kept, never deleted on a guess, and a name the look did
+        # not carry is unknown to it for the same reason. `again` (an update round's listing)
+        # is no longer the source; it still serves the previous-manifest comparison.
+        remote = _Listing()
+        remote.update({u: look.files for u, look in looked.items()})
+        remote.mtimes = {u: look.mtimes for u, look in looked.items() if look.mtimes}
+    else:
+        with drive.stage("確認列表"):
+            remote = _listing_with_md5(drive)
+            drive.check_deadline()
+        # C-11: the listing `main` confirms with. Its md5s are H1's answer, its `.mtimes` date
+        # the cleanup exactly like a directed look does (so a >K round cleans too, C-2(b)), and
+        # its `.ids` are #164's `ids_after`; only a listing with no directory entries at all
+        # pays one `--dirs-only` (#164, `_ids_of`).
+    # A >K round whose listing failed, or which found no `sessions/` at all, confirmed nothing:
+    # the loop below says which of the two per entry (main's words) and nothing leaves the outbox.
+    listed = directed or isinstance(remote, dict)
+    listing_error = None if listed else remote        # the StoreError, or None for「沒有 sessions/」
+    if not listed:
+        remote = _Listing()           # nothing confirmed, so nothing leaves the outbox
     ids_after = None             # {ulid: folder ID} now; read once, only if an update needs it
     confirmed = []               # (ulid, manifest, the folder's listing) of what left the outbox
     for ulid, (sent_md5, sent_name, sent_raw) in entries.items():
@@ -3220,6 +3256,14 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         files = remote.get(ulid) or {}
         if files.get("session.md") != sent_md5:
             left.append(ulid)     # not confirmed, or changed underneath us: it stays
+            if not listed:
+                # A >K round that could not read its one listing: main's two sentences, so a
+                # failure and「Drive 上根本沒有 sessions/」are not said the same way (C-14).
+                if listing_error is not None:
+                    say(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試：{listing_error}")
+                else:
+                    say(f"Drive 上沒有 sessions/ 可以確認，{ulid} 留在 outbox")
+                continue
             now_md5 = _outbox_session_md5(folder)
             if now_md5 is not None and now_md5 != sent_md5:
                 say(f"{ulid} 上傳期間又有新版本，留在 outbox 下一輪再送")
@@ -3233,17 +3277,23 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             # leaves it alone. The file names in it prove nothing (#164 replaces #155's
             # name comparison with this).
             if ids_after is None:
-                # C-3 (#817): the folder IDs for #164 come from the one flat listing this
-                # round makes - `lsjson gdrive:sessions --dirs-only`, the source the spec
-                # names - because a directed look cannot read a folder's own ID (w4's
-                # `--stat` probe proved it is not there either). Read once per round.
-                try:
-                    ids_after = drive.folder_ids()
-                except DeadlineExceeded:
-                    raise
-                except StoreError as e:
-                    say(f"補查資料夾 ID 失敗：{e}")
-                    ids_after = {}
+                if directed:
+                    # C-3 (#817): the folder IDs for #164 come from the one flat listing this
+                    # round makes - `lsjson gdrive:sessions --dirs-only`, the source the spec
+                    # names - because a directed look cannot read a folder's own ID (w4's
+                    # `--stat` probe proved it is not there either). Read once per round.
+                    try:
+                        ids_after = drive.folder_ids()
+                    except DeadlineExceeded:
+                        raise
+                    except StoreError as e:
+                        say(f"補查資料夾 ID 失敗：{e}")
+                        ids_after = {}
+                else:
+                    # C-11(d): the whole listing carries the IDs, so they cost no call; only a
+                    # listing without directory entries pays one `--dirs-only` (spec: a listing
+                    # that already has them is not a new call), once for the whole stage.
+                    ids_after = _ids_of(drive, remote, [u for u in ids_before if u in entries], say)
             now_id = ids_after.get(ulid)
             if now_id is None:
                 left.append(ulid)

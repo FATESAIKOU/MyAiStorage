@@ -208,8 +208,8 @@ def test_c1_staged_entry_is_published_once_and_not_pushed_again(world, tmp_path,
     方向改了（#787 C-1）：以前「在 push 開始的快照裡」是退回整庫列表的理由，理由是
     「退回整庫才不會用 mirror 的舊版蓋掉剛送上去的新版」；現在的理由是「這一輪已發布
     ⇒ 不做 look、也不做 mirror push」（H1 已在它離開 outbox 前驗過 md5，而
-    `_push_chunked` 會無條件重送整份 session.md）。剩下的整庫列表只有 update 自己那
-    3 次（送出前、copy 前、確認），cache.push 自己 0 次。
+    `_push_chunked` 會無條件重送整份 session.md）。剩下的整庫列表是 update 自己那 2 次
+    （送出前、copy 前；PR-3 才拿掉）、定向 look 1 次（確認，C-2），cache.push 自己 0 次。
     """
     a = _machine(tmp_path, "a", monkeypatch)
     u = _new_chunked(a, "staged")

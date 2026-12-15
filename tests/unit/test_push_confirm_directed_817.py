@@ -5,15 +5,22 @@ import _guard  # noqa: F401  (T8: these helpers need isolation)
 C-2 - after the copies, each entry still in the round gets one `drive.list_one` look, no
 recursive listing; H1 (the sent session.md md5 is what Drive has) still decides whether it
 leaves the outbox.
-C-3 - the `ids_after` of an update round comes from the round's one
+C-2(a)~(d) - that look has its own 60-second budget, brings the ModTimes the cleanup dates
+segments by, fails entry by entry, and says「資料夾不在 Drive 上」when it saw the folder gone.
+C-3 - the `ids_after` of a ≤K update round comes from the round's one
 `lsjson gdrive:sessions --dirs-only` (`drive.folder_ids()`); a directed look cannot read a
 folder's own ID (w4's `--stat` probe proved it is not there), and none is invented here.
 C-6 - none of this adds a way to overwrite a newer cloud version: the answer to "the cloud
 has a newer version" is the same from the whole listing and from the directed look.
+C-9~C-13 - the batch-size branch (design v4): `store.DIRECTED_BATCH_MAX` (16) and
+`store.directed_batch()`; the confirmation is directed up to and including K and is `main`'s
+one whole listing above it (whose ModTimes and `.ids` feed the same cleanup and #164 checks);
+a `DeadlineExceeded` goes straight through both look wrappers; C-13 (the pre-copy stages'
+own branch) belongs to PR-3 and is only asserted at the judgement here.
 
 Every call is the fake rclone (`tests/fakes/fake_rclone.py`); counts come from its
 `calls.log`/`copies.log`. The design is `docs/design-notes/787-push-outbox-directed-list.md`
-(v2), §6 C-2/C-3/C-6 and §8 PR-2.
+(v4), §6 C-2/C-3/C-6 and §6.1 C-9~C-13, §8 PR-2.
 """
 
 import json
@@ -25,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-from agora import lease, publish, store
+from agora import cache, lease, publish, store
 from test_segment_write import (FAKE, _drive_folder, _drive_names, _log, _stage,  # noqa: F401
                                 _update_session, data_of, env)
 
@@ -48,6 +55,16 @@ def _flat(calls: list[list[str]]) -> list[list[str]]:
 
 def _looks(calls: list[list[str]], ulid: str) -> list[list[str]]:
     return [c for c in calls if "lsjson" in c and f"gdrive:sessions/{ulid}" in c]
+
+
+def _confirm_stage(calls: list[list[str]]) -> list[list[str]]:
+    """The calls a round makes after its copies - that is the confirmation stage (C-2/C-11).
+
+    Assertions about what the confirmation asks are counted here, not over the whole round:
+    what the stages *before* the copies do is decided by the number of updates (C-9(c), C-13)
+    and is PR-3's to change."""
+    last = max((n for n, c in enumerate(calls) if "copy" in c), default=-1)
+    return calls[last + 1:]
 
 
 # --- C-2 ----------------------------------------------------------------------------------------
@@ -357,3 +374,286 @@ def test_c2_folder_absent_says_so(env, monkeypatch):
     assert left == [ulid] and ulid in store.outbox_ulids(paths)
     assert any(f"{ulid} 的資料夾不在 Drive 上" in s for s in said), said
     assert not any("Drive 的 md5 與本機不符" in s for s in said), said
+
+
+# --- C-9: where K comes from, and how the count is taken ---------------------------------------
+
+
+def test_c9_directed_batch_boundaries(env, monkeypatch):
+    """C-9(a)(b): K is 16 and the judgement is `count <= K` read at call time.
+
+    `directed_batch(0)`/`(16)` are directed, `(17)` is not; with the constant lowered (what a
+    test does instead of laying out 17 folders) the boundary follows it."""
+    assert store.DIRECTED_BATCH_MAX == 16
+    assert store.directed_batch(0) is True
+    assert store.directed_batch(16) is True
+    assert store.directed_batch(17) is False
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 2)
+    assert store.directed_batch(2) is True
+    assert store.directed_batch(3) is False
+
+
+def test_c9_default_k_is_sixteen_and_shared_with_cache(env, monkeypatch):
+    """C-9(a): one number, one place - `cache` keeps an alias and reads `store`'s.
+
+    Lowering `cache.DIRECTED_PUSH_MAX` alone does not move the judgement (that is what
+    "alias, not a second source" means), and no environment variable is read for it."""
+    assert store.DIRECTED_BATCH_MAX == 16
+    assert cache.DIRECTED_PUSH_MAX == store.DIRECTED_BATCH_MAX
+    paths = store.Paths.from_env()
+    a = _stage(paths, data_of(1))[0]
+    b = _stage(paths, data_of(1))[0]
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 1)
+    assert cache._can_skip_listing(paths, {a, b}, set(), False) is False     # 2 > K
+    monkeypatch.setattr(cache, "DIRECTED_PUSH_MAX", 5)      # the alias is not what is read
+    assert cache._can_skip_listing(paths, {a, b}, set(), False) is False     # still store's 1
+    assert cache._can_skip_listing(paths, {a}, set(), False) is True         # 1 <= K, nothing else refuses
+
+
+def test_c9_count_is_entries_not_selected(env, monkeypatch):
+    """C-9(c): the confirmation counts the entries *it* has to ask about, not the ids it was given.
+
+    A round of 3 updates and 20 new sessions has 23 entries, so its confirmation keeps the one
+    whole listing. The same round's pre-copy stage would only have to ask about those 3 updates
+    - which is `directed_batch(3) is True` - but that stage's shape belongs to PR-3 (C-13) and
+    is not asserted here; this pins the count the confirmation's own judgement is fed (23, not
+    3 and not the round's starting count)."""
+    paths = store.Paths.from_env()
+    olds = [_stage(paths, data_of(1), "第一版")[0] for _ in range(3)]
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    for ulid in olds:
+        _update_session(paths, env, ulid, "第二版", data_of(1))
+    fresh = [_stage(paths, data_of(1))[0] for _ in range(20)]
+    assert len(store.outbox_ulids(paths)) == 23
+    before = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    made = _calls(env)[before:]
+    stage = _confirm_stage(made)
+    assert store.directed_batch(len(olds)) is True and store.directed_batch(23) is False
+    assert len(_whole(stage)) == 1, f"23 筆：確認恰一次整庫列表：{stage}"
+    assert not [c for c in stage if "lsjson" in c and any(f"gdrive:sessions/{u}" in c for u in [*olds, *fresh])], \
+        f"確認 0 次定向 look：{stage}"
+    assert store.outbox_ulids(paths) == set()
+
+
+# --- C-10: at K the confirmation is still directed (the closed end of the boundary) -----------
+
+
+def test_c9_at_k_entries_still_confirms_one_by_one(env, monkeypatch):
+    """C-10: exactly K entries are asked one by one; only K+1 switches branch.
+
+    With K lowered to 2, a round of 2 entries makes no whole listing and one look per entry -
+    a judgement written as `count < K` (or `2 < 2`) turns this red."""
+    paths = store.Paths.from_env()
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 2)
+    ids = [_stage(paths, data_of(1))[0] for _ in range(2)]
+    before = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    made = _calls(env)[before:]
+    assert _whole(made) == [], f"K 筆仍是逐筆，不列整庫：{made}"
+    assert sum(len(_looks(made, u)) for u in ids) == 2, f"每一筆恰一次定向查詢：{made}"
+    assert store.outbox_ulids(paths) == set()
+
+
+def test_c9_confirm_look_default_is_sixty(env, monkeypatch):
+    """C-10 (低-5): the default is 60, not the speculative look's 10 - setting it to 5 must red."""
+    monkeypatch.delenv("AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS", raising=False)
+    assert store.CONFIRM_LOOK_TIMEOUT_S == 60
+    assert store.confirm_look_timeout() == 60
+
+
+# --- C-11: over K the confirmation is main's one whole listing ---------------------------------
+
+
+def test_c9_over_k_entries_uses_one_whole_listing(env, monkeypatch):
+    """C-11(a): one entry past K (2 here) and the confirmation is a single whole listing.
+
+    No directed look at all, every entry leaves the outbox on its md5, and a new-session round
+    asks for no folder IDs (there is no update that would need one)."""
+    paths = store.Paths.from_env()
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 2)
+    ids = [_stage(paths, data_of(1))[0] for _ in range(3)]
+    before = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    made = _calls(env)[before:]
+    assert len(_whole(made)) == 1, f"確認恰一次整庫列表：{made}"
+    assert not [c for c in made if "lsjson" in c and any(f"gdrive:sessions/{u}" in c for u in ids)], \
+        f">K 分支 0 次定向 look：{made}"
+    assert _flat(made) == [], f"沒有 update 就不查資料夾 ID：{made}"
+    assert store.outbox_ulids(paths) == set()
+
+
+def test_c9_over_k_keeps_the_md5_gate(env, monkeypatch):
+    """C-11(a): H1 is the same gate on both branches - the whole listing's md5 decides.
+
+    Another machine replaces one entry's session.md while our copy is on its way: that one
+    stays in the outbox with the existing words, the other two leave."""
+    paths = store.Paths.from_env()
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 2)
+    ids = [_stage(paths, data_of(1))[0] for _ in range(3)]
+    bad = ids[1]
+    real_copy = store._copy_batch
+
+    def corrupt_after_copy(drive, p, names, **kw):
+        real_copy(drive, p, names, **kw)
+        if any(n.endswith("/session.md") for n in names):
+            (_drive_folder(env, bad) / "session.md").write_text(
+                "corrupted-by-someone-else", encoding="utf-8")
+
+    monkeypatch.setattr(store, "_copy_batch", corrupt_after_copy)
+    said: list[str] = []
+
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert left == [bad] and bad in store.outbox_ulids(paths)
+    assert sorted(store.outbox_ulids(paths)) == [bad]
+    assert any(f"{bad} Drive 的 md5 與本機不符（session.md 或 raw），留在 outbox" in s
+               for s in said), said
+    assert (_drive_folder(env, bad) / "session.md").read_text(encoding="utf-8") == \
+        "corrupted-by-someone-else", "另一台寫上去的版本不該被我們蓋掉"
+
+
+def test_c9_over_k_listing_failure_leaves_every_entry(env, monkeypatch):
+    """C-11(b): above K, failure is all-or-nothing with `main`'s words.
+
+    A listing that cannot be read, and a Drive with no `sessions/` at all, are each said per
+    entry and each leave every entry in the outbox. The confirmation does not consult the
+    60-second look budget either - it is a look's budget, not a listing's - so a bad value
+    there changes nothing in this round (no update means no look anywhere in it)."""
+    paths = store.Paths.from_env()
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 2)
+    ids = [_stage(paths, data_of(1))[0] for _ in range(3)]
+    monkeypatch.setenv("AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS", "abc")   # >K does not read it
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "-R")      # only the recursive listing fails
+    said: list[str] = []
+
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert sorted(left) == sorted(ids) and sorted(store.outbox_ulids(paths)) == sorted(ids)
+    for ulid in ids:
+        assert any(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試" in s
+                   for s in said), said
+    assert not any("AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS" in s for s in said), said
+
+    monkeypatch.delenv("FAKE_RCLONE_FAIL")
+    monkeypatch.setattr(store.Drive, "list_sessions_with_ids", lambda self: None)
+    said = []
+
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert sorted(left) == sorted(ids)
+    for ulid in ids:
+        assert any(f"Drive 上沒有 sessions/ 可以確認，{ulid} 留在 outbox" in s
+                   for s in said), said
+
+
+def test_c9_over_k_round_cleans_an_old_orphan(env, monkeypatch):
+    """C-11(c): above K the cleanup is dated by the whole listing's `.mtimes`, so the orphan
+    rule (#787 C-2(b)) does not change with the branch: an old orphan goes in one batch
+    delete, a fresh one stays."""
+    paths = store.Paths.from_env()
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 2)
+    ids = [_stage(paths, data_of(1))[0] for _ in range(3)]
+    old = _old_orphan(env, ids[0], 7200)
+    fresh = _old_orphan(env, ids[2], 1)
+    before = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    made = _calls(env)[before:]
+    assert old not in _drive_names(env, ids[0]), "超過寬限期的孤兒段由這一份 listing 的 ModTime 判掉"
+    assert fresh in _drive_names(env, ids[2]), "寬限期內不刪"
+    assert len([c for c in made if "delete" in c]) == 1, f"一次批次刪除：{made}"
+    assert len(_whole(_confirm_stage(made))) == 1, made
+
+
+def test_c9_over_k_update_ids_come_from_the_listing(env, monkeypatch):
+    """C-11(d): an over-K confirmation takes `ids_after` from its listing's `.ids`.
+
+    No `--dirs-only` call in the confirmation while the listing carries the folder IDs (the
+    spec's「listing 有目錄 ID 就不算新呼叫」); with `FAKE_RCLONE_NO_DIR_ID=1` it pays exactly
+    one, once for the whole stage - not one per entry.
+
+    Only the confirmation stage is counted here: what the stages before the copies do follows
+    their own count (the number of updates, C-9(c)/C-13) and is PR-3's to change - REVIEW-787-v4
+    中-1 found that part of the v4 design still contradictory."""
+    paths = store.Paths.from_env()
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 2)
+    ulid, _ = _stage(paths, data_of(1), "第一版")
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    _update_session(paths, env, ulid, "第二版", data_of(1))
+    others = [_stage(paths, data_of(1))[0] for _ in range(2)]
+    before = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    made = _calls(env)[before:]
+    stage = _confirm_stage(made)
+    assert len(_whole(stage)) == 1, f"確認恰一次整庫列表：{stage}"
+    assert _flat(stage) == [], f"ID 由 listing 的 .ids 來，確認補查 0 次：{stage}"
+    assert not any("--stat" in c for c in made), made
+    assert store.outbox_ulids(paths) == set()
+
+    # The listing carries no directory entries: the confirmation pays one `--dirs-only`,
+    # not one per entry.
+    for u in (ulid, *others):
+        _update_session(paths, env, u, "第三版", data_of(1, tag=5))
+    assert len(store.outbox_ulids(paths)) == 3
+    monkeypatch.setenv("FAKE_RCLONE_NO_DIR_ID", "1")
+    before = len(_calls(env))
+
+    assert store.upload_batch(store.Drive(paths), paths) == []
+
+    made = _calls(env)[before:]
+    stage = _confirm_stage(made)
+    assert len(_flat(stage)) == 1, f"確認恰補一次 --dirs-only（不是每筆一次）：{stage}"
+    assert len(_whole(stage)) == 1, f"補查不換成整庫列表：{stage}"
+    assert store.outbox_ulids(paths) == set()
+
+
+# --- C-12: #744 C-5 - a look that ran out of budget is not a look that failed ------------------
+
+
+@pytest.mark.parametrize("wrapper", [store._directed_look, store._confirmation_look])
+def test_c12_look_at_lets_a_deadline_through(env, monkeypatch, wrapper):
+    """C-12 (低-1): both look wrappers let `DeadlineExceeded` out unchanged.
+
+    `_look_at` is the one place that turns errors into `_Look(...)`; swallowing the budget
+    there would make `cache.push` read a timeout as "Drive unreachable" instead of exit 11.
+    Neither wrapper is supposed to catch it."""
+    monkeypatch.setattr(store.Drive, "list_one",
+                        lambda self, ulid, **kw: (_ for _ in ()).throw(
+                            store.DeadlineExceeded("確認列表超過期限", op="確認列表")))
+
+    with pytest.raises(store.DeadlineExceeded) as info:
+        wrapper(store.Drive(store.Paths.from_env()), "01" + "0" * 24)
+
+    assert info.value.op == "確認列表"
+
+
+def test_c12_deadline_in_confirmation_look_is_not_a_failed_look(env, monkeypatch):
+    """C-12 (低-1): end to end, the confirmation look's deadline leaves `upload_batch` as itself.
+
+    Not a `StoreError` the round turns into「沒能確認」: the entry stays in the outbox and
+    `publish-results.jsonl` is still written by the `finally` (#729)."""
+    paths = store.Paths.from_env()
+    ulid, _ = _stage(paths, data_of(1))
+    monkeypatch.setattr(store.Drive, "list_one",
+                        lambda self, looked_at, **kw: (_ for _ in ()).throw(
+                            store.DeadlineExceeded("確認列表超過期限", op="確認列表")))
+    said: list[str] = []
+
+    with pytest.raises(store.DeadlineExceeded) as info:
+        store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert info.value.op == "確認列表"
+    assert ulid in store.outbox_ulids(paths)
+    assert not any(f"{ulid} 沒能確認" in s for s in said), said
+    results = paths.state / "publish-results.jsonl"
+    assert results.is_file() and ulid in results.read_text(encoding="utf-8")

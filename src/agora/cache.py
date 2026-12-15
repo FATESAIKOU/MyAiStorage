@@ -294,7 +294,10 @@ def _pull_agora(paths: store.Paths, drive: store.Drive, index: store.Index,
     store.index_file(index, paths.mirror / ulid / "session.md")   # searchable again
 
 
-DIRECTED_PUSH_MAX = 16
+#: #787 C-9 (D-68):「1～16 筆才略過整庫」. The value lives in `store` (the batch-size judgement
+#: is one number in one place, and `cache → store` is the direction that allows it); this is
+#: the name this module keeps for it, not a second source (`_can_skip_listing` reads `store`'s).
+DIRECTED_PUSH_MAX = store.DIRECTED_BATCH_MAX
 
 
 def _can_skip_listing(paths: store.Paths, selected: set[str], staged: set[str],
@@ -308,7 +311,7 @@ def _can_skip_listing(paths: store.Paths, selected: set[str], staged: set[str],
     asked per id, at the moment of the decision, in the loop below
     (`store.waiting_ulids`); the snapshot only says which ids the outbox pass took.
     """
-    if not_exist_upload or not (1 <= len(selected) <= DIRECTED_PUSH_MAX):
+    if not_exist_upload or not (1 <= len(selected) <= store.DIRECTED_BATCH_MAX):
         return False
     trash = store.queued_for_trash(paths)
     for ulid in selected:
