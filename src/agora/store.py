@@ -3287,7 +3287,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                     except DeadlineExceeded:
                         raise
                     except StoreError as e:
-                        say(f"補查資料夾 ID 失敗：{e}")
+                        say(f"讀資料夾 ID 失敗：{e}")
                         ids_after = {}
                 else:
                     # C-11(d): the whole listing carries the IDs, so they cost no call; only a

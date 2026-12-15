@@ -358,7 +358,9 @@ def test_t11b_folder_ids_unreadable_at_confirmation_keeps_the_update(env, tmp_pa
 
     err = capsys.readouterr().err
     assert x in left and (paths.outbox / x).is_dir()
-    assert "補查資料夾 ID 失敗" in err and "確認時拿不到資料夾 ID" in err
+    # Not「補查」: in the ≤K branch this flat listing is the confirmation's only source of
+    # the folder ID (`_ids_of`'s「補查」wording is the >K fallback, kept above).
+    assert "讀資料夾 ID 失敗" in err and "確認時拿不到資料夾 ID" in err
     assert _copies(tmp_path / "remote") > 0, "the copy itself went up before the confirmation"
     assert _purges(tmp_path / "remote") == before
 

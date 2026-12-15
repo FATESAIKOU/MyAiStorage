@@ -1,6 +1,6 @@
 # #787：push 的兩條常用路徑也改走定向列表（outbox／staged 上傳、背景上傳的確認列表）
 
-狀態：設計提案 **v6**，待（非作者）審查。架構師只讀程式碼、只跑假 rclone（本輪在副本重跑，§8.1）；未連線、未量測真 Drive，未改任何實作碼。
+狀態：設計提案 **v7**，待（非作者）審查。架構師只讀程式碼、只跑假 rclone（本輪在副本重跑，§8.1）；未連線、未量測真 Drive，未改任何實作碼。
 本檔回答 PMO 的四個問題（①兩條常用路徑能不能走定向列表、②不違反 #799 的條件、③等鎖／背景上傳持鎖、
 ④「追加 2 行重寫整份」是否在本單範圍）。
 
@@ -128,6 +128,30 @@ v5 不改方向（N ≤16 逐筆、N ≥17 一次整庫），只把 v4 內部互
 本輪探針（§8.1）是自己在**副本**的假 rclone 上重跑的（不沿用 v5 或複審的數字），
 完整輸出在 `MyAiStorage-team/ARCH-787-v6.md`；沒有跑整套 pytest（本單只有 docs），相關模組在副本跑過
 （結果見 §8「既有測試影響」的最後一條）。
+
+**v7 修訂（2026-12-16，回應 PR-2 第三輪複審 `MyAiStorage-team/REVIEW-787-pr2c.md` 的 1 條中與 5 條低；只改字，不改行為、不改 PR 切分）**
+
+- **中-1（PR-3 的測試影響清單不完整）**：v6 說 `test_background_list_hang_785.py`「不受影響」是錯的——它今天
+  是靠**送出前那次整庫列表**卡住的，C-13 會拿掉那個呼叫；本 PR 的幾條計數斷言也會在 PR-3 一起轉紅。
+  §8 的「既有測試影響」已改成完整清單（必改的檔與測試名、`FAKE_RCLONE_OMIT` 那幾條前提消失、只需保綠的範圍），
+  並寫明 #785 在 PR-3 要怎麼保持語意（兩條可行做法；本輪用臨時探針驗過 N ≥17 那一條）。
+- **低 1（README 措辭）**：`README.md:41` 改成「≤16 筆逐筆問、>16 筆一次整庫」，60 秒限定在 outbox 的確認
+  （`--not-exist-upload` 的復活查詢走 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS` 的 300 秒，sync 的存在檢查是 10 秒）。
+- **低 2（#166 那條測試守的對象變了）**：`test_segment_write.py::test_confirmation_listing_that_loses_the_folder_…`
+  的 docstring 補上「哪一半沒有端到端測試」（「確認 look 說資料夾不在」目前只有 `test_c2_folder_absent_says_so` 的訊息
+  與留在 outbox；「下一輪不復活」那半是靠資料夾 ID 查詢走到的），並寫明 §10 第 12 條的 fake 收斂後要重鋪。斷言不動。
+- **低 3（`test_push_batch_788.py:74-75` 的歸因錯）**：那一輪的整庫列表是 `cache.push` 自己的
+  （`store.stage` 沒寫 mirror 的 `session.md` ⇒ 走 C-1(c1)「沒有 mirror ⇒ 不略過」，`cache.py:319`），
+  與 PR-1（#815，已落地）無關。只改註解，斷言不動。
+- **低 4（≤K 分支的「補查」措辭）**：`store.py:3290` 的 `say` 改成「讀資料夾 ID 失敗」——那一支的 `folder_ids()`
+  是 `ids_after` 的唯一來源，不是 `_ids_of` 的補查（`store.py:2144` 的「補查」不動）。釘住訊息的兩條測試跟著改字
+  （`test_push_confirm_directed_817.py:154`、`test_unreadable_listing_633.py:361`），
+  `test_t11…`（送出前那一支，走 `_ids_of`）仍斷言「補查資料夾 ID 失敗」——兩句現在分開，比改前更緊。
+- **低 5（§8 的「41 passed／3 failed」重現不出來）**：作廢並更正成實測（§8 最後一條；本輪四個檔
+  **44 passed／0 failed**，那三條 CLI 形式全綠）。「本機 `main` 也一樣紅」本輪沒有重驗，不再拿它當 PR-3 的紅燈基線。
+
+改到的段落：開頭狀態、本段、§8（既有測試影響整段）。**§6、§9、§10 與附錄 A／B 不動**——C-13 的契約本來就寫對，
+缺的是「C-13 落地時哪些測試會動、要怎麼保住 #785」。
 
 **結論（先講判斷）**
 
@@ -919,15 +943,95 @@ PR-3 的送出前那一段用「替身」量（PR-3 未實作；替身只在副�
   - **v4**：`tests/unit/test_push_confirm_directed_817.py` 在 PR-2 之前的 **12 條**（複審低-2 核到 12 個 `def test_`；
     v4 寫 11 是錯的）**全部在 N ≤16**（1～2 筆），斷言沒改；`a0453903` 在**同一個檔**新增 C-9～C-12 的 12 條
     （C-13 留給 PR-3），現在共 **24 條**，`_whole`／`_looks`／`_flat`／`_confirm_stage` 四個 helper 沿用。
-  - `tests/unit/test_background_list_hang_785.py`（#785 的「列表卡住就終止並放鎖」）不受影響，本輪在副本跑過，保持綠。
-  - **本輪在副本實跑（`d817-pr2`）**：`test_push_confirm_directed_817.py`＋`test_push_directed_list_789.py`＋
-    `test_push_batch_788.py`＋`test_background_list_hang_785.py` 是 41 passed／3 failed；`test_segment_write.py`＋
-    `test_upload_batch.py` 是 148 passed（C-2(b) 那三條清理測試都在裡面，保持綠）。3 條紅的都是
-    `test_push_directed_list_789.py` 的 CLI 形式（`cli.main(["push", "session", "--not-exist-upload", …])`）：
-    這個 parser 把 `--not-exist-upload` 放在 `session` 之後時會把它當成多餘的 positional，
-    **本機 `main`（`fcc1d2db`）也一樣紅**，與本設計無關，另開 d 級單處理；PR-3 的驗收用
-    `test_c4_not_exist_upload_uses_whole_listing_and_fresh_drive`（直接呼叫
-    `cache.push(..., not_exist_upload=True)`）那一條，它在本輪是綠的。
+  - **v7（第三輪複審中-1）：`tests/unit/test_background_list_hang_785.py`（#785 的「列表卡住就終止並放鎖」）
+    不是「不受影響」，C-13 落地後它一定紅**——v6 這一行寫錯，更正如下。它今天把卡住掛在**送出前那次存在檢查**的
+    整庫列表上（`store.py:2960`）：本輪用一個只記 `store._listing_with_md5` 呼叫端行號的臨時探針跑整個檔，那一條的
+    順序是 `_upload_batch:2960=error`（卡住、逾時、被殺）→ `_upload_batch:2960=ok`、`_upload_batch:3024=ok`（重送那一輪）。
+    C-13 的 U ≤16 分支把送出前這兩次整庫列表整個拿掉 ⇒ 那一輪不再有 `-R` ⇒ `seen` 是空的 ⇒
+    `assert seen and seen[0][1] == 300`（`:76`）必紅，而它守的是 #785 這個真實事故（列表卡住要終止、放鎖、下一輪重送成功）。
+    **PR-3 要怎麼保持語意（建議採用第 2 條）**：
+    1. 那一輪做成 **U ≥17**（17 筆 update）：送出前那兩次整庫列表在 U ≥17 照舊（C-13 的 U ≥17 分支），卡住點仍是 `2960`；
+       代價是要鋪 17 筆 update。
+    2. 那一輪做成 **N ≥17**（17 筆新 session，不需要 update）：卡住落在**確認那一次整庫列表**（C-11、`store.py:3227`），
+       它一樣是 `_listing_with_md5`、上限一樣是 `RCLONE_LIST_TIMEOUT`（300 秒），而 >K 的確認在 PR-3 之後**仍然是整庫**。
+       本輪用同一組替身（`ControlledPopen`＋`FAKE_RCLONE_DELAY_MATCH`／`FAKE_RCLONE_SPAWN_CHILD`）把這個形狀寫成
+       臨時探針跑過：`1 passed in 2.08s`，探針顯示卡住的呼叫點是 `_upload_batch:3227`；#785 的三件事
+       （子行程被殺、鎖放掉、下一輪重送成功）一條沒少。
+    **不可以**把 `-R` 換成定向 look：那是一支 `lsjson`，但上限變成 `look_timeout()` 的 10 秒（確認 look 是 60 秒），
+    `seen[0][1] == 300` 就不再是同一件事，等於把 #785 守的對象換掉。
+  - **v7／中-1：PR-3（C-13）會連動的測試清單（`檔案::測試名`；數字是本輪在 `d817-pr2` 實跑的斷言值）**。
+    C-13 把 U ≤16 的「送出前那兩次整庫列表」換成逐筆 look、`ids_before` 換成該回合一次 `drive.folder_ids()`
+    （§6 C-3／C-4／C-13），所以整庫次數、look 次數、`--dirs-only` 次數與「哪一個呼叫失敗」會一起變。
+    **一律改數字或改注入點，不刪測試、不把 `==` 放寬成 `>=`**：
+    - 整庫 `2` → `0`、定向 look `1` → `3`（U=1、N=1：存在檢查＋copy 前＋確認）：
+      `tests/unit/test_push_directed_list_789.py::test_c1_staged_entry_is_published_once_and_not_pushed_again`（`:229`／`:231`）、
+      `tests/unit/test_push_outbox_directed_787.py::test_c1_append_path_no_whole_listing_and_one_copy`（`:100`／`:102`）、
+      `tests/unit/test_push_confirm_directed_817.py::test_c2_confirmation_is_directed_and_keeps_md5_gate`（`:99`／`:100`）、
+      `::test_c3_confirmation_without_ids_does_not_confirm`（`:152`／`:153`）。
+    - 一層列表 `1` → `2`（送出前 `ids_before` 也改走 `folder_ids()`；與 C-3 的「整輪 2 次」一致）、同一條的整庫 `2` → `0`：
+      `tests/unit/test_push_confirm_directed_817.py::test_c3_update_confirmation_uses_one_flat_listing`（`:126`／`:127`）。
+      這一條的 `folder_ids` 替身今天「每次都失敗」；PR-3 之後送出前也會呼叫它，所以要像
+      `test_unreadable_listing_633.py::test_t11b…` 那樣把失敗限定在**第二次**（`nth=2`），否則會停在送出前
+      （「拿不到資料夾 ID，沒辦法偵測 copy 期間被刪」那句），訊息與次數都不同。
+    - `tests/unit/test_lease_publish_695.py::test_an_ordinary_update_round_looks_only_to_confirm`（`:410`）與
+      `tests/unit/test_upload_batch.py::test_a_normal_update_round_confirms_with_one_directed_look`（`:1859`）的
+      `looks == [ulid]` → 3 次（同樣是存在檢查＋copy 前＋確認）；要改的是「一輪有幾次 look」，不是把間諜只留在確認段。
+    - **注入點消失（今天的紅燈靠送出前那兩張整庫列表失敗／讀不懂）**：`store.py:2960` 的 `FAKE_RCLONE_FAIL=lsjson`
+      與 `_reply(..., match=…)` 要改成「這一輪的定向 look 失敗／說不在」的替身：
+      `tests/unit/test_unreadable_listing_633.py::test_t9_first_listing_unreadable_keeps_the_update_and_sends_nothing`、
+      `::test_t9_second_listing_unreadable_keeps_the_update`、
+      `tests/unit/test_undecodable_reply_634.py::test_t11_c11_upload_batch_keeps_the_update_and_confirms_nothing`、
+      `tests/unit/test_lease_publish_695.py::test_an_offline_round_with_a_mark_is_refused_and_without_one_only_waits`、
+      `tests/unit/test_lease_exit_695.py::test_an_offline_save_with_a_mark_exits_8_and_says_so`、
+      `::test_an_offline_save_without_a_mark_is_the_existing_wait_exit_3`、
+      `::test_an_offline_push_of_a_staged_update_with_a_mark_exits_8_through_main`、
+      `tests/unit/test_push_stderr_792.py::test_push_outbox_listing_failure_is_not_re_listed_and_prints_upload_failed`、
+      `tests/unit/test_upload_batch.py::test_a_listing_that_exits_non_zero_makes_no_deletion_call`、
+      `tests/unit/test_cli_sync.py::test_an_offline_deletion_is_adopted_once_the_uploader_frees_it`。
+      它們守的判準（看不到 ≠ 不在、fail closed、exit 8／3、不 purge）**不變**，換的只是「哪一個呼叫失敗」；
+      「列不出 Drive 的檔案，N 筆更新留在 outbox」那句今天是講整庫列表，改走 look 之後要有對應的說法（C-4 的五種狀態）。
+    - **前提消失、要重新表達（今天用 `FAKE_RCLONE_OMIT` 讓整庫列表漏掉活著的資料夾）**：C-13 之後送出前沒有整庫列表，
+      「列表漏了它」不再是可能的形狀，必須改由 look 表達（`FAKE_RCLONE_FAIL=<ulid>`、rc=3、空回覆；同形狀的既有測試見
+      `test_a_directed_look_that_comes_back_empty_waits`、`test_a_directed_look_that_says_rc3_is_a_deletion`）：
+      `tests/unit/test_upload_batch.py::test_a_listing_that_misses_a_live_update_waits_instead_of_rescuing`、
+      `::test_a_recheck_that_misses_a_live_update_waits_instead_of_rescuing`、
+      `::test_a_listing_that_misses_a_deleted_update_still_rescues`、
+      `::test_an_update_deleted_between_the_listing_and_the_copy_is_rescued_not_sent`、
+      `::test_an_update_round_decides_from_a_late_listing`、
+      `::test_an_update_someone_else_deleted_is_saved_as_a_new_session`、
+      `::test_a_listing_that_hides_session_md_waits_when_the_look_sees_it`、
+      `::test_an_unreadable_look_on_the_first_check_keeps_the_rest_going`、
+      `::test_an_unreadable_look_on_the_second_check_keeps_the_rest_going`、
+      `tests/unit/test_segment_write.py::test_confirmation_listing_that_loses_the_folder_does_not_revive_a_purged_session`
+      （今天已經停在資料夾 ID 查詢，見低-2；PR-3 之後換成 look／`folder_ids` 的組合，重鋪時一起看「下一輪不復活」那半）、
+      `::test_a_vanished_sessions_folder_must_not_make_the_recovery_look_like_a_purge`。
+    - **只需保綠、不得改弱**（同一個探針量到：下列每一條的 update 迴圈都在 `2960`／`3024` 各走一次，但沒有斷言那兩次的次數）：
+      `tests/unit/test_upload_batch.py`（其餘 update 迴圈）、`tests/unit/test_lease_publish_695.py`、
+      `tests/unit/test_segment_write.py`、`tests/unit/test_segment_incremental.py`（全檔）、`tests/unit/test_cli_sync.py`、
+      `tests/unit/test_folder_id_edges.py`（6 條）、`tests/unit/test_writes_final.py`（4 條）、
+      `tests/unit/test_unmanaged_same_as_main_695.py`（4 條）、`tests/unit/test_push_stderr_792.py`（其餘）、
+      `tests/unit/test_lease_exit_695.py`（其餘）、`tests/unit/test_push_confirm_directed_817.py` 的 C-6／C-9
+      （`_confirm_stage` 只數確認段，不受影響）、
+      `tests/unit/test_deadline_review1_744.py::test_purge_of_our_own_recreated_folder_lets_the_deadline_through`、
+      `::test_purge_across_rounds_lets_the_deadline_through`、
+      `tests/unit/test_push_deadline_777.py::test_selected_deleted_update_rescue_does_not_touch_other_entry`、
+      `tests/unit/test_claude_fingerprint_779.py::test_c9_reexport_stale_base_rejected`、
+      `tests/unit/test_store.py::test_the_marker_is_in_the_entry_before_it_is_swapped_in`（Drive 沒有 `sessions/`：C-4 的一種狀態）。
+      `tests/unit/test_upload_batch.py::test_a_listing_without_directory_ids_falls_back_to_dirs_only` 的 `dirs_only == 2`
+      在 PR-3 之後**剛好不變**（送出前 1 次 `folder_ids()`＋確認 1 次），但理由變了，要一起核。
+  - **v7／低-5：上面那段「本輪在副本實跑（`d817-pr2`）…41 passed／3 failed」作廢**（第三輪複審重現不出來；
+    本輪重跑也一樣）。`d817-pr2`（head `9db4b2e9`＋只改字的本 PR）原樣輸出：
+    ```
+    $ uv run pytest tests/unit/test_push_confirm_directed_817.py tests/unit/test_push_batch_788.py \
+        tests/unit/test_background_list_hang_785.py tests/unit/test_push_directed_list_789.py
+    44 passed in 22.41s
+    ```
+    也就是 **44 passed／0 failed**。其中 `test_push_directed_list_789.py` 的 CLI 形式
+    （`cli.main(["push", "session", "--not-exist-upload", <id>])`，`:390`／`:403`／`:420`，同一個測試
+    `test_c4_directed_look_not_gone_still_refuses`）在本輪**是綠的**（單跑 `-k c4_directed_look_not_gone`：`1 passed`），
+    所以「3 條紅／本機 `main` 也一樣紅／另開 d 級單」這一段**不成立**，不再當 PR-3 的紅燈基線；
+    「本機 `main`（`fcc1d2db`）也一樣紅」本輪沒有重驗（沒有 switch 到 `main`），不要沿用。
+    `test_segment_write.py`＋`test_upload_batch.py` 的 **148 passed** 本輪重跑仍成立（C-2(b) 那三條清理測試在裡面）。
 
 ---
 

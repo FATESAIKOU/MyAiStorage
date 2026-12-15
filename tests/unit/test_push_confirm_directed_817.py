@@ -151,7 +151,7 @@ def test_c3_confirmation_without_ids_does_not_confirm(env, monkeypatch):
     assert left == [ulid] and ulid in store.outbox_ulids(paths)
     assert len(_whole(made)) == 2, f"確認不該退回整庫列表：{made}"
     assert len(_looks(made, ulid)) == 1, f"確認仍是那一次定向查詢：{made}"
-    assert any("補查資料夾 ID 失敗" in s for s in said), said
+    assert any("讀資料夾 ID 失敗" in s for s in said), said
     assert any("確認時拿不到資料夾 ID" in s for s in said), said
     # The copy itself did go up; what is missing is the ID that would make it a success.
     assert "第二版" in (_drive_folder(env, ulid) / "session.md").read_text(encoding="utf-8")

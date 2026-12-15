@@ -892,7 +892,15 @@ def test_confirmation_listing_that_loses_the_folder_does_not_revive_a_purged_ses
     but the `--dirs-only` ID query does, because the fake's `FAKE_RCLONE_OMIT` filters that
     listing too (#817 note; the fake's own docstring says it should only affect `-R`, which is
     left for its own ticket). So the round stops at the folder-ID check, not the md5 check;
-    the assertions below do not care which of the two stopped it."""
+    the assertions below do not care which of the two stopped it.
+
+    What is therefore *not* covered end to end here: the confirmation look itself saying
+    「資料夾不在」. Today only `test_c2_folder_absent_says_so` (#817) sees that message, and it
+    asserts the message and that the entry stays in the outbox - not what the following round
+    does. The「下一輪不復活」half is reached through the folder-ID check instead. When the
+    fake's `FAKE_RCLONE_OMIT` is narrowed to `-R` on its own ticket (§10 item 12), this test
+    goes back to stopping at the confirmation look and the next round decides from it, so
+    whoever lands that change must re-check that this half is still exercised."""
     paths = store.Paths.from_env()
     ulid, _ = _stage(paths, data_of(2))
     store.upload_batch(store.Drive(paths), paths)

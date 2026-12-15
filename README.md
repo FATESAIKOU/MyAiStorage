@@ -38,7 +38,7 @@ uv tool install --editable .     # 之後就有 agora 指令
 
 第一次執行時，agora 會在 Drive 建一個 `agora/` 資料夾，並把它的 folder ID 記到 `~/.config/agora/config.json`。
 
-- **上傳後的確認查詢有自己的上限**（#787、#817）：`push`／背景上傳把一份版本送上去之後，會逐筆直接問 Drive「那個資料夾裡的 `session.md` 是不是剛送的那一份」，這一問超過 60 秒（`AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS` 可調，慢網路可調大）就算「查不到」，整份版本留在 outbox 下一輪重送——所以它跟上面 sync 存在檢查的 10 秒上限是分開的。要給大於 0 的整數，不然出錯。
+- **上傳後的確認查詢有自己的上限**（#787、#817）：`push`／背景上傳把一份版本送上去之後，會直接問 Drive「那個資料夾裡的 `session.md` 是不是剛送的那一份」——同一輪要確認的版本不超過 16 筆時逐筆問，超過 16 筆時改成一次列出 `sessions/` 整庫（一批只問一次）。逐筆那一問超過 60 秒（`AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS` 可調，慢網路可調大）就算「查不到」，整份版本留在 outbox 下一輪重送；這個上限只管 outbox 的確認，跟上面 sync 存在檢查的 10 秒（`AGORA_LOOK_TIMEOUT_SECONDS`）分開，也跟 `--not-exist-upload` 復活前那個存在查詢（走 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS`，預設 300 秒）分開。要給大於 0 的整數，不然出錯。
 
 ## 指令
 

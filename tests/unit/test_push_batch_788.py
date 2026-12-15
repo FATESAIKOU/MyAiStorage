@@ -71,8 +71,10 @@ def test_push_selected_in_outbox_still_confirms_and_keeps_md5_mismatch(drive, mo
     pushed, failed = cache.push(paths, [uid], {})
     assert (pushed, failed) == (0, 1)
     assert (paths.outbox / uid).is_dir()
-    # The confirmation is the directed look, exactly once for the one entry. A whole
-    # listing is only what cache.push itself still does before PR-1 (#815) lands.
+    # The confirmation is the directed look, exactly once for the one entry. The one whole
+    # listing in this round is `cache.push`'s own: `store.stage` writes no mirror `session.md`,
+    # so `_can_skip_listing` takes C-1(c1)'s "no mirror => do not skip" (`cache.py:314-320`).
+    # It is not PR-1 (#815) - that has landed, and it is why mirror ids list nothing.
     assert looks == [uid], f'directed confirmation expected once, got {looks}'
     assert len(_full_listings(_calls(drive))) == 1, _full_listings(_calls(drive))
 
