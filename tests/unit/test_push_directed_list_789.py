@@ -411,5 +411,71 @@ def test_c6_external_interface_same_for_both_paths(world, tmp_path, monkeypatch,
     assert out_directed == out_whole
     assert err_directed == err_whole
     assert "iface-edit" in (world / "agora" / "sessions" / u / "session.md").read_text(encoding="utf-8")
-    # 探針不廣告新能力：#789 只是實作上的列表最佳化，對外契約不改
-    assert fingerprint.capabilities_payload()["capabilities"]["version"] == 11
+    # 探針不廣告新能力：#789 不新增能力；12 來自 #792
+    assert fingerprint.capabilities_payload()["capabilities"]["version"] == 12
+
+
+# ---------------------------------------------------------------------------
+# C-7: 略過模式的離線出處（#792 的 marker 走定向 look；架構審查 #789 §9.2）
+# ---------------------------------------------------------------------------
+
+def test_c7_skip_mode_offline_keeps_rc_and_prints_remote_offline(world, tmp_path, monkeypatch, capsys):
+    """C-7: 略過模式（plain push、mirror 已有該 id）定向 look 離線 -> exit 2（有 mark 時 8），
+    stderr 的 agora-remote-offline 帶與注入相同的 rc。"""
+    a = _machine(tmp_path, "a", monkeypatch)
+    ulid = _new_chunked(a, "skip-offline")
+    assert (a.mirror / ulid / "session.md").is_file()
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", f"gdrive:sessions/{ulid}")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL_RC", "7")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", "connection refused")
+    publish.REFUSED.clear()
+    capsys.readouterr()
+
+    # 沒有 seen mark -> exit 2
+    before = len(_calls(tmp_path))
+    rc = cli.main(["push", "session", ulid])
+    err = capsys.readouterr().err
+    assert rc == 2, err
+    assert _count_whole(_calls(tmp_path)[before:]) == 0      # 真的走了略過模式
+    lines = err.splitlines()
+    assert lines.count(f"agora-remote-offline agora:{ulid} rc=7") == 1, err
+    assert "連不上 Drive：" in err
+
+    # 有 seen mark -> exit 8（租約未驗證，不是上傳失敗）
+    lease.mark_seen(a, ulid)
+    publish.REFUSED.clear()
+    before = len(_calls(tmp_path))
+    rc = cli.main(["push", "session", ulid])
+    err = capsys.readouterr().err
+    assert rc == 8, err
+    assert _count_whole(_calls(tmp_path)[before:]) == 0
+    lines = err.splitlines()
+    assert lines.count(f"agora-remote-offline agora:{ulid} rc=7") == 1, err
+    assert f"agora-lease-unverified agora:{ulid}" in lines, err
+
+
+def test_c7_skip_mode_offline_raise_carries_cause_and_rc(world, tmp_path, monkeypatch, capsys):
+    """C-7: 略過模式的離線 StoreError 自己帶 rc 與 look.error 當 cause（#792 的出處）。"""
+    a = _machine(tmp_path, "a", monkeypatch)
+    ulid = _new_chunked(a, "skip-offline-cause")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", f"gdrive:sessions/{ulid}")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL_RC", "7")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", "connection refused")
+    seen = []
+    real = cache._offline_error
+
+    def spy(exc):
+        seen.append(exc)
+        return real(exc)
+
+    monkeypatch.setattr(cache, "_offline_error", spy)
+    publish.REFUSED.clear()
+    capsys.readouterr()
+
+    assert cache.push(a, [ulid], {}) == (0, 1)
+    assert seen, "push 沒有走到離線分類"
+    err = seen[-1]
+    assert isinstance(err, store.StoreError)
+    assert err.returncode == 7, err.returncode
+    assert isinstance(err.__cause__, store.StoreError), "沒有 from look.error"
+    assert err.__cause__.returncode == 7

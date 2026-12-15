@@ -409,7 +409,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                 if isinstance(listing, store.StoreError):
                     from agora import publish      # #695 C-7: a lease seen here makes this 8, not just failed
                     publish.unverified_if_seen(paths, [ulid])
-                    raise store.StoreError(f"連不上 Drive：{listing}")
+                    raise store.StoreError(f"連不上 Drive：{listing}") from listing
                 if ulid in staged:
                     if ulid in left:
                         raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
