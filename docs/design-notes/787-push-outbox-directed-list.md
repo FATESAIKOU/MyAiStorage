@@ -1,17 +1,34 @@
 # #787：push 的兩條常用路徑也改走定向列表（outbox／staged 上傳、背景上傳的確認列表）
 
-狀態：設計提案，待審查。架構師只讀程式碼、只跑假 rclone；未連線、未量測真 Drive，未改任何實作碼。
+狀態：設計提案 **v2**，待（非作者）審查。架構師只讀程式碼、只跑假 rclone；未連線、未量測真 Drive，未改任何實作碼。
 本檔回答 PMO 的四個問題（①兩條常用路徑能不能走定向列表、②不違反 #799 的條件、③等鎖／背景上傳持鎖、
 ④「追加 2 行重寫整份」是否在本單範圍）。
+
+**v2 修訂（2026-12-15，回應 w4 的真 Drive 探針）**
+
+w4 的唯讀探針證明 `rclone lsjson gdrive:sessions/<ULID> --stat` 回傳的資料夾項**沒有 `ID`**
+（`MyAiStorage-team/W4-787-PROBE-MSG.txt:1`：只有 Path／Name／Size／MimeType／ModTime／IsDir），
+所以 v1 §3.2(a) 的 `folder_id_of`（PR-2 的「單一資料夾 ID」查法）前提不成立，PR-2／PR-3 隨之修訂：
+資料夾 ID 回到主 spec 已經規定的既有做法（一次一層 `--dirs-only`，`local-first-writes:132`），
+**不新增 `folder_id_of`、不呼叫 `--stat`、不改假 rclone**。這也讓 PR-2 少一個檔案、少一個前提。
+
+改到的段落（其餘不動）：開頭結論 ①③（不修就與 §3.2 矛盾）、§2 的 C／D／E 三列、§3.1 的 C／D、
+§3.2（整節重寫，含各取法的成本與風險）、§4 的介面（拿掉 `folder_id_of`）、§5 的三句措辭、
+§6 的 C-3／C-4、§7 的耗時句、§8 的 PR-2／PR-3 兩列與下方的前提句（另加一張「一層列表次數」表）、
+§9（數字與結論）、§10 的風險 1 與新增第 8、9 條。**PR-1、PR-4 的範圍不動。**
 
 **結論（先講判斷）**
 
 - ① 可以。兩條常用路徑的整庫列表**全部**都有定向的等價查法；`cache.push` 那一處只要改「略過判斷讀哪個時間點的 outbox」，
-  `upload_batch` 的三處則要換成逐筆定向查詢（含一個新的「單一資料夾 ID」查法）。
+  `upload_batch` 的三處則要換成逐筆定向查詢。**寫入本身不需要資料夾 ID**（`copy` 的目的地是路徑
+  `gdrive:sessions` 加 `--files-from`，`store.py:2488-2497`）；唯一需要 ID 的是確認階段那條
+  「送出前後同一個資料夾」的判斷，它用既有的 `drive.folder_ids()`（一層 `--dirs-only`，實測 53 秒），
+  見 §3.2。
 - ② 不新增覆寫路徑。所有新查法都走**同一條檢查鏈**（`publish.refuse_mirror` → `lease.gate` → `lease._look`），
   且一律 fail closed（看不到＝等下一輪）。
-- ③ 定向化會把「持鎖者卡在 300 秒整庫列表」這個實測主因移除；剩下的等待是**持鎖者自己的 copy 時間**（43 MB 約 180 秒），
-  那段不在本設計能解決的範圍，需要另一個單（per-session 鎖或把背景每輪切小）。
+- ③ 定向化會把「持鎖者卡在 300 秒整庫列表」這個實測主因移除；剩下的等待是**持鎖者自己的 copy 時間**
+  （43 MB 約 180 秒，推論）**加上 update 回合那兩次一層列表**（實測 53 秒／次，共約 106 秒）。
+  per-session 鎖或把背景每輪切小仍是另一個單；update 能不能在 240 秒內成功，答案在 §9（**推論：不行**）。
 - ④ 不屬 #787（屬 C 不做）。追加 2 行要重傳 39.5 MB 是 `session.md` 整份發布的**既有格式性質**，不是 #787 的退化；
   但有一個同屬本單、便宜且安全的修正：**Drive 上 md5 已相同時不要重傳 session.md**（C-8），它才是「確認已在雲端」
   那次 push 的主要成本（推論，見 §9）。
@@ -106,9 +123,9 @@ S4：整庫 0（不變）
 |---|---|---|---|---|---|
 | A | `cache.py:375-379`（`cache.push`） | 每個指定 id「雲端有沒有它」（K1 不復活）、離線訊號、孤兒補完 | `store._directed_look(ulid)`（#799 已實作） | 是 | 無新增；見 §2.1 |
 | B | `store.py:2865-2880`（update 第一列） | ①資料夾還在、裡面還有 `session.md`（L7 防復活）②裡面有沒有 `lease.json` ③列不出來就讓 update 等下輪（V6） | `_directed_look(ulid)`；`sessions/` 整個不見的歧義用 `_directed_look(drive, "")` | 是（比整庫更準） | 需要新規則分辨「folder 不在」與「`sessions/` 不在」，見 C-4 |
-| C | `store.py:2932-2943`（update 第二列） | ①貼著 copy 的防復活窗口 ②給 `publish.refuse` 的雲端 session.md md5（#695 C-6 租約／base）③`on_drive` 給段去重（`store.py:3042-3049`）④`ids_before`（#164 purge 偵測） | 同一筆的 `_directed_look(ulid)`（md5／檔名）＋ `folder_id_of(ulid)`（資料夾 ID） | 是 | 資料夾 ID 要新的查法（C-3），拿不到就等 |
-| D | `store.py:3106-3109`（確認列） | ①每筆 session.md 的 md5 是否就是剛送的那份（H1，決定它能不能離開 outbox）②update 的 `ids_after`（#164） | `drive.list_one(ulid)`（md5）＋ `folder_id_of(ulid)`（ID） | 是 | 每筆 1～2 次呼叫；outbox 大時呼叫數線性成長（§8.3） |
-| E | `store.py:2090-2106` 的 `_ids_of` → `drive.folder_ids()`（`store.py:921-926`，一層 `--dirs-only`） | 補齊整庫列表沒帶到的資料夾 ID | 每筆 `folder_id_of(ulid)` | 是 | 一層列表實測 53 秒，不能留在快速路徑 |
+| C | `store.py:2932-2943`（update 第二列） | ①貼著 copy 的防復活窗口 ②給 `publish.refuse` 的雲端 session.md md5（#695 C-6 租約／base）③`on_drive` 給段去重（`store.py:3042-3049`）④`ids_before`（#164 purge 偵測） | 同一筆的 `_directed_look(ulid)`（md5／檔名）＋ 該回合一次共用的 `drive.folder_ids()`（資料夾 ID，C-3） | 是 | 資料夾 ID 只能從父層列舉拿，實測 53 秒（C-3）；拿不到就等 |
+| D | `store.py:3106-3109`（確認列） | ①每筆 session.md 的 md5 是否就是剛送的那份（H1，決定它能不能離開 outbox）②update 的 `ids_after`（#164） | `drive.list_one(ulid)`（md5）＋ 該回合一次 `drive.folder_ids()`（ID，C-3） | 是 | 每筆 1 次定向查詢；update 另加一次一層列表（53 秒級）；outbox 大時呼叫數線性成長（§9） |
+| E | `store.py:2090-2106` 的 `_ids_of` → `drive.folder_ids()`（`store.py:921-926`，一層 `--dirs-only`） | 補齊整庫列表沒帶到的資料夾 ID | 不再需要：沒有整庫列表可補，直接就是那一次 `folder_ids()`（與 C／D 同一回合共用） | 是 | 一層列表實測 53 秒（`--fast-list` 版約 2 分鐘），不能留在「每個 update 回合兩次以上」之外的地方 |
 
 不在本設計範圍（同樣會列整庫、但不在 push 路徑）：`cache.pull`（`cache.py:178`）、`store.sync`（`store.py:3975`）、
 `delete_session` 的 purge 後確認（`store.py:4206`）、`cli.py:441,604`、`migrate.py:475`。它們各有自己的期限與語意，
@@ -153,23 +170,89 @@ S4：整庫 0（不變）
   - `there is True and not files`（空資料夾）⇒ V6：不是證據，這一筆等下一輪。
   - `there is None` ⇒ 等下一輪（現行 V6 的同一句話）。
 - D：每筆 `drive.list_one(ulid)` 取 md5（H1 的判準不變：只有 md5 相符才離開 outbox）；
-  update 另外取 `folder_id_of(ulid)` 做 #164 的 ID 比較。
-- E：`_ids_of` 在快速路徑不再呼叫 `drive.folder_ids()`。
+  update 的 `ids_after` 用該回合一次的 `drive.folder_ids()` 做 #164 的 ID 比較（C-3，v2 改）。
+- E：`_ids_of` 在 update 路徑不再「先看 listing 再看缺多少」——PR-3 之後沒有 listing，
+  直接就是那一次 `drive.folder_ids()`（與 C／D 共用同一回合的那一次）。
 
-### 3.2 「單一資料夾的 ID」怎麼拿（C-3 的未驗点）
+### 3.2 「單一資料夾的 ID」怎麼拿（v2：不新增 `folder_id_of`，回到主 spec 既有的那一次一層列表）
 
 `#164` 的 purge 偵測需要同一個資料夾 **before／after copy 的 Drive 資料夾 ID**（`store.py:3143-3160`、
-`_recreated_by_us`，`store.py:2370-2403`），定向 `list_one` 只列子項、看不到資料夾自己的 ID。三個選項：
+`_recreated_by_us`，`store.py:2370-2403`），定向 `list_one` 只列子項、看不到資料夾自己的 ID。
 
-- **(a) 建議：`folder_id_of(ulid)`＝`rclone lsjson gdrive:sessions/<ULID> --stat`**。本機 rclone 1.60.1 的
-  `lsjson --help` 有 `--stat  Just return the info for the pointed to file`，對目錄回一個 blob
-  （本機目錄實測回 `"Size": -1` 的目錄項）。Drive backend 的這個 blob 是否帶 `ID` **未驗**（見 §8）。
-  拿不到 ID ⇒ 這一筆等下一輪（與現行「拿不到資料夾 ID」同一條 fail-closed，`store.py:2989-2995`）。
-- (b) 保留一層 `--dirs-only`（`folder_ids`，實測 53 秒）只在有 update 的回合用一次：可行但吃掉預算（§9），
-  且在更慢的 Drive 上仍是 300 秒級。
-- (c) 用「本輪沒有重送的檔案」的 **file ID** 當替代證據（需要 `list_one` 也回 ID，改動 `dict[str,str]` 契約、
-  波及 `lease._look`、`_push_chunked`、#799 的 LSP 論證）。只覆蓋「有舊檔存活」的情況，
-  「全部重送」時仍需要 (a)。**不建議**，列為未來優化。
+**先講一件 v1 沒講清楚的事：寫入不需要 ID。** `_copy_batch` 的目的地是路徑 `gdrive:sessions` 加
+`--files-from`（`store.py:2488-2497`），送出的名字是 `<ULID>/session.md`、`<ULID>/seg-…`；假 rclone 的
+`calls.log` 裡 update 回合的 copy argv 是
+`copy gdrive:sessions --no-traverse --ignore-times --files-from …`，**整串沒有任何資料夾 ID**
+（本輪探針，`/tmp/opencode/probe787b.py`，輸出見 §3.2.1）。所以「update 要 copy 到既有資料夾」用路徑就夠；
+真正需要 ID 的只有兩處：送出前記下「這一輪瞄準的資料夾 ID」（`_note_folder_record`，`store.py:3051-3052`）
+與確認時「送出前後是同一個資料夾」的比較（主 spec `local-first-writes:55`）。
+
+在**這個 rclone 版本**上，ID 的唯一來源是**父層（`sessions/`）的子項列舉**：本機 rclone 1.60.1-DEV 的
+`--drive-*` 旗標清單裡沒有「用名字查單一子資料夾」的選項（只有 `--drive-root-folder-id` 這類），
+`lsjson`／`lsf` 的 `--include` 是客戶端過濾（先列舉再篩），省不掉列舉。可用的取法與成本：
+
+| 取法 | rclone 呼叫 | 實測／推論耗時 | 風險 | 判斷 |
+|---|---|---|---|---|
+| (a) `lsjson gdrive:sessions/<ULID> --stat` | 1 | 44～60 秒（第一次 60 秒逾時） | **回傳的資料夾項沒有 `ID`**（w4 實測）⇒ 拿不到東西 | **v1 的前提已否證，不採** |
+| **(b) 既有的 `drive.folder_ids()`：`lsjson gdrive:sessions --dirs-only`** | 1，一次拿全部 ID | **53 秒**（w4：只列第一層 53 秒，單一取樣）；加 `--fast-list --max-depth 1` 反而約 **2 分鐘**（w4 另一支探針） | 隨 session 數線性成長；整個 Drive 很慢時會吃滿 `RCLONE_LIST_TIMEOUT=300`（`store.py:44`），該筆就等下一輪 | **建議**（主 spec 已經這樣規定，見下） |
+| (c) 用定向列表裡的**檔案 ID** 當「同一個資料夾」的證據 | 0（look 已經要打） | 4.1 秒 | 未驗：假 rclone 的檔案 ID 是它自己編的 `p.name`（`tests/fakes/fake_rclone.py:471`），真 Drive 的檔案項帶不帶 `ID` 沒探過；而且別台正常清舊段（`_delete_batch`，`store.py:2500-2507`）時「送出前那個檔不見了」與 purge 在列舉上長得一樣，誤判會清掉別台正在寫的資料夾 | 不建議 |
+| (d) 本機快取父資料夾 ID（`sync`／`pull` 的整庫列表順手記下） | 0 | 0 | 快取一過期，「ID 不同」就不再是 purge 的證據，`_recreated_by_us` 的整個論證失效；而這台 Drive 的整庫列表本身就 >300 秒，快取根本不會被更新 | 不建議 |
+| (e) `--dump bodies` 解析 Drive 回應裡的 `id` | 1 | 同 (a) | 實作細節、版本相依；body 可能很大，也有把私人內容寫進 log 的風險 | 不建議 |
+| (f) 用 `--stat` 的資料夾 `ModTime` 當「同一個資料夾」的證據（重建 ⇒ 建立時間較新） | 2 | 44～60 秒 ×2 | 比 (b) 更慢更不穩（有一支探針 60 秒逾時）；「重建的資料夾 ModTime 一定較新」未驗 | 不建議 |
+| (g) `lsf gdrive:sessions --dirs-only --format i --max-depth 1` | 1 | 與 (b) 同一個父層列舉 | 沒有好處，只是輸出格式不同 | 不採 |
+
+主 spec 早就規定了 (b)：`local-first-writes:132`——「送出前取 ID 與確認用的 listing 若都沒有目錄 ID，
+MUST 各補一次 `lsjson gdrive:sessions --dirs-only`；送出前補不到 MUST NOT 送那一筆更新；確認時補不到
+MUST NOT 當成成功（留在 outbox）」；`:135` 也把「更新路徑的 rclone 次數上限」寫成 7→9
+（只有一邊缺是 8）。所以 v2 的修法不是新機制，**而是回到主 spec 既有的那一條**：
+拿掉 `folder_id_of`，update 回合用既有的 `drive.folder_ids()`，一回合兩次（送出前一次、確認一次），
+拿不到就等（fail closed）。
+
+**不要**給 `folder_ids()` 加 `--fast-list`：w4 的兩支探針在 9,701 個 session 的 Drive 上分別量到
+「一層 53 秒」與「`--fast-list --max-depth 1` 約 2 分鐘」——Drive 的 `--fast-list` 是整棵子樹的遞迴列舉
+再過濾，這台 Drive 上反而貴兩倍以上（兩支探針不同時刻，這是推論，但方向明確）。
+
+代價（詳見 §9）：update 回合多兩次一層列表 ≈106 秒。這是 #787 對 update 的一半答案，也是 §9 結論
+（update 在這台 Drive 上仍過不了 240 秒）的主要成分之一。
+
+#### 3.2.1 本輪的假 rclone 查證（`/tmp/opencode/probe787b.py`，輸出 `/tmp/opencode/probe787b.out`）
+
+隔離：`HOME`／`TMPDIR`／`AGORA_CONFIG`／`AGORA_CACHE_DIR`／`AGORA_STATE_DIR`／`AGORA_CODEX_HOME` 全在
+自己建的暫存目錄，執行前斷言 `Paths.from_env()` 三者與 `HOME`、`TMPDIR` 都在其下；`FAKE_REMOTE` 指到
+同一個暫存目錄（不連真 Drive）。三件事：
+
+```
+--- drive.folder_ids() (1 calls)
+    lsjson gdrive:sessions   | --dirs-only
+    -> {'01M9X27R…': '01M9X27R…#2'}
+--- update round (current code) (5 calls)
+    lsjson gdrive:sessions  | -R           ← 送出前存在檢查（帶目錄 ID）
+    lsjson gdrive:sessions  | -R           ← copy 前再看一次（帶目錄 ID）
+    copy gdrive:sessions FILES-FROM        ← 段
+    copy gdrive:sessions FILES-FROM        ← session.md
+    lsjson gdrive:sessions  | -R           ← 確認（帶目錄 ID）
+    copy argv（沒有 ID）：
+      ['--ask-password=false', '--drive-root-folder-id', 'agora', 'copy', 'gdrive:sessions',
+       '--no-traverse', '--ignore-times', '--files-from']
+--- update round, no folder IDs (fail closed) (3 calls)
+    lsjson gdrive:sessions  | -R
+    lsjson gdrive:sessions  | -R
+    lsjson gdrive:sessions   | --dirs-only
+    left: ['01M9X27R…'] | outbox still has it: True
+```
+
+（那幾行是探針 `show()` 的精簡輸出，不是原樣 argv：`FILES-FROM`＝argv 裡有 `--files-from`，`|` 後面是旗標；
+原樣的 copy argv 是下面第 2 點那串。）
+
+1. `folder_ids()` 恰 **1** 次 rclone 呼叫、一層、回 `{ULID: ID}`。
+2. update 回合的 **copy 不帶 ID**——寫入走的是路徑。
+3. 把目錄 ID 整個拿掉（`FAKE_RCLONE_NO_DIR_ID=all`）時，`_ids_of` 會退回一次 `--dirs-only`，
+   還是拿不到就印「拿不到資料夾 ID，沒辦法偵測 copy 期間被刪，這筆更新留在 outbox 等下一次」並留在
+   outbox —— **C-3 的 fail-closed 用既有的假 rclone 就驗得到，假的不需要改**（v1 說要改假 rclone 支援
+   `--stat`，那個「支援」等於自己編一個真 rclone 的行為，驗不到真的；而且假 rclone 的 `lsjson` 把
+   `params[0]` 當路徑（`tests/fakes/fake_rclone.py:429-431`），`lsjson --stat <path>` 的旗標在路徑前面
+   會直接壞掉）。
+
 
 ### 3.3 被捨棄的方案
 
@@ -190,38 +273,45 @@ S4：整庫 0（不變）
 - 依賴方向不變：`cache → store`、`cache → publish`、`store → publish`、`store → lease`；**不新增**反向依賴，
   `store` 不會 import `cache`（所以「`sessions/` 在不在」的查法放在 `store._directed_look(drive, "")`，
   而不是呼叫 `cache._fresh_drive`）。
-- 新增模組級介面（皆向後相容）：
+- 新增模組級介面（皆向後相容）；**v2 拿掉 v1 的 `folder_id_of`**，資料夾 ID 回到既有的
+  `drive.folder_ids()`（`store.py:921-926`）：
 
 ```python
 # store.py
-def folder_id_of(drive: Drive, ulid: str) -> str | None:
-    """`sessions/<ULID>` 這一層資料夾自己的 Drive ID（#164 purge 偵測）；拿不到回 None。"""
-
 def _update_state(drive: Drive, ulid: str) -> "_Look | None":
     """update 的 copy 前狀態：定向 look 的結果，或 None（sessions/ 不在，N12）。"""
 ```
 
-- 既有簽名不改：`store._listing_with_md5`、`drive.list_one`、`_push_chunked`、`_push_session_md_only`、
-  `publish.refuse`、`lease.gate` 全部照原樣；`upload_batch`／`push_outbox` 的對外簽名不變。
+- 資料夾 ID 的呼叫點（模組私有，不算新介面）：
+  - PR-2：確認階段對「這一輪還有 entry 的 update」呼叫一次 `drive.folder_ids()`，結果就是 `ids_after`；
+    某一筆不在結果裡就不當成功（留在 outbox，現行那句話）。
+  - PR-3：送出前那一格（`_ids_of(drive, again, staying, say)`，`store.py:2987`、`:3144`）改成同樣一次
+    `drive.folder_ids()`，並**刪掉 `_ids_of`**（它存在的理由就是「listing 沒帶目錄項時才補查」，
+    PR-3 之後 update 路徑上已經沒有 listing 可補）。
+- 既有簽名不改：`store._listing_with_md5`、`drive.list_one`、`drive.folder_ids`、`_push_chunked`、
+  `_push_session_md_only`、`publish.refuse`、`lease.gate` 全部照原樣；`upload_batch`／`push_outbox`
+  的對外簽名不變。
 - `cache._can_skip_listing(paths, selected, staged, not_exist_upload)` 的**簽名不變**，語意改為 §2.1
   （`staged` 由「排除條件」變成「本輪已發布的候選」，逐筆在迴圈裡決定）；`cache.push` 的略過分支補上
   「在快照且不在 `left`」那一支。
 - 模組各做什麼、不做什麼：
   - `cache.push`：決定「要不要整庫列表」與「這一筆要不要做 mirror push」；**不做**遠端狀態判讀（仍是 `store` 的）。
   - `store._upload_batch`：每一筆的遠端狀態由定向查詢取得；**不做**「猜不到就上傳」的選擇（fail closed 不變）。
-  - `store.Drive`：只負責把 rclone 的一種查法包成一個有意義的答案（`list_one`／`folder_id_of`）。
+  - `store.Drive`：只負責把 rclone 的一種查法包成一個有意義的答案（`list_one`／`folder_ids`）。
 
 ---
 
 ## 5. SOLID 與該層級檢查
 
-- **SRP**：`folder_id_of` 只回答一件事（資料夾 ID）；`_update_state` 只回答「這一筆 update 的 copy 前狀態」；
-  略過判斷仍在 `cache._can_skip_listing`＋逐筆守門，不擴張成「順便做遠端判讀」。
+- **SRP**：`_update_state` 只回答「這一筆 update 的 copy 前狀態」；資料夾 ID 由既有的 `drive.folder_ids()`
+  回答（一次問全部，不是每筆一個函式）；略過判斷仍在 `cache._can_skip_listing`＋逐筆守門，
+  不擴張成「順便做遠端判讀」。
 - **OCP**：以新增函式與可選參數擴充，`upload_batch`／`push_outbox` 的呼叫端（`background.run`、`cache.push`、
   `remember`）不需修改。
-- **LSP**：`_Look.files` 與 `drive.list_one(ulid)` 同為 `{檔名: md5}`（#799 §SOLID 的同一條），
-  新的 `folder_id_of` 回傳 `str | None`，`None` 的語意與現行「列表沒帶到 ID」一致（該筆 fail closed）。
-- **ISP**：`folder_id_of` 獨立存在，不需要 ID 的呼叫端（新 session 的確認）不碰它。
+- **LSP**：`_Look.files` 與 `drive.list_one(ulid)` 同為 `{檔名: md5}`（#799 §SOLID 的同一條）；
+  `drive.folder_ids()` 回的 `{ULID: ID}` 沿用現行語意：某一筆不在結果裡就是「拿不到 ID」，該筆 fail closed。
+- **ISP**：`folder_ids()` 是既有函式，只有 update 回合呼叫；不需要 ID 的路徑（新 session 的確認、`--not-exist-upload`）
+  不碰它。
 - **DIP**：`cache` 仍只透過 `store` 的函式談 Drive，不新增對 `Drive` 私有方法的依賴。
 - 不符合處：`_upload_batch` 已經很長（`store.py:2823-...`），本設計會讓它在 update 前段多幾行分支。
   建議把「copy 前狀態」整段抽成 `_prepare_updates(...)`（C-4 的 PR 內完成），
@@ -232,7 +322,8 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 ## 6. 給實作的可驗收介面契約
 
 每條都以「輸入 → 輸出或錯誤」寫，且都能用假 rclone 的 `calls.log`／`copies.log` 驗（含呼叫次數）。
-`整庫列表`＝argv 同時含 `lsjson` 與 `-R`；`定向查詢`＝`lsjson gdrive:sessions/<ULID> …`（含 `--stat`）。
+`整庫列表`＝argv 同時含 `lsjson` 與 `-R`；`定向查詢`＝`lsjson gdrive:sessions/<ULID> …`；
+`一層列表`＝`lsjson gdrive:sessions --dirs-only`（沒有 `-R`；v2 起資料夾 ID 只從這裡拿）。
 
 - **C-1（剛 import 與追加更新都不再列整庫；不多傳一次）**
   輸入：`store.stage`＋`store.remember` 一筆新 session（S1）或一筆 `update=True`（S2），接著 `cache.push(paths,[ulid],{})`。
@@ -257,17 +348,24 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
   被別台改壞的檔案（假 rclone 在 copy 後竄改）仍留在 outbox。
   轉紅測試：`test_c2_confirmation_is_directed_and_keeps_md5_gate`（沿用
   `tests/unit/test_push_batch_788.py::test_push_selected_in_outbox_still_confirms_and_keeps_md5_mismatch` 的竄改手法）。
-- **C-3（update 的資料夾 ID 走單一資料夾查詢；拿不到就等）**
-  輸入：一筆 update（`.update`），假 rclone 的 `--stat` 回／不回 `ID`。
-  輸出：回 ID ⇒ 照 #164 做 before／after 比較；不回或呼叫失敗 ⇒ 該筆留在 outbox、印現行
-  「拿不到資料夾 ID，沒辦法偵測 copy 期間被刪」那句、**不上傳**；全程不呼叫 `folder_ids()`（一層列表）。
-  轉紅測試：`test_c3_folder_id_of_used_for_updates`、`test_c3_no_folder_id_waits_without_flat_listing`。
+- **C-3（update 的資料夾 ID 用既有的 `drive.folder_ids()`；拿不到就等；不新增 `folder_id_of`）**
+  輸入：一回合含 update（送出前一次、確認一次），假 rclone 分別回目錄 ID／完全不回
+  （`FAKE_RCLONE_NO_DIR_ID=all`）。
+  輸出：回 ID ⇒ 照 #164 做 before／after 比較（`I1 ≠ I2` 才進 `_recreated_by_us`）；
+  有 update 的回合恰 **2** 次一層列表（PR-2 只有確認那一次、PR-3 補送出前那一次）、**0** 次 `--stat`、
+  0 次整庫列表；沒有 update 的回合 0 次一層列表。
+  送出前拿不到某筆 ID ⇒ 該筆留在 outbox、印現行「拿不到資料夾 ID，沒辦法偵測 copy 期間被刪，這筆更新留在
+  outbox 等下一次」、**不上傳**；確認時拿不到 ⇒ 不當成功（留在 outbox，現行「確認時拿不到資料夾 ID…」那句）。
+  `store.py` 不新增 `folder_id_of`；`tests/fakes/fake_rclone.py` 不改。
+  轉紅測試：`test_c3_updates_use_two_flat_listings`、`test_c3_no_dir_ids_waits_without_whole_listing`
+  （後者用既有的 `FAKE_RCLONE_NO_DIR_ID=all`；§3.2.1 的探針已跑過這條路：拿不到 ID ⇒ 留在 outbox）。
 - **C-4（copy 前的兩次整庫列表改為逐筆定向；`sessions/` 不在的歧義要分辨）**
   輸入：一筆 update，Drive 狀態分別是「資料夾在且有 session.md」「資料夾在但沒有 session.md」
   「資料夾不在、`sessions/` 在」「資料夾不在、`sessions/` 也不在」「look 失敗」。
   輸出（依序）：走原流程／走 `really_gone` 的孤兒結論（當成不在、rescue 成新 id）／rescue 成新 id／
   **不**rescue，照 N12 繼續（`_forget_folder_record`，copy 會建立 `sessions/` 與資料夾）／這一筆等下一輪；
-  全程**零**次整庫列表；`lease.json` 的存在判斷與現行一樣（有 `lease.json` 無 `session.md` ⇒ exit 8）。
+  全程**零**次整庫列表、恰 **1** 次一層列表（`ids_before`，與 C-3 的確認那一次合計 2 次）；
+  `lease.json` 的存在判斷與現行一樣（有 `lease.json` 無 `session.md` ⇒ exit 8）。
   轉紅測試：`test_c4_update_states_without_whole_listing`（五種狀態各一）、`test_c4_no_sessions_root_is_not_a_delete`。
 - **C-5（`--not-exist-upload` 與 K1 完全不動）**
   輸入：帶 `--not-exist-upload`（即使本機有 mirror session.md），或一個雲端沒有的 id（不帶旗標）。
@@ -301,11 +399,15 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 → 收掉；`while` 迴圈在 outbox 還有東西時再來一輪）。一筆 update 的一輪在現況是 **3 次整庫列表**（S3），
 每次上限 300 秒（`store.py:44,652-667`）；實測「持鎖者存活 346 秒」正好是這個形狀。
 
-- 定向化之後（C-2／C-3／C-4）：一筆 update 從 3 次整庫（最多 900 秒）降到 2 次 look ＋ 2 次目錄 ID ＋ 1 次確認，
-  以實測定向查詢 4.1 秒估，**約 16～20 秒**（推論，未實測）。持鎖時間回到 copy 本身（43 MB 約 180 秒，推論見 §9）。
-- 因此 `push` 的等待從「可能 900 秒以上」變成「持鎖者剩下的 copy 時間」。實測的 240 秒期限在
-  「43 MB copy ≈180 秒 ＋ 自己 2～3 次定向查詢 ≈12 秒」下**會過**（推論）；若 copy 本身超過期限，
-  `push` 仍照 C-7 回 exit 11 並印持有者——這正是 #787 驗收第二句允許的「或在期限內明確回錯」。
+- 定向化之後（C-2／C-3／C-4）：一筆 update 從 3 次整庫（最多 900 秒）降到 3～4 次定向 look（約 12～16 秒）
+  **＋ 2 次一層列表**（送出前一次、確認一次；實測 53 秒／次 ⇒ 約 106 秒），合計**約 118～122 秒**（推論，未實測）。
+  持鎖時間因此是「那 118～122 秒 ＋ copy 本身」（43 MB 約 180 秒，推論見 §9）。
+- 因此 `push` 的等待從「可能 900 秒以上」變成「約 118～122 秒 ＋ 持鎖者的 copy」。實測的 240 秒期限在
+  「43 MB copy ≈180 秒 ＋ 118～122 秒」下**不會過**（推論），以 116 秒的 copy 算才剛好落在 234～238 秒的邊緣；
+  這是 v1「會過」那句話被 w4 的探針推翻的部分（v1 假設目錄 ID 只要 4.1 秒級的 `--stat`，實際上是一層列表
+  53 秒 ×2，而且 `--stat` 根本不回 ID）。細節與「誰該補」見 §9。
+- 期限到了 `push` 仍照 C-7 回 exit 11 並印持有者——那是 #787 驗收第二句允許的「或在期限內明確回錯」，
+  但 update 的「在期限內成功」這半邊本設計做不到（原因不是列表，是 39.5 MB 的整份重寫，§9、§10 第 8 條）。
 - **不在本設計**：`push` 只等自己那一份（#787 工單「要做 3」的前半）。那要改鎖的粒度（per-session 鎖）
   或把背景每一輪切成小段並在段與段之間放鎖；前者牽動 `restore_done`／`.done-` 協定／`publish_results`，
   是 b 級設計，後者是 c 級，兩者都應另開單（建議 blocked-by 本設計的 PR-3）。
@@ -318,13 +420,23 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 | PR | 內容 | 契約 | 動到的檔案 | 預期整庫列表次數（S1／S2／S3） | 風險 |
 |---|---|---|---|---|---|
 | PR-1 | `cache.push` 略過判斷改讀「此刻的 outbox」，略過分支補「本輪已發布」；逐筆守門改用 `waiting_ulids`；無有效 id 不列 | C-1、C-1(h')、C-1(b2) | `cache.py`、`tests/unit/test_push_directed_list_789.py`（改 1 個既有測試） | 1／3／3 | 低（已用假 rclone 實跑驗證序列，§1.2） |
-| PR-2 | 確認列改逐筆 `list_one`；新增 `Drive.folder_id_of`（`--stat`）與假 rclone 支援；update 的 `ids_after` 改用 `folder_id_of` | C-2、C-3、C-6 | `store.py`、`tests/fakes/fake_rclone.py`、新測試檔 | 1／2／2 | 中（新的 rclone 查法未在真 Drive 驗過，見 §9） |
-| PR-3 | copy 前兩次整庫列表改逐筆 look；`_prepare_updates` 抽出；`sessions/` 不在的歧義規則；`_ids_of` 不再呼叫 `folder_ids()` | C-4、C-5、C-6 | `store.py`、新測試檔 | 0／0／0 | 中高（`upload_batch` 最敏感的一段） |
+| PR-2 | 確認列改逐筆 `list_one`；update 的 `ids_after` 改用既有的 `drive.folder_ids()`（該回合一次一層列表） | C-2、C-3、C-6 | `store.py`、新測試檔（**不再動假 rclone**） | 1／2／2（整庫）＋ 0／1／1（一層） | 中（一層列表實測 53 秒／次，吃預算；見 §9） |
+| PR-3 | copy 前兩次整庫列表改逐筆 look；`_prepare_updates` 抽出；`sessions/` 不在的歧義規則；`ids_before` 改用 `drive.folder_ids()` 並刪掉 `_ids_of` | C-3、C-4、C-5、C-6 | `store.py`、新測試檔 | 0／0／0（整庫）＋ 0／2／2（一層） | 中高（`upload_batch` 最敏感的一段） |
 | PR-4 | 略過分支與 `_push_chunked`／`_push_session_md_only`：Drive md5 相同時不重傳 session.md | C-8 | `store.py`、新測試檔 | 0／0／0（只減 copy，不動列表） | 低 |
 
+一層列表（`lsjson gdrive:sessions --dirs-only`）次數，只列有 update 的回合；沒有 update 的回合一律 0：
+
+| 回合 | 現況 | PR-1 | ＋PR-2 | ＋PR-3 |
+|---|---|---|---|---|
+| S1 剛 import（無 update） | 0 | 0 | 0 | 0 |
+| S2 追加（1 筆 update） | 0 | 0 | 1（確認） | 2（送出前＋確認） |
+| S3 背景（1 筆 update） | 0 | 0 | 1（確認） | 2（送出前＋確認） |
+
 - PR-1 可以第一時間合（它單獨就把「剛 import」那條的 2 次整庫降到 1 次、把「追加」從 4 降到 3）。
-- PR-2 必須帶 §3.2 的真 Drive 探針（`rclone lsjson gdrive:sessions/<ULID> --stat` 是否帶 `ID`）才合；
-  探針失敗就改成 §3.2(b)（一層列表，只在有 update 的回合），PR-3 的設計不變但預期耗時要重估。
+- **PR-2 的前提已經不需要探針**（v2）：真 Drive 探針由 w4 做完（唯讀），結論是 `--stat` 不回資料夾 ID
+  （`MyAiStorage-team/W4-787-PROBE-MSG.txt:1`），所以 PR-2 改成用既有的 `drive.folder_ids()`，
+  **不必等任何探針**、也不必改假 rclone。剩下的未驗只有「一層列表在 9,701 個 session 上是否穩定 53 秒級」
+  （單一取樣），那是驗收門檻（PM 定），不是合併前提。
 - PR-3 是本設計最大的一塊；若 PM 判它超出 d，切成 3a（存在／`lease.json`／`sessions/` 歧義）
   與 3b（`publish.refuse` 的 md5、段去重、`ids_before`）。
 - PR-4 與前三個無依賴，可先合（它單獨就能砍掉「確認已在雲端」那次 push 的位元組，§9）。
@@ -348,28 +460,57 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 - 整庫遞迴列表：>300 秒（w4 實測，`W4-787-MEASURE-MSG.txt:9`，只知 >300）；單一 session 定向列表 4.1 秒（同處）；
   只列第一層 53 秒（同處）。**推論**：`RCLONE_LIST_TIMEOUT=300`（`store.py:44`）就是每次整庫列表的下限成本，
   所以 S2 的 4 次列表在該環境是「4 × 300 秒起」。
-- 首次 push（43 MB）：修前 125.1 秒、修後 240.2 秒 rc=11（同檔 :6）。追加 2 行：修前 140.0 秒、修後 240.1 秒 rc=11（:7）。
-- **推論**：43 MB 從 125 秒（舊版，0 次整庫列表以外的成本相同）反推有效傳輸約 340 KB/s；
-  所以 39.5 MB 的 session.md 一次重傳 ≈116 秒、43 MB ≈126 秒。「218.8 秒」（#787 本文）與
-  「125 秒首次 push」的差，最可能是**同一份內容被送了兩次**（import 那一趟 ＋ push 的 mirror 那一趟，§1.1 S4）
-  再加列表；這與 w4 觀察到的「同一份 43 MB 其實由 import 起的背景上傳在約 180 秒後發布成功」一致。
-  **這是推論，未實測**；PR-4 落地後的量測要直接比較「push 同一個已在雲端的 session」的秒數與 `copies.log`。
-- 定向化後的呼叫數（推論，以 4.1 秒／次計）：
-  - S1 剛 import：確認 1 ＋ 定向 look 1 ＋ `_push_chunked` 的確認 1 ⇒ 3 次 ≈ 12 秒，**0 次整庫**（PR-1+2+3）。
-  - S2 追加 2 行：copy 前 2 次 look ＋ 目錄 ID 2 次 ＋ `publish.refuse` 對 managed 的 1 次 look ＋ 確認 1
-    ＋ `cache.push` 0 次（本輪已發布，C-1）⇒ 5～6 次 ≈ 20～25 秒，**0 次整庫**；加 copy ≈116 秒 ⇒ **約 136～141 秒**，
-    240 秒期限內。**若不落 PR-3**，S2 仍有 2 次整庫 ⇒ 該環境下必爆期限。
-  - S3 背景上傳（1 筆 update）：同上 5～6 次 ＋ copy；持鎖時間由「300 秒 ×3 起」降到「copy ＋ 約 20 秒」（推論）。
-  - 一個 update 積壓 N 筆的回合：4N 次定向查詢（2 look ＋ 2 目錄 ID）＋ N 次確認；N=20 時約 100 次 × 4.1 秒 ≈ 400 秒
-    （推論）⇒ 超過單次 push 期限但不影響其他命令的結果（每筆獨立、fail closed）；
+- **v2 新增**：一層 `--dirs-only`（就是 `folder_ids()`）53 秒（同上，單一取樣）；
+  同一支一層列表加 `--fast-list --max-depth 1` 反而約 **2 分鐘**（`W4-787-PROBE-MSG.txt:1`）；
+  `--stat` 44～60 秒**且資料夾項沒有 `ID`**（同檔）。
+- 首次 push（43 MB）：修前 125.1 秒、修後 240.2 秒 rc=11（`W4-787-MEASURE-MSG.txt:6`）。追加 2 行：修前 140.0 秒、
+  修後 240.1 秒 rc=11（:7）。
+- **推論**：43 MB 從 125 秒（舊版）反推有效傳輸約 340 KB/s；所以 39.5 MB 的 session.md 一次重傳 ≈116 秒、
+  43 MB ≈126 秒。「218.8 秒」（#787 本文）與「125 秒首次 push」的差，最可能是**同一份內容被送了兩次**
+  （import 那一趟 ＋ push 的 mirror 那一趟，§1.1 S4）再加列表；這與 w4 觀察到的「同一份 43 MB 其實由
+  import 起的背景上傳在約 180 秒後發布成功」一致。**這是推論，未實測**；PR-4 落地後的量測要直接比較
+  「push 同一個已在雲端的 session」的秒數與 `copies.log`。
+- 定向化後的呼叫數（推論，定向查詢以 4.1 秒／次、一層列表以 53 秒／次計）：
+  - S1 剛 import（無 update）：整庫 0、一層 0；定向 look 1～2 次 ＋ 確認 1 次 ⇒ 約 8～12 秒 ＋ copy 43 MB
+    ⇒ 以推論的 126 秒到 w4 看到的 180 秒估，**134～192 秒，240 秒內**（餘裕 48～106 秒）。
+  - S2 追加 2 行（1 筆 update）：整庫 0、一層 **2**（送出前 53 ＋ 確認 53 = 106 秒）＋ 定向 look 3～4 次
+    （12～16 秒）＋ copy 39.5 MB（推論 116～180 秒）⇒ **234～302 秒**。
+    **推論結論：在這台 Drive 上過不了 240 秒**；只有「copy 剛好 116 秒」那一端才勉強在邊緣。
+  - S3 背景上傳（1 筆 update）：同 S2 ⇒ 持鎖時間由「300 秒 ×3 起」降到「copy ＋ 約 118～122 秒」，
+    前景 push 的等待因此仍可能回 exit 11（等待語意與 C-7 不變）。
+  - 一個 update 積壓 N 筆的回合：一層列表仍是 2 次（不分 N）；look 是 3N～4N 次（推論）；N=20 時約 60～80 次
+    × 4.1 秒 ≈ 246～328 秒 ＋ copy ⇒ 超過單次 push 期限但不影響其他命令的結果（每筆獨立、fail closed）；
     這是 §7 建議另開單的背景分段動機。
+
+### 9.1 #787 在 9,701 個 session 的環境到底能不能在期限內成功（v2 的答案）
+
+- **首次 push（S1，新 session）：可以。** PR-1＋PR-2＋PR-3 之後整庫 0 次、一層 0 次，只剩 1～2 次定向 look
+  與 copy；推論 134～192 秒。這是本設計真正兌現的部分（現況在該環境是 2 次整庫 = 600 秒起，或卡在
+  持鎖者的整庫列表）。
+- **update（S2／S3）：不行，而且卡住的不是列表，是 39.5 MB 的整份重寫。** 兩次**必要**的一層列表
+  （主 spec `local-first-writes:132` 要的送出前／確認各一次）就已經 106 秒，加上推論 116～180 秒的 copy
+  是 234～302 秒；就算把列表全部拿掉，180 秒的 copy 加起來也只到約 192 秒——剩不到 50 秒的餘裕，
+  任何一次 Drive 慢下來就爆。**「只加幾行也要跟首次一樣久」的根因在格式（`session.md` 整份替換），
+  不在列表**（#787 要做 3 的後半、本設計 §10 第 6 條）。
+- 因此需要的後續（本設計不做，交 PM 排）：
+  1. **（b 級，需本人同意）`session.md` 的增量／append-only 格式**：把 update 重送的位元組從 39.5 MB 降下來。
+     這是唯一能讓 S2 穩進 240 秒的路；沒有它，PR-3 之後 update 仍會在期限邊緣徘徊。
+  2. **（c 級，需改主 spec 與本人）把確認時的資料夾 ID 檢查移出 push 路徑**（例如延到下一次有 ID 的列檔再判），
+     可再省 53 秒；但那是改 `local-first-writes:55`／`:132` 的**保證**，不是 d 級可以自行決定的事。
+  3. **（d 級）`folder_ids()` 自己的 timeout，且不要加 `--fast-list`**（本機實測 fast-list 版約 2 分鐘），
+     並在診斷裡寫明它隨 session 數線性成長；它現在吃的是 `RCLONE_LIST_TIMEOUT=300`（`store.py:44`）。
+  4. **（PM 決定）240 秒期限與「update 也要在期限內成功」是否都要維持**：兩者同時要，只有第 1 條可行；
+     若允許 update 走「在期限內明確回錯」，本設計的 PR-3 已經把它從 900 秒級降到 118～122 秒＋copy。
+
 
 ---
 
 ## 10. 風險與未決（誰決定）
 
-1. **`--stat` 在 Drive backend 是否回資料夾 ID（未驗）**：PR-2 的合併前提是真 Drive 探針（本人授權下由 PM 安排）。
-   失敗則改 §3.2(b)。→ **PM 安排探針；架構師依結果調整 C-3 的查法**。
+1. **`--stat` 不回資料夾 ID（v2 已驗，風險結案）**：w4 的唯讀探針證明 `rclone lsjson … --stat` 的資料夾項
+   沒有 `ID`（`W4-787-PROBE-MSG.txt:1`）；同一支探針也量到它 44～60 秒（一次 60 秒逾時）。v1 的
+   `folder_id_of` 因此拿掉，改用既有的 `drive.folder_ids()`（§3.2）。→ **不需要探針、不需要假 rclone 改動**；
+   `--stat` 不再出現在任何 PR 裡。
 2. **每筆 1～2 次定向查詢的成本**：真實 Drive 的定向查詢是否穩定在 4.1 秒級、極端負載下是否退化。
    w4 只有單次樣本（4.1 秒）。→ **PM 定驗收門檻；架構師不改契約**。
 3. **`sessions/` 整個不見時的語意（C-4）**：本設計明定「不 rescue、照 N12 繼續」，與現行 `remote is None` 一致；
@@ -386,6 +527,18 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 7. **`decisions.md` 尚未更新**：本設計新增一條已決事項（「push 的遠端狀態一律用定向查詢，整庫列表只留給
    `--not-exist-upload`、sync、pull、delete」）。→ **PM 合併後由架構師在下一次交付一起寫進
    `docs/architecture/decisions.md`**（本單指示不動該檔）。
+8. **（v2 新增）update 在這台 Drive 上仍過不了 240 秒**：兩次必要的一層列表 106 秒 ＋ copy 116～180 秒
+   = 234～302 秒（§9.1，推論）。根因是 39.5 MB 的整份重寫，不是列表。→ **PM 決定：**
+   (a) 開 b 級單做 `session.md` 的增量格式（**需本人同意**；這是唯一能讓 update 穩進期限的路）；
+   (b) 接受 update 回 exit 11（#787 驗收第二句允許「在期限內明確回錯」），本設計的 PR-3 已把它從
+   900 秒級降到 118～122 秒＋copy；
+   (c) 若 PM 認為 53 秒的確認列表不值得，要把它移出 push 路徑，那是**改主 spec**
+   （`local-first-writes:55`／`:132`）與**改保證**，需本人裁定，本設計不自行放寬。
+9. **（v2 新增）一層列表本身也可能超時**：`folder_ids()` 在 9,701 個 session 上是 53 秒（單一取樣），
+   在更慢的 Drive（或同一個 Drive 的壞天氣）可能吃滿 `RCLONE_LIST_TIMEOUT=300`；那時該筆 update 等下一輪
+   （fail closed，主 spec 已這樣規定）。→ **PM 定驗收門檻**；`folder_ids()` 要不要有自己的 timeout 見 §9.1 第 3 條。
 
-**沒驗到的**：真 Drive 上的 `--stat` ID、定向查詢在 9,701 個 session 環境的穩定耗時、
-C-8 落地後「已在雲端的 push」的實際秒數、PR-3 之後 `upload_batch` 在 update 積壓下的總時長。
+**沒驗到的**：`--dirs-only` 在 9,701 個 session 環境的穩定耗時（只有 53 秒這一個樣本，另一次 fast-list
+版本是約 2 分鐘）、定向查詢在該環境的穩定耗時（只有 4.1 秒一個樣本）、C-8 落地後「已在雲端的 push」的
+實際秒數、PR-3 之後 `upload_batch` 在 update 積壓下的總時長、`--stat` 以外的資料夾 ID 來源
+（§3.2 的 (c)～(e) 都沒探過，所以本設計不採用）。
