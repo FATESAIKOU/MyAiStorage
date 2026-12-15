@@ -485,7 +485,11 @@ def test_iso_epoch_reads_rclone_times_and_says_none_to_the_rest(text, ok):
 
 def test_an_unlistable_drive_leaves_the_entry_and_says_why(env, paths, monkeypatch, capsys):
     ulid, main1, b1 = _first(paths)
-    monkeypatch.setattr(store, "_listing_with_md5", lambda drive: None)
+    # C-2 (#817): the confirmation is one directed look; a Drive it cannot read is that
+    # look failing, and nothing leaves the outbox on it.
+    def failed(self, *a, **k):
+        raise store.StoreError("連不上 Drive")
+    monkeypatch.setattr(store.Drive, "list_one", failed)
     assert store.upload_batch(store.Drive(paths), paths) == [ulid]
-    assert "沒有 sessions/ 可以確認" in capsys.readouterr().err
+    assert "列不出 Drive 的檔案" in capsys.readouterr().err
     assert (paths.outbox / ulid).is_dir()

@@ -192,15 +192,15 @@ def test_a_late_session_drive_does_not_confirm_stays_in_the_outbox(env, monkeypa
     ulid = _stage(paths, "第一版")
     assert store.upload_batch(store.Drive(paths), paths) == []
     _stage_after_push_looked(paths, monkeypatch, ulid)
-    real_listing = store._listing_with_md5
+    real_look = store.Drive.list_one
 
-    def stale(drive):
-        got = real_listing(drive)
-        if isinstance(got, dict) and ulid in got:
-            got[ulid] = {**got[ulid], "session.md": "0" * 32}     # Drive reports another version
-        return got
+    def stale(self, looked_at, **kw):
+        files = real_look(self, looked_at, **kw)
+        if looked_at == ulid:
+            return {**files, "session.md": "0" * 32}     # Drive reports another version
+        return files
 
-    monkeypatch.setattr(store, "_listing_with_md5", stale)
+    monkeypatch.setattr(store.Drive, "list_one", stale)
 
     done, failed = cache.push(paths, [f"agora:{ulid}"], {})
 
@@ -326,15 +326,17 @@ def test_only_what_drive_confirmed_leaves_the_outbox(env, monkeypatch):
 
     monkeypatch.setattr(store, "md5_file", flaky)
     drive = store.Drive(paths)
-    original = store._listing_with_md5
+    real_look = store.Drive.list_one
 
-    def listing(d):
-        got = original(d)
-        if bad in got:
-            got[bad]["session.md"] = "0" * 32
-        return got
+    def listing_look(self, looked_at, **kw):
+        # C-2 (#817): the confirmation is one directed look per entry; the one wrong md5
+        # is what "Drive does not have the bytes we sent" looks like on it.
+        files = real_look(self, looked_at, **kw)
+        if looked_at == bad:
+            return {**files, "session.md": "0" * 32}
+        return files
 
-    monkeypatch.setattr(store, "_listing_with_md5", listing)
+    monkeypatch.setattr(store.Drive, "list_one", listing_look)
     left = store.upload_batch(drive, paths)
     assert left == [bad]
     assert bad in store.outbox_ulids(paths)
@@ -399,18 +401,18 @@ def test_an_edit_that_only_changes_the_header_is_not_reported_as_sent(env, monke
     ulid = _stage(paths, "第一版")
     hdr = store.read_entry(paths.outbox / ulid)
     raw = (paths.outbox / ulid / store.raw_name(h.agora_of(hdr)["raw"])).read_bytes()
-    real = store._listing_with_md5
+    real = store.Drive.list_one
 
-    def listing(drive):
-        got = real(drive)
-        if not getattr(listing, "done", False):
-            listing.done = True
+    def look(self, looked_at, **kw):
+        got = real(self, looked_at, **kw)
+        if not getattr(look, "done", False):
+            look.done = True
             hdr["title"] = "換標題"
             store.stage(paths, hdr, "## user\n第一版\n", raw)   # the same bytes
             store.remember(paths, paths.outbox / ulid)
         return got
 
-    monkeypatch.setattr(store, "_listing_with_md5", listing)
+    monkeypatch.setattr(store.Drive, "list_one", look)
     assert store.upload_batch(store.Drive(paths), paths) == [ulid]
     assert ulid in store.outbox_ulids(paths)
     assert "換標題" in (paths.outbox / ulid / "session.md").read_text(encoding="utf-8")
@@ -423,18 +425,18 @@ def test_a_version_staged_mid_upload_is_reported_as_still_waiting(env, monkeypat
     paths = store.Paths.from_env()
     ulid = _stage(paths, "第一版")
     hdr = store.read_entry(paths.outbox / ulid)
-    real = store._listing_with_md5
+    real = store.Drive.list_one
 
-    def listing(drive):
-        got = real(drive)
-        if not getattr(listing, "done", False):
-            listing.done = True
+    def look(self, looked_at, **kw):
+        got = real(self, looked_at, **kw)
+        if not getattr(look, "done", False):
+            look.done = True
             hdr["title"] = "第二版"
             store.stage(paths, hdr, "## user\n第二版\n", b'{"v": 2}')
             store.remember(paths, paths.outbox / ulid)
         return got
 
-    monkeypatch.setattr(store, "_listing_with_md5", listing)
+    monkeypatch.setattr(store.Drive, "list_one", look)
     assert store.upload_batch(store.Drive(paths), paths) == [ulid]
     assert ulid in store.outbox_ulids(paths)
     assert "第二版" in (paths.outbox / ulid / "session.md").read_text(encoding="utf-8")
@@ -1203,15 +1205,15 @@ def test_an_unconfirmed_version_says_why_it_stays(env, monkeypatch):
     A Drive md5 that is not ours is one of the two reasons."""
     paths = store.Paths.from_env()
     ulid = _stage(paths, "第一版")
-    real_listing = store._listing_with_md5
+    real_look = store.Drive.list_one
 
-    def stale(drive):
-        got = real_listing(drive)
-        if isinstance(got, dict) and ulid in got:
-            got[ulid] = {**got[ulid], "session.md": "0" * 32}
-        return got
+    def stale(self, looked_at, **kw):
+        # C-2 (#817): the confirmation's directed look is where a Drive md5 that is not
+        # ours shows up now.
+        files = real_look(self, looked_at, **kw)
+        return {**files, "session.md": "0" * 32} if looked_at == ulid else files
 
-    monkeypatch.setattr(store, "_listing_with_md5", stale)
+    monkeypatch.setattr(store.Drive, "list_one", stale)
     said: list[str] = []
 
     assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == [ulid]
@@ -1517,6 +1519,7 @@ def test_a_directed_look_that_comes_back_empty_waits(env, monkeypatch):
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)
+    real_look = store.Drive.list_one
     monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid, **kw: {})
     said: list[str] = []
 
@@ -1527,6 +1530,10 @@ def test_a_directed_look_that_comes_back_empty_waits(env, monkeypatch):
     assert any("直接查是空的，不能確認被刪" in s for s in said), said
 
     monkeypatch.delenv("FAKE_RCLONE_OMIT")
+    # C-2 (#817): the confirmation is a directed look too now, so the injected empty
+    # answer goes away with the Drive failure it stands for - the next round sees the
+    # folder and confirms.
+    monkeypatch.setattr(store.Drive, "list_one", real_look)
     assert store.upload_batch(store.Drive(paths), paths) == []
     assert ulid not in store.outbox_ulids(paths)
     assert "改過了" in (env / "agora" / "sessions" / ulid / "session.md").read_text(
@@ -1541,6 +1548,7 @@ def test_a_recheck_whose_directed_look_is_empty_also_waits(env, monkeypatch):
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)
     monkeypatch.setenv("FAKE_RCLONE_OMIT_FROM", "2")     # the re-check, not the first
+    real_look = store.Drive.list_one
     monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid, **kw: {})
     said: list[str] = []
 
@@ -1552,6 +1560,9 @@ def test_a_recheck_whose_directed_look_is_empty_also_waits(env, monkeypatch):
 
     monkeypatch.delenv("FAKE_RCLONE_OMIT")
     monkeypatch.delenv("FAKE_RCLONE_OMIT_FROM")
+    # C-2 (#817): same as above - the confirmation's directed look must see the folder
+    # again, or the injected empty answer would keep the entry waiting forever.
+    monkeypatch.setattr(store.Drive, "list_one", real_look)
     assert store.upload_batch(store.Drive(paths), paths) == []
     assert ulid not in store.outbox_ulids(paths)
     assert "改過了" in (env / "agora" / "sessions" / ulid / "session.md").read_text(
@@ -1663,23 +1674,28 @@ def _purge_after_raws(env, ulid):
 
 
 def test_a_confirmation_that_loses_a_file_is_not_a_deletion(env, monkeypatch):
-    """#155 -> #164: the confirmation listing drops the old raw while the folder is
-    alive. The names prove nothing now: the folder ID is the same before and after, so
-    nothing is looked up, nothing is purged or rescued, and the update is confirmed in
-    this very round."""
+    """#155 -> #164, on C-2's directed confirmation (#817): the confirmation's look
+    drops the old raw while the folder is alive. The names prove nothing now: the folder
+    ID is the same before and after, so nothing is purged or rescued, and the update is
+    confirmed in this very round."""
     paths = store.Paths.from_env()
     ulid, old_raw = _update_with_old_raw(env, paths)
-    monkeypatch.setenv("FAKE_RCLONE_OMIT_FILES", old_raw)
-    monkeypatch.setenv("FAKE_RCLONE_OMIT_FILES_FROM", "3")   # the confirmation only
+    real_look = store.Drive.list_one
     looks: list[str] = []
-    monkeypatch.setattr(store.Drive, "list_one",
-                        lambda self, looked_at, **kw: looks.append(looked_at) or {})
+
+    def missing_old_raw(self, looked_at, **kw):
+        looks.append(looked_at)
+        files = real_look(self, looked_at, **kw)
+        files.pop(old_raw, None)      # what a Drive error in that one look looks like
+        return files
+
+    monkeypatch.setattr(store.Drive, "list_one", missing_old_raw)
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
 
     assert left == [], f"ID 沒變，這一輪就該確認：{left}"
-    assert looks == [], f"ID 沒變不需要定向查詢：{looks}"
+    assert looks == [ulid], f"確認就是那一次定向查詢，沒有別的：{looks}"
     assert _session_folder_names(env) == [ulid], "活的資料夾不該被清掉或另存"
     assert not any("copy 期間被別台刪掉" in s for s in said), said
     assert "改過了" in (env / "agora" / "sessions" / ulid / "session.md").read_text(
@@ -1721,7 +1737,16 @@ def test_an_id_change_with_an_empty_directed_look_does_not_purge(env, monkeypatc
     ulid, _ = _update_with_old_raw(env, paths)
     trigger = _purge_after_raws(env, ulid)
     monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
-    monkeypatch.setattr(store.Drive, "list_one", lambda self, _ulid, **kw: {})
+    real_look = store.Drive.list_one
+    looks: list[str] = []
+
+    def empty_after_the_confirmation(self, looked_at, **kw):
+        # C-2 (#817): the confirmation is the round's first directed look; the empty
+        # answer stands for the *following* one (#164's `_recreated_by_us` re-check).
+        looks.append(looked_at)
+        return real_look(self, looked_at, **kw) if len(looks) == 1 else {}
+
+    monkeypatch.setattr(store.Drive, "list_one", empty_after_the_confirmation)
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
@@ -1741,11 +1766,18 @@ def test_an_id_change_with_a_failed_directed_look_does_not_purge(env, monkeypatc
     ulid, _ = _update_with_old_raw(env, paths)
     trigger = _purge_after_raws(env, ulid)
     monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
+    real_look = store.Drive.list_one
+    looks: list[str] = []
 
-    def failed(self, _ulid, **kw):
+    def failed_after_the_confirmation(self, looked_at, **kw):
+        # C-2 (#817): call 1 is the confirmation (it must see the files); the injected
+        # failure is the `_recreated_by_us` re-check that follows the moved ID.
+        looks.append(looked_at)
+        if len(looks) == 1:
+            return real_look(self, looked_at, **kw)
         raise store.StoreError("injected failure")
 
-    monkeypatch.setattr(store.Drive, "list_one", failed)
+    monkeypatch.setattr(store.Drive, "list_one", failed_after_the_confirmation)
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
@@ -1763,11 +1795,18 @@ def test_an_id_change_with_a_not_found_look_waits_for_the_next_round(env, monkey
     ulid, _ = _update_with_old_raw(env, paths)
     trigger = _purge_after_raws(env, ulid)
     monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
+    real_look = store.Drive.list_one
+    looks: list[str] = []
 
-    def gone(self, _ulid, **kw):
+    def gone_after_the_confirmation(self, looked_at, **kw):
+        # C-2 (#817): call 1 is the confirmation; the rc=3 answer contradicts the
+        # listing at the `_recreated_by_us` re-check, which is the contradiction it says.
+        looks.append(looked_at)
+        if len(looks) == 1:
+            return real_look(self, looked_at, **kw)
         raise store.StoreError("error listing: object not found", returncode=3)
 
-    monkeypatch.setattr(store.Drive, "list_one", gone)
+    monkeypatch.setattr(store.Drive, "list_one", gone_after_the_confirmation)
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
@@ -1802,21 +1841,22 @@ def test_an_id_change_with_files_we_did_not_send_is_a_live_folder(env, monkeypat
     assert any("這一輪沒送的檔" in s and "raw-Z.json" in s for s in said), said
 
 
-def test_a_normal_update_round_does_not_look_at_the_folder_again(env, monkeypatch):
-    """#155: the directed look only happens when the confirmation lost a name. A round
-    whose confirmation matches the listing before the copies must not add an rclone
-    call at all."""
+def test_a_normal_update_round_confirms_with_one_directed_look(env, monkeypatch):
+    """C-2 (#817): the confirmation is one directed look per entry, not a whole listing.
+    A normal update round therefore makes exactly one `list_one` call - and no recursive
+    listing of every session folder - and still takes the entry out of the outbox."""
     paths = store.Paths.from_env()
     ulid, _ = _update_with_old_raw(env, paths)
     looks: list[str] = []
+    real = store.Drive.list_one
 
     def spy(self, looked_at, **kw):
         looks.append(looked_at)
-        return {}
+        return real(self, looked_at, **kw)
 
     monkeypatch.setattr(store.Drive, "list_one", spy)
     assert store.upload_batch(store.Drive(paths), paths) == []
-    assert looks == [], f"正常路徑不該多打 rclone：{looks}"
+    assert looks == [ulid], f"確認恰一次定向查詢：{looks}"
     assert ulid not in store.outbox_ulids(paths)
 
 # --- #164: folder IDs, and the existence check that needs a session.md ------------------

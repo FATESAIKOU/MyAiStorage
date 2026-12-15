@@ -229,20 +229,27 @@ def test_one_bad_entry_does_not_stop_the_batch(env):
 
 
 def test_the_confirmation_checks_every_segment_not_just_session_md(env, monkeypatch):
-    """3.9: session.md is up and matches, but the listing right after does not show one
-    segment: the version is not whole, so it stays in the outbox; the next round sends just
-    that segment."""
+    """3.9, on C-2's directed confirmation (#817): session.md is up and matches, but the
+    confirmation's look does not show one segment: the version is not whole, so it stays
+    in the outbox; the next round sends just that segment."""
     paths = store.Paths.from_env()
     ulid, raw = _stage(paths, data_of(3))
     victim = raw["segments"][2]["file"]
-    monkeypatch.setenv("FAKE_RCLONE_OMIT_FILES", victim)
+    real_look = store.Drive.list_one
+
+    def missing_segment(self, looked_at, **kw):
+        files = real_look(self, looked_at, **kw)
+        files.pop(victim, None)       # what a Drive error in the confirmation looks like
+        return files
+
+    monkeypatch.setattr(store.Drive, "list_one", missing_segment)
     said: list[str] = []
 
     assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == [ulid]
 
     assert ulid in store.outbox_ulids(paths)
     assert any("段在 Drive 上缺或 md5 不符" in s for s in said), said
-    monkeypatch.delenv("FAKE_RCLONE_OMIT_FILES")
+    monkeypatch.setattr(store.Drive, "list_one", real_look)
     mark = _mark(env)
     # not an update (Drive never confirmed it) so the whole set goes again - idempotent, and
     # now every segment shows up
@@ -495,7 +502,15 @@ def test_nothing_is_cleaned_before_the_version_is_confirmed(env, monkeypatch):
     _age(env, ulid, [s["file"] for s in v1["segments"]], 7200)
     _orphan(env, ulid, "seg-0099-0000-aaaaaaaaaaaa.part", 7200)
     v2 = _update(paths, env, ulid, data_of(2, tag=7))
-    monkeypatch.setenv("FAKE_RCLONE_OMIT_FILES", v2["segments"][0]["file"])      # not whole on Drive
+    real_look = store.Drive.list_one
+
+    def missing_segment(self, looked_at, **kw):
+        # C-2 (#817): the confirmation's directed look is what says "not whole on Drive".
+        files = real_look(self, looked_at, **kw)
+        files.pop(v2["segments"][0]["file"], None)      # not whole on Drive
+        return files
+
+    monkeypatch.setattr(store.Drive, "list_one", missing_segment)
 
     assert store.upload_batch(store.Drive(paths), paths) == [ulid]
 

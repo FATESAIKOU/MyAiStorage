@@ -317,9 +317,10 @@ def test_t9_second_listing_unreadable_keeps_the_update(env, tmp_path, monkeypatc
     assert "存在檢查" not in err
 
 
-def test_t10_confirmation_listing_unreadable_says_so_and_keeps_the_update(env, tmp_path, monkeypatch, capsys):
+def test_t10_confirmation_look_unreadable_says_so_and_keeps_the_update(env, tmp_path, monkeypatch, capsys):
     paths, x = _update_waiting(env)
-    _reply(tmp_path, monkeypatch, "not json", match=RECURSIVE_IDS, nth=3)
+    # C-2 (#817): the confirmation is one directed look at the folder, not a whole listing.
+    _reply(tmp_path, monkeypatch, "not json", match=f"lsjson gdrive:sessions/{x} ")
     before = _purges(tmp_path / "remote")
 
     left = store.upload_batch(store.Drive(paths), paths)

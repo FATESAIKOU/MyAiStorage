@@ -309,16 +309,17 @@ def test_an_edit_that_lands_mid_upload_is_still_sent_by_this_process(env, monkey
     ulid = _staged(paths)
     header = store.read_entry(paths.outbox / ulid)
     body2 = "## user\n接著聊的那一段\n"
-    real = store._listing_with_md5
+    real = store.Drive.list_one
 
-    def listing(drive):
-        first = real(drive)
-        if not getattr(listing, "done", False):
-            listing.done = True      # our version is on Drive; now the edit lands
+    def look(self, looked_at, **kw):
+        # C-2 (#817): the confirmation's directed look is the moment the edit lands.
+        first = real(self, looked_at, **kw)
+        if not getattr(look, "done", False):
+            look.done = True      # our version is on Drive; now the edit lands
             store.stage(paths, header, body2, b'{"x": 2}')
         return first
 
-    monkeypatch.setattr(store, "_listing_with_md5", listing)
+    monkeypatch.setattr(store.Drive, "list_one", look)
     assert background.run(paths) == 0
 
     assert not store.outbox_ulids(paths), "the new version should have gone up too"

@@ -50,7 +50,8 @@ def test_push_selected_in_outbox_still_confirms_and_keeps_md5_mismatch(drive, mo
     uid = header['id'][6:]
     store.stage(paths, header, '## user\nhi\n', b'raw-bytes')
 
-    # Corrupt the uploaded session.md on Drive right after copy so confirm listing sees md5 mismatch
+    # Corrupt the uploaded session.md on Drive right after copy so the confirmation's
+    # directed look sees a md5 that is not the bytes we sent (C-2, #817).
     orig_copy = store._copy_batch
     def corrupt_after_copy(drv, p, files, **kw):
         orig_copy(drv, p, files, **kw)
@@ -58,11 +59,22 @@ def test_push_selected_in_outbox_still_confirms_and_keeps_md5_mismatch(drive, mo
             (sessions_on(drive) / uid / 'session.md').write_text('corrupted-on-drive')
 
     monkeypatch.setattr(store, '_copy_batch', corrupt_after_copy)
+    looks = []
+    real_look = store.Drive.list_one
+
+    def counted_look(self, looked_at, **kw):
+        looks.append(looked_at)
+        return real_look(self, looked_at, **kw)
+
+    monkeypatch.setattr(store.Drive, 'list_one', counted_look)
 
     pushed, failed = cache.push(paths, [uid], {})
     assert (pushed, failed) == (0, 1)
     assert (paths.outbox / uid).is_dir()
-    assert len(_full_listings(_calls(drive))) == 2
+    # The confirmation is the directed look, exactly once for the one entry. A whole
+    # listing is only what cache.push itself still does before PR-1 (#815) lands.
+    assert looks == [uid], f'directed confirmation expected once, got {looks}'
+    assert len(_full_listings(_calls(drive))) <= 1, _full_listings(_calls(drive))
 
 
 def test_push_lock_held_by_other_process_hits_deadline_exit_11(drive, monkeypatch, capsys):

@@ -3124,36 +3124,46 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
 
     if not entries:
         return sorted(left)
+    # C-2 (#817): the confirmation asks one question per entry - is the session.md in that
+    # folder the bytes this round sent (H1) - and `list_one` answers exactly that for one id.
+    # The recursive listing it replaces read every session folder to answer the same
+    # question about a handful, and cost `RCLONE_LIST_TIMEOUT` once per round on a slow Drive.
+    looked = {}                  # {ulid: {file name: md5}} from that folder's directed look
+    unconfirmed = {}             # {ulid: the error} of a look that said nothing either way
     with drive.stage("確認列表"):
-        remote = _listing_with_md5(drive)
-        drive.check_deadline()
-    listed = isinstance(remote, dict)
-    # C-14 (#633): a listing that could not be read is not "Drive has no sessions/"; the
-    # two are said differently below. Either way nothing leaves the outbox.
-    listing_error = remote if isinstance(remote, StoreError) else None
+        for ulid in entries:
+            drive.check_deadline("本機確認")
+            look = _directed_look(drive, ulid)
+            drive.check_deadline()          # out of budget in this phase, if it is gone now
+            if look.there is None:
+                unconfirmed[ulid] = look.error
+            else:
+                looked[ulid] = look.files
+    # The cleanup that follows reads its ModTimes from the round's last whole listing: a
+    # directed look carries none, and a segment it cannot date is kept, never deleted on a
+    # guess. What no listing had is unknown to it for the same reason.
+    remote = _Listing()
+    remote.mtimes = getattr(again, "mtimes", {})
+    remote.update(looked)
     ids_after = None             # {ulid: folder ID} now; read once, only if an update needs it
-    if not listed:
-        remote = {}           # nothing confirmed, so nothing leaves the outbox
     confirmed = []               # (ulid, manifest, the folder's listing) of what left the outbox
     for ulid, (sent_md5, sent_name, sent_raw) in entries.items():
         drive.check_deadline("本機確認")
         folder = paths.outbox / ulid
+        if ulid in unconfirmed:
+            # A failed look says nothing either way: nothing leaves the outbox on a guess
+            # (V6, #633 C-14: an unreadable answer is not "Drive has no sessions/").
+            left.append(ulid)
+            say(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試：{unconfirmed[ulid]}")
+            continue
         files = remote.get(ulid) or {}
         if files.get("session.md") != sent_md5:
             left.append(ulid)     # not confirmed, or changed underneath us: it stays
-            if not listed:
-                if listing_error is not None:
-                    say(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試：{listing_error}")
-                else:
-                    # Nothing could be confirmed (no `sessions/` listing at all): it stays, and
-                    # the reason is said (review N3).
-                    say(f"Drive 上沒有 sessions/ 可以確認，{ulid} 留在 outbox")
+            now_md5 = _outbox_session_md5(folder)
+            if now_md5 is not None and now_md5 != sent_md5:
+                say(f"{ulid} 上傳期間又有新版本，留在 outbox 下一輪再送")
             else:
-                now_md5 = _outbox_session_md5(folder)
-                if now_md5 is not None and now_md5 != sent_md5:
-                    say(f"{ulid} 上傳期間又有新版本，留在 outbox 下一輪再送")
-                else:
-                    say(f"{ulid} Drive 的 md5 與本機不符（session.md 或 raw），留在 outbox")
+                say(f"{ulid} Drive 的 md5 與本機不符（session.md 或 raw），留在 outbox")
             continue
         if ulid in updates and isinstance(again, dict) and ulid in ids_before:
             # Was the folder purged while the copies were in flight? Its ID says so:
@@ -3162,8 +3172,17 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             # leaves it alone. The file names in it prove nothing (#164 replaces #155's
             # name comparison with this).
             if ids_after is None:
-                ids_after = _ids_of(drive, remote,
-                                    [u for u in ids_before if u in entries], say)
+                # C-3 (#817): the folder IDs for #164 come from the one flat listing this
+                # round makes - `lsjson gdrive:sessions --dirs-only`, the source the spec
+                # names - because a directed look cannot read a folder's own ID (w4's
+                # `--stat` probe proved it is not there either). Read once per round.
+                try:
+                    ids_after = drive.folder_ids()
+                except DeadlineExceeded:
+                    raise
+                except StoreError as e:
+                    say(f"補查資料夾 ID 失敗：{e}")
+                    ids_after = {}
             now_id = ids_after.get(ulid)
             if now_id is None:
                 left.append(ulid)

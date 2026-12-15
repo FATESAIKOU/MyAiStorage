@@ -141,6 +141,7 @@ def test_timeout_each_phase_keeps_unconfirmed_outbox(env, monkeypatch, phase):
     drive = store.Drive(paths, deadline=d)
     calls = []
     real_copy, real_listing = store._copy_batch, store._listing_with_md5
+    real_look = store._directed_look
     def copy(drive, paths, names, **kw):
         calls.append(drive.stage_now)
         if drive.stage_now == phase:
@@ -152,8 +153,15 @@ def test_timeout_each_phase_keeps_unconfirmed_outbox(env, monkeypatch, phase):
             clock.advance(10)
         drive.check_deadline()
         return real_listing(drive)
+    def look(drive, looked_at):
+        # C-2 (#817): the confirmation is a directed look now; the phase budget runs out here.
+        if drive.stage_now == phase:
+            clock.advance(10)
+        drive.check_deadline()
+        return real_look(drive, looked_at)
     monkeypatch.setattr(store, '_copy_batch', copy)
     monkeypatch.setattr(store, '_listing_with_md5', listing)
+    monkeypatch.setattr(store, '_directed_look', look)
     with pytest.raises(store.DeadlineExceeded) as caught:
         store.upload_batch(drive, paths, selected={ulid})
     assert caught.value.op == phase
@@ -350,12 +358,18 @@ def test_slow_listing_model_stops_before_later_work(env, monkeypatch):
         listings.append(drive.stage_now)
         clock.advance(110)
         return {ulid: {'session.md': 'present'}}
+    def look_slow(drive, looked_at):
+        # C-2 (#817): the last phase before the outbox loop is the directed confirmation.
+        listings.append(drive.stage_now)
+        clock.advance(110)
+        return store._Look(True, {'session.md': 'present'})
     monkeypatch.setattr(store, '_listing_with_md5', list_slow)
+    monkeypatch.setattr(store, '_directed_look', look_slow)
     monkeypatch.setattr(store, '_ids_of', lambda *a: {ulid: 'folder'})
     monkeypatch.setattr(store, '_copy_batch', lambda *a, **kw: None)
     with pytest.raises(store.DeadlineExceeded):
         store.upload_batch(drive, paths, selected={ulid})
-    assert len(listings) == 3
+    assert listings == ['列表', '列表', '確認列表']
     assert clock.value == 330
     assert (paths.outbox / ulid).exists()
 

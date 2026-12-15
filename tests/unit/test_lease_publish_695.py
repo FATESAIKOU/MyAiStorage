@@ -393,8 +393,9 @@ def test_a_raw_less_mirror_push_with_a_mark_and_no_way_to_look_is_8(world, tmp_p
 # --- T-7: the ordinary batch adds no look ------------------------------------------
 
 
-def test_an_ordinary_update_round_makes_no_directed_look(world, tmp_path, monkeypatch):
-    """T-7: no lease and no mark - the listing decides, `_directed_look` is never called."""
+def test_an_ordinary_update_round_looks_only_to_confirm(world, tmp_path, monkeypatch):
+    """T-7 -> C-2 (#817): no lease and no mark - the pre-copy checks read the listing and
+    the lease gate adds no look; the one directed look is the confirmation's."""
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})
@@ -403,7 +404,7 @@ def test_an_ordinary_update_round_makes_no_directed_look(world, tmp_path, monkey
     real = store._directed_look
     monkeypatch.setattr(store, "_directed_look", lambda drive, u: looks.append(u) or real(drive, u))
     assert _publish(a)[0] == []
-    assert looks == [], f"an ordinary round looked at {looks}"
+    assert looks == [ulid], f"只有確認那一次定向查詢，租約檢查沒有加：{looks}"
 
 
 # --- T-6 mechanical: every write to a session is behind a check of that ID ----------
