@@ -16,7 +16,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 11,                      # #777 push and per-rclone timeout settings
+        "version": 12,                      # #792 push machine-readable offline/upload-failed stderr
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -32,6 +32,7 @@ CAPABILITIES_PAYLOAD = {
         "rclone_call_timeout_env": store.RCLONE_CALL_TIMEOUT_ENV,
         "remote_deadline_env": deadline.REMOTE_ENV,                       # #744 PR-B C-18
         "writeback_sync_deadline_env": deadline.WRITEBACK_SYNC_ENV,
+        "push_machine_readable_failures": True,                         # #792
     },
     "cli": {
         "fork_command": True,

@@ -200,7 +200,7 @@ def _look(drive: store.Drive, paths: store.Paths, ulid: str,
     if look.there is None:
         # A failed look: unknown if the session is managed, otherwise the existing path answers.
         if seen or (listed is not None and LEASE_FILE in listed):
-            raise LeaseError("unverified")
+            raise LeaseError("unverified") from look.error
         return False, None, False
     if look.there is False:
         return seen, None, False                 # the folder is not there: the existing rules, if unmanaged
@@ -219,11 +219,14 @@ def _look(drive: store.Drive, paths: store.Paths, ulid: str,
     return True, look.files.get("session.md"), True
 
 
-def gate(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | None]]) -> dict:
+def gate(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | None]],
+         *, errors: dict[str, "LeaseError"] | None = None) -> dict:
     """C-6/C-7 for several sessions at once: {ULID: (managed, session.md md5 now, code)}.
 
     `code` is None or C-8's occupied/lost/unverified. Every lease that must be taken is taken
     together: one settle for the whole batch, then each read back (J-695-26, C-6).
+    `errors`, when given, keeps the `LeaseError` a refusal came from (#792): its `__cause__`
+    is the failed look, so a caller can still tell an offline refusal from the others.
     """
     out: dict = {}
     pending: list[str] = []
@@ -232,6 +235,8 @@ def gate(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | N
             managed, remote, take = _look(drive, paths, ulid, listed)
         except LeaseError as e:
             out[ulid] = (True, None, e.code)
+            if errors is not None:
+                errors[ulid] = e
             continue
         out[ulid] = (managed, remote, None)
         if take:
