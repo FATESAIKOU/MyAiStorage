@@ -32,7 +32,7 @@ from typing import Callable
 # channel, an issue or a message body.
 FIRST = "first"
 WINDOW = "window"
-TIME = "time"
+TIME = "time"  # historical: a time cursor's page was unconditional until C-R16 (#804)
 NO_VALIDATOR = "no-validator"
 SEED = "seed"
 VALIDATOR = "validator"

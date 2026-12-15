@@ -739,8 +739,9 @@ class GitHubIssuesBackend:
             return reqmeta.SINCE  # `--since` is unconditional and seeds nothing (C-R3)
         if window is not None:
             return reqmeta.WINDOW  # a first read's window: unconditional by design (C-9)
-        if validating and base.position is None and base.at is not None:
-            return reqmeta.TIME  # a time cursor's page has no validator (until C-R16)
+        # C-R16 (#804): a time cursor's page is no longer special. It goes out and seeds
+        # exactly like any other page, so the old `time` mode is never written again
+        # (older usage rows still carry it, and `reqmeta`/the summariser still accept it).
         if not validating:
             return reqmeta.NO_VALIDATOR
         if known:
@@ -798,7 +799,10 @@ class GitHubIssuesBackend:
             base = Cursor(at=window) if window is not None else page_base(cursor, page.issue)
             since = cursor_since(base)
             url = self._full_url(self._listing_url(page, since=since))
-            key = self._read_key(page, recipient, mentioned) if validating and not (base.position is None and base.at is not None) else None
+            # C-R16 (#804): a page that starts at a time cursor is validated and seeded like
+            # any other page (C-R2 / C-R4 / C-R14). `--since` is the one remaining exclusion:
+            # it never sends and never seeds, even if a matching record exists (C-R3).
+            key = self._read_key(page, recipient, mentioned) if validating and not explicit_since else None
             known = self._read_etag(key, base, url) if key else None
             mode = self._read_mode(base, explicit_since=explicit_since, window=window, first_read=first_read,
                                    validating=validating, known=known is not None)
