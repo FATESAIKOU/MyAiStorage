@@ -200,6 +200,33 @@ class ReceiveQueue:
             raise ValueError('invalid cursor snapshot')
         return row[0]
 
+    def read_validator(self):
+        """The `read-<identity>.json` bytes carried with the cursor (#701 C-R19).
+
+        It is a cache, so an absent or malformed snapshot only costs one more
+        200 on the next read; only a wrong presence flag or value is an error.
+        """
+        present = self.db.execute("SELECT value FROM metadata WHERE key='read_validator_present'").fetchone()
+        if present is None or present[0] == '0':
+            return None
+        if present[0] != '1':
+            raise ValueError('invalid read validator presence')
+        row = self.db.execute("SELECT value FROM metadata WHERE key='read_validator'").fetchone()
+        if row is None or not isinstance(row[0], bytes):
+            raise ValueError('invalid read validator snapshot')
+        return row[0]
+
+    def save_read_validator(self, validator: bytes | None):
+        """Persist the read validator separately from the cursor snapshot (C-R19).
+
+        Callers degrade a failure to "no validator next round" (one extra 200);
+        it must never fail the round that already committed its messages.
+        """
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO metadata VALUES ('read_validator_present', ?)",
+                            ('1' if validator is not None else '0',))
+            self.db.execute("INSERT OR REPLACE INTO metadata VALUES ('read_validator', ?)", (validator,))
+
     def mark_recorded(self, message_id: str):
         with self.db:
             result = self.db.execute("UPDATE messages SET marker='marked' WHERE id=?", (message_id,))

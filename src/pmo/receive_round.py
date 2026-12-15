@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 from pathlib import Path
@@ -31,15 +32,22 @@ def clean_abandoned_work(work_parent: Path, identity: str) -> None:
             raise OSError(f"unsafe receive work directory: {item.name}")
         shutil.rmtree(item)
 
-def receive_remote_batch(queue: ReceiveQueue, port, identity: str, observed_at: str, *, work_parent: Path):
-    """Read on a disposable cursor copy; atomically persist output and new bytes."""
+def receive_remote_batch(queue: ReceiveQueue, port, identity: str, observed_at: str, *, work_parent: Path, log=None):
+    """Read on a disposable copy of the cursor and read validator (#701 C-R19).
+
+    The read validator (`read-<identity>.json`) is a cache: both files travel
+    into the work directory and both are taken back, but a validator that cannot
+    be written back only costs one more 200 next round, never the round.
+    """
     # Valid PMO AI identities contain only ASCII lowercase letters, digits and '-'.
     # The Angareion slug leaves precisely those characters unchanged.
     if not identity or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789-' for c in identity):
         raise ValueError('invalid cursor identity')
     filename = 'cursor-' + identity + '.json'
+    validator_name = 'read-' + identity + '.json'
     old = queue.cursor()
     validate_cursor(old)
+    old_validator = queue.read_validator()
     clean_abandoned_work(work_parent, identity)
     with tempfile.TemporaryDirectory(prefix=f'receive-{identity}-', dir=work_parent) as tmp:
         directory = Path(tmp)
@@ -47,6 +55,10 @@ def receive_remote_batch(queue: ReceiveQueue, port, identity: str, observed_at: 
         if old is not None:
             target.write_bytes(old)
             os.chmod(target, 0o600)
+        validator_target = directory / validator_name
+        if old_validator is not None:
+            validator_target.write_bytes(old_validator)
+            os.chmod(validator_target, 0o600)
         records = port.read_snapshot(str(directory))
         try:
             new = target.read_bytes()
@@ -56,11 +68,22 @@ def receive_remote_batch(queue: ReceiveQueue, port, identity: str, observed_at: 
                 raise PortError('angareion read 的游標快照消失') from None
             new = None
         try:
+            new_validator = validator_target.read_bytes()
+        except FileNotFoundError:
+            new_validator = None
+        try:
             validate_cursor(new)
         except (ValueError, UnicodeDecodeError) as error:
             from .ports import PortError
             raise PortError('angareion read 的游標快照無效') from error
         queue.accept_remote(records, new, observed_at)
+        try:
+            queue.save_read_validator(new_validator)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            # The validator is a cache (C-R19): losing it only makes the next
+            # read unconditional (one extra 200). It must not fail the round.
+            if log is not None:
+                log(f'[warn] read 驗證器寫回失敗（本次略過，下次多一個 200）：{type(error).__name__}')
         return len(records)
 
 
@@ -97,7 +120,7 @@ def collect_sources(queue: ReceiveQueue, port, identity: str, observed_at: str, 
         except (spool_reader.SpoolError, OSError) as exc:
             log(f'[warn] spool 不可用，遠端墓碑待補：{exc}')
             reader = None
-    count = receive_remote_batch(queue, port, identity, observed_at, work_parent=work_parent)
+    count = receive_remote_batch(queue, port, identity, observed_at, work_parent=work_parent, log=log)
     if reader is not None:
         try:
             # Compare even marked local bodies under the same lock as tombstones.
