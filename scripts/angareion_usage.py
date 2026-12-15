@@ -10,8 +10,11 @@ import sys
 COMMANDS = {'read', 'wait', 'send', 'log', 'decision', 'channel', 'unknown'}
 METHODS = {'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'OTHER'}
 CLASSES = {'issues', 'issue', 'issue_comments', 'issue_comment', 'repository_contents', 'other'}
+# #701 C-R20: the optional read label (`read_mode`) and its read id (`run`).
+READ_MODES = {'first', 'window', 'time', 'no-validator', 'seed', 'validator', 'since', 'multipage', 'delivery'}
 IDENTITY = re.compile(r'(?=.{1,32}\Z)[a-z][a-z0-9]*(?:-[a-z0-9]+)*-(?:(?:pm|secretary)-(?!pm(?:-|$)|secretary(?:-|$)|arch(?:-|$)|impl(?:-|$)|test(?:-|$)|rev(?:-|$))[a-z][a-z0-9]{0,7}|(?:arch|impl|test|rev)-(?!pm(?:-|$)|secretary(?:-|$)|arch(?:-|$)|impl(?:-|$)|test(?:-|$)|rev(?:-|$))[a-z][a-z0-9]{0,7}-[1-9][0-9]?)')
 REQUIRED = {'version', 'at', 'identity', 'command', 'method', 'path_class', 'status', 'conditional'}
+OPTIONAL = {'ratelimit_used', 'read_mode', 'run'}
 
 
 def valid_time(value):
@@ -25,14 +28,16 @@ def valid_time(value):
 
 
 def valid(r):
-    return (isinstance(r, dict) and REQUIRED <= r.keys() and r.keys() <= REQUIRED | {'ratelimit_used'}
+    return (isinstance(r, dict) and REQUIRED <= r.keys() and r.keys() <= REQUIRED | OPTIONAL
             and type(r['version']) is int and r['version'] == 1
             and valid_time(r['at'])
             and (r['identity'] is None or isinstance(r['identity'], str) and bool(IDENTITY.fullmatch(r['identity'])))
             and r['command'] in COMMANDS and r['method'] in METHODS and r['path_class'] in CLASSES
             and (r['status'] is None or type(r['status']) is int and 100 <= r['status'] <= 599)
             and type(r['conditional']) is bool
-            and ('ratelimit_used' not in r or type(r['ratelimit_used']) is int and 0 <= r['ratelimit_used'] <= 2**63-1))
+            and ('ratelimit_used' not in r or type(r['ratelimit_used']) is int and 0 <= r['ratelimit_used'] <= 2**63-1)
+            and ('read_mode' not in r or isinstance(r['read_mode'], str) and r['read_mode'] in READ_MODES)
+            and ('run' not in r or isinstance(r['run'], str) and bool(re.fullmatch(r'[0-9a-f]{8}', r['run']))))
 
 
 def main():

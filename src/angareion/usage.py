@@ -1,5 +1,5 @@
 """Best-effort, local accounting of HTTP attempts; no request data is retained."""
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -11,6 +11,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from ainame import is_valid
+from angareion import reqmeta
 from angareion.transport import HttpTransport
 
 COMMANDS = frozenset(('read', 'wait', 'send', 'log', 'decision', 'channel'))
@@ -57,12 +58,24 @@ class UsageRecord:
     status: int | None
     conditional: bool
     ratelimit_used: int | None = None
+    # #701 C-R20: why a read request went out and what its answer showed, and
+    # the read it belongs to; both are absent outside a marked read.
+    read_mode: str | None = None
+    run: str | None = None
 
     def fields(self):
         result = asdict(self)
-        if result['ratelimit_used'] is None:
-            del result['ratelimit_used']
+        for optional in ('ratelimit_used', 'read_mode', 'run'):
+            if result[optional] is None:
+                del result[optional]
         return result
+
+
+def _labelled(record: UsageRecord, label: reqmeta.Label) -> UsageRecord:
+    """The same record with the read label's mode and run (C-R20), each only when it is a known value."""
+    mode = label.mode if label.mode in reqmeta.MODES else None
+    run = label.run if mode is not None and isinstance(label.run, str) and re.fullmatch(reqmeta.RUN_PATTERN, label.run) else None
+    return replace(record, read_mode=mode, run=run)
 
 
 class UsageLog(Protocol):
@@ -98,7 +111,13 @@ class UsageTransport:
                 record = UsageRecord(1, at, _identity(self.identity), self.command if self.command in COMMANDS else 'unknown',
                                      method if method in METHODS else 'OTHER', path_class(url), status,
                                      any(k.lower() == 'if-none-match' for k in (headers or {})), used)
-                self.log.append(record)
+                label = reqmeta.current()
+                if label is None:
+                    self.log.append(record)
+                else:
+                    # C-R20: a delivery or a seed is only known from the answer, so the
+                    # record is written when the read's block ends, with its final mode.
+                    label.settle(lambda: self.log.append(_labelled(record, label)))
             except Exception:
                 pass
 

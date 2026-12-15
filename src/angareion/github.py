@@ -15,6 +15,7 @@ import re
 from typing import Any, NamedTuple
 import urllib.parse
 
+from angareion import reqmeta
 from angareion.backend import (
     CURSOR_SEEN_MARGIN_SECONDS,
     PAGE_COMMENT_LIMIT,
@@ -113,6 +114,8 @@ class _Listing(NamedTuple):
     first_date: str | None
     not_modified: bool
     single_etag: str | None
+    # How many listing responses this page took (1, or more when it spanned pages).
+    pages: int = 1
 
 
 class GitHubIssuesBackend:
@@ -689,13 +692,15 @@ class GitHubIssuesBackend:
         comments: list[dict[str, Any]] = list(items)
         next_url = self._next_page_url(resp)
         single_etag = first_etag if next_url is None and len(items) < LISTING_PAGE_SIZE else None
+        pages = 1
         while next_url:
+            pages += 1
             resp = self._request("GET", next_url, headers=self._headers(), allow_refusal=True)
             if resp.status >= 400:
                 raise self._listing_failure(resp, next_url, "Failed to read messages (page fetch failed)")
             comments.extend(self._json(resp, "reading messages"))
             next_url = self._next_page_url(resp)
-        return _Listing(comments, first_date, False, single_etag)
+        return _Listing(comments, first_date, False, single_etag, pages)
 
     def _read_key(self, page: Entity, recipient: str | None, mentioned: str | None) -> str:
         """The read validator's key: backend endpoint, credential generation, page, and reader mode (#701 C-R1)."""
@@ -721,6 +726,32 @@ class GitHubIssuesBackend:
         """A failed or unexpected answer forgets the page's validator, so the next read asks in full (#701 C-R9)."""
         if key is not None and self._read_validators is not None:
             self._read_validators.drop(key)
+
+    @staticmethod
+    def _read_mode(base: Cursor, *, explicit_since: bool, window: str | None, first_read: bool,
+                   validating: bool, known: bool) -> str:
+        """Why this page's read request goes out the way it does (#701 C-R20).
+
+        Everything the request itself fixes is decided here; what only the answer
+        shows (a 304, a delivery, a seed, an extra page) is set afterwards.
+        """
+        if explicit_since:
+            return reqmeta.SINCE  # `--since` is unconditional and seeds nothing (C-R3)
+        if window is not None:
+            return reqmeta.WINDOW  # a first read's window: unconditional by design (C-9)
+        if validating and base.position is None and base.at is not None:
+            return reqmeta.TIME  # a time cursor's page has no validator (until C-R16)
+        if not validating:
+            return reqmeta.NO_VALIDATOR
+        if known:
+            return reqmeta.VALIDATOR
+        return reqmeta.FIRST if first_read else reqmeta.NO_VALIDATOR
+
+    @staticmethod
+    def _settled_read_mode(label: reqmeta.Label, mode: str) -> None:
+        """Record what the answer showed, unless the read itself fixed the mode (`--since`, a window read)."""
+        if label.mode not in (reqmeta.SINCE, reqmeta.WINDOW):
+            label.set(mode)
 
     def read(
         self,
@@ -761,72 +792,86 @@ class GitHubIssuesBackend:
         entries_by_page: dict[int, list[tuple[int, str]]] = {}
         matched: list[tuple[int, Message]] = []
         validators: list[ReadValidator] = []
+        run = reqmeta.new_run()  # C-R20: every page request of this read shares one `run`
 
         for page in pages:
             base = Cursor(at=window) if window is not None else page_base(cursor, page.issue)
             since = cursor_since(base)
             url = self._full_url(self._listing_url(page, since=since))
             key = self._read_key(page, recipient, mentioned) if validating and not (base.position is None and base.at is not None) else None
-            try:
-                known = self._read_etag(key, base, url) if key else None
-                if known is not None:
-                    url = known[0]  # the URL actually queried, which a seed records (C-R14 2)
-                listing = self._fetch_listing(page, since, etag=known[1] if known else None, url=url)
-            except PageUnavailableError as error:
-                self._drop_read_validator(key)
-                if first_read or page.issue == entity.issue:
+            known = self._read_etag(key, base, url) if key else None
+            mode = self._read_mode(base, explicit_since=explicit_since, window=window, first_read=first_read,
+                                   validating=validating, known=known is not None)
+            with reqmeta.mark(mode, run) as label:
+                try:
+                    if known is not None:
+                        url = known[0]  # the URL actually queried, which a seed records (C-R14 2)
+                    listing = self._fetch_listing(page, since, etag=known[1] if known else None, url=url)
+                except PageUnavailableError as error:
+                    self._drop_read_validator(key)
+                    if first_read or page.issue == entity.issue:
+                        raise
+                    warnings.append(skipped_page_warning(entity.channel, error.status))
+                    continue
+                except BackendError:
+                    self._drop_read_validator(key)
                     raise
-                warnings.append(skipped_page_warning(entity.channel, error.status))
-                continue
-            except BackendError:
-                self._drop_read_validator(key)
-                raise
-            if not floor_taken:
-                floor = listing.first_date if wants_floor else None
-                floor_taken = True
-            if listing.not_modified:
-                # 304: this page has nothing new since its start, and no body to deliver (C-R4).
-                entries_by_page[page.issue] = []
-                continue
-
-            complete = all(self._comment_meta(comment) is not None for comment in listing.comments)
-            entries: list[tuple[int, str]] = []
-            for comment in listing.comments:
-                parsed = parse_message(comment.get("body", ""))
-                if parsed is None:
-                    continue
-                meta = self._comment_meta(comment)
-                if meta is None:
-                    continue
-                comment_id, created_at = meta
-                if base.position is None and base.at is not None and parse_backend_time(created_at) < parse_backend_time(base.at):
-                    continue
-                # The cursor tracks every message on the page (the backend's
-                # arrival positions); `recipient`/`mentioned` only decide what is returned.
-                entries.append((comment_id, created_at))
-                if not scope_matches(parsed, recipient, mentioned):
-                    continue
-                if not new_reader_counts(parsed, created_at, floor, recipient):
-                    continue
-                if not comment_is_new(comment_id, created_at, base):
+                if not floor_taken:
+                    floor = listing.first_date if wants_floor else None
+                    floor_taken = True
+                if listing.not_modified:
+                    # 304: this page has nothing new since its start, and no body to deliver (C-R4).
+                    self._settled_read_mode(label, reqmeta.VALIDATOR)
+                    entries_by_page[page.issue] = []
                     continue
 
-                setattr(parsed, "received_at", created_at)
-                comment_url = comment.get("html_url", "")
-                if comment_url:
-                    setattr(parsed, "comment_url", comment_url)
+                delivered_before = len(matched)
+                complete = all(self._comment_meta(comment) is not None for comment in listing.comments)
+                entries: list[tuple[int, str]] = []
+                for comment in listing.comments:
+                    parsed = parse_message(comment.get("body", ""))
+                    if parsed is None:
+                        continue
+                    meta = self._comment_meta(comment)
+                    if meta is None:
+                        continue
+                    comment_id, created_at = meta
+                    if base.position is None and base.at is not None and parse_backend_time(created_at) < parse_backend_time(base.at):
+                        continue
+                    # The cursor tracks every message on the page (the backend's
+                    # arrival positions); `recipient`/`mentioned` only decide what is returned.
+                    entries.append((comment_id, created_at))
+                    if not scope_matches(parsed, recipient, mentioned):
+                        continue
+                    if not new_reader_counts(parsed, created_at, floor, recipient):
+                        continue
+                    if not comment_is_new(comment_id, created_at, base):
+                        continue
 
-                matched.append((comment_id, parsed))
-            entries_by_page[page.issue] = entries
+                    setattr(parsed, "received_at", created_at)
+                    comment_url = comment.get("html_url", "")
+                    if comment_url:
+                        setattr(parsed, "comment_url", comment_url)
 
-            # C-R2/C-R14: a candidate only when the response was a whole, short, fully parsed
-            # listing. The record keeps the URL actually queried (the older, wider window) and the
-            # cursor this page will have once the read is committed; `_read_etag` uses it only when
-            # that cursor is the next page start. Any change inside the window changes the ETag.
-            if key is not None and listing.single_etag is not None and complete:
-                validators.append(
-                    ReadValidator(key, ETagRecord(url=url, cursor=advance_cursor(base, entries), etag=listing.single_etag))
-                )
+                    matched.append((comment_id, parsed))
+                entries_by_page[page.issue] = entries
+
+                # C-R2/C-R14: a candidate only when the response was a whole, short, fully parsed
+                # listing. The record keeps the URL actually queried (the older, wider window) and the
+                # cursor this page will have once the read is committed; `_read_etag` uses it only when
+                # that cursor is the next page start. Any change inside the window changes the ETag.
+                seeded = key is not None and listing.single_etag is not None and complete
+                if seeded:
+                    validators.append(
+                        ReadValidator(key, ETagRecord(url=url, cursor=advance_cursor(base, entries), etag=listing.single_etag))
+                    )
+                # C-R20: what the answer showed, once the whole page is read.
+                if listing.pages > 1:
+                    self._settled_read_mode(label, reqmeta.MULTIPAGE)
+                elif len(matched) > delivered_before:
+                    self._settled_read_mode(label, reqmeta.DELIVERY)
+                elif seeded:
+                    self._settled_read_mode(label, reqmeta.SEED)
 
         matched.sort(key=lambda pair: pair[0])
         messages = [message for _, message in matched]  # oldest arrival first
