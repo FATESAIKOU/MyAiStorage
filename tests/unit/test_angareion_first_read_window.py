@@ -104,7 +104,7 @@ def test_c8_wait_is_noncommitting_and_notifies_once(tmp_path):
     assert not store.path.exists()
 
 
-def test_c9_window_and_time_cursor_do_not_seed_read_validators(tmp_path):
+def test_c9_window_read_does_not_seed_read_validators_and_the_time_cursor_then_does(tmp_path):
     import json
     from angareion.backend import ETagRecord, MemoryETagCache
     from angareion.github import GitHubIssuesBackend, HttpResponse
@@ -130,21 +130,29 @@ def test_c9_window_and_time_cursor_do_not_seed_read_validators(tmp_path):
     url = backend._full_url(backend._listing_url(CHANNEL, since=FLOOR))
     old_validator = ETagRecord(url, Cursor(at=FLOOR), '"stale"')
     cache.put(key, old_validator)
+    # C-9 still holds for the window read itself: it neither reads nor writes the page's
+    # validator, even when one matches (#804 / C-R16 kept this part unchanged).
     first = app.read(target)
     assert len(transport.requests) == 1
     assert "since=2026-10-10T12%3A00%3A00Z" in transport.requests[0][0]
+    assert "If-None-Match" not in transport.requests[0][1]
     first.commit()
     assert cache.get(key) == old_validator
     message = Message(from_="example-pm-w1", to=ME, channel="general", content="boundary", id="01J00000000000000000000001")
     transport.comments = [{"id": 1, "created_at": FLOOR, "updated_at": FLOOR, "body": serialize_message(message)}]
+    # C-R16 (#804): the committed time cursor is now a page start like any other. The matching
+    # record is sent, the changed answer is a 200 that delivers, and that read seeds the cursor
+    # it leaves behind (the old test asserted the opposite: no send, no seed, no update).
     second = app.read(target)
     assert [m.content for m in second.messages] == ["boundary"]
-    assert "If-None-Match" not in transport.requests[-1][1]
+    assert transport.requests[-1][1].get("If-None-Match") == '"stale"'
     second.commit()
-    assert cache.get(key) == old_validator
+    seeded = cache.get(key)
+    assert seeded is not None and seeded != old_validator and seeded.cursor.position == "1"
+    assert seeded.url == url  # the URL actually queried, as C-R14 records it
     third = app.read(target)
     third.commit()
-    assert cache.get(key) != old_validator
+    assert transport.requests[-1][1].get("If-None-Match") == '"v1"'
 
 
 def test_c10_notice_is_one_stderr_line(capsys):

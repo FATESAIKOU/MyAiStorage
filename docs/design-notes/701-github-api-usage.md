@@ -302,6 +302,7 @@ sidecar 回應欄位實際值（MLP）、實際 text／JSON 上限、via、非 A
 - **不變**：C-R2（滿頁或跨頁不種）、C-R4（304 無本文、無交付）、C-R5／C-R13（flush → commit → confirm），以及 wait 的窗口 poll（每次重算下限、URL 每次不同；C-9 的記憶體 ETag 行為不動）。首讀窗口那一次的 read 仍無條件（`client.py:248` 的 `first and window is not None`），它不留種子。
 - 預期：S3 那種「沉默頻道」從**每次讀 1 個 primary、永久**，變成「1 次 200（種）之後 304」；若是新身分／新 key，前面還有一次窗口讀不算，共兩次 200（S1 的收斂形狀）。
 - **已用同一個探針驗過**：把 `github.py:769` 只改這一條（`validating and not explicit_since`）後重跑 S1～S11——S3 由「6 次全 200」變成 200、200、304、304、304、304；S6（交付後 304、不漏）、S7a（跨頁仍不種）、S8（`--since` 仍無條件、不種）、S11（退役頁兩頁各自 304）全部不變。這是設計預測，不是實作。
+- **已實作（#804）**：`github.py` 的 key 判定改為 `validating and not explicit_since`（時間游標的排除拿掉；`--since` 留作第二道）；`_read_mode` 的 `time` 分支同時移除——時間游標頁現在與其他頁一樣落到 `validator`／`no-validator`／`first`，再由回應定為 `seed`／`delivery`／`multipage`／`validator`；`reqmeta` 與離線彙整器仍接受 `time`（既有 usage 記錄用）。轉紅測試在 `tests/unit/test_angareion_read_time_validator_804.py`（R16a～R16d 與 PMO 12-15 的鎖測試）；#775 的 C-9 與其測試清單第 7 項已同步改寫。
 
 #### 8.5.2 C-R17（多頁清單不種驗證器）— 不改，只加診斷
 
@@ -368,6 +369,16 @@ sidecar 回應欄位實際值（MLP）、實際 text／JSON 上限、via、非 A
 | R19 | 私有目錄只放 cursor → 連續兩個 tick 都 200；同時放 `read-*.json` → 第 2 個 tick 304；寫回失敗 → 回合成功、下一次多一個 200 |
 | R20 | 一次安靜 read／交付 read／`--since`／窗口首讀 → `read_mode` 分別為 `seed`／`delivery`／`since`／`window`，同一次 read 的 `run` 相同、不同次不同；拿掉 `mark` 即紅 |
 | 回歸 | `test_angareion_first_read_window.py`、`test_angareion_read_seed.py`、`test_angareion_read_validator.py`、`test_angareion_etag.py`、`test_angareion_paged_read.py`、`test_pmo_receive_round_661.py`、`test_angareion_usage.py`（實作者逐一核對影響；C-R16 一定會動到前兩個的斷言） |
+
+實作（#804）對照：`test_r16a_a_quiet_time_page_costs_one_get_and_then_answers_304`、
+`test_r16b_a_time_page_delivery_seeds_the_old_url_then_new_mail_is_read_exactly_once`、
+`test_r16c_the_window_read_is_unconditional_and_seeds_nothing_then_the_time_cursor_seeds`、
+`test_r16d_an_edit_that_moves_an_old_comment_into_the_window_is_200_but_delivers_and_advances_nothing`、
+`test_r16d_a_since_read_never_sends_and_never_seeds_even_when_conditional_is_true`，
+以及 PMO 12-15 的硬條件 `test_pmo_lock_a_304_never_hides_a_change_on_a_time_cursor_page`（皆在
+`tests/unit/test_angareion_read_time_validator_804.py`）；C-R2 的跨頁與 C-R1 的世代另由
+`test_r16_a_time_page_that_spans_pages_never_seeds_a_validator`、
+`test_r16_a_new_credential_generation_does_not_reuse_the_old_validator` 守住。
 
 #### 8.5.9 PR 切分（各自 d、可獨立合）
 

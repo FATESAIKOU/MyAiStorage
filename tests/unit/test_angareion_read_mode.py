@@ -231,7 +231,8 @@ def test_r20_a_listing_that_spans_pages_is_multipage_in_one_run(tmp_path):
     assert later[0]["run"] != rows[0]["run"]
 
 
-def test_r20_a_time_cursor_page_is_a_time(tmp_path):
+def test_r20_a_time_cursor_page_seeds_like_any_other_page(tmp_path):
+    """C-R16 (#804) removed the time cursor's exclusion: this page now seeds, then validates."""
     state = tmp_path / "state"
     transport = Transport()
     transport.serve(f"{COMMENTS}&since=2026-10-10T12%3A00%3A00Z", [_comment(1)], etag='W/"t1"')
@@ -241,8 +242,13 @@ def test_r20_a_time_cursor_page_is_a_time(tmp_path):
 
     _read_and_commit(app)
 
-    assert _modes(sink) == [reqmeta.TIME]
+    assert _modes(sink) == [reqmeta.SEED]
     assert _rows(sink)[0]["status"] == 200 and _rows(sink)[0]["conditional"] is False
+
+    assert _read_and_commit(app).messages == []
+    assert _rows(sink)[1]["status"] == 304
+    assert _rows(sink)[1]["read_mode"] == reqmeta.VALIDATOR
+    assert _rows(sink)[1]["conditional"] is True
 
 
 def test_r20_a_first_read_that_cannot_seed_is_a_first(tmp_path):
