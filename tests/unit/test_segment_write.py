@@ -311,6 +311,10 @@ def test_push_stamps_the_segments_it_sends_with_the_current_time(env, monkeypatc
     ulid, raw = _pushed_session(env, paths)
     lost = raw["segments"][0]["file"]
     (_drive_folder(env, ulid) / lost).unlink()
+    # #810 C-8: session.md is already on Drive with this md5, so it would not be sent with the
+    # lost segment; the edit puts it in the same batch dir this test is about, as before.
+    local = paths.mirror / ulid / "session.md"
+    local.write_text(local.read_text(encoding="utf-8") + "\n本機改的\n", encoding="utf-8")
     real_cut = store._cut_segments
 
     def old_files(raw_path, into, manifest, needed, *, drive=None):

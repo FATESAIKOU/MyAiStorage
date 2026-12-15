@@ -1847,16 +1847,24 @@ def _push_session_md_only(drive: Drive, paths: Paths, folder: Path, ulid: str,
 
     `listed` is the listing the caller already made (C-7, J-695-35): an unmanaged session is
     decided from it, so this costs no directed look that main does not make.
+
+    #810 C-8: that listing also says whether Drive already has this very session.md. The
+    same bytes up there are the published version (session.md is the completion marker), so
+    there is nothing to send - and no copy, which is the bytes this push used to spend. The
+    directed check after it is still made, on the same rule as before. With no listing there
+    is no md5 to compare with, and session.md goes as it always did.
     """
     from agora import publish          # function-local: publish imports this module
+    digest = md5_file(folder / "session.md")
     with drive.stage("列表"):
-        publish.refuse_mirror(drive, paths, ulid, md5_file(folder / "session.md"), listed)   # #695 C-6, managed only
-    with drive.stage("copy session.md"):
-        drive.upload(folder / "session.md", ulid, "session.md")
-    _fault("after-session-upload")
+        publish.refuse_mirror(drive, paths, ulid, digest, listed)   # #695 C-6, managed only
+    if listed is None or listed.get("session.md") != digest:        # #810 C-8
+        with drive.stage("copy session.md"):
+            drive.upload(folder / "session.md", ulid, "session.md")
+        _fault("after-session-upload")
     with drive.stage("確認列表"):
         remote = drive.list_one(ulid)
-    if remote.get("session.md") != md5_file(folder / "session.md"):
+    if remote.get("session.md") != digest:
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
 
 
@@ -1875,9 +1883,16 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
     `copy --files-from` - not one call per segment, which for an 800 MB session would be
     ~195 calls - then session.md in another. Drive's own md5s decide afterwards: session.md
     and every segment. Nothing else goes (R7).
+
+    #810 C-8: `on_drive` also says whether Drive already has this very session.md. The same
+    bytes up there are the version being published, so session.md is not copied again -
+    that copy is the 39.5 MB a "it is already on Drive" push used to spend. The segments
+    Drive lacks still go (content-addressed, as before), and the directed check after them
+    is still made.
     """
     whole = folder / raw_name(raw)
     manifest = raw_segments(raw)
+    digest = hashlib.md5(data).hexdigest()
     from agora import publish          # #695 C-6/C-7: the same directed listing decides whether it is managed
     if on_drive is None:
         try:
@@ -1891,18 +1906,23 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
             else:
                 publish.unverified_if_seen(paths, [ulid])   # C-7: Drive cannot be read; 8 if a lease was seen here
                 raise
-    publish.refuse_mirror(drive, paths, ulid, hashlib.md5(data).hexdigest(), on_drive)
+    publish.refuse_mirror(drive, paths, ulid, digest, on_drive)
     needed = {seg["file"] for seg in manifest if on_drive.get(seg["file"]) != seg["md5"]}
+    same = on_drive.get("session.md") == digest          # #810 C-8
     if not whole.is_file():
         if needed:
             raise StoreError(f"標頭指到的 {whole.name} 本機沒有，Drive 上的段又不齊，不傳半套")
-        warn(f"{ulid} 標頭指到的 {whole.name} 本機沒有；Drive 上的段都在，只傳 session.md")
+        if same:
+            warn(f"{ulid} 標頭指到的 {whole.name} 本機沒有；Drive 上已經是同一份 session.md、段也在，不傳")
+        else:
+            warn(f"{ulid} 標頭指到的 {whole.name} 本機沒有；Drive 上的段都在，只傳 session.md")
     where = paths.state / f"pushbatch-{os.getpid()}"     # not `batch-*`: the uploader sweeps those
     shutil.rmtree(where, ignore_errors=True)
     try:
         target = where / ulid
         target.mkdir(parents=True)
-        _write_file(target / "session.md", data)
+        if not same:
+            _write_file(target / "session.md", data)
         try:
             if needed:
                 _cut_segments(whole, target, manifest, needed, drive=drive)
@@ -1915,15 +1935,16 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
             with drive.stage("copy raw"):
                 _copy_batch(drive, paths, [f"{ulid}/{name}" for name in sorted(needed)], source=where)
         _fault("after-segment-upload")
-        with drive.stage("copy session.md"):
-            _copy_batch(drive, paths, [f"{ulid}/session.md"], source=where)
-        _fault("after-session-upload")
+        if not same:
+            with drive.stage("copy session.md"):
+                _copy_batch(drive, paths, [f"{ulid}/session.md"], source=where)
+            _fault("after-session-upload")
     finally:
         shutil.rmtree(where, ignore_errors=True)
     with drive.stage("確認列表"):
         remote = drive.list_one(ulid)
         drive.check_deadline()
-    if remote.get("session.md") != hashlib.md5(data).hexdigest():
+    if remote.get("session.md") != digest:
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
     if any(remote.get(seg["file"]) != seg["md5"] for seg in manifest):
         raise StoreError(f"{ulid} 的段在 Drive 上缺或 md5 不符")

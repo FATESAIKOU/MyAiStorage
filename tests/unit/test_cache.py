@@ -329,6 +329,11 @@ def test_push_sends_session_md_and_the_segments_it_names_and_nothing_else(drive,
     for name in ("raw-000000000000.json", "session.md.partial", ".DS_Store"):
         (paths.mirror / ulid / name).write_text("不該被傳上去", encoding="utf-8")
     segments = _segments_on_drive(drive, ulid)
+    local = paths.mirror / ulid / "session.md"
+    # #810 C-8: a session.md Drive already has its own md5 of is not sent again, so each
+    # round here edits it first - this test is about *what* goes up, and spending no bytes
+    # on an unchanged session.md is test_push_same_md5_810's business.
+    local.write_text(local.read_text(encoding="utf-8") + "\n第一輪\n", encoding="utf-8")
 
     mark = copies_mark(drive)
     assert cache.push(paths, [ulid], {}) == (1, 0)
@@ -339,6 +344,7 @@ def test_push_sends_session_md_and_the_segments_it_names_and_nothing_else(drive,
 
     # a segment Drive lost goes back, with session.md, and nothing else
     (sessions_on(drive) / ulid / sorted(segments)[0]).unlink()
+    local.write_text(local.read_text(encoding="utf-8") + "\n第二輪\n", encoding="utf-8")
     mark = copies_mark(drive)
     assert cache.push(paths, [ulid], {}) == (1, 0)
     assert sorted(copied_since(drive, mark)) == sorted([sorted(segments)[0], "session.md"])
@@ -387,6 +393,10 @@ def test_push_sends_only_session_md_when_the_raw_is_not_here(drive, capsys):   #
     ulid = _on_drive(paths)
     cache.pull(paths, [ulid], {})
     (paths.mirror / ulid / _raw_name(paths, ulid)).unlink()
+    # #810 C-8: an unchanged session.md is not sent at all any more, so the edit keeps this
+    # round a real one-file send (and the "only session.md goes" claim checkable).
+    local = paths.mirror / ulid / "session.md"
+    local.write_text(local.read_text(encoding="utf-8") + "\n本機改的\n", encoding="utf-8")
 
     mark = copies_mark(drive)
     assert cache.push(paths, [ulid], {}) == (1, 0)
