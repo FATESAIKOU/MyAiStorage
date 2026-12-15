@@ -1860,7 +1860,8 @@ def _push_session_md_only(drive: Drive, paths: Paths, folder: Path, ulid: str,
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
 
 
-def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: bytes, raw: dict) -> None:
+def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: bytes, raw: dict,
+                  *, on_drive: dict[str, str] | None = None) -> None:
     """Send one mirrored `chunks/1` session: the segments Drive lacks, then session.md.
 
     `data` is the one read of session.md this push works from: `raw` (the manifest) was
@@ -1878,17 +1879,18 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
     whole = folder / raw_name(raw)
     manifest = raw_segments(raw)
     from agora import publish          # #695 C-6/C-7: the same directed listing decides whether it is managed
-    try:
-        with drive.stage("列表"):
-            on_drive = drive.list_one(ulid)
-    except DeadlineExceeded:
-        raise
-    except StoreError as e:
-        if e.returncode == 3 or "directory not found" in str(e):
-            on_drive = {}               # the session is not there (a revive): all of it goes
-        else:
-            publish.unverified_if_seen(paths, [ulid])   # C-7: Drive cannot be read; 8 if a lease was seen here
+    if on_drive is None:
+        try:
+            with drive.stage("列表"):
+                on_drive = drive.list_one(ulid)
+        except DeadlineExceeded:
             raise
+        except StoreError as e:
+            if e.returncode == 3 or "directory not found" in str(e):
+                on_drive = {}               # the session is not there (a revive): all of it goes
+            else:
+                publish.unverified_if_seen(paths, [ulid])   # C-7: Drive cannot be read; 8 if a lease was seen here
+                raise
     publish.refuse_mirror(drive, paths, ulid, hashlib.md5(data).hexdigest(), on_drive)
     needed = {seg["file"] for seg in manifest if on_drive.get(seg["file"]) != seg["md5"]}
     if not whole.is_file():
@@ -1928,7 +1930,7 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
 
 
 def push_mirror(drive: Drive, paths: Paths, ulid: str, header: dict,
-                listed: dict | None = None) -> None:
+                listed: dict | None = None, *, listed_is_directed: bool = False) -> None:
     """Send one mirrored session up: `session.md` and, for a raw, its segments.
 
     session.md is read once here; the raw block that decides what to send is parsed from
@@ -1942,7 +1944,8 @@ def push_mirror(drive: Drive, paths: Paths, ulid: str, header: dict,
         raise StoreError(f"{ulid} 的 session.md 讀不了：{e}") from None
     kind = raw_kind(raw)
     if kind == "chunks":
-        _push_chunked(drive, paths, folder, ulid, data, raw)
+        _push_chunked(drive, paths, folder, ulid, data, raw,
+                      on_drive=listed if listed_is_directed else None)
     elif kind == "none":
         _push_session_md_only(drive, paths, folder, ulid, listed)
     else:

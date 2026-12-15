@@ -790,7 +790,14 @@ store.upload_batch(store.Drive(paths), paths)
 def test_push_publishes_the_session_md_it_read_not_a_newer_one(env, monkeypatch):
     """Blocker 3: `push` reads session.md once and takes the manifest, the batch and the
     verification from those bytes. A `stage` landing in the middle can no longer make it
-    report success while Drive holds a session.md whose segments are not there."""
+    report success while Drive holds a session.md whose segments are not there.
+
+    #789 之後 push 先做一次定向列表（`list_one`）才讀 session.md。注入點因此取 `_push_chunked`
+    對 `store.raw_segments` 的第一次呼叫（`store.py:1880`）：那時 `push_mirror` 已讀完
+    session.md（`store.py:1941`），批次目錄還沒用 `data` 填好（`_write_file` 在
+    `store.py:1905`）。注入 `_copy_batch` 太晚——批次目錄在那之前就填好了，守不住
+    「送出的是它讀到的位元組」。
+    """
     paths = store.Paths.from_env()
     ulid, raw = _stage(paths, data_of(3))
     store.upload_batch(store.Drive(paths), paths)
@@ -798,17 +805,17 @@ def test_push_publishes_the_session_md_it_read_not_a_newer_one(env, monkeypatch)
     mirror_md = paths.mirror / ulid / "session.md"                         # something to send:
     hdr, body = h.split_document(mirror_md.read_text(encoding="utf-8"))   # a local edit of the body
     mirror_md.write_text(h.dump_document(hdr, body + "\n本機改的\n"), encoding="utf-8")
-    real_list, hit = store.Drive.list_one, {"n": 0}
+    real_segments, hit = store.raw_segments, {"n": 0}
 
-    def stage_during(self, u, **kw):
+    def stage_during(raw):
         hit["n"] += 1
         if hit["n"] == 1:
             folder = store.stage(paths, _header("第二版", ulid=ulid), "## user\n第二版\n",
                                  data_of(3, tag=9), update=True, kind="continue")
             store.remember(paths, folder)
-        return real_list(self, u, **kw)
+        return real_segments(raw)
 
-    monkeypatch.setattr(store.Drive, "list_one", stage_during)
+    monkeypatch.setattr(store, "raw_segments", stage_during)
 
     done, failed = cache.push(paths, [ulid], {})
 

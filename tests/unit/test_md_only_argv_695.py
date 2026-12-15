@@ -24,10 +24,10 @@ FAKE = Path(__file__).resolve().parent.parent / "fakes" / "fake_rclone.py"
 _BASE = ["--config", "<CONF>", "--ask-password=false", "--drive-root-folder-id", "agora"]
 
 #: What is called for one edited mirror push of an unmanaged, raw-less session, in order (`<T>` is
-#: the test's temp dir, `<ULID>` the session): one whole listing (自 #788 起與 main 不同：少一次確認整庫列表，不是協定差異),
+#: the test's temp dir, `<ULID>` the session): one directed look (#789),
 #: the session.md copy, then the one directed look after it.
 MAIN_MD_ONLY_PUSH: list[list[str]] = [
-    _BASE + ["lsjson", "gdrive:sessions", "-R", "--fast-list", "--hash"],
+    _BASE + ["lsjson", "gdrive:sessions/<ULID>", "--hash", "--files-only"],
     _BASE + ["copyto", "<T>/a/cache/sessions/<ULID>/session.md", "gdrive:sessions/<ULID>/session.md"],
     _BASE + ["lsjson", "gdrive:sessions/<ULID>", "--hash", "--files-only"],
 ]

@@ -240,7 +240,8 @@ def test_push_non_offline_store_error_does_not_print_remote_offline(
     )
     capsys.readouterr()
 
-    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    # #789 之後 plain push 會略過整庫列表（定向 look），這裡要的是「整庫列表回非離線錯」那條路徑
+    code, _, err = _run(capsys, "push", "session", "--not-exist-upload", f"agora:{ulid}")
     assert code == cli.EXIT_ERROR == 2, err
     assert not any(line.startswith("agora-remote-offline ") for line in err.splitlines()), err
 
