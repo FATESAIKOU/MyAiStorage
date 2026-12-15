@@ -1,6 +1,6 @@
 # #787：push 的兩條常用路徑也改走定向列表（outbox／staged 上傳、背景上傳的確認列表）
 
-狀態：設計提案 **v2**，待（非作者）審查。架構師只讀程式碼、只跑假 rclone；未連線、未量測真 Drive，未改任何實作碼。
+狀態：設計提案 **v3**，待（非作者）審查。架構師只讀程式碼、只跑假 rclone；未連線、未量測真 Drive，未改任何實作碼。
 本檔回答 PMO 的四個問題（①兩條常用路徑能不能走定向列表、②不違反 #799 的條件、③等鎖／背景上傳持鎖、
 ④「追加 2 行重寫整份」是否在本單範圍）。
 
@@ -16,6 +16,27 @@ w4 的唯讀探針證明 `rclone lsjson gdrive:sessions/<ULID> --stat` 回傳的
 §3.2（整節重寫，含各取法的成本與風險）、§4 的介面（拿掉 `folder_id_of`）、§5 的三句措辭、
 §6 的 C-3／C-4、§7 的耗時句、§8 的 PR-2／PR-3 兩列與下方的前提句（另加一張「一層列表次數」表）、
 §9（數字與結論）、§10 的風險 1 與新增第 8、9 條。**PR-1、PR-4 的範圍不動。**
+
+**v3 修訂（2026-12-15，回應 PR-2 #820 的審查 `MyAiStorage-team/REVIEW-787-pr2.md` 中-1、中-2）**
+
+兩條中都是**設計缺口**，不是實作寫錯：v2 §6 C-2 只寫「對每筆呼叫一次 `drive.list_one(ulid)`」，沒寫它的**上限**
+（實作自然套了 sync 的 `LOOK_TIMEOUT_S`＝10 秒，`store.py:2162`／`:2197`），也沒寫確認**要不要帶 ModTime**
+（實作沒帶，於是不帶 update 的回合 `remote.mtimes == {}`，`_clean_segments` 因 `modified is None` 一律保留，
+`store.py:3145-3146`、`:2767-2769`）。v3 的兩個決定：
+
+- **中-1 ⇒ 確認的 look 用自己的上限**：`CONFIRM_LOOK_TIMEOUT_S`＝60 秒，環境變數
+  `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`；**仍然有上限**，不是「不設上限」（值與理由見 §6 C-2(a)、§10 第 10 條）。
+  sync／存在檢查／租約的 look 仍是 10 秒（`look_timeout()`），不動。
+- **中-2 ⇒ 確認的 look 把 ModTime 帶回來**：`Drive.list_one` 的簽名與 `{檔名: md5}` 語意不變，改回一個帶 `.mtimes`
+  的 `dict` 子類（`_Files`，與既有的 `_Listing(dict)` 同一個手法，`store.py:2102-2108`）；不新增 rclone 呼叫、
+  不新增旗標、不改假 rclone。清理的時間來源從「這一輪的整庫列表」改成「這一輪的確認 look」。
+  **不採**「接受清理只在 update 回合發生」：那會讓 #787 的主路徑（import ⇒ 新 session）永遠不清孤兒段，
+  而且與主 spec `session-sync:263-265` 的孤兒段 scenario 相反（理由見 §6 C-2(b)、§10 第 11 條）。
+
+改到的段落：開頭狀態、§2 的 D 列、§3.1 的 D、§4 的介面（新增一段 v3 介面）、§5（LSP／SRP／ISP 各一條）、
+§6 的 C-2（拆成 C-2、C-2(a)～C-2(d)）、§7（一句）、§8 的 PR-2 列與 v3 追加清單、§9（加一句最壞情況）、
+§10（新增第 10～12 條）、結尾「沒驗到的」。
+**PR-1、PR-3、PR-4 的範圍與契約不動**（PR-3 的一條限制寫在 §10 第 10 條）。
 
 **結論（先講判斷）**
 
@@ -124,7 +145,7 @@ S4：整庫 0（不變）
 | A | `cache.py:375-379`（`cache.push`） | 每個指定 id「雲端有沒有它」（K1 不復活）、離線訊號、孤兒補完 | `store._directed_look(ulid)`（#799 已實作） | 是 | 無新增；見 §2.1 |
 | B | `store.py:2865-2880`（update 第一列） | ①資料夾還在、裡面還有 `session.md`（L7 防復活）②裡面有沒有 `lease.json` ③列不出來就讓 update 等下輪（V6） | `_directed_look(ulid)`；`sessions/` 整個不見的歧義用 `_directed_look(drive, "")` | 是（比整庫更準） | 需要新規則分辨「folder 不在」與「`sessions/` 不在」，見 C-4 |
 | C | `store.py:2932-2943`（update 第二列） | ①貼著 copy 的防復活窗口 ②給 `publish.refuse` 的雲端 session.md md5（#695 C-6 租約／base）③`on_drive` 給段去重（`store.py:3042-3049`）④`ids_before`（#164 purge 偵測） | 同一筆的 `_directed_look(ulid)`（md5／檔名）＋ 該回合一次共用的 `drive.folder_ids()`（資料夾 ID，C-3） | 是 | 資料夾 ID 只能從父層列舉拿，實測 53 秒（C-3）；拿不到就等 |
-| D | `store.py:3106-3109`（確認列） | ①每筆 session.md 的 md5 是否就是剛送的那份（H1，決定它能不能離開 outbox）②update 的 `ids_after`（#164） | `drive.list_one(ulid)`（md5）＋ 該回合一次 `drive.folder_ids()`（ID，C-3） | 是 | 每筆 1 次定向查詢；update 另加一次一層列表（53 秒級）；outbox 大時呼叫數線性成長（§9） |
+| D | `store.py:3106-3109`（確認列） | ①每筆 session.md 的 md5 是否就是剛送的那份（H1，決定它能不能離開 outbox）②每筆檔案的 `ModTime`（清理孤兒段的寬限期，C-2(b)）③update 的 `ids_after`（#164） | `store._confirmation_look(ulid)`（v3：md5＋ModTime，自己的上限 C-2(a)）＋ 該回合一次 `drive.folder_ids()`（ID，C-3） | 是 | 每筆 1 次定向查詢（上限 60 秒，C-2(a)）；update 另加一次一層列表（53 秒級）；outbox 大時呼叫數線性成長（§9） |
 | E | `store.py:2090-2106` 的 `_ids_of` → `drive.folder_ids()`（`store.py:921-926`，一層 `--dirs-only`） | 補齊整庫列表沒帶到的資料夾 ID | 不再需要：沒有整庫列表可補，直接就是那一次 `folder_ids()`（與 C／D 同一回合共用） | 是 | 一層列表實測 53 秒（`--fast-list` 版約 2 分鐘），不能留在「每個 update 回合兩次以上」之外的地方 |
 
 不在本設計範圍（同樣會列整庫、但不在 push 路徑）：`cache.pull`（`cache.py:178`）、`store.sync`（`store.py:3975`）、
@@ -169,7 +190,9 @@ S4：整庫 0（不變）
     - `sessions/` 的 look 失敗 ⇒ 這一筆等下一輪（fail closed）。
   - `there is True and not files`（空資料夾）⇒ V6：不是證據，這一筆等下一輪。
   - `there is None` ⇒ 等下一輪（現行 V6 的同一句話）。
-- D：每筆 `drive.list_one(ulid)` 取 md5（H1 的判準不變：只有 md5 相符才離開 outbox）；
+- D：每筆 `store._confirmation_look(ulid)`（v3：與 `_directed_look` 同一套判讀，只換上限）取 md5（H1 的判準不變：
+  只有 md5 相符才離開 outbox）**與 ModTime**（清理的寬限期要用，C-2(b)）；上限是
+  `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`（預設 60 秒），不是 sync 的 `AGORA_LOOK_TIMEOUT_SECONDS`（10 秒，C-2(a)）。
   update 的 `ids_after` 用該回合一次的 `drive.folder_ids()` 做 #164 的 ID 比較（C-3，v2 改）。
 - E：`_ids_of` 在 update 路徑不再「先看 listing 再看缺多少」——PR-3 之後沒有 listing，
   直接就是那一次 `drive.folder_ids()`（與 C／D 共用同一回合的那一次）。
@@ -280,7 +303,42 @@ MUST NOT 當成成功（留在 outbox）」；`:135` 也把「更新路徑的 rc
 # store.py
 def _update_state(drive: Drive, ulid: str) -> "_Look | None":
     """update 的 copy 前狀態：定向 look 的結果，或 None（sessions/ 不在，N12）。"""
+
+# store.py（v3：確認 look 的上限與 ModTime 的來源，回應 PR-2 #820 審查中-1、中-2）
+CONFIRM_LOOK_TIMEOUT_S = 60      # 一筆確認 look 的上限（秒）；sync 的 LOOK_TIMEOUT_S＝10 不動
+
+def confirm_look_timeout() -> int:
+    """`AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`: 一筆確認 look 的上限（預設 60）。"""
+
+def _look_at(drive: Drive, ulid: str, timeout: float | None) -> "_Look":
+    """一次定向 look 的唯一判讀處（不在／還在／不確定，`store.py:2187-2206`）；
+    `timeout` 由呼叫端決定，是「這一種 look 失敗一次要付多少代價」的函式。"""
+
+def _directed_look(drive: Drive, ulid: str) -> "_Look":
+    """投機性 look（#600 的缺失確認、#152／#155 的存在檢查、租約、`cache.push`）：
+    上限 `look_timeout()`（`AGORA_LOOK_TIMEOUT_SECONDS`，10 秒）。行為與今天完全相同。"""
+
+def _confirmation_look(drive: Drive, ulid: str) -> "_Look":
+    """確認的 look（#787 C-2）：上限 `confirm_look_timeout()`（60 秒）。判讀與 `_directed_look` 同一份。"""
+
+class _Look:                     # 既有 dataclass，v3 多一個欄位
+    there: bool | None
+    files: dict[str, str]
+    error: StoreError | None
+    mtimes: dict[str, str]       # {檔名: ModTime}；rclone 沒給時間的檔名不在裡面（v3）
+
+class _Files(dict):              # `Drive.list_one` 的回傳型別：仍是 {檔名: md5}，多帶 .mtimes
+    mtimes: dict[str, str]       # {檔名: ModTime}（v3）
 ```
+
+- `_directed_look` 的簽名與預設行為**不動**：現有 9 個呼叫點（`cache.py:404`、`:523`、`:555`、
+  `lease.py:196`、`:281`、`store.py:2264`、`:2316`、`:2406`、`:4264`）一個都不用改，測試裡
+  `monkeypatch.setattr(store, "_directed_look", ...)`（`tests/unit/test_folder_id_edges.py:128`、
+  `tests/unit/test_writeback_deadline_744.py:354`）也照舊有效。
+- `_confirmation_look` 只被確認階段（`store.py:3136`）使用；它是 `_look_at` 的**薄包裝**，判讀只有一份
+  （`store.py:2188` 的「the one place that tells『不存在』from a failed look」那句話仍然成立）。
+- `_clean_segments` 讀時間的方式不變（`getattr(remote, "mtimes", {})`，`store.py:2753`），變的只有
+  `remote.mtimes` 的來源（確認的 look 帶回來的，C-2(b)）；`_Listing` 與它的 `.mtimes` 保留（sync 路徑仍用）。
 
 - 資料夾 ID 的呼叫點（模組私有，不算新介面）：
   - PR-2：確認階段對「這一輪還有 entry 的 update」呼叫一次 `drive.folder_ids()`，結果就是 `ids_after`；
@@ -290,7 +348,10 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
     PR-3 之後 update 路徑上已經沒有 listing 可補）。
 - 既有簽名不改：`store._listing_with_md5`、`drive.list_one`、`drive.folder_ids`、`_push_chunked`、
   `_push_session_md_only`、`publish.refuse`、`lease.gate` 全部照原樣；`upload_batch`／`push_outbox`
-  的對外簽名不變。
+  的對外簽名不變。**v3**：`drive.list_one` 的**簽名與 `{檔名: md5}` 語意都不變**（`store.py:928`），只是回傳
+  型別從 `dict` 換成它的子類 `_Files`，多一個 `.mtimes`；讀的一方一律用 `getattr(files, "mtimes", {})`，
+  所以測試替身回普通 `dict`（例如 `monkeypatch.setattr(store.Drive, "list_one", lambda self, _u, **kw: {})`，
+  `tests/unit/test_upload_batch.py:1523`）照舊成立、而且「沒有時間就保留」是安全的方向（C-2(b)）。
 - `cache._can_skip_listing(paths, selected, staged, not_exist_upload)` 的**簽名不變**，語意改為 §2.1
   （`staged` 由「排除條件」變成「本輪已發布的候選」，逐筆在迴圈裡決定）；`cache.push` 的略過分支補上
   「在快照且不在 `left`」那一支。
@@ -305,13 +366,17 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 
 - **SRP**：`_update_state` 只回答「這一筆 update 的 copy 前狀態」；資料夾 ID 由既有的 `drive.folder_ids()`
   回答（一次問全部，不是每筆一個函式）；略過判斷仍在 `cache._can_skip_listing`＋逐筆守門，
-  不擴張成「順便做遠端判讀」。
+  不擴張成「順便做遠端判讀」。**v3**：`_look_at` 只回答「這一次 look 看到什麼」，**上限由呼叫端決定**
+  （`_directed_look`／`_confirmation_look` 各自一行），失敗的代價屬於呼叫端，不屬於 look 本身。
 - **OCP**：以新增函式與可選參數擴充，`upload_batch`／`push_outbox` 的呼叫端（`background.run`、`cache.push`、
   `remember`）不需修改。
 - **LSP**：`_Look.files` 與 `drive.list_one(ulid)` 同為 `{檔名: md5}`（#799 §SOLID 的同一條）；
+  **v3**：`list_one` 回 `_Files`（`dict` 子類）——`isinstance(x, dict)`、相等比較、`get`／`in` 全部照舊，
+  讀時間的地方用 `getattr(..., "mtimes", {})`，所以任何「只保證 `dict`」的替身都仍然滿足這個介面
+  （少了時間＝少刪，方向安全）；
   `drive.folder_ids()` 回的 `{ULID: ID}` 沿用現行語意：某一筆不在結果裡就是「拿不到 ID」，該筆 fail closed。
 - **ISP**：`folder_ids()` 是既有函式，只有 update 回合呼叫；不需要 ID 的路徑（新 session 的確認、`--not-exist-upload`）
-  不碰它。
+  不碰它。**v3**：只有確認階段呼叫 `confirm_look_timeout()`；sync 路徑讀不到這個變數、也不受它影響。
 - **DIP**：`cache` 仍只透過 `store` 的函式談 Drive，不新增對 `Drive` 私有方法的依賴。
 - 不符合處：`_upload_batch` 已經很長（`store.py:2823-...`），本設計會讓它在 update 前段多幾行分支。
   建議把「copy 前狀態」整段抽成 `_prepare_updates(...)`（C-4 的 PR 內完成），
@@ -343,11 +408,49 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
   轉紅測試：`test_c1b2_invalid_only_push_does_no_listing`。
 - **C-2（確認改為逐筆定向，H1 判準不變）**
   輸入：一輪 copy 之後仍在 `entries` 的每一筆（新 session 與 update 都算）。
-  輸出：不再呼叫 `_listing_with_md5`；對每筆呼叫一次 `drive.list_one(ulid)`；
+  輸出：不再呼叫 `_listing_with_md5`；對每筆呼叫一次 `_confirmation_look(ulid)`（＝一次定向 look）；
   `session.md` 的 md5 與送出的快照相同才離開 outbox（不符則留在 outbox 並印現行那句話）；
   被別台改壞的檔案（假 rclone 在 copy 後竄改）仍留在 outbox。
   轉紅測試：`test_c2_confirmation_is_directed_and_keeps_md5_gate`（沿用
   `tests/unit/test_push_batch_788.py::test_push_selected_in_outbox_still_confirms_and_keeps_md5_mismatch` 的竄改手法）。
+- **C-2(a)（確認 look 的上限是它自己的 60 秒，不是 sync 的 10 秒。v3 新增）**
+  輸入：一筆新 session 的確認 look 花掉 3 秒才成功，且 `AGORA_LOOK_TIMEOUT_SECONDS=1`（sync 的上限故意調到很小）；
+  另一組是 `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS=1` 配 3 秒的 look。
+  輸出：前者**照樣確認成功**（離開 outbox、Drive 的 session.md 就是送上去的那一版、該回合
+  `lsjson gdrive:sessions/<ULID>` 恰 **1** 次、沒有第二次 copy）；後者留在 outbox（`upload_batch` 回傳含它，
+  對外的 failed 計數與 exit 碼走既有出口、不變）、印現行「…沒能確認，留在 outbox 下一輪再試…」那句（fail closed 不變）。
+  `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS` 是壞值（`abc`／0／負數）時是**設定錯誤**：`StoreError` 往上拋
+  （訊息指出變數名），**不是**「查不到」——與 `look_timeout()` 同一條規矩（D-41／J-2），而且它只在
+  真的要做確認 look 時才讀（與 `AGORA_LOOK_TIMEOUT_SECONDS` 的「實際發出查詢時報錯」一致）。
+  測試斷言 `pytest.raises(store.StoreError)`、訊息含變數名，而且 outbox 仍有那一筆（`upload_batch` 的 `finally`
+  照樣寫完 `publish-results.jsonl`）。
+  轉紅測試：`test_c2_slow_but_successful_look_still_confirms`、
+  `test_c2_look_over_its_own_cap_waits`、`test_c2_bad_confirm_look_timeout_is_a_setting_error`。
+  （3 秒的 look 用假 rclone 的 `FAKE_RCLONE_DELAY_MATCH=sessions/<ULID>` ＋ `FAKE_RCLONE_DELAY_SECONDS=3`，
+  `tests/fakes/fake_rclone.py:98-101`；`FAKE_RCLONE_DELAY_COUNT=1` 只延遲那一次，不動 copy。）
+- **C-2(b)（清理的時間來源是確認 look 帶回來的 ModTime；新 session 的回合也要清。v3 新增）**
+  輸入：不帶 `.update` 的一輪（新 session）在同一個 ULID 的 Drive 資料夾裡留著一個 7200 秒前的孤兒 `seg-0099-…`
+  （`os.utime` 設舊，`tests/fakes/fake_rclone.py:33-35`），再跑一輪 `upload_batch`；以及同一個安排但孤兒只放了 1 秒。
+  輸出：前者**在這一輪就被清掉**（`delete` 的 argv 含那個檔名，恰一次批次刪除），與 update 回合今天的行為相同；
+  後者**不被刪**（在 `AGORA_RAW_ORPHAN_GRACE` 內）。`remote.mtimes` 來自這一輪的確認 look，
+  **不再**來自 `again`（`store.py:3145-3146` 的註解要改成事實）；沒有時間的檔名一律保留（不猜）。
+  新 session 的回合**沒有**前一版 manifest 的保護（`again` 是 `None`），與 `main` 相同——新 session 本來就沒有前一版。
+  轉紅測試：`test_c2_new_session_round_cleans_an_old_orphan`、
+  `test_c2_new_session_round_keeps_a_fresh_orphan`；既有的三條 update 回合清理測試
+  （`test_cleanup_keeps_the_manifest_the_previous_one_and_anything_inside_the_grace_period`、
+  `test_cleanup_does_not_trust_a_record_that_no_longer_matches_drive`、
+  `test_upload_batch.py::test_obsolete_segments_are_cleaned_even_when_the_entry_still_holds_the_old_raw`）
+  **不得修改**、必須保持綠。
+- **C-2(c)（一筆的 look 失敗不擋其他筆。v3 補測試）**
+  輸入：同一輪兩筆新 session，其中一筆的 `list_one` 拋 `StoreError`（替身只對那一個 ULID 失敗，另一筆走真的）。
+  輸出：失敗那筆留在 outbox 並印「沒能確認」那句；**另一筆照常確認、離開 outbox**（不是整批 return、也不是中止迴圈）。
+  轉紅測試：`test_c2_one_failed_look_does_not_stop_the_other_entry`（把失敗後 `break`、或整批
+  `return sorted(set(left) | set(entries))` 都會紅）。
+- **C-2(d)（資料夾不在與 md5 不符說不同的話。v3 新增，只改訊息）**
+  輸入：確認 look 回「資料夾不在」（假 rclone 的 `FAKE_RCLONE_NOT_FOUND_RC=3`，`tests/fakes/fake_rclone.py:435-437`）。
+  輸出：留在 outbox（fail closed，與今天相同），但訊息說明**資料夾不在 Drive 上**（可能是被刪、或整個
+  `sessions/` 不在），不再借用「Drive 的 md5 與本機不符」那句（PR-2 引進的誤導；本條只改字，不改行為與 exit 碼）。
+  轉紅測試：`test_c2_folder_absent_says_so`。
 - **C-3（update 的資料夾 ID 用既有的 `drive.folder_ids()`；拿不到就等；不新增 `folder_id_of`）**
   輸入：一回合含 update（送出前一次、確認一次），假 rclone 分別回目錄 ID／完全不回
   （`FAKE_RCLONE_NO_DIR_ID=all`）。
@@ -399,8 +502,9 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 → 收掉；`while` 迴圈在 outbox 還有東西時再來一輪）。一筆 update 的一輪在現況是 **3 次整庫列表**（S3），
 每次上限 300 秒（`store.py:44,652-667`）；實測「持鎖者存活 346 秒」正好是這個形狀。
 
-- 定向化之後（C-2／C-3／C-4）：一筆 update 從 3 次整庫（最多 900 秒）降到 3～4 次定向 look（約 12～16 秒）
-  **＋ 2 次一層列表**（送出前一次、確認一次；實測 53 秒／次 ⇒ 約 106 秒），合計**約 118～122 秒**（推論，未實測）。
+- 定向化之後（C-2／C-3／C-4）：一筆 update 從 3 次整庫（最多 900 秒）降到 3～4 次定向 look（約 12～16 秒；
+  每次的上限是 60 秒，最壞 3～4 × 60 秒，§9）**＋ 2 次一層列表**（送出前一次、確認一次；實測 53 秒／次 ⇒ 約 106 秒），
+  合計**約 118～122 秒**（推論，未實測）。
   持鎖時間因此是「那 118～122 秒 ＋ copy 本身」（43 MB 約 180 秒，推論見 §9）。
 - 因此 `push` 的等待從「可能 900 秒以上」變成「約 118～122 秒 ＋ 持鎖者的 copy」。實測的 240 秒期限在
   「43 MB copy ≈180 秒 ＋ 118～122 秒」下**不會過**（推論），以 116 秒的 copy 算才剛好落在 234～238 秒的邊緣；
@@ -420,7 +524,7 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 | PR | 內容 | 契約 | 動到的檔案 | 預期整庫列表次數（S1／S2／S3） | 風險 |
 |---|---|---|---|---|---|
 | PR-1 | `cache.push` 略過判斷改讀「此刻的 outbox」，略過分支補「本輪已發布」；逐筆守門改用 `waiting_ulids`；無有效 id 不列 | C-1、C-1(h')、C-1(b2) | `cache.py`、`tests/unit/test_push_directed_list_789.py`（改 1 個既有測試） | 1／3／3 | 低（已用假 rclone 實跑驗證序列，§1.2） |
-| PR-2 | 確認列改逐筆 `list_one`；update 的 `ids_after` 改用既有的 `drive.folder_ids()`（該回合一次一層列表） | C-2、C-3、C-6 | `store.py`、新測試檔（**不再動假 rclone**） | 1／2／2（整庫）＋ 0／1／1（一層） | 中（一層列表實測 53 秒／次，吃預算；見 §9） |
+| PR-2 | 確認列改逐筆 `_confirmation_look`（md5＋ModTime，上限 60 秒，C-2(a)～(d)）；update 的 `ids_after` 改用既有的 `drive.folder_ids()`（該回合一次一層列表） | C-2、C-2(a)、C-2(b)、C-2(c)、C-2(d)、C-3、C-6 | `store.py`、新測試檔、`README.md`（新變數一行；**不動假 rclone**） | 1／2／2（整庫）＋ 0／1／1（一層） | 中（一層列表實測 53 秒／次，吃預算；確認 look 上限 60 秒見 §10 第 10 條；見 §9） |
 | PR-3 | copy 前兩次整庫列表改逐筆 look；`_prepare_updates` 抽出；`sessions/` 不在的歧義規則；`ids_before` 改用 `drive.folder_ids()` 並刪掉 `_ids_of` | C-3、C-4、C-5、C-6 | `store.py`、新測試檔 | 0／0／0（整庫）＋ 0／2／2（一層） | 中高（`upload_batch` 最敏感的一段） |
 | PR-4 | 略過分支與 `_push_chunked`／`_push_session_md_only`：Drive md5 相同時不重傳 session.md | C-8 | `store.py`、新測試檔 | 0／0／0（只減 copy，不動列表） | 低 |
 
@@ -440,6 +544,21 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 - PR-3 是本設計最大的一塊；若 PM 判它超出 d，切成 3a（存在／`lease.json`／`sessions/` 歧義）
   與 3b（`publish.refuse` 的 md5、段去重、`ids_before`）。
 - PR-4 與前三個無依賴，可先合（它單獨就能砍掉「確認已在雲端」那次 push 的位元組，§9）。
+- **PR-2 的 v3 追加（同一個 PR，回應審查中-1、中-2 與低項）**：
+  - `store.py`：`CONFIRM_LOOK_TIMEOUT_S`＋`confirm_look_timeout()`、`_look_at`／`_directed_look`／`_confirmation_look`
+    三層、`_Files(dict)`＋`Drive.list_one` 多帶 `.mtimes`、`_Look.mtimes`、`remote.mtimes` 改讀確認的 look、
+    確認階段的呼叫點改 `_confirmation_look`（C-2(a)(b)）。
+  - `README.md`：設定段加一行 `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`（預設 60；新變數是公開介面，J-4 的先例）。
+    這是設定說明，不是 C-7 說的 stderr marker／exit 碼，C-7 不變。
+  - 測試：C-2(a) 三條、C-2(b) 兩條、C-2(c) 一條、C-2(d) 一條（名字見 §6）；
+    另外把審查指出的三個測試缺口一起補掉（都是同一個 PR 的檔案）：
+    `tests/unit/test_push_batch_788.py:77` 的 `<= 1` 改成 `== 1`（0 次也放行，釘不住 PR-2 的結論）；
+    `tests/unit/test_push_confirm_directed_817.py:93` 的 `before = len(_calls(env))` 要移到那一輪**之前**，
+    並加 `assert _flat(_calls(env)) == []`（現在那一輪的呼叫沒被計入，「0 次一層列表」只有註解）；
+    `tests/unit/test_segment_write.py:885-915` 與 `tests/unit/test_deadline_review1_744.py:154` 的 docstring
+    改成「這一輪停在資料夾 ID 的查詢」（假 rclone 的 `FAKE_RCLONE_OMIT` 連 `--dirs-only` 也濾，
+    `tests/fakes/fake_rclone.py:443`、`:463`，與它自己的文件 `:19-23` 不一致——**fake 的行為不在本 PR 改**，
+    見 §10 第 12 條）。
 - 既有測試影響（必須在 PR 內處理，不能只改數字）：
   - `tests/unit/test_push_directed_list_789.py::test_c1_staged_entry_falls_back_to_whole_listing`（:200-222）
     斷言「退回整庫列表 4 次、list_one 0 次」。PR-1 之後它的**結論方向**要改寫：
@@ -481,6 +600,14 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
   - 一個 update 積壓 N 筆的回合：一層列表仍是 2 次（不分 N）；look 是 3N～4N 次（推論）；N=20 時約 60～80 次
     × 4.1 秒 ≈ 246～328 秒 ＋ copy ⇒ 超過單次 push 期限但不影響其他命令的結果（每筆獨立、fail closed）；
     這是 §7 建議另開單的背景分段動機。
+- **v3：確認 look 的上限從 10 秒改成 60 秒（C-2(a)）**。正常情況的期望值不變（實測 4.1 秒，遠低於兩個上限），
+  變的是**慢但成功**的那一端：4.1～60 秒之間成功的 look 現在會確認（舊上限下會判「沒能確認」而下一輪重送 39.5 MB）；
+  **最壞**情況多花的是 60 秒 × 這一輪要確認的筆數（只有真的卡住時才發生；有期限的前景 push 仍被
+  `AGORA_PUSH_DEADLINE_SECONDS` 與 `drive.check_deadline` 夾住，§9.1 的估計不受影響）。
+  背景上傳器沒有期限（`background.py:132`），所以那 60 秒 × N 是它持鎖上限的一部分——這是刻意用
+  「有上限但寬一點」換「不重送」。要誠實記下方向：**卡住的 look 在最壞情況下的持鎖時間是舊上限的 6 倍**
+  （10 秒 × N → 60 秒 × N）；判準是「卡住的 look 是 Drive 壞天氣（少數），重送 39.5 MB 是每次慢一點就發生」，
+  如果實測發現卡住的 look 比預期常見，先調 `AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS`，不改 code。
 
 ### 9.1 #787 在 9,701 個 session 的環境到底能不能在期限內成功（v2 的答案）
 
@@ -537,8 +664,46 @@ def _update_state(drive: Drive, ulid: str) -> "_Look | None":
 9. **（v2 新增）一層列表本身也可能超時**：`folder_ids()` 在 9,701 個 session 上是 53 秒（單一取樣），
    在更慢的 Drive（或同一個 Drive 的壞天氣）可能吃滿 `RCLONE_LIST_TIMEOUT=300`；那時該筆 update 等下一輪
    （fail closed，主 spec 已這樣規定）。→ **PM 定驗收門檻**；`folder_ids()` 要不要有自己的 timeout 見 §9.1 第 3 條。
+10. **（v3 新增）確認 look 的上限值 60 秒，以及它對 D-41 的局部修訂**。值與理由：
+    (i) 實測單次定向查詢 4.1 秒（`W4-787-MEASURE-MSG.txt:9`；**單一取樣**），60 秒 ≈ 15 倍餘裕，也高於同一支探針
+    量到的「同一個 Drive 上最慢的一次單一目錄 rclone 呼叫」44～60 秒（`W4-787-PROBE-MSG.txt:1`）；
+    (ii) 確認的 look 失敗一次要付**整份 39.5 MB 重送 ＋ 一輪**（§9），sync 的投機性 look 失敗只是晚一輪發現，
+    兩者不對稱，所以不吃 sync 的 10 秒；
+    (iii) **不能無上限**：背景上傳器沒有期限（`background.py:132`），無上限時 N 筆卡住的 look 會吃
+    N × `RCLONE_LIST_TIMEOUT`（300 秒，`store.py:44`）的持鎖時間，與 ③、§7 相反。
+    這是對 **D-41（`decisions.md`：「timeout 給所有 directed look」、J-2）的局部修訂**：仍然每個 look 都有上限，
+    只是確認路徑用自己的值；上限仍在 `_look_at`（模組層，不在 `list_one`），與 D-41「不放在 `list_one`」的理由一致。
+    → **PM 確認 60 秒與新變數**（新變數是公開介面：README 一行，J-4 的先例）；PM 若要維持單一值，
+    把 `CONFIRM_LOOK_TIMEOUT_S` 併回 `look_timeout()` 即可，但 C-2(a) 的「慢但成功仍確認」測試要一起改成
+    「兩者都調大才確認」，而且 PR-2 的價值（不重送）在 10 秒下不成立。
+    **PR-3 的限制**：PR-3 把 update 前段的存在檢查改成逐筆 look（C-4），那些 look 的失敗也是「等下一輪、下一輪重送」，
+    同一個不對稱 ⇒ **PR-3 落地時要一起用 `_confirmation_look`（或同一個上限）**，否則 PR-3 會把「慢但成功」
+    判成等待，重演中-1。PR-3 的 53 秒級一層列表與這件事無關。
+11. **（v3 新增）清理的 ModTime 改成確認 look 帶回來的**（(a)＝確認 look 帶回 ModTime，**採**；
+    (b)＝接受「清理只在 update 回合發生」，**不採**）：`Drive.list_one` 的回傳是 `dict` 子類 `_Files`，
+    多帶 `{檔名: ModTime}`（同一支 `lsjson` 就有，不需要新旗標或第二次呼叫；假 rclone 也已經有，
+    `tests/fakes/fake_rclone.py:472-475`；真 rclone 的 `--dirs-only` 資料夾項帶 `ModTime`（w4 探針），
+    `list_sessions_with_ids` 也已經在讀檔案項的 `ModTime`，`store.py:917`——**推論**檔案項一樣有）。
+    不採「接受清理只在 update 回合」的三個理由：(i) #787 的主路徑（import ⇒ 新 session）就永遠不清，
+    「段傳完、session.md 沒傳完」留下的約 39.5 MB 孤兒（`store.py:3104` 的 `_fault("after-segment-upload")`）
+    會在 Drive 上累積，而下一輪仍是非 update 回合；(ii) 主 spec `session-sync:263-265` 的孤兒段 scenario 說
+    「之後任何一次成功的清理會刪掉它」，(b) 讓那一句永遠不成立，那是改主 spec 的保證（PM／本人），不是 d 級；
+    (iii) PR-3 之後 update 路徑也沒有 `again`，(b) 等於**所有**回合都不清，這一條不能留給 PR-3。
+    對主 spec `session-sync:245-251` 的影響：(a) 讓清理的範圍回到 `main` 的形狀（每個確認成功的回合都清），
+    MUST／MAY 的字面不變，孤兒段 scenario 照舊成立。
+    風險：新 session 的回合沒有「前一版 manifest」保護（`again is None`），與 `main` 相同（新 session 本來沒有前一版）；
+    沒有 `ModTime` 的檔名一律保留（不猜，`store.py:2767-2769` 的 `modified is None` 分支不動）。
+    → **架構師定案（(a)）**；若 PM 要改回 (b)，必須先改主 spec 的孤兒段 scenario，並補一條
+    「Drive 上的孤兒段累積風險」的評估。
+12. **（v3 新增）假 rclone 的 `FAKE_RCLONE_OMIT` 對非 `-R` 的呼叫也生效**（`tests/fakes/fake_rclone.py:443`、`:463`），
+    與它自己的文件「只影響遞迴列表，定向 `lsjson` 仍看得到」（`:19-23`）不一致。PR-2 之後
+    `tests/unit/test_segment_write.py:885` 與 `tests/unit/test_deadline_review1_744.py:154` 是靠這個副作用
+    停在「資料夾 ID 查詢」那一關（現有斷言仍成立）。**本 PR 只改 docstring 寫明現況，不動 fake**；
+    要不要把 OMIT 收斂成只影響 `-R`（那兩條測試會變成第一輪就 purge＋另存）→ **另開 d 級單，PM 排**。
 
 **沒驗到的**：`--dirs-only` 在 9,701 個 session 環境的穩定耗時（只有 53 秒這一個樣本，另一次 fast-list
 版本是約 2 分鐘）、定向查詢在該環境的穩定耗時（只有 4.1 秒一個樣本）、C-8 落地後「已在雲端的 push」的
 實際秒數、PR-3 之後 `upload_batch` 在 update 積壓下的總時長、`--stat` 以外的資料夾 ID 來源
-（§3.2 的 (c)～(e) 都沒探過，所以本設計不採用）。
+（§3.2 的 (c)～(e) 都沒探過，所以本設計不採用）、**v3**：確認 look 在真 Drive 的耗時分布（決定 60 秒夠不夠的唯一
+資料仍是 4.1 秒一個樣本）、真 rclone 的 `lsjson … --files-only --hash` 檔案項帶 `ModTime`（推論，見第 11 條）、
+壞天氣下確認階段的最壞總時長（60 秒 × 筆數）。
