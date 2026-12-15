@@ -127,7 +127,9 @@ def test_c1_mixed_fallback_conditions(world, tmp_path, monkeypatch):
     cache.push(a, [u_ok, u_no_mirror], {})
     assert _count_whole(_calls(tmp_path)[before:]) == 1
 
-    # (c2) valid mirror + in outbox -> fallback to whole listing
+    # (c2) no mirror + in outbox -> fallback to whole listing. `u_outbox` has no mirror
+    # `session.md`, so what refuses here is the "no mirror" check, not the outbox one; the
+    # outbox check itself is test_c1_outbox_entry_falls_back_to_whole_listing below.
     u_outbox = h.new_ulid()
     (a.outbox / u_outbox).mkdir(parents=True, exist_ok=True)
     before = len(_calls(tmp_path))
@@ -154,6 +156,67 @@ def test_c1_mixed_fallback_conditions(world, tmp_path, monkeypatch):
     before = len(_calls(tmp_path))
     cache.push(a, many, {})
     assert _count_whole(_calls(tmp_path)[before:]) == 1
+
+
+def test_c1_outbox_entry_falls_back_to_whole_listing(world, tmp_path, monkeypatch, capsys):
+    """C-1(c): 有效 mirror，但 outbox 內有該 ulid（目錄裡有東西）-> 退回整庫列表，這一筆不送。
+
+    `push` 的 outbox 快照（`store.outbox_ulids`）在送出之前，`_can_skip_listing` 在送出之後
+    才再看一次 outbox。這裡讓另一個行程在 `_arrived_late` 檢查完的那一刻 stage 同一筆進來
+    （快照之後、`_can_skip_listing` 之前），正是那條守門要擋下來的情境。
+    """
+    a = _machine(tmp_path, "a", monkeypatch)
+    u = _new_chunked(a, "outbox-late")
+    assert (a.mirror / u / "session.md").is_file()
+    assert not (a.outbox / u).exists()
+
+    answered = []
+    real_late = cache._arrived_late
+
+    def late_then_stage(session_id, agents, staged, paths):
+        answer = real_late(session_id, agents, staged, paths)
+        answered.append(answer)
+        if session_id == u:
+            folder = a.outbox / u             # 另一個行程此刻 stage 進來的版本
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "session.md").write_text("---\n---\n", encoding="utf-8")
+        return answer
+
+    monkeypatch.setattr(cache, "_arrived_late", late_then_stage)
+    publish.REFUSED.clear()
+    capsys.readouterr()
+    before = len(_calls(tmp_path))
+    assert cache.push(a, [u], {}) == (0, 1)
+    made = _calls(tmp_path)[before:]
+    assert answered == [False], answered
+    assert _count_whole(made) == 1, made        # 退回整庫列表，只列一次
+    assert _count_list_one(made, u) == 0, made  # 沒有走定向列表
+    err = capsys.readouterr().err
+    assert "還沒上傳成功，仍在 outbox" in err, err
+    assert f"agora-upload-failed agora:{u}" in err, err
+    assert (a.outbox / u / "session.md").is_file()   # 排隊中的那一版還在，沒有被送出去
+
+
+def test_c1_staged_entry_falls_back_to_whole_listing(world, tmp_path, monkeypatch, capsys):
+    """C-1(c): 有效 mirror，但 ulid 在 staged -> 退回整庫列表（快照在送出之後仍然擋下略過）。"""
+    a = _machine(tmp_path, "a", monkeypatch)
+    u = _new_chunked(a, "staged")
+    # 同一筆的新版本排進 outbox（`.update`：對 Drive 上已有的版本做修改），這一輪 push 送出它
+    store.stage(a, _header(u, "staged"), "## user\nv2\n", b'{"x": 2}', update=True, kind="continue")
+    assert (a.outbox / u / "session.md").is_file()
+    assert (a.mirror / u / "session.md").is_file()
+    publish.REFUSED.clear()
+    capsys.readouterr()
+    before = len(_calls(tmp_path))
+    assert cache.push(a, [u], {}) == (1, 0)
+    made = _calls(tmp_path)[before:]
+    # 這一輪送出去了、outbox 清空；staged 是送出前的快照，仍然讓略過模式退回去
+    assert not (a.outbox / u).exists()
+    # 上傳那一輪自己的 3 次列表（.update：送出前、copy 前、確認）＋ 退回的整庫列表 1 次
+    assert _count_whole(made) == 4, made
+    assert _count_list_one(made, u) == 0, made
+    # 退回整庫列表之後才不會拿 mirror 的舊版蓋掉剛送上去的新版
+    assert "v2" in (world / "agora" / "sessions" / u / "session.md").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -371,18 +434,20 @@ def test_c5_omit_plain_push_and_cloud_newer_consistency(world, tmp_path, monkeyp
         encoding="utf-8")
 
     publish.REFUSED.clear()
+    capsys.readouterr()      # 清掉前面幾輪推上去的進度訊息
     rc_new = cli.main(["push", "session", u_newer])
     err_new = capsys.readouterr().err
     assert rc_new == 8
 
     # 舊路徑（帶 --not-exist-upload 強制走整庫列表）
     publish.REFUSED.clear()
+    capsys.readouterr()      # 同一把尺：兩條路徑都比自己的那一輪
     rc_old = cli.main(["push", "session", "--not-exist-upload", u_newer])
     err_old = capsys.readouterr().err
     assert rc_old == 8
     assert "cloud-newer" in (world / "agora" / "sessions" / u_newer / "session.md").read_text(encoding="utf-8")
-    assert ("unverified" in err_new or "租約" in err_new or "衝突" in err_new)
-    assert ("unverified" in err_old or "租約" in err_old or "衝突" in err_old)
+    # C-5「stderr 一致」：兩條路徑各自那一輪的 stderr 逐字相同（先前幾輪的進度行上面已清掉）
+    assert err_new == err_old
 
 
 # ---------------------------------------------------------------------------
