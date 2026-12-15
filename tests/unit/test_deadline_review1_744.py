@@ -77,11 +77,14 @@ def test_listing_with_md5_raises_the_deadline_and_still_returns_other_errors(env
 
 def test_upload_batch_whose_confirming_listing_times_out_raises_deadline(env, monkeypatch):
     paths = store.Paths.from_env()
-    _stage(paths, data_of(1, tag=3), title="late")
-    slow(monkeypatch, "--fast-list", 6)                           # only the listings are slow
+    ulid, _ = _stage(paths, data_of(1, tag=3), title="late")
+    # After #817 the confirmation is one directed look, so a slow `--fast-list` no longer
+    # reaches it: make that look itself the call that runs out the budget.
+    slow(monkeypatch, f"sessions/{ulid}", 6)
     with pytest.raises(store.StoreError) as e:
         store.upload_batch(store.Drive(paths, deadline=dl.Deadline(2.0)), paths)
     _exactly_deadline(e)
+    assert e.value.op == "確認列表"                               # the confirmation phase ran out
     assert store.outbox_count(paths) == 1                         # nothing left the outbox unconfirmed
 
 
