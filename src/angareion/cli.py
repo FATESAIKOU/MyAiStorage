@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -229,15 +230,19 @@ def _read_body(args: argparse.Namespace) -> str:
 
 
 def _token_generation(config: Config) -> str | None:
-    """A stamp of the credential's file (#701 C-R1): changes when the token is replaced, never reads its content.
+    """A stamp of what the credential *is* (#701 C-R1, C-R18): the first 16 hex of its content's sha256.
 
-    None when the file cannot be inspected: the read then uses no validators at all.
+    The token is never kept, printed or logged: only the digest leaves this function.
+    Rewriting the same token (a re-issue that did not change the credential, a redeploy,
+    a `touch`) keeps the generation, so the read validators survive; a genuinely new
+    token changes it and clears them (C-R1's intent). None when the file cannot be read:
+    the read then uses no validators at all (C-R1: 無法確定授權世代時不使用 validator).
     """
     try:
-        stat = config.token_file.stat()
+        content = config.token_file.read_bytes()
     except OSError:
         return None
-    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+    return hashlib.sha256(content).hexdigest()[:16]
 
 
 def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: str) -> int:
@@ -794,7 +799,8 @@ def main(
         transport = UsageTransport(transport or DefaultHttpTransport(), log=FileUsageLog(config.state_dir),
                                    identity=config.identity, command=args.command)
 
-    # Stamp the token file before loading it: a token replaced in between then never gets the new stamp (#701 C-R1).
+    # Digest the token file's content before loading it: a token replaced in between then never
+    # gets the new stamp, and the same content written again keeps the read validators (#701 C-R18).
     read_generation = _token_generation(config)
     # Load the token where possible (also to mask it out of later messages).
     token = ""
