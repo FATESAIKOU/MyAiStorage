@@ -392,6 +392,14 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             if ulid in store.queued_for_trash(paths):   # M5/N10: on its way to the trash
                 raise store.StoreError(f"{agora_id} 正在刪除，不能 push")
             if skip_listing:
+                if (paths.outbox / ulid).is_dir():
+                    # #799 中-2: staged after `_can_skip_listing` had answered (another process's
+                    # `stage`, cli.py:295-298 - the mirror only catches up in the `remember` that
+                    # follows it). Drive has never confirmed this version, so the mirror is not
+                    # what to send: the whole-listing branch says exactly this at cache.py:416
+                    # (review S2-2). Its `ulid in staged` half needs no counterpart here, because
+                    # `_can_skip_listing` already refuses an id that was in the snapshot.
+                    raise store.StoreError("還沒上傳成功，仍在 outbox")   # review S2-2
                 with drive.stage("列表"):
                     look = store._directed_look(drive, ulid)
                 if look.there is None:

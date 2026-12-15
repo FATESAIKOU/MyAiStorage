@@ -544,3 +544,58 @@ def test_c7_skip_mode_offline_raise_carries_cause_and_rc(world, tmp_path, monkey
     assert err.returncode == 7, err.returncode
     assert isinstance(err.__cause__, store.StoreError), "沒有 from look.error"
     assert err.__cause__.returncode == 7
+
+
+# --- #799 中-2（C-1(h)）：略過決定之後才 stage 進 outbox ---------------------
+
+def _md5(p: Path) -> str:
+    import hashlib
+    return hashlib.md5(p.read_bytes()).hexdigest()
+
+
+def _drive_md(world: Path, ulid: str) -> str:
+    return _md5(world / "agora" / "sessions" / ulid / "session.md")
+
+
+def _inject_late_stage(monkeypatch, paths: store.Paths, ulid: str) -> None:
+    """另一個行程的 `_save`（cli.py:295-298）落在 per-id 迴圈入口（cache.py:383）。"""
+    original = store.progress
+
+    def hook(*args, **kwargs):
+        monkeypatch.setattr(store, "progress", original)
+        store.stage(paths, _header(ulid, "late"), "## user\nlate\n", b'{"x": 2}')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "progress", hook)
+
+
+def test_c1h_late_stage_in_outbox_is_not_pushed(world, tmp_path, monkeypatch, capsys):
+    """C-1(h)／審查 799 中-2：略過模式下，迴圈中途出現的 outbox 版本不算已上傳。"""
+    a = _machine(tmp_path, "a", monkeypatch)
+    ulid = _new_chunked(a, "base")
+    v1 = _md5(a.mirror / ulid / "session.md")
+    assert _drive_md(world, ulid) == v1
+
+    _inject_late_stage(monkeypatch, a, ulid)
+    assert cache.push(a, [ulid], {}) == (0, 1)
+
+    err = capsys.readouterr().err
+    assert "還沒上傳成功，仍在 outbox" in err
+    assert f"agora-upload-failed agora:{ulid}" in err
+    assert _drive_md(world, ulid) == v1
+
+
+def test_c1h_late_stage_does_not_overwrite_newer_cloud(world, tmp_path, monkeypatch, capsys):
+    """C-1(h)：同一事件下，雲端比本機新（unmanaged）時不得被 mirror 蓋回去。"""
+    a = _machine(tmp_path, "a", monkeypatch)
+    ulid = _new_chunked(a, "base")
+    path = world / "agora" / "sessions" / ulid / "session.md"
+    path.write_text(path.read_text(encoding="utf-8") + "\n## 別台寫的較新版本\n", encoding="utf-8")
+    newer = _md5(path)
+
+    _inject_late_stage(monkeypatch, a, ulid)
+    assert cache.push(a, [ulid], {}) == (0, 1)
+
+    err = capsys.readouterr().err
+    assert "還沒上傳成功，仍在 outbox" in err
+    assert _md5(path) == newer
