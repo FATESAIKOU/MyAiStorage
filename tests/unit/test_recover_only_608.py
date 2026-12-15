@@ -250,8 +250,12 @@ def test_t10_search_with_other_pending_records(env, capsys, calls_log):
     _five_others(env, capsys)
     counts = _measure(calls_log, lambda: run(capsys, "search", "session"))
     print("\n(t10 search)", dict(counts))
-    # S1 / C-7: search finishes all five. PR-2 (C-3): each record's existence check (_lost_in_cloud)
-    # is one directed look, not the whole listing it used to be (design 9.7). Per record that is
-    # 3 full (the rest of the finish, unchanged) + 1 directed, so 5 × 3 = 15 full and 5 directed.
-    # Was 20 full / 0 directed before PR-2; this pin changes on purpose.
-    assert counts == Counter({"full": 15, "directed": 5, "other": 10}), counts
+    # S1 / C-7: search finishes all five. PR-2 (C-3): each record's existence check
+    # (_lost_in_cloud) is one directed look, not the whole listing it used to be (design 9.7);
+    # before that, per record was 3 full + 1 directed + 2 copies. PR-2 (C-2) also confirms each
+    # finished record with one directed look instead of a whole listing, and (C-3) the update's
+    # `ids_after` becomes one `lsjson … --dirs-only` (the ids used to ride on that listing).
+    # Per record now: 2 full (the two pre-copy listings of the finished update, PR-3's) + 2
+    # directed (existence, confirmation) + 1 flat + 2 other (the two copies) = 7; five records:
+    # full 10, directed 10, flat 5, other 10. This pin changes on purpose.
+    assert counts == Counter({"full": 10, "directed": 10, "flat": 5, "other": 10}), counts

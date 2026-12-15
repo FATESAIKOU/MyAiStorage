@@ -47,9 +47,10 @@ def _drive_md5(world: Path, ulid: str) -> str:
 # ---------------------------------------------------------------------------
 
 def test_c1_import_path_no_whole_listing(world, tmp_path, monkeypatch):
-    """C-1（S1）：`stage`＋`remember` 一筆之後 push，cache.push 自己 0 次整庫列表。
+    """C-1（S1）：`stage`＋`remember` 一筆之後 push，整庫列表 0 次。
 
-    剩下的 1 次是 outbox 那一輪送出後的確認列（store.py:3107），它在 copy 之後；
+    PR-1 拿掉 cache.push 自己那一次；PR-2（#817）把送出後的確認也改成定向 look，
+    所以這裡不再有整庫列表。剩下的 1 次定向 look 就是送出後的確認，在 copy 之後；
     session.md 只 copy 一次，雲端就是剛送上去的那一版。
     """
     a = _machine(tmp_path, "a", monkeypatch)
@@ -63,11 +64,13 @@ def test_c1_import_path_no_whole_listing(world, tmp_path, monkeypatch):
     assert cache.push(a, [ulid], {}) == (1, 0)
     made = _calls(tmp_path)[before:]
 
-    # S1 的 outbox 那一輪（沒有 update）只有確認列 1 次；第 2 次會是 cache.push 自己的
-    assert _count_whole(made) == 1, made
+    # S1 的 outbox 那一輪（沒有 update）：cache.push 不列（PR-1）、確認也定向（PR-2）
+    assert _count_whole(made) == 0, made
+    assert _count_list_one(made, ulid) == 1, made
     first_copy = next(i for i, c in enumerate(made) if "copy" in c)
-    first_whole = next(i for i, c in enumerate(made) if "lsjson" in c and "-R" in c)
-    assert first_whole > first_copy, made       # 是送出後的確認列，不是 push 自己列的
+    first_look = next(i for i, c in enumerate(made)
+                      if "lsjson" in c and f"gdrive:sessions/{ulid}" in c)
+    assert first_look > first_copy, made       # 是送出後的確認 look，不是 push 自己列的
     # 不多傳一次：那一版 session.md 只 copy 一次
     assert _count_session_md_copies(tmp_path, ulid) == 1
     assert "import-787" in (world / "agora" / "sessions" / ulid / "session.md").read_text(encoding="utf-8")
@@ -78,7 +81,8 @@ def test_c1_append_path_no_whole_listing_and_one_copy(world, tmp_path, monkeypat
 
     設計 §1.2 的陷阱：只放寬略過判斷時，略過分支會對「這一輪剛自己傳成功的 id」再做
     一次 look 與 mirror push，而 `_push_chunked` 無條件重送整份 session.md。這裡同時
-    釘住「整庫 3 次（全是 update 自己的）」「定向 look 0 次」「session.md 只 copy 一次」。
+    釘住「整庫 2 次（送出前、copy 前的再查；確認改定向，第 3 次要 PR-3 才拿掉）」
+    「定向 look 只有確認那 1 次（不是 mirror push 的）」「session.md 只 copy 一次」。
     """
     a = _machine(tmp_path, "a", monkeypatch)
     ulid = _new_chunked(a, "append-787")
@@ -92,10 +96,10 @@ def test_c1_append_path_no_whole_listing_and_one_copy(world, tmp_path, monkeypat
     assert cache.push(a, [ulid], {}) == (1, 0)
     made = _calls(tmp_path)[before:]
 
-    # update 自己的 3 次（送出前、copy 前、確認）；第 4 次會是 cache.push 自己的
-    assert _count_whole(made) == 3, made
-    # 本輪已發布 ⇒ 沒有 look、也就沒有 mirror push
-    assert _count_list_one(made, ulid) == 0, made
+    # update 自己的 2 次（送出前、copy 前）；確認已改成定向（PR-2，#817），PR-3 再拿掉前面兩次
+    assert _count_whole(made) == 2, made
+    # 本輪已發布 ⇒ 沒有 mirror push；這 1 次 look 是送出後的確認，不是 mirror 的
+    assert _count_list_one(made, ulid) == 1, made
     assert _count_session_md_copies(tmp_path, ulid) == copies_before + 1
     # 雲端是剛送上去的那一版，不是 mirror 的舊版
     assert "v2-787" in (world / "agora" / "sessions" / ulid / "session.md").read_text(encoding="utf-8")

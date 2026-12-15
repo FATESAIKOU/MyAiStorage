@@ -105,9 +105,13 @@ def test_b_target_has_its_own_pending_first_open(env, capsys, monkeypatch, calls
     print("\n(b)", dict(counts))
     # #608 wants full == 0 here. recover_pending finishes the target's own record. Since PR-2
     # (C-3) _lost_in_cloud settles "is it there" with one directed look, so one listing became a
-    # look (4→3 full, 1→2 directed). The remaining 3 full listings are not from that check; not looked at here.
-    assert counts["full"] == 3, counts
-    assert counts["directed"] == 2, counts
+    # look (4→3 full, 1→2 directed). PR-2 (C-2) then confirms the finished record with one
+    # directed look instead of a whole listing, and (C-3) the update's `ids_after` becomes one
+    # `lsjson … --dirs-only` (the ids used to ride on that listing): 3→2 full, 2→3 directed, one
+    # flat. So the round is 2 full (the two pre-copy listings of the finished update, PR-3's),
+    # 3 directed (the existence check, that confirmation, and the open's own look), 1 flat and 2
+    # copies - pinned whole, not only the two keys the earlier round looked at.
+    assert counts == Counter({"full": 2, "directed": 3, "flat": 1, "other": 2}), counts
 
 
 @pytest.mark.parametrize("n_other", [1, 5])

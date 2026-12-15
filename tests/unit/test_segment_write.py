@@ -229,20 +229,27 @@ def test_one_bad_entry_does_not_stop_the_batch(env):
 
 
 def test_the_confirmation_checks_every_segment_not_just_session_md(env, monkeypatch):
-    """3.9: session.md is up and matches, but the listing right after does not show one
-    segment: the version is not whole, so it stays in the outbox; the next round sends just
-    that segment."""
+    """3.9, on C-2's directed confirmation (#817): session.md is up and matches, but the
+    confirmation's look does not show one segment: the version is not whole, so it stays
+    in the outbox; the next round sends just that segment."""
     paths = store.Paths.from_env()
     ulid, raw = _stage(paths, data_of(3))
     victim = raw["segments"][2]["file"]
-    monkeypatch.setenv("FAKE_RCLONE_OMIT_FILES", victim)
+    real_look = store.Drive.list_one
+
+    def missing_segment(self, looked_at, **kw):
+        files = real_look(self, looked_at, **kw)
+        files.pop(victim, None)       # what a Drive error in the confirmation looks like
+        return files
+
+    monkeypatch.setattr(store.Drive, "list_one", missing_segment)
     said: list[str] = []
 
     assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == [ulid]
 
     assert ulid in store.outbox_ulids(paths)
     assert any("段在 Drive 上缺或 md5 不符" in s for s in said), said
-    monkeypatch.delenv("FAKE_RCLONE_OMIT_FILES")
+    monkeypatch.setattr(store.Drive, "list_one", real_look)
     mark = _mark(env)
     # not an update (Drive never confirmed it) so the whole set goes again - idempotent, and
     # now every segment shows up
@@ -495,7 +502,15 @@ def test_nothing_is_cleaned_before_the_version_is_confirmed(env, monkeypatch):
     _age(env, ulid, [s["file"] for s in v1["segments"]], 7200)
     _orphan(env, ulid, "seg-0099-0000-aaaaaaaaaaaa.part", 7200)
     v2 = _update(paths, env, ulid, data_of(2, tag=7))
-    monkeypatch.setenv("FAKE_RCLONE_OMIT_FILES", v2["segments"][0]["file"])      # not whole on Drive
+    real_look = store.Drive.list_one
+
+    def missing_segment(self, looked_at, **kw):
+        # C-2 (#817): the confirmation's directed look is what says "not whole on Drive".
+        files = real_look(self, looked_at, **kw)
+        files.pop(v2["segments"][0]["file"], None)      # not whole on Drive
+        return files
+
+    monkeypatch.setattr(store.Drive, "list_one", missing_segment)
 
     assert store.upload_batch(store.Drive(paths), paths) == [ulid]
 
@@ -869,9 +884,23 @@ def test_the_folder_id_is_written_before_the_copies_and_dropped_once_confirmed(e
 
 def test_confirmation_listing_that_loses_the_folder_does_not_revive_a_purged_session(env, monkeypatch):
     """#166: another machine purges the folder before our copy and our copies re-create it; the
-    confirmation listing then loses the folder, so the round stops at the md5 check and never
-    compares IDs. The next round used to see an ordinary live folder and carry on - undoing the
-    delete. The ID written before the copies gives it away."""
+    confirmation then finds the folder gone, so the round never confirms and never compares IDs.
+    The next round used to see an ordinary live folder and carry on - undoing the delete. The
+    ID written before the copies gives it away.
+
+    Where exactly it stops today: the confirmation's directed look does not lose the folder,
+    but the `--dirs-only` ID query does, because the fake's `FAKE_RCLONE_OMIT` filters that
+    listing too (#817 note; the fake's own docstring says it should only affect `-R`, which is
+    left for its own ticket). So the round stops at the folder-ID check, not the md5 check;
+    the assertions below do not care which of the two stopped it.
+
+    What is therefore *not* covered end to end here: the confirmation look itself saying
+    「資料夾不在」. Today only `test_c2_folder_absent_says_so` (#817) sees that message, and it
+    asserts the message and that the entry stays in the outbox - not what the following round
+    does. The「下一輪不復活」half is reached through the folder-ID check instead. When the
+    fake's `FAKE_RCLONE_OMIT` is narrowed to `-R` on its own ticket (§10 item 12), this test
+    goes back to stopping at the confirmation look and the next round decides from it, so
+    whoever lands that change must re-check that this half is still exercised."""
     paths = store.Paths.from_env()
     ulid, _ = _stage(paths, data_of(2))
     store.upload_batch(store.Drive(paths), paths)
@@ -888,7 +917,8 @@ def test_confirmation_listing_that_loses_the_folder_does_not_revive_a_purged_ses
     monkeypatch.setattr(store, "_copy_batch", purge_first)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)                  # the confirmation lists no such folder
     monkeypatch.setenv("FAKE_RCLONE_OMIT_FROM", "3")
-    assert store.upload_batch(store.Drive(paths), paths) == [ulid], "round one stops at the md5 check"
+    assert store.upload_batch(store.Drive(paths), paths) == [ulid], \
+        "round one stops at the folder-ID query"
     monkeypatch.setattr(store, "_copy_batch", real)
     monkeypatch.delenv("FAKE_RCLONE_OMIT")
     monkeypatch.delenv("FAKE_RCLONE_OMIT_FROM")

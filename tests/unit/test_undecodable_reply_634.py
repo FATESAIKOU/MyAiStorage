@@ -374,7 +374,23 @@ def test_t11_c11_upload_batch_keeps_the_update_and_confirms_nothing(
     _update_session(paths, env, x, "還沒上傳的新版", data=data_of(1, tag=9))
     y, _ = _stage(paths, data_of(1, tag=7))
     before = _purges(tmp_path / "remote")
-    _reply_bytes(tmp_path, monkeypatch, b"\xff", match=RECURSIVE)
+    # Every whole listing (the update's L7 check) and the new id's confirmation look are
+    # undecodable; C-2 (#817) made that confirmation a directed look, so both replies are
+    # the same failure at the same boundary.
+    body = tmp_path / "undecodable.reply"
+    body.write_bytes(b"\xff")
+    wrapper = tmp_path / "rclone-bytes"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        f'  *"{RECURSIVE}"*|*"lsjson gdrive:sessions/{y}"*)\n'
+        f'    cat "{body}"\n'
+        "    exit 0;;\n"
+        "esac\n"
+        f'exec {sys.executable} {FAKE} "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
 
     left = store.upload_batch(store.Drive(paths), paths)
 

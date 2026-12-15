@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from agora import background, store
-from test_upload_batch import env, _stage  # noqa: F401
+from test_upload_batch import env, _kept_header, _stage  # noqa: F401
 
 
 @pytest.fixture
@@ -35,6 +35,12 @@ def test_real_hung_background_list_is_killed_and_retry_succeeds(env, monkeypatch
     monkeypatch.setattr(store, '_communicate', finite_limit)
     paths = store.Paths.from_env()
     ulid = _stage(paths)
+    # #817 (PR-2): a new session's round no longer makes a whole listing, so the hang is
+    # staged on an update round - the one place a 300 s recursive listing still runs.
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    folder = store.stage(paths, _kept_header(ulid, "改過的"), "## user\n改過的\n",
+                         b'{"v": 2}', update=True, kind="edit")
+    store.remember(paths, folder)
     store.Drive(paths).folder_id()  # establish root before enabling the gate
 
     fifo = tmp_path / 'ready.fifo'

@@ -421,22 +421,29 @@ def test_c7_protection_does_not_carry_into_the_next_round(env, capsys, monkeypat
 
 def test_c8_session_uploaded_during_the_listing_is_not_looked_up_as_missing(env, capsys, monkeypatch):
     """#610 C-8: a session in the outbox when the sync starts, whose upload finishes right after
-    a listing that does not have it: no directed look, no "cloud missing" marker."""
+    a listing that does not have it: no missing-look, no "cloud missing" marker.
+
+    Since #787 PR-2 (C-2) the upload's own confirmation is a directed look at that folder, so a
+    `list_one` spy sees it too; the round is pinned on both counts: exactly one `list_one` (that
+    confirmation) and no missing-look (`really_gone`, what `_confirm_missing` asks each round)."""
     # An empty `sessions/` on the fake Drive: a listing of "no sessions/ at all" is not a list.
     (Path(os.environ["FAKE_REMOTE"]) / "agora" / "sessions").mkdir(parents=True)
     _background(monkeypatch)
     _, sid, _ = _import(capsys)
     ulid = sid.split(":", 1)[1]
     assert ulid in store.waiting_ulids(paths())
-    looked = []
-    real_one = store.Drive.list_one
+    looked, confirmed = [], []
+    real_gone, real_one = store.really_gone, store.Drive.list_one
+    monkeypatch.setattr(store, "really_gone",
+                        lambda drive, u, say: looked.append(u) or real_gone(drive, u, say))
     monkeypatch.setattr(store.Drive, "list_one",
-                        lambda self, u, **k: looked.append(u) or real_one(self, u, **k))
+                        lambda self, u, **k: confirmed.append(u) or real_one(self, u, **k))
     restore = _wrap_drive(monkeypatch, list_hook=lambda: background.run(paths()))
     store.sync(paths())
     restore()
     assert ulid not in store.waiting_ulids(paths()), "precondition: the upload finished during the listing"
-    assert ulid not in looked
+    assert looked == [], "the sync made a missing-look for a session the upload finished"
+    assert confirmed == [ulid], "the one list_one is the upload's confirmation (C-2), nothing else"
     assert store.Index(paths()).cloud_has(ulid)
 
 

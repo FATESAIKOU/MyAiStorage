@@ -208,8 +208,8 @@ def test_c1_staged_entry_is_published_once_and_not_pushed_again(world, tmp_path,
     方向改了（#787 C-1）：以前「在 push 開始的快照裡」是退回整庫列表的理由，理由是
     「退回整庫才不會用 mirror 的舊版蓋掉剛送上去的新版」；現在的理由是「這一輪已發布
     ⇒ 不做 look、也不做 mirror push」（H1 已在它離開 outbox 前驗過 md5，而
-    `_push_chunked` 會無條件重送整份 session.md）。剩下的整庫列表只有 update 自己那
-    3 次（送出前、copy 前、確認），cache.push 自己 0 次。
+    `_push_chunked` 會無條件重送整份 session.md）。剩下的整庫列表是 update 自己那 2 次
+    （送出前、copy 前；PR-3 才拿掉）、定向 look 1 次（確認，C-2），cache.push 自己 0 次。
     """
     a = _machine(tmp_path, "a", monkeypatch)
     u = _new_chunked(a, "staged")
@@ -224,10 +224,11 @@ def test_c1_staged_entry_is_published_once_and_not_pushed_again(world, tmp_path,
     made = _calls(tmp_path)[before:]
     # 這一輪送出去了、outbox 清空
     assert not (a.outbox / u).exists()
-    # update 自己那 3 次；第 4 次會是 cache.push 自己的（#787 C-1 之後沒有了）
-    assert _count_whole(made) == 3, made
-    # 本輪已發布 ⇒ 沒有 look、沒有 mirror push（也就沒有第二次 session.md 的 copy）
-    assert _count_list_one(made, u) == 0, made
+    # update 自己的 2 次整庫列表（送出前、copy 前；PR-3 才拿掉）；確認（C-2）改定向 1 次；
+    # cache.push 自己不再列整庫（#787 C-1）
+    assert _count_whole(made) == 2, made
+    # 本輪已發布 ⇒ 沒有第二次 look、沒有 mirror push（也就沒有第二次 session.md 的 copy）
+    assert _count_list_one(made, u) == 1, made
     # 雲端是剛送上去的新版，不是 mirror 的舊版
     assert "v2" in (world / "agora" / "sessions" / u / "session.md").read_text(encoding="utf-8")
 
