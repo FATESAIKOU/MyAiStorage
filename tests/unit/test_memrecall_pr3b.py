@@ -132,7 +132,11 @@ HOLDER = ("import sys\nfrom pathlib import Path\nfrom memrecall.store import Ind
 def _start_holder(state, ready):
     holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(state), str(ready)],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    if not select.select([holder.stdout], [], [], 30)[0]:       # handshake with a hard limit
+    # `poll`, not `select`: `select()` refuses a descriptor >= FD_SETSIZE, and the whole suite in
+    # one process (#823) can hand this child's stdout a number above 1024. Same 30 s hard limit.
+    ready_watch = select.poll()
+    ready_watch.register(holder.stdout, select.POLLIN)
+    if not ready_watch.poll(30_000):                            # handshake with a hard limit
         holder.kill()
         holder.wait()
         pytest.fail("lock holder never became ready")
