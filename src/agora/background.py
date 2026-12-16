@@ -12,9 +12,11 @@ Nothing it does reaches the terminal that started it: its output goes to
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 from agora import publish_results, store
 from agora.deadline import Deadline
@@ -26,6 +28,7 @@ FINISHED = "foreground"      # ran right here, and there is nothing left
 DEADLINE = "deadline"        # (inline) the caller's deadline ran out before the outbox was empty (#744 C-22)
 FAILED = "failed"            # could not start, or (inline) did not get through
 OWNER_MISMATCH = "owner-mismatch"   # #728 C-5: a running uploader holds the lease as another owner
+RATE_LIMITED = "rate-limited"       # #744 C-35: Drive is in a back-off window; no uploader was started, the entries wait
 OWNER_PREFIX_V1 = "agora-uploader-owner/1"   # `<owner>`: what an uploader before #826 PR-H left; read, never written
 OWNER_PREFIX = "agora-uploader-owner/2"      # `<owner> <host>` (#826 C-H2)
 
@@ -109,6 +112,20 @@ def _waiting(paths: store.Paths) -> set[tuple[str, str | None]]:
     return versions | {(ulid, "trash") for ulid in store.queued_for_trash(paths)}
 
 
+def _until(hold) -> str:
+    return datetime.fromtimestamp(math.ceil(hold.next_retry_at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stop_if_limited(paths: store.Paths) -> bool:
+    """C-54: the back-off window is open, so the uploader has nothing it may do: say so once and stop."""
+    hold = store.rate_hold(paths)
+    if hold is None:
+        return False
+    print(f"[agora] 遠端限流中，到 {_until(hold)} 再試；剩下 {len(_waiting(paths))} 筆留在 outbox",
+          file=sys.stderr, flush=True)
+    return True
+
+
 def process_trash_queue(paths: store.Paths, drive: store.Drive) -> None:
     """Move the queued sessions to the Drive trash (design「背景刪除」).
 
@@ -121,6 +138,8 @@ def process_trash_queue(paths: store.Paths, drive: store.Drive) -> None:
     up the ones behind it.
     """
     for ulid in sorted(store.queued_for_trash(paths)):
+        if store.rate_hold(paths) is not None:
+            return                      # C-54: in a back-off window every purge would be refused; the rest wait quietly
         try:
             store.delete_session(paths, drive, ulid,
                                  never_confirmed=store.queue_never_confirmed(paths, ulid))
@@ -147,6 +166,7 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
     paths = paths or store.Paths.from_env()
     print("[agora] 背景上傳開始", file=sys.stderr, flush=True)
     held = True       # F1: a run that never got the lock has no "剩下" to report
+    limited = False
     while True:
         lock = store.hold_upload_lock(paths)
         if lock is None:
@@ -162,15 +182,21 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
             seen = None
             while (waiting := _waiting(paths)) and waiting != seen:
                 seen = waiting  # nothing new since the last round: it is failing, stop
+                if limited := _stop_if_limited(paths):   # C-54: asked before and after each call to Drive,
+                    break                                #   so a window that opens mid-run ends the run
                 drive = store.Drive(paths, deadline=deadline)
                 store.push_outbox(drive, paths, notices=notices)   # outbox first, then
+                if limited := _stop_if_limited(paths):
+                    break
                 process_trash_queue(paths, drive)   # the trash queue
+                if limited := _stop_if_limited(paths):
+                    break
         finally:
             _clear_owner(lock)
             lock.close()      # closing the file is what lets the flock go
         left = _waiting(paths)
-        if not left or left == seen:
-            break               # empty, or the same ones that just failed: leave them be
+        if limited or not left or left == seen:
+            break               # empty, in a back-off window, or the same ones that just failed: leave them be
     # stderr, like every progress line: stdout carries the ids and nothing else
     if held:
         print(f"[agora] 背景上傳結束，剩下 {len(_waiting(paths))} 筆", file=sys.stderr, flush=True)
@@ -194,9 +220,22 @@ def _owner_differs(paths: store.Paths) -> bool:
         return False
 
 
+_said_limited = False
+
+
+def _say_limited_once(hold) -> None:
+    """C-60: one line per process, whatever the number of ids that were saved."""
+    global _said_limited
+    if _said_limited:
+        return
+    _said_limited = True
+    print(f"[agora] 遠端限流中，這筆留在 outbox，到 {_until(hold)} 之後的下一個指令會送", file=sys.stderr, flush=True)
+
+
 def start(paths: store.Paths | None = None, *, deadline: Deadline | None = None) -> str:
-    """Hand the outbox to a detached uploader: STARTED, FINISHED, FAILED, OWNER_MISMATCH (#728)
-    or DEADLINE (#744 C-22: an inline run's `deadline` ran out; the entries are still waiting).
+    """Hand the outbox to a detached uploader: STARTED, FINISHED, FAILED, OWNER_MISMATCH (#728),
+    DEADLINE (#744 C-22: an inline run's `deadline` ran out; the entries are still waiting) or
+    RATE_LIMITED (#744 C-35: a back-off window is open, nothing was started, the entries wait).
 
     `AGORA_UPLOAD=inline` runs the very same code in the foreground instead, which is
     what the unit tests use: they assume Drive already has the session when the command
@@ -218,6 +257,10 @@ def start(paths: store.Paths | None = None, *, deadline: Deadline | None = None)
         _trim_log(paths)     # P7: rewriting the file under a running uploader loses lines
     elif _owner_differs(paths):
         return OWNER_MISMATCH    # #728 C-5: best effort; nothing is spawned, the entry stays in the outbox
+    hold = store.rate_hold(paths)    # C-60: after the owner check, so exit 7 still wins; before the Popen
+    if hold is not None:
+        _say_limited_once(hold)
+        return RATE_LIMITED
     try:
         with open(paths.state / "upload.log", "ab") as log:
             # env=None: the caller's AGORA_* settings must reach the child, or a test

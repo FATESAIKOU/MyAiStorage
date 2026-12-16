@@ -36,6 +36,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agora import backoff
 from agora import header as h
 from agora.deadline import Deadline
 
@@ -95,6 +96,22 @@ class DeadlineExceeded(StoreError):
         self.budget = budget
         self.elapsed = elapsed
         self.holder = holder              # who held the upload lock, when the wait for it ran out (#777 C-9)
+
+
+class RateLimited(StoreError):
+    """Drive said "too many requests", or this state directory already knows it did (#744 PR-C0, C-26).
+
+    A plain `StoreError` in C0, so every caller keeps the path it has for "Drive failed" - and that
+    is safe because of what this is not: `returncode` is always None (rclone's own status and words
+    stay in `__cause__`, never in the message), so no `rc == 3` or "directory not found" check can read
+    a rate limit as "it is not there" (C-53). Two sources, one type: the gate in `Drive._run` (no
+    rclone was started) and a run that was just limited (the record was written first).
+    """
+
+    def __init__(self, hold: "backoff.Hold"):
+        when = datetime.fromtimestamp(math.ceil(hold.next_retry_at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        super().__init__(f"遠端限流中，{when} 之後再試")
+        self.hold = hold
 
 
 class PushTerminated(BaseException):
@@ -729,6 +746,17 @@ OFFLINE_WORDS = ("no such host", "network is unreachable", "connection refused",
                  "i/o timeout", "tls handshake timeout")
 
 
+def backoff_for(paths: Paths) -> "backoff.Backoff":
+    """The back-off record that guards `paths.state` (C-27); `AGORA_NOW` is its clock."""
+    return backoff.Backoff(paths.state, lambda: backoff.scope_key(paths.config / "rclone.conf"),
+                           wall=now)
+
+
+def rate_hold(paths: Paths) -> "backoff.Hold | None":
+    """The back-off window of this state directory, if one is open now (C-35, C-54)."""
+    return backoff_for(paths).check()
+
+
 def classify(err: StoreError) -> str:
     """"deadline" | "offline" | "not-found" | "other" - what a failed rclone run means."""
     if isinstance(err, DeadlineExceeded):
@@ -741,6 +769,29 @@ def classify(err: StoreError) -> str:
         if any(word in low for word in OFFLINE_WORDS):
             return "offline"
     return "other"
+
+
+#: C-61: stderr words that say Drive is limiting the rate (unverified against a real rclone: the
+#: words come from the API's own error names). Not in `classify`, which keeps filing them under
+#: "other" until PR-C1; only `Drive._run` reads these, to decide whether to back off.
+RATE_WORDS = ("ratelimitexceeded", "rate_limit_exceeded", "rate limit exceeded", "too many requests",
+              "error 429", "http 429", "status code 429", "quota exceeded for quota metric")
+#: Quota words that mean waiting will not help: never a back-off.
+NOT_RATE_WORDS = ("storagequotaexceeded", "downloadquotaexceeded", "dailylimitexceeded")
+
+
+def _rate_limited(returncode: int, stderr_tail: str) -> bool:
+    """C-61: a failed rclone run that Drive answered with a rate limit, and with nothing else.
+
+    Not found (rc=3, "directory not found") wins; so do the offline words, so a message that says both
+    stays "offline" as `classify` has it; so do the quota words that waiting cannot fix.
+    """
+    if returncode == 0 or returncode == 3:
+        return False
+    low = stderr_tail.lower()
+    if "directory not found" in low or any(word in low for word in OFFLINE_WORDS + NOT_RATE_WORDS):
+        return False
+    return any(word in low for word in RATE_WORDS)
 
 
 class _Files(dict):
@@ -760,13 +811,16 @@ class _Files(dict):
 class Drive:
     """Thin wrapper over rclone. Never reads the token; rclone refreshes it."""
 
-    def __init__(self, paths: Paths, *, deadline: Deadline | None = None):
+    def __init__(self, paths: Paths, *, deadline: Deadline | None = None, bypass_backoff: bool = False):
         self.paths = paths
         self.deadline = deadline
+        self.bypass_backoff = bypass_backoff     # `agora lease` still calls Drive in a back-off window (C-58)
+        self.created_at = now()
         self.rclone = os.environ.get("AGORA_RCLONE", "rclone")
         self.conf = paths.config / "rclone.conf"
         self.settings_file = paths.config / "config.json"
         self.stage_now = None            # the push phase in force, see `stage` (#777 C-2)
+        self._backoff: backoff.Backoff | None = None
         self.fetched = 0                  # downloads so far: pull tells a skip from a pull (P3)
         self.settings = json.loads(self.settings_file.read_text()) if self.settings_file.exists() else {}
 
@@ -790,6 +844,13 @@ class Drive:
         if self.deadline is not None and self.deadline.expired():
             raise _deadline_error(self.deadline, stage or self.stage_now)
 
+    @property
+    def backoff(self) -> "backoff.Backoff":
+        """The back-off record of this state directory; nothing is read until a call needs it (C-62)."""
+        if self._backoff is None:
+            self._backoff = backoff_for(self.paths)
+        return self._backoff
+
     def known_root(self) -> str | None:
         """Return the configured root ID without changing settings or contacting Drive."""
         if not isinstance(self.settings, dict):
@@ -804,7 +865,11 @@ class Drive:
         deadline = self.deadline
         if deadline is not None and deadline.expired():     # C-3: before anything, rclone not started
             raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone"))
-        cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false"]
+        if not self.bypass_backoff:
+            hold = self.backoff.check()      # C-29: before folder_id(), whose mkdir/lsjson are calls too
+            if hold is not None:
+                raise RateLimited(hold)
+        cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false", *backoff.rclone_retry_flags()]
         if root:
             try:
                 cmd += ["--drive-root-folder-id", self.folder_id()]
@@ -815,6 +880,8 @@ class Drive:
         call_limit = rclone_call_limit(args[0] if args else None)
         limit = min(timeout, call_limit) if timeout is not None else call_limit
         deadline_is_limit = False
+        # C-58: a bypassing drive (`agora lease`) is one wave for its whole life
+        started_at = self.created_at if self.bypass_backoff else now()
         if deadline is not None:
             remaining = deadline.remaining()
             deadline_is_limit = remaining <= limit
@@ -844,8 +911,14 @@ class Drive:
                 err = proc.stderr.decode("utf-8")   # a failed run must be readable too (#634 C-3)
             except UnicodeDecodeError:
                 raise StoreError(_UNREADABLE_REPLY) from None
-            raise StoreError(f"rclone {args[0]} 失敗（rc={proc.returncode}）：{err.strip()[-300:]}",
-                             returncode=proc.returncode)
+            failure = StoreError(f"rclone {args[0]} 失敗（rc={proc.returncode}）：{err.strip()[-300:]}",
+                                 returncode=proc.returncode)
+            if _rate_limited(proc.returncode, err.strip()[-300:]):
+                # C-30: remember it first, so the next call - ours or another process's - waits
+                hold = self.backoff.failed(started_at=started_at, hint_seconds=backoff.parse_hint(err))
+                raise RateLimited(hold) from failure
+            raise failure
+        self.backoff.succeeded(started_at=started_at)
         self.check_deadline()
         # rc=0: stderr is not read at all - a bad byte there must not fail a working run
         # (#634 C-18). Show it one day with "replace", for diagnosis only.
