@@ -377,7 +377,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **模組**：`agora_cli`（唯讀子行程包裝、`--no-sync`、credscan 子行程包裝）、`store`（SQLite 單檔：`nodes`／`edges`／`chunks`＋FTS5，`meta.schema_version` 不符即重建，0600、不放 `/tmp`；PR-2 起 role 改存 `node_roles` 多 role 全存）、`indexer`（版本鍵增量、單輪 `show` 上限與 `deferred` 續取〔預設 20〕、刪除標記、credscan 閘）、`graph`（E1～E4 派生、無環保證、角色樹）、`retrieve`（`Retriever` Protocol＋`FtsGraph`）、`cli`。
 - **公開介面**：指令 `memrecall = "memrecall.cli:main"`：`find`、`neighbors`、`index`、`status`；退出碼 0（含空陣列）／2 用法錯／3 記憶層不可用（fail-open）。技能 `skills/session-recall/SKILL.md`。
 - **邊界**：圖索引是派生資料，可由 agora 內容完整重建，單向 agora→索引，永不回寫；memrecall 自己不寫任何 session、不加任何 tag（#462／D-29 的 merge 產物依既有決定帶 `role:R`，索引器容受）。agora 本身不新增指令與 header 欄位（可選 d 單：`search --json` 加 `parents`）。
-- **#833 索引範圍（設計 v2，待非作者再審；D-833-1）**：`index` 只對範圍（角色樹與／或指定 ULID）`show`；範圍由列表的 `tags`／`parents` 算（`scope.members`，軟刪節點當橋），範圍外不進索引，退出範圍硬刪；`meta.index_scope`／`index_scope_rule` 記範圍，換範圍重建；J-2 的規則切換點是 `scope.ROLE_RULE`。見 `docs/design-notes/833-memrecall-index-scope.md`。
+- **#833 索引範圍（設計 v3，待非作者再審；D-833-1）**：`index` 只對範圍（角色樹與／或指定 ULID）`show`；範圍由列表的 `tags`／`parents` 算（`scope.members`，軟刪節點當橋），範圍外不進索引，退出範圍以 `store.descope` 刪（保留子節點的 E1）；`meta.index_scope`／`index_scope_rule` 記範圍，換範圍重建；J-2 的規則切換點是 `scope.ROLE_RULE`。見 `docs/design-notes/833-memrecall-index-scope.md`。
 - 範圍：以上尚未實作；模組行數待 PR-1 之後補。總圖正本三節（模組地圖、依賴方向、公開介面清單）已同步列入 memrecall；本節是摘要。
 
 ## #744 遠端讀寫的期限與退避（設計已核准、未實作）

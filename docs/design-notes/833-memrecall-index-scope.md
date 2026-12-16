@@ -1,9 +1,9 @@
-# #833 `memrecall index` 的唯讀範圍參數（設計 v2）
+# #833 `memrecall index` 的唯讀範圍參數（設計 v3）
 
 - 工單：MyAiStorage#833（c）。來源：PMO 12-16 裁定 (a)（MyPMO#730 N1 驗收前置）：加唯讀範圍參數，全庫索引在這之前一律不跑。
-- 寫法：作者模式（架構師親寫）；核准要非作者審查（照 §10 的架構清單）。v1（6b439645）經審查（`REVIEW-833-design.md`）要修，v2 逐條處理，對照表在 §12。
+- 寫法：作者模式（架構師親寫）；核准要非作者審查（照 §10 的架構清單）。v1（6b439645）經審查（`REVIEW-833-design.md`）要修，v2（e691d056）逐條處理，對照表在 §12；v2 經複審（`REVIEW-833-design-2.md`）要修，v3 的對照在 §13。
 - 依據：#738 設計 `docs/design-notes/738-memrecall.md`（C-1～C-30、C-D1～C-D6、R-11、R-14）與現行 `src/memrecall`。
-- 契約編號 C-1～C-18 是 #833 自己的；引用 #738 的一律寫成「#738 C-22」。
+- 契約編號 C-1～C-19 是 #833 自己的；引用 #738 的一律寫成「#738 C-22」。
 
 ## 0. 判斷點（PM 已決）
 
@@ -84,7 +84,8 @@ memrecall index [--once] [--dry-run] --all
 ### 2.3 範圍的正規字串與規則
 
 - `scope.canonical()`：`all`，或排序、去重後的 `role:<id>`／`ulid:<ULID>` 以逗號連接（例：`role:a,role:b,ulid:01J…`）。
-- 寫進索引的兩個 meta 鍵：`meta.index_scope`（正規字串）與 `meta.index_scope_rule`（`full` 或 `ancestors`，即 `scope.ROLE_RULE`）。兩個鍵**在建檔的同一個交易裡**和 `schema_version` 一起寫（§4，L-2）。
+- 寫進索引的兩個 meta 鍵：`meta.index_scope`（正規字串）與 `meta.index_scope_rule`。兩個鍵**在建檔的同一個交易裡**和 `schema_version` 一起寫（§4，L-2）。
+- `index_scope_rule` 只在範圍含 `role:` 項目時有意義：這時寫 `scope.ROLE_RULE`（`full` 或 `ancestors`）；`all` 與只有 `ulid:` 的範圍寫 `-`。重建判斷（§4 C-26 列）也只在範圍含 `role:` 時比規則，所以舊檔（缺鍵＝`all`、`-`）跑 `--all` 不會重建，以後切 `ROLE_RULE` 也不會讓 `--all`／`--only` 的索引白白重建（複審低-3）。
 
 ### 2.4 `status`／`find`／`neighbors` 的標示
 
@@ -102,6 +103,7 @@ memrecall index [--once] [--dry-run] --all
 
 - 只讀一次列表、算出範圍 M，不 `show`、不開索引檔（也不建）、不取鎖。
 - stdout 印 `in_scope: <n>`，接著每行一個 ULID（排序）；exit 0。
+- 因為不開索引檔，dry-run **不含軟刪的橋**（§3.1 第 2 步）：`in_scope` 是「乾淨狀態下的範圍」，真實一輪在有軟刪橋時可能更大（多出橋下游還在索引裡的節點）。N1 之前要看的就是這個數（複審低-2）。
 - 列表失敗→exit 3；範圍不合法→exit 2。
 
 ### 2.6 `index` 的 stdout
@@ -119,22 +121,30 @@ memrecall index [--once] [--dry-run] --all
 2. **組出圖**（純資料，`scope.members` 的輸入）：
    - 列表中 `missing_in_cloud` 不為 true 的列，每列取 roles（`graph.roles_of(tags)`）與 E1（`graph.derive_e1(ulid, parents)`）。
    - 再加上索引裡**軟刪中**（`state=deleted`、還在 #738 C-D3 的 30 天保留期內）、而且這一輪不在上一項的節點：它的 roles 取 `node_roles`，E1 取 `edges` 表的 `derive` 邊。它們只當作**橋**，讓連通性不因「某列暫時不在列表」而斷（中-2）。它們自己的內容與狀態照 C-D3，不會因此被 `show`。
-3. **參與計算的列**＝第 2 步第一項的列（`missing_in_cloud` 的列不算）。範圍不是 `all`、而其中任一列沒有 `parents` 鍵或值不是 list → `scope.ScopeError`。這個錯在**寫任何東西之前**丟出（包括 `last_run_at`／`last_run_ok`），exit 3，stderr `memrecall: agora listing has no parents; a scoped index needs a newer agora`（L-7）。
+3. **參與計算的列**＝第 2 步第一項的列（`missing_in_cloud` 的列不算）。範圍含 `role:` 項目（只有 `ulid:` 的範圍用不到 `parents`，不檢查；複審低-4）、而其中任一列沒有 `parents` 鍵或值不是 list → `scope.ScopeError`。這個錯在**寫任何東西之前**丟出（包括 `last_run_at`／`last_run_ok`），exit 3，stderr `memrecall: agora listing has no parents; a scoped index needs a newer agora`（L-7）。
 4. **規則（J-2 的單一切換點）**：`scope.ROLE_RULE = "full"`。
    - `"full"`：`graph.role_tree(R, nodes, e1)`，即帶 R 的節點，加上經 E1（雙向）、只走過「沒有 tag 或帶 R」的節點能到的節點。
    - `"ancestors"`：`graph.role_ancestors(R, nodes, e1)`（新的純函式），即帶 R 的節點，加上沿 E1 **只往父的方向**、只走過同樣 compliant 節點能到的節點。
    - 切換只要改這個常數：測試把兩個規則都參數化跑；`meta.index_scope_rule` 不同就重建（J-4），舊規則的內容不會殘留。
 5. `M = ⋃_R rule(R) ∪ {--only 且在列表中的 ULID}`；範圍是 `all` 時 M＝第 2 步的全部列。
+   - M 會含軟刪的橋（它們沒有列）。**`in_scope`、`show` 候選、退出範圍的判斷，一律用 `M_listed = M ∩ 列表中非 missing 的列`**；橋只參與連通性（複審低-1）。
 6. 成員判斷只吃純資料：`scope.members(nodes: Mapping[str, graph.NodeInfo], e1: list[graph.Edge], scope) -> set[str]`。把列與軟刪節點組成這份資料的是 indexer（它本來就讀列表與 store）；`scope` 不碰 store，也不碰列的 dict（中-3 (b)）。
 
 ### 3.2 每一輪怎麼處理
 
+**順序寫死**（複審低-1）：列表 → 第 1 步的 C-D3 標記（軟刪寫進 `nodes.state`）→ 依 §3.1 算 M（這時才讀得到本輪剛軟刪的節點，把它當橋）→ 第 2 步退出範圍 → 第 3 步取內容 → 第 4 步邊。若先算 M、後標軟刪，本輪剛從列表消失的橋還是 `active`、又沒有列，會被漏掉，下游當輪被誤刪（C-8 會紅）。
+
 1. **刪除**（#738 C-D3，只在整份列表讀成時才做，§3.1 第 1 步已保證）：節點的列不在列表、或是 `missing_in_cloud` → 照 C-D3 軟刪（保留 30 天），**不論在不在 M**。
    - 優先序寫死：C-D3 先判，所以「在列表但 `missing_in_cloud`」的列一律走軟刪，不走下一步的硬刪。這些內容本來就是在範圍內時合法讀到的，保留規則與全庫索引一致（中-2 的優先序問題）。
-2. **退出範圍**：節點的列**在**列表、不是 `missing_in_cloud`、但不在 M → **立刻硬刪**（`store.hard_delete`：chunks、FTS、node_roles、refs、相關的邊），計入 `descoped`。
+2. **退出範圍**：節點的列**在**列表、不是 `missing_in_cloud`、但不在 M → **立刻用 `store.descope(ulid)` 刪掉**，計入 `descoped`。`descope` 與 #738 的 `hard_delete` 不同，**只刪這個節點自己的資料**（複審中-1）：
+   - 刪：它的 chunks、FTS 列、`node_roles`、`refs`（`src=` 它）、`nodes` 列，以及 `src=` 它的所有邊（它自己的 E1、以它為起點的衍生邊）。
+   - **保留**：別的節點指向它的 `derive` 邊（`dst=` 它、`kind='derive'`，例如範圍內的子 P2→P1）。它們是子節點自己的 E1，只在子節點被 `show` 時才會重寫；刪了之後子節點內容沒變就不會補回。保留的同時把這些邊的 `evidence` 改成 NULL：dst 已經在範圍外，與 §3.2 第 4 步「dst 不在 M 的 E1 存 NULL」一致。
+   - 指向它的衍生邊（`succeeds`／`cites`／`ticket`，`dst=` 它）也刪：這些由 `rebuild_edges` 每輪從零重算（`store.apply_derived`），它不是節點，就不會再被算出來。
+   - #738 的 `hard_delete`（C-D3 保留期滿）不改，它的 `dst=` 刪除是 #738 既有的行為，不在本單範圍。
    - 退出範圍是**連通性**的後果，不只看這個節點自己的 tag：橋斷了，橋後面的節點一起退出。
    - 列「暫時不在列表」不會觸發這一步：那一列走第 1 步軟刪，同時在 §3.1 第 2 步當作橋，下游照樣連得上（中-2）。
    - 會觸發這一步的只有列表上的真實變化（tag、parents 改了，或橋那一列變成 `missing_in_cloud`、保留期滿被硬刪）。這時重新 `show` 的成本，也就是名額內逐輪補回，是可以接受的代價。
+   - **例外窗口**（複審低-4）：已在第 1 步軟刪的節點，即使同時已不在範圍內，也照 C-D3 留到保留期滿才硬刪。這是「範圍外內容不留」唯一的例外，內容是它在範圍內時合法讀到的，最多多留 30 天。
 3. **取內容只看 M**：`_choose_fetches` 與逐列迴圈只走 M 裡的列。範圍外的列：
    - 一次 `show` 都不呼叫；
    - 沒有節點、沒有 title／tags、沒有 chunks、不進 FTS（J-3）；
@@ -165,10 +175,10 @@ memrecall index [--once] [--dry-run] --all
 
 | 模組 | 改動 | 職責 | 不做 |
 |---|---|---|---|
-| `graph.py` | 搬入 `roles_of(tags)`（原 `indexer.roles_of`，indexer 改 import）；新增公開的 `parse_ulid(text) -> str`（格式不合法丟 `ValueError`，`retrieve.parse_ulid` 改成包它並轉 `QueryError`）；新增 `role_ancestors(role, nodes, e1)` | 與 id、role、圖有關的純函式，各只留一份（中-3 (b)） | 不讀檔 |
+| `graph.py` | 搬入 `roles_of(tags)`（原 `indexer.roles_of`，indexer 改 import）；新增公開的 `parse_ulid(text) -> str`（格式不合法丟 `ValueError`，`retrieve.parse_ulid` 改成包它並轉 `QueryError`）；新增 `role_ancestors(role, nodes, e1)` | 與 id、role、圖有關的純函式。`roles_of` 與**驗證版**的 ULID 解析各只留一份（`graph.parse_ulid`）；只剝 `agora:` 前綴的小函式仍有兩份（`agora_cli.ulid_of`、`graph._ulid`），因為 `agora_cli` 依 `ALLOWED` 不能 import `graph`（複審低-5） | 不讀檔 |
 | `scope.py`（新，純函式，估 100～150 行） | 新增 | `Scope`（roles、only、all）；`ROLE_RULE`；`from_args`、`from_env`（§2.1、§2.2 的驗證，ULID 用 `graph.parse_ulid`）；`canonical()`；`members(nodes, e1, scope)`；`parse_canonical(text) -> Scope`（給 retrieve 判斷 `covers_role`）；`ScopeError` | 不讀檔、不碰 store、不碰列的 dict、不呼叫 agora |
 | `indexer.py` | `run_index(store, cli, *, scope, …)`：`scope` 是**必填關鍵字** | 把列與軟刪節點組成 `nodes`／`e1`、呼叫 `scope.members`、退出範圍硬刪、只對 M 選名額與 `show`、`evidence` 的 NULL 規則；`dry_run_scope(cli, scope)` | 不決定預設範圍 |
-| `store.py` | `SCOPE_META`、`SCOPE_RULE_META`；`Store(state_dir, …, scope: tuple[str, str] \| None = None)`：寫入端傳 `(canonical, rule)`，和 meta 不同就走 C-26 重建；新檔在同一個交易寫 schema_version 與兩個範圍鍵 | 只存字串 | 不解析範圍 |
+| `store.py` | `descope(ulid)`（§3.2 第 2 步：只刪該節點自己的資料，保留別人指向它的 `derive` 邊並把 evidence 改 NULL）；`SCOPE_META`、`SCOPE_RULE_META`；`Store(state_dir, …, scope: tuple[str, str] \| None = None)`：寫入端傳 `(canonical, rule)`，和 meta 不同就走 C-26 重建；新檔在同一個交易寫 schema_version 與兩個範圍鍵 | 只存字串 | 不解析範圍 |
 | `retrieve.py` | `Found` 加 `index_scope`；render 加標示；`ScopeExcluded`（獨立例外） | 讀兩個 meta 鍵；用 `scope.parse_canonical` 判斷 role 是否在範圍內 | 不寫 |
 | `cli.py` | `index` 的 `--role`／`--only`／`--all`／`--dry-run`；環境變數；取鎖前驗；`status` 多兩行；`ScopeExcluded` 的 handler | 組合 | — |
 | `tests/unit/test_memrecall_deps.py` | `ALLOWED` 加 `"scope": {"graph"}`；`indexer`、`retrieve`、`cli` 各加 `scope` | — | — |
@@ -196,15 +206,16 @@ memrecall index [--once] [--dry-run] --all
 | C-5 | 範圍內的召回與走訪（`full`）：`find "<P1 的片段>"` 命中 P1；`find --from P1 --hops 1` 經 E1 雙向找到 A 與 F（#738 C-9）。另建一個 `--all` 的索引，比較兩邊：兩端都在 M 的邊的集合（`edge_rows`）相同，`dropped` 只比 `role == R` 的列且相同。fixture 另加一條跨 role 的 E1：`P3`(R) fork 自 `O1`(Q)。P3 本身帶 R，所以在 M；O1 不在 M。時鐘一致時，兩邊的邊仍相同（期望照 `role_tree` 算好寫死） | 把規則改成 `ancestors` 而沒改期望即紅 |
 | C-6 | 名額：`MEMRECALL_MAX_SHOW_PER_RUN=1`，M 有 4 列 → 第一輪 `show` 1 次而且是 M 裡的；範圍外的列沒有 `deferred` 節點；4 輪之後 M 全部 `active` | 名額算進範圍外的列即紅 |
 | C-7 | 退出範圍是連通性的後果：第一輪建好；第二輪把 P2 的 tag 改成 `role:Q`（列還在）→ `full` 時 P2 **與 F** 都被硬刪（node、chunks、FTS、node_roles、refs、邊都不見），stdout `descoped: 2`，兩者的 `show` 次數不增；`ancestors` 時只有 P2（F 本來就不在 M），`descoped: 1`。另一案把 P2 的 tag 拿掉（變成無 tag）→ `full` 時 F 仍連得到，`descoped: 0`；`ancestors` 時 P2 已不是任何 R 節點的祖先，`descoped: 1`（中-1） | 只看節點自己的 tag、或改成軟刪即紅 |
+| C-19 | 退出範圍不刪子節點的 E1（複審中-1）：`full`，第一輪建好；第二輪把 **P1**（P2 的父）的 tag 改成 `role:Q` → P1 被 descope（`descoped` 計入 P1 與 A；A 只經 P1 連到 R），而 `edges` 裡 `P2→P1`（`derive`）**還在**、`evidence` 是 NULL；第三輪把 P1 的 tag 改回 R → P1、A 重新 `show`，**P2 的 `show` 次數不增**，`P2→P1` 仍在，`find --from P2 --hops 1` 找得到 P1 | 用 `hard_delete`（`dst=` 一起刪）即紅 |
 | C-8 | 橋暫時不在列表（中-2；`full`）：fixture 改成 `F←B←P1(R)`（B 無 tag）；第一輪建好；第二輪假 agora 的列表少了 B → B 照 C-D3 軟刪；F **不**被硬刪（`descoped: 0`，F 的 chunks 還在）；第三輪 B 回來 → B 標回 active，F 的 `show` 次數不增 | 成員計算不把軟刪節點當橋即紅 |
-| C-9 | 換範圍（J-4）：先 `--role R` 建好；再跑 `--role Q` → 列表之前 `index.sqlite3` 的 sha256 不變；完成後 `meta.index_scope == "role:Q"`，P1 的內容不在 FTS；假 agora 的列表失敗 → exit 3，舊檔位元組不變，`status` 仍印 `index_scope: role:R`。另一案：只改 `ROLE_RULE`（monkeypatch）→ 同樣重建 | 改成就地累加即紅 |
+| C-9 | 換範圍（J-4）：先 `--role R` 建好；再跑 `--role Q` → 列表之前 `index.sqlite3` 的 sha256 不變；完成後 `meta.index_scope == "role:Q"`，P1 的內容不在 FTS；假 agora 的列表失敗 → exit 3，舊檔位元組不變，`status` 仍印 `index_scope: role:R`。另一案：只改 `ROLE_RULE`（monkeypatch）→ 同樣重建；但 `--all` 與 `--only X` 的索引在改 `ROLE_RULE` 後**不**重建（檔案 sha256 不變），舊檔（缺鍵）跑 `--all` 也不重建（複審低-3） | 改成就地累加、或對非角色範圍也比規則即紅 |
 | C-10 | 舊檔遷移（L-7）：用今天的程式（`--all` 路徑）建一個沒有 `index_scope` 鍵的全庫檔，再跑 `--role R` → 完成後 O1／X 的 body 不在 FTS、`meta.index_scope == "role:R"`；這次列表失敗 → 舊檔位元組不變 | 把缺鍵當成「與任何範圍相同」即紅 |
 | C-11 | 舊 agora：`--role R`，參與計算的任一列沒有 `parents` → exit 3、stderr 含 `has no parents`；沒有任何 `show`；既有索引檔的**位元組**不變（`last_run_at`／`last_run_ok` 也沒寫，L-7）；`missing_in_cloud` 的列沒有 `parents` 不影響 | 缺 `parents` 時當成空 list、或錯誤在寫 meta 之後才丟，即紅 |
 | C-12 | 建檔原子（L-2）：新建索引（0 輪，在 `run_index` 列表之前中斷）時，`meta` 已經同時有 `schema_version`、`index_scope`、`index_scope_rule`；`.new` 重建亦同 | 分兩句寫即紅（以 monkeypatch 在兩句之間丟例外測） |
 | C-13 | `--all`＝今天：既有 `test_memrecall_*.py` 全部照過（測試的 `World.run` 改成明示 `scope=Scope.all()`）；`--all` 的 argv log 與 stdout 與改動前位元組相同（沒有 `in_scope`／`descoped` 行） | 既有回歸 |
 | C-14 | `--only`：`--only P1` → `show` 恰好是 {P1}；`--only <不在列表的 ULID>` → stderr `only-not-listed`、exit 0、沒有它的 `show`；`--role R --only X` → R 的範圍加上 X；`--role ZZ`（列表沒有）→ stderr `role-not-in-listing ZZ`、exit 0 | 四案 |
 | C-15 | 表結構：`store.SCHEMA_VERSION` 不變；`run_index` 不給 `scope` → `TypeError`（必填，函式層沒有預設） | 給 `run_index` 預設 all 即紅 |
-| C-16 | `status`：`--role R` 建的索引印 `index_scope: role:R`、`index_scope_rule: full`；舊檔印 `index_scope: all`、`index_scope_rule: -`；既有各行的順序與內容不變 | 兩案 |
+| C-16 | `status`：`--role R` 建的索引印 `index_scope: role:R`、`index_scope_rule: full`；`--only X` 的印 `index_scope: ulid:X`、`index_scope_rule: -`；舊檔印 `index_scope: all`、`index_scope_rule: -`；既有各行的順序與內容不變 | 三案 |
 | C-17 | `find`／`neighbors` 標示：`--role R` 的索引，文字輸出有 `索引範圍：role:R` 一行；`--json` 有 `"index_scope": "role:R"`、`"scoped": true`；`--all` 的索引是 `"scoped": false`，文字輸出位元組不變；`find --scope role --role Q` → exit 3，stderr **恰好**是 `memrecall: index-scope-excludes role:Q (index covers role:R)` 一行（L-4）；`neighbors` 同樣帶標示 | 五案 |
 | C-18 | `--dry-run`（L-1）：`--role R --dry-run` → stdout 第一行 `in_scope: 4`、之後 4 個 ULID；argv log 只有一次 `search`、沒有 `show`；狀態目錄裡沒有索引檔與 `index.lock`；環境變數範圍同樣適用 | 讓 dry-run 開檔或 show 即紅 |
 
@@ -243,7 +254,7 @@ memrecall index [--once] [--dry-run] --all
 
 ## 10. 架構清單（非作者審查照這份審）
 
-- 模組切割：範圍的解析與成員判斷在 `scope.py`（純函式，只依賴 `graph`）；id／role 的工具各只留一份，都在 `graph`；indexer 組資料並用 M 過濾；store 只存字串；retrieve 只讀與標示；cli 組合。
+- 模組切割：範圍的解析與成員判斷在 `scope.py`（純函式，只依賴 `graph`）；`roles_of` 與驗證版的 ULID 解析各只留一份，在 `graph`；退出範圍的刪除語意在 `store.descope`；indexer 組資料並用 M 過濾；store 只存字串；retrieve 只讀與標示；cli 組合。
 - 介面：`index` 的四個旗標與一個環境變數；`status`／`find`／`neighbors` 的輸出各多一行、兩行或兩個 JSON 鍵（只加不改）；exit 碼不新增（2／3 照 #738 的語意）。
 - 依賴方向：見 §5，無環，`test_memrecall_deps.py` 的 `ALLOWED` 同步更新。
 - J-2 的切換點：只有 `scope.ROLE_RULE` 一處；規則寫進 meta，換規則會重建。
@@ -253,7 +264,7 @@ memrecall index [--once] [--dry-run] --all
   - 里氏替換：不適用。
   - 介面隔離：`run_index` 只多一個必填關鍵字；`scope.members` 只吃純資料。符合。
   - 依賴反轉：成員判斷吃 `NodeInfo`／`Edge`，測試用假 agora。符合。
-- 契約 C-1～C-18 與 §6 一一對應。
+- 契約 C-1～C-19 與 §6 一一對應。
 
 ## 11. 架構文件（同一個 commit 更新，AGENTS.md「總圖與決策清單的改動，和引起它的設計文件放在同一個 PR」；中-3 (a)）
 
@@ -277,3 +288,14 @@ memrecall index [--once] [--dry-run] --all
 | 低-7 | 舊檔遷移案（C-10）；C-4 擴到所有表；`ScopeError` 在任何寫入之前丟（C-11），參與計算的列不含 `missing_in_cloud`；C-5 的比較範圍與名額寫明；`--all` 不印新行 | C-4、C-5、C-10、C-11、C-13 |
 | nit | `retrieve → scope` 保留（範圍字串只有一個解析處），理由寫明 | §5 |
 | J-2 | 兩個規則都實作，切換點是 `scope.ROLE_RULE`，規則寫進 meta、換了就重建 | §0、§3.1 第 4 步、§10 |
+
+## 13. v3 修訂對照（REVIEW-833-design-2.md）
+
+| 項 | 處理 | 位置 |
+|---|---|---|
+| 中-1 | 退出範圍改用新的 `store.descope`：只刪該節點自己的資料與 `src=` 它的邊；別人指向它的 `derive` 邊保留、`evidence` 改 NULL；指向它的衍生邊由 `rebuild_edges` 重算。新增 C-19（P1 退出又回來，P2→P1 還在，P2 不重 show） | §3.2 第 2 步、§5、C-19 |
+| 低-1 | 順序寫死（C-D3 標記 → 算 M → 退出範圍 → 取內容 → 邊）；`in_scope`、`show` 候選與退出範圍判斷用 `M_listed`，橋只參與連通性 | §3.1 第 5 步、§3.2 開頭 |
+| 低-2 | 寫明 dry-run 不含軟刪的橋，`in_scope` 是乾淨狀態下的範圍 | §2.5 |
+| 低-3 | `index_scope_rule` 只在範圍含 `role:` 時寫與比；`all`／只有 `ulid:` 的寫 `-`；C-9、C-16 補斷言 | §2.3、C-9、C-16 |
+| 低-4 | 寫明軟刪節點是「範圍外內容不留」唯一的例外窗口（最多 30 天）；只有 `ulid:` 的範圍不檢查 `parents` | §3.1 第 3 步、§3.2 第 2 步 |
+| 低-5 | 「各只留一份」改成「`roles_of` 與驗證版 ULID 解析各一份」，剝前綴的小函式仍有兩份，寫明原因 | §5、§10 |
