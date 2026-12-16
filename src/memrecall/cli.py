@@ -117,7 +117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"memrecall: {exc}", file=sys.stderr)
             return EXIT_USAGE
         if scope is None:
-            print("memrecall: error: index needs a scope: --role <id> / --only <ULID> "
+            print("memrecall: index needs a scope: --role <id> / --only <ULID> "
                   "(or --all for the whole library)", file=sys.stderr)
             return EXIT_USAGE
         if args.dry_run:

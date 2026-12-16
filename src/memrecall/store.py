@@ -151,8 +151,7 @@ class Store:
         except OSError as exc:
             raise StateDirError(f"cannot tighten permissions: {type(exc).__name__}") from None
         try:
-            self.db = sqlite3.connect(self.path, isolation_level=None)
-            self.db.row_factory = sqlite3.Row
+            self.db = self._connect_rw(self.path)
             if not new:
                 try:
                     row = self.db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
@@ -168,8 +167,7 @@ class Store:
                         stale.unlink(missing_ok=True)
                     os.close(os.open(fresh, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
                     self._pending = fresh
-                    self.db = sqlite3.connect(fresh, isolation_level=None)
-                    self.db.row_factory = sqlite3.Row
+                    self.db = self._connect_rw(fresh)
                     new = True
             self.db.executescript(SCHEMA)
             if new:
@@ -185,6 +183,15 @@ class Store:
                     raise
         except sqlite3.Error as exc:
             raise StateDirError(f"index unusable: {type(exc).__name__}") from None
+
+    @staticmethod
+    def _connect_rw(path: Path) -> sqlite3.Connection:
+        """A writing connection. `secure_delete` makes SQLite overwrite what a DELETE frees, so a
+        node that left the scope (`descope`) leaves no text in the file's bytes (#833)."""
+        db = sqlite3.connect(path, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA secure_delete=ON")
+        return db
 
     def _scope_differs(self, scope: tuple[str, str] | None) -> bool:
         if scope is None:

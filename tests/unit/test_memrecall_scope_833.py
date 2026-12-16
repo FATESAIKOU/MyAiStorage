@@ -96,6 +96,14 @@ class Ix:
         return self.w.state / store.DB_NAME
 
 
+def raw_count(ix, needle: str) -> int:
+    """How often `needle` is in the index file's own bytes, plus its -wal/-shm/-journal if any."""
+    base = ix.path()
+    data = b"".join(p.read_bytes() for p in (base, *(base.with_name(base.name + s) for s in ("-wal", "-shm", "-journal")))
+                    if p.exists())
+    return data.count(needle.encode())
+
+
 def sha(path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -123,6 +131,7 @@ def test_c1_no_scope_is_refused_and_nothing_happens(world, ix):
     build(world)
     code, out, err = ix.run("index")
     assert code == 2 and out == "" and "--role" in err and "--all" in err
+    assert err.startswith("memrecall: index needs a scope: ")      # design 2.1: no `error:` prefix
     assert world.calls() == []                                    # agora was never asked
     assert not ix.path().exists() and not (world.state / store.LOCK_NAME).exists()
     code, _out, err = ix.run("index", "--once")
@@ -202,6 +211,18 @@ def test_c4_outside_data_is_not_in_the_index(world, ix, rule):
     ev = {(s, d): e for s, d, e in ix.q("SELECT src, dst, evidence FROM edges WHERE kind='derive'")}
     assert ev[(A, Z0)] is None                                    # Z0 is outside: no hash of it is kept
     assert ev[(P1, A)] is not None and ev[(P2, P1)] is not None   # inside: kept
+    assert all(raw_count(ix, marker(u)) == 0 for u in OUTSIDE)    # not in the file's bytes either
+    assert raw_count(ix, "private diary") == 0
+    assert all(raw_count(ix, marker(u)) > 0 for u in M_OF[rule])  # (the counter does see what is inside)
+
+
+def test_c4_a_new_scope_rebuild_leaves_no_outside_bytes(world, ix, rule):
+    build(world)
+    assert ix.run("index", "--all")[0] == 0
+    assert all(raw_count(ix, marker(u)) > 0 for u in OUTSIDE)     # the whole index holds them
+    assert ix.run("index", "--role", R)[0] == 0                   # rebuilt beside, swapped in
+    assert not (world.state / store.NEW_NAME).exists()
+    assert all(raw_count(ix, marker(u)) == 0 for u in OUTSIDE)
 
 
 # --- C-5 ----------------------------------------------------------------------------------------
@@ -274,6 +295,8 @@ def test_c7_leaving_the_scope_is_a_matter_of_connectivity(world, ix, rule):
     assert f"descoped: {len(gone)}" in out
     assert all(gone_from_index(ix, u) for u in gone)
     assert ix.node_ulids() == (M_OF[rule] - gone)
+    assert all(raw_count(ix, marker(u)) == 0 for u in gone)       # the bytes are gone too (secure_delete)
+    assert all(raw_count(ix, marker(u)) > 0 for u in M_OF[rule] - gone)
 
 
 def test_c7_an_untagged_node_stays_connected_only_under_the_full_rule(world, ix, rule):
@@ -302,6 +325,7 @@ def test_c19_leaving_the_scope_keeps_the_child_edge_and_coming_back_costs_no_chi
     code, out, _err = ix.run("index", "--role", R)
     assert code == 0 and "descoped: 2" in out and ix.shown(before) == []
     assert gone_from_index(ix, P1) and gone_from_index(ix, A)
+    assert raw_count(ix, marker(P1)) == 0 and raw_count(ix, marker(A)) == 0 and raw_count(ix, marker(P2)) > 0
     assert edge() == [(None,)]                                     # the child's own edge stays, without the hash
     p2_shows = ix.shown().count(P2)
     before = ix.ncalls()
@@ -322,11 +346,14 @@ def test_c8_a_row_missing_from_one_listing_does_not_cut_its_subtree_off(world, i
     world.put(F, body(F), tags=(), parents=(B,), created_at="2026-01-01T00:00:03Z")
     assert ix.run("index", "--role", R)[0] == 0
     assert ix.node_ulids() == {P1, B, F}
+    bridge_ev = lambda: ix.q("SELECT evidence FROM edges WHERE src=? AND dst=? AND kind='derive'", F, B)  # noqa: E731
+    assert bridge_ev() != [(None,)] and len(bridge_ev()) == 1       # F's edge to B carries B's hash
     world.drop(B)                                                  # B is briefly absent from the listing
     code, out, _err = ix.run("index", "--role", R)
     assert code == 0 and "descoped: 0" in out
     assert ix.q("SELECT state FROM nodes WHERE ulid=?", B) == [("deleted",)]       # soft-deleted (C-D3)
     assert ix.q("SELECT COUNT(*) FROM chunks WHERE ulid=?", F)[0][0] > 0           # F kept
+    assert bridge_ev() != [(None,)] and len(bridge_ev()) == 1       # B is in the scope (3.1 step 5): its hash stays
     f_shows = ix.shown().count(F)
     world.put(B, body(B), tags=(), parents=(P1,), created_at="2026-01-01T00:00:02Z")
     code, out, _err = ix.run("index", "--role", R)
