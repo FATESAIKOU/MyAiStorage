@@ -17,6 +17,7 @@ from agora import background, cache, cli, fingerprint, lease, publish, store
 from test_lease_exit_695 import NOW, OTHER, ME, _new, _write_lease, machine, world  # noqa: F401
 from test_lease_owner_728 import A, B, _hold, _rec, bg  # noqa: F401
 from test_cli import env  # noqa: F401
+from _version_guard import pinned_in_tests, version_pins
 from test_lease_publish_695 import _edit, _lease_on, _publish
 
 NODE = "pool-node-x"
@@ -183,40 +184,21 @@ def test_c_h3_capabilities_fields(capsys):
     assert fingerprint.capabilities_payload()["capabilities"]["lease_host_env"] is True
 
 
-_PIN = re.compile(r"""(?:\[['"]version['"]\]|\.get\(\s*['"]version['"]\s*(?:,[^)]*)?\))\s*==\s*\d""")
-_TAKE = re.compile(r"""(\w+)\s*=\s*[^=\n]*(?:\[['"]version['"]\]|\.get\(\s*['"]version['"])""")
-
-
-def _pinned_version_lines(text: str) -> list[tuple[int, str]]:
-    """Lines that assert the capabilities version `== <n>`: directly (`["version"] == 12`,
-    `.get("version") == 12`), or through a variable the version was first read into (`v = …["version"]`)."""
-    lines = text.splitlines()
-    names = {m.group(1) for line in lines for m in [_TAKE.search(line)] if m}
-    by_name = [re.compile(rf"\b{re.escape(n)}\s*==\s*\d") for n in names]
-    return [(n, line) for n, line in enumerate(lines, 1)
-            if _PIN.search(line) or any(r.search(line) for r in by_name)]
-
-
 def test_c_h3_no_test_pins_the_capabilities_version():
     """C-13 / N-4: two PRs bump the version in either order, so no test may assert `["version"] == <n>`."""
-    tests = _p.Path(__file__).resolve().parents[1]
-    bad = [f"{p.relative_to(tests)}:{n}: {line.strip()}"
-           for p in sorted(tests.rglob("*.py")) if p.name != "test_lease_host_826.py"
-           for text in [p.read_text(encoding="utf-8")] if "capabilities" in text
-           for n, line in _pinned_version_lines(text)]
-    assert bad == []
+    assert pinned_in_tests(_p.Path(__file__).resolve().parents[1]) == []
 
 
 @pytest.mark.parametrize("source", [
-    'assert caps["version"] == 12',
-    "assert fingerprint.capabilities_payload()['capabilities']['version'] == 12",
-    'assert caps.get("version") == 12',
-    'assert caps.get("version", 0) == 12',
-    'v = caps["version"]\nassert v == 12',
-    'v = payload.get("version")\nassert v == 13',
+    'assert caps["version"] == 12',  # guard-sample
+    "assert fingerprint.capabilities_payload()['capabilities']['version'] == 12",  # guard-sample
+    'assert caps.get("version") == 12',  # guard-sample
+    'assert caps.get("version", 0) == 12',  # guard-sample
+    'v = caps["version"]\nassert v == 12',  # guard-sample
+    'v = payload.get("version")\nassert v == 13',  # guard-sample
 ])
 def test_c_h3_guard_catches_the_pinned_shapes(source):
-    assert _pinned_version_lines(source)
+    assert version_pins(source)
 
 
 @pytest.mark.parametrize("source", [
@@ -226,7 +208,7 @@ def test_c_h3_guard_catches_the_pinned_shapes(source):
     'assert data["version"] == data2["version"]',
 ])
 def test_c_h3_guard_lets_the_loose_shapes_through(source):
-    assert not _pinned_version_lines(source)
+    assert not version_pins(source)
 
 
 # ---- #826 review low-1: the owner-equal, host-different mismatch says the hosts ---------------

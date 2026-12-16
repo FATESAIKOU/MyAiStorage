@@ -51,6 +51,17 @@ def stage_base(paths: store.Paths, ulid: str) -> str | None:
         return None
 
 
+def base_snapshot(paths: store.Paths, ulid: str) -> tuple[str | None, str | None]:
+    """(base, outbox md5) as a new update of `ulid` would see them now (#826), reading only local files.
+
+    `base` is `stage_base`'s answer; the second is the md5 of the unpublished entry's session.md
+    (None: there is none, or it cannot be read). The entry is found with `outbox_folders`, so one
+    an uploader has set aside as `.done-<ULID>` while it copies still counts (#826 L-2).
+    """
+    found = store.outbox_folders(paths).get(ulid)
+    return stage_base(paths, ulid), None if found is None else store._outbox_session_md5(found)
+
+
 def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | None]],
            unpaired: set[str] = frozenset()) -> dict[str, str]:
     """{ULID: code} of the updates that may not go up now (C-6). `items` are (ULID, listing).

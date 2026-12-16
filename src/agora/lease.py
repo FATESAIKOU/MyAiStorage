@@ -189,6 +189,14 @@ def read_holder(drive: store.Drive, ulid: str) -> dict | None:
         return validate(json.loads(path.read_text(encoding="utf-8")), ulid)
 
 
+def _read_holder(drive: store.Drive, ulid: str, look: "store._Look") -> dict | None:
+    """The validated lease of one directed look: one download when the look listed `lease.json`,
+    None when it did not. Raises what `read_holder` raises (shared by `inspect` and `Leases.held`)."""
+    if LEASE_FILE not in look.files:
+        return None
+    return read_holder(drive, ulid)
+
+
 def _look(drive: store.Drive, paths: store.Paths, ulid: str,
           listed: dict | None) -> tuple[bool, str | None, bool]:
     """C-6/C-7 for one session, without taking anything: (managed, session.md md5 now, take).
@@ -300,10 +308,7 @@ class Leases:
         holder = None
         if "lease.json" in look.files:
             try:
-                with tempfile.TemporaryDirectory() as tmp:
-                    path = Path(tmp) / "lease.json"
-                    self.drive.download(ulid, "lease.json", path)
-                    holder = validate(json.loads(path.read_text(encoding="utf-8")), ulid)
+                holder = _read_holder(self.drive, ulid, look)
             except store.DeadlineExceeded:
                 raise                           # #744 C-17: the caller maps it to exit 11, never "unknown row"
             except (store.StoreError, OSError, ValueError, TypeError,
@@ -319,6 +324,61 @@ class Leases:
         else:
             row["state"] = "held" if checked < parse_time(holder["expires_at"]) else "expired"
         return row
+
+    def held(self, value: str) -> dict:
+        """What `--session` write-back needs to know about one session's Drive side (#826), read-only.
+
+        One directed look, plus one download when it lists `lease.json`; nothing is written, taken
+        or deleted except the local seen mark (C-7), which is made when a lease is seen (a mark that
+        cannot be made answers `lease: "unreadable"`). Never raises for a failed look or a bad
+        lease: the answer says so.
+
+        folder     `store.folder_state`: alive / gone / orphans / empty / failed
+        remote_md5 the listing's md5 of session.md, or None
+        lease      none / mine / mine-expired / other / unreadable (no identity is unreadable too)
+        holder     the validated lease.json, or None
+        error      the StoreError of a failed look or download (`returncode` set for rclone)
+        deadline   the DeadlineExceeded when the command's budget ran out, else None
+        """
+        ulid = session_id(value)
+        out: dict = {"folder": "failed", "remote_md5": None, "lease": "none", "holder": None,
+                     "error": None, "deadline": None}
+        try:
+            look = store._directed_look(self.drive, ulid)
+        except store.DeadlineExceeded as e:
+            out["deadline"] = e
+            return out
+        out["folder"] = store.folder_state(look)
+        if out["folder"] == "failed":
+            out["error"] = look.error
+            return out
+        out["remote_md5"] = look.files.get("session.md")
+        if LEASE_FILE not in look.files:
+            return out
+        out["lease"] = "unreadable"
+        try:
+            mark_seen(self.drive.paths, ulid)
+            holder = _read_holder(self.drive, ulid, look)
+        except store.DeadlineExceeded as e:
+            out["deadline"] = e
+            return out
+        except store.StoreError as e:
+            out["error"] = e
+            return out
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            return out
+        out["holder"] = holder
+        try:
+            who = self._who()
+        except ValueError:
+            return out                              # no identity: cannot say whose it is
+        if (holder["owner_id"], holder["host"]) != who:
+            out["lease"] = "other"
+        elif store.now() >= parse_time(holder["expires_at"]):
+            out["lease"] = "mine-expired"
+        else:
+            out["lease"] = "mine"
+        return out
 
     def _write(self, ulid: str, data: dict) -> None:
         with tempfile.TemporaryDirectory() as tmp:

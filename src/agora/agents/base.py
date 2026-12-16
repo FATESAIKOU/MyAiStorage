@@ -321,6 +321,16 @@ def turns_of(agent: "Agent", exported: Exported) -> Turns:
     return agent.turns(exported.raw)
 
 
+def content_turn_count(turns: Turns) -> int:
+    """Turns with at least one line of content (N1).
+
+    A legit undo/revert/rewind makes empty turns disappear - an assistant with
+    only reasoning/step markers, a user row with empty text - and that must not
+    count as "less conversation". Only turns that say something count.
+    """
+    return sum(1 for _, lines in turns if any(line.strip() for line in lines))
+
+
 def reading_of(agent: "Agent", exported: Exported) -> str:
     """The reading version of an export, without parsing raw a second time (impl-mem 2a C1).
 

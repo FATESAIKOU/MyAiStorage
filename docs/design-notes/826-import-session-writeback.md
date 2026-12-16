@@ -1,4 +1,4 @@
-# #826 `agora import --session`：把對話補寫回既有 session（設計 v3）
+# #826 `agora import --session`：把對話補寫回既有 session（設計 v3，D-1 對齊 PR-1 實作）
 
 - 工單：MyAiStorage#826（c）。需求來源：MyLinuxPool#2703 的 w2 留言 7774111894（PR-2 阻塞於此）。
 - 寫法：作者模式（架構師親寫）。v1（ba25bf0a）經非作者審查（`REVIEW-826-design.md`，rev-45）要修，v2（c74e3bad）逐條處理；v2 經複審（`REVIEW-826-design-2.md`，rev-46）要修，v3 處理 N-1～N-14，對照表在 §14（v2 的 H／M／L）與 §15（v3 的 N）。
@@ -133,6 +133,7 @@ P9 exit was 0 ; new publish-results.jsonl lines for S after it:
 | `publish.py` | 加公開的 `base_snapshot(paths, ulid) -> (base, outbox_md5)` | 包 `stage_base` 與 `store._outbox_session_md5`，讓新模組不碰私有名稱 | — |
 | `agents/base.py` | 搬入 `content_turn_count`（原 `cli._content_turn_count`，cli 改 import 它） | 有內容的輪數 | — |
 | `store.py` | `stage(..., base=_UNSET)`（關鍵字，預設照舊） | 呼叫方指定寫進 `.update` 的基底；不給時照今天 `stage_base` | — |
+| `store.py` | 加 `read_raw_readonly(paths, drive, ulid, header) -> bytes`（PR-1 審查 H-1） | 讀 header 指名的 raw 並驗證：mirror 有完整的就讀本機；否則段下載到 `state/read-segments/` 的暫存目錄、段名先過 `_safe_basename`／`_is_segment_name`、逐段驗 md5、在記憶體接起來；段已被 Drive 清掉時丟 `StoreError` 並標 `segments_gone` | 不寫 mirror（不快取、不覆寫 `session.md`）、不追新的 manifest |
 | `cli.py` | 改 | 解析 `--session`；`--session` 時 `recover_pending(notice_only=True)`、讀 `AGORA_REMOTE_DEADLINE_SECONDS`；`_import_into`：`check_target`→匯出 E（一次）→`check_lineage`→no-op 判斷→取寫鎖→`recheck`→組 header→`_save(update=True, kind="continue", base=target.base)`；印 marker；continue 寫回與 `--session` 共用的 header 欄位抽成 `_apply_writeback_fields` | 判斷不放這裡（`cli.py` 已 4249 行） |
 | `lease.py`／`background.py`（PR-H） | 改 | `host_id()`；上傳器鎖記 owner＋host | — |
 | `fingerprint.py` | 改 | capability 欄位與版本號 | — |
@@ -190,7 +191,7 @@ agora import session --external-session-id <E> --agent opencode|claude|agy|codex
 | 2 | — | 無 | agent 匯出失敗、非預期錯誤 |
 | 4 | — | `agora-locked agora:<S>`（既有，不帶 JSON；之後的中文說明分「正在接續」與「寫鎖逾時」兩種，N-13） | S 正在這台機器上被接續（鎖外、鎖內各查一次）；或 S 的寫鎖等了 `AGORA_EDIT_LOCK_TIMEOUT` 仍被占（L-10） |
 | 7 | `occupied`、`lost`、`stale-base` | `agora-lease-conflict agora:<S>`（既有） | 租約不是自己有效持有；或 Drive 的版本不是這次寫回所依據的；或 E 已是 S 的舊來源（J-3） |
-| 8 | `unverified` | `agora-lease-unverified agora:<S>`（既有）；離線時先印 `agora-remote-offline agora:<S> rc=<n>`，逾時先印 `agora-deadline import-session agora:<S> budget_seconds=<N> elapsed_seconds=<N>` | 離線、查詢失敗、逾時、租約讀不懂、沒有身分、基底未知、資料夾是空的、需要下載舊 raw 卻下載失敗；或鎖內快照變了、且不是「O 剛送完」（N-3，重試時從頭再檢查） |
+| 8 | `unverified` | `agora-lease-unverified agora:<S>`（既有）；離線時先印 `agora-remote-offline agora:<S> rc=<n>`，逾時先印 `agora-deadline import-session agora:<S> budget_seconds=<N> elapsed_seconds=<N>` | 離線、查詢失敗、逾時、租約讀不懂、沒有身分、基底未知、資料夾是空的、需要下載舊 raw 卻下載失敗；舊 raw 的段已被 Drive 清掉（Drive 有回答、列表裡沒有那些段：**不印** `agora-remote-offline`，不是離線；重試時從頭再檢查）；或鎖內快照變了、且不是「O 剛送完」（N-3，重試時從頭再檢查） |
 | 8 | `pending` | `agora-writeback-refused agora:<S>` | S 有一筆沒人持鎖、還沒補存的接續紀錄（M-5） |
 | 14 | — | `agora-remote-miss agora:<S>`（既有，不帶 JSON） | Drive 明確沒有 S：資料夾不在（`gone`），或只剩沒有 `session.md` 也沒有 `lease.json` 的檔（`orphans`） |
 
@@ -229,7 +230,7 @@ agora import session --external-session-id <E> --agent opencode|claude|agy|codex
    - `gone`，或 `orphans` 且沒有 `lease.json`→14；`empty`→8（空資料夾不是證據，`store._folder_state` 的 #152 B1）；有 `lease.json` 沒有 `session.md`→8。
    - 租約（J-1）：沒有→7 `lost`；讀不懂→8；身分取不到→8；`(owner_id, host)` 不是自己→7 `occupied`（不論是否過期；前景**不接手**）；自己但 `now >= expires_at`→7 `lost`；自己且未過期→通過。
    - 基底，**依序**判斷（N-1）：R 未知（列表沒有 md5）→8；O 存在且 **R＝O_md5**（O 其實已上 Drive，崩在確認之前，J-695-28）→`base = R`（把這次寫入的基底改成 Drive 現有的 O，與上傳器的 `publish.rebase_waiting` 同義；H-1）——O 是沒有 `.update` 的新建條目、B 因此未知時也走這一條；B 未知→8；**R＝B**→`base = B`；其他→7 `stale-base`。
-5. **E 與來源關係**（C-4）：cli 匯出 E（只此一次）；`index.by_source(agent, E)` 含 S 以外的 ULID→1 `source-elsewhere`；`f"{agent}:{E}"` 在 S 的 `previous_sources`→7 `stale-base`；內容變少（`agents.base.content_turn_count`）→1 `less-content`。比對要讀 S 的舊 raw：mirror 有就讀本機；沒有就經 `store.fetch_raw` 下載（同一個期限 D），下載失敗→8（rclone 失敗另印 `agora-remote-offline`）、逾時→8（＋`agora-deadline`）；讀到了但 agent 解析失敗（`AgentError`）→1 `old-format`（重試不會變）；不 fail-open（M-4、N-12）。這一步排在遠端檢查之後：離線時第 4 步先回 8，不會落到這裡變成 2。
+5. **E 與來源關係**（C-4）：cli 匯出 E（只此一次）；`index.by_source(agent, E)` 含 S 以外的 ULID→1 `source-elsewhere`；`f"{agent}:{E}"` 在 S 的 `previous_sources`→7 `stale-base`；內容變少（`agents.base.content_turn_count`）→1 `less-content`。比對要讀 S 的舊 raw：mirror 有就讀本機；沒有就經 `store.read_raw_readonly` 下載（同一個期限 D）：段下載到 `state/read-segments/` 底下的暫存目錄、逐段驗 md5 後在記憶體接起來、用完即刪，**不快取進 mirror、不改 mirror 的 `session.md`、段不在時不追新的 manifest**。不用 `store.fetch_raw` 的理由（PR-1 審查 H-1）：它在段被清掉時會下載新的 `session.md` 蓋掉 mirror，被拒的寫回因此改了 mirror，重試時就拿他機的新版當基底而覆寫。下載失敗→8（rclone 失敗另印 `agora-remote-offline`）；段已被 Drive 清掉→8（不印 `agora-remote-offline`）；逾時→8（＋`agora-deadline`）；讀到了但 agent 解析失敗（`AgentError`）→1 `old-format`（重試不會變）；不 fail-open（M-4、N-12）。這一步排在遠端檢查之後：離線時第 4 步先回 8，不會落到這裡變成 2。
 6. **no-op**（N-10）：E 的 raw md5 等於 S 的 `agora.raw.md5`、S 的 `agora.source.session_id` 已是 E、而且沒有 `--header-file`／`--header`、`--add-tag` 也不會加出新 tag（與今天 `cli.py:908-911` 的判準同形，只多一條 source）→不 stage（`_apply_writeback_fields` 一定會動 `updated_at`／`generated.at`，所以不拿組好的 header 比）；印 `agora:<S>`；O 存在就交給上傳器，結束碼照 `_emit`（0／3／7／8），沒有 O 就 0（C-10；修掉 P6 的「卡著也回 0」）。
 7. **寫入**（C-9、C-11）：取 S 的寫鎖（`cas_edit.session_write_lock`，逾時→4）。鎖內 `recheck`：再查一次 `store.continuing(paths, S)`→4；再取一次快照 `(B2, O2) = publish.base_snapshot(paths, S)`（零網路），與第 3 步的 `(B, O_md5)` 比（N-3）：
    - 相同→照第 4 步的 `base`。
@@ -279,18 +280,18 @@ agora import session --external-session-id <E> --agent opencode|claude|agy|codex
 
 ## 6. 契約（給實作；每條一個轉紅測試）
 
-測試一律在 `tests/unit/`（`import _guard`），用 `tests/fakes/fake_rclone.py`、`AGORA_UPLOAD=inline`（另標 detached 的除外）、`AGORA_NOW`、`AGORA_LEASE_SETTLE=0`；租約直接寫進假 Drive 的 `agora/sessions/<S>/lease.json`（同 `test_lease_publish_695.py`）。agent 用 codex 的假 rollout（`test_agent_codex.py` 的 `rollout`／`lab`）。「寫前，什麼都沒寫」一律斷言：S 的 mirror 與 outbox 位元組不變、本機索引的 ULID 集合不變、假 Drive 上 S 的檔案不變，且 calls.log 沒有寫入子命令（`copy`／`copyto`／`deletefile`／`delete`／`purge`／`mkdir`／`move`）；測試前確保 outbox 只有本案要的條目（指令開頭會啟動上傳器送其他待送的東西，那不屬於本案）。
+測試一律在 `tests/unit/`（`import _guard`），用 `tests/fakes/fake_rclone.py`、`AGORA_UPLOAD=inline`（另標 detached 的除外）、`AGORA_NOW`、`AGORA_LEASE_SETTLE=0`；租約直接寫進假 Drive 的 `agora/sessions/<S>/lease.json`（同 `test_lease_publish_695.py`）。agent 用 codex 的假 rollout（`test_agent_codex.py` 的 `rollout`／`lab`）。「寫前，什麼都沒寫」一律斷言：S 的 mirror（`session.md` 與 raw 快取）與 outbox 位元組不變、`pending/` 不變（含舊的 `*.json.tmp`）、本機索引的 ULID 集合不變、假 Drive 上 S 的檔案不變，且 calls.log 沒有寫入子命令（`copy`／`copyto`／`deletefile`／`delete`／`purge`／`mkdir`／`move`）；測試前確保 outbox 只有本案要的條目（指令開頭會啟動上傳器送其他待送的東西，那不屬於本案）。寫前允許的本機寫入只有兩處：看到租約時的 `state/lease-seen/<S>` 記號，以及 `read_raw_readonly` 的暫存目錄 `state/read-segments/`（用完即刪；被殺而殘留的，一天後由下一次讀取清掉）。
 
 | # | 契約（輸入→輸出或錯誤） | 轉紅測試 |
 |---|---|---|
 | C-1 | `--session` 只給 import：`--external-session-id a,b --session S`、`--as-new --session S`、S 不是 ULID、別的指令帶 `--session`、`AGORA_REMOTE_DEADLINE_SECONDS=abc` → exit 1，什麼都沒寫 | 五個參數化案例；拿掉任一檢查即紅 |
-| C-2 | **寫前拒絕不新建、不寫**：§3.3「寫前」表的每一列，都不會讓本機索引、mirror、outbox 或 Drive 多出 ULID，stdout 為空。唯一會在之後出現新 ULID 的是上傳時 S 剛被刪的救援（R-3，記在 `rescued_as`），不屬於本條 | 參數化寫前表所有原因，比對呼叫前後的 ULID 集合與 stdout；把任一拒絕改成落回 `by_source`／新建即紅 |
+| C-2 | **寫前拒絕不新建、不寫**：§3.3「寫前」表的每一列，都不會讓本機索引、mirror、outbox 或 Drive 多出 ULID，stdout 為空；S 的 mirror（含 `session.md`）位元組不變（PR-1 審查 H-1）。唯一會在之後出現新 ULID 的是上傳時 S 剛被刪的救援（R-3，記在 `rescued_as`），不屬於本條 | 參數化寫前表所有原因，比對呼叫前後的 ULID 集合與 stdout；把任一拒絕改成落回 `by_source`／新建即紅 |
 | C-3 | 本機前提：不在索引→1 `not-local`；在刪除佇列→1 `deleted`；舊格式 raw→1 `old-format`；`pending/<S>.json` 被他人 `flock` 住→4（P8 是今天的反例）；`pending/<S>.json` 存在沒人持鎖→8 `pending`，且該紀錄、以及另一個 session 的未持鎖紀錄都原封不動（`--session` 不補存）；`upload.lock` 裡有別 owner 的殘留行、**沒人持鎖**→不因此拒絕（照常通過，`--session` 寫前不讀、不 truncate `upload.lock`，檔案位元組不變；N-2） | 六案；把 `recover_pending` 改回補存、或在寫前讀 `uploader_owner` 判 8 即紅 |
 | C-4 | 來源關係：E 已是另一個 ULID T 的來源→1 `source-elsewhere`；`<agent>:<E>` 在 S 的 `previous_sources`→7 `stale-base`；E 的有內容輪數少於 S→1 `less-content`；S 的舊 raw 交給 agent 解析丟 `AgentError`（monkeypatch `agent.turns`）→1 `old-format`；E 只被匯出一次（計數 `agent.export`／`export_increment` 的呼叫）；都什麼都沒寫 | 五案；把 `less-content` 改回 fail-open、或匯出兩次即紅 |
 | C-5 | 遠端存在：假 Drive 沒有 `sessions/S/`→14＋`agora-remote-miss agora:<S>`；只剩一個 `seg-*`→14；空資料夾→8；只剩 `lease.json`→8 | 四案；把 `empty` 當 14 即紅（L-9） |
 | C-6 | 租約（J-1）：無 `lease.json`→7 `lost`；他人（owner 或 host 不同，含已過期）→7 `occupied`；自己但已過期→7 `lost`；壞的 `lease.json`→8；無身分→8；自己有效→通過。看到租約後 `state/lease-seen/<S>` 存在；前景不寫、不刪 `lease.json` | 六案＋斷言 calls.log 沒有對 `lease.json` 的寫入；拿掉 host 比對（P6b）即紅 |
 | C-7 | **他機已前進不覆寫**，自己有效租約下：(a) Drive 的 `session.md` 是另一版（R≠B，沒有 O）→7 `stale-base`，Drive 不變；(b) 本指令不呼叫 `store.sync`（monkeypatch 成被呼叫就失敗）；(c) O 已在 Drive（把 O 的 `session.md` 放上假 Drive，R＝O_md5≠B）→通過，新條目 `.update` 的基底＝R，inline 上傳 exit 0、Drive＝mirror（審查者 B1 的反例：基底若繼承 O 的舊基底即 7 而轉紅）；(c2) 同 (c) 但 O 是沒有 `.update` 的新建條目（B 未知）→同樣通過並寫出基底＝R 的 `.update`（N-1：把「B 未知→8」排在前面即紅）；(d) 列表沒有 `session.md` 的 md5→8；(e) 在 hook `import_session_before_lock` 把 mirror 的 `session.md` 換成 R2 的內容→8，什麼都沒寫；(f) 他機發佈 R2、同機同步進 mirror：hook 裡**同時**把假 Drive 的 `session.md` 與 mirror 換成 R2，並 monkeypatch `recheck` 原樣回傳 target（拿掉鎖內比對）→寫入的條目基底仍是 B，inline 上傳 7 `stale-base`，Drive 仍是 R2（N-6：只換 mirror 不換 Drive 時，正確實作會上傳成功，不能拿來測）；(g) O 存在、R＝B（O 還沒上 Drive），hook 裡跑一次 `store.upload_batch` 把 O 送完→鎖內判定「O 剛送完」，新條目基底＝O_md5，inline 上傳 exit 0（N-3：鎖內一律回 7／8 或不改基底即紅）；(h) hook 裡用 `agora edit` 對 S 加一個 tag（別的寫入在中間 stage）→8，E 沒寫進去 | 九案；(c)(c2) 對 H-1／N-1、(e)(f) 對 H-2，把 `base=` 改回讓 `stage` 重讀即 (f) 紅 |
-| C-8 | 離線與期限：`FAKE_RCLONE_FAIL=<S>`→8，stderr 有 `agora-remote-offline agora:<S> rc=1` 與 `agora-lease-unverified agora:<S>`；`AGORA_REMOTE_DEADLINE_SECONDS` 設小＋`FAKE_RCLONE_DELAY`→8＋`agora-deadline import-session agora:<S>`；**mirror 沒有 S 的 raw**、列表與租約都通過、raw 段下載失敗（`FAKE_RCLONE_FAIL=seg-`）→8＋`agora-remote-offline`；三案都什麼都沒寫 | 三案；第三案把下載失敗分類成 2 即紅（M-4） |
+| C-8 | 離線與期限：`FAKE_RCLONE_FAIL=<S>`→8，stderr 有 `agora-remote-offline agora:<S> rc=1` 與 `agora-lease-unverified agora:<S>`；`AGORA_REMOTE_DEADLINE_SECONDS` 設小＋`FAKE_RCLONE_DELAY`→8＋`agora-deadline import-session agora:<S>`；**mirror 沒有 S 的 raw**、列表與租約都通過、raw 段下載失敗（`FAKE_RCLONE_FAIL=seg-`）→8＋`agora-remote-offline`；mirror 沒有 raw、段已從 Drive 清掉（404）且 Drive 的 `session.md` 在檢查之後換成 R2→8、**不印** `agora-remote-offline`、mirror 的 `session.md` 位元組不變，段回來之後重試→7 `stale-base`、Drive 仍是 R2（H-1）；`read_raw_readonly` 讀過之後 mirror 底下沒有新檔（L-1）；五案都什麼都沒寫 | 五案；第三案把下載失敗分類成 2、第四案改回 `fetch_raw` 即紅 |
 | C-9 | 寫入語意：通過後 S 的 ULID 不變；body／raw＝E 的匯出；`agora.source.session_id`＝E；原來源進 `previous_sources`；`generated.by` 是 E 的 actor；`sources[0].id`＝`<agent>:<E>`；`--add-tag` 只加不減；S 是 merge 時 `relation` 變 `continue`；S 有非 fork 子 session 時仍原地寫；Drive 的 `session.md`＝mirror；continue 寫回的既有測試照過（共用 `_apply_writeback_fields`） | 一案驗欄位＋一案帶子 session；拿掉任一欄位或改回 S7 分支即紅 |
 | C-10 | no-op（§4.1 第 6 步的定義）：raw md5 相同、source 已是 E、沒有使用者欄位變動→不 stage；raw 相同但 source 不是 E→照常寫（source 改成 E）；沒有 O→0；有 O（先用他人租約讓它卡住，再換成自己的）→交給上傳器，結束碼反映上傳結果，且 Drive＝mirror（修 P6） | 三案 |
 | C-11 | 寫後：inline 下前景檢查之後、上傳之前把租約換成他人的（`fork_ops.hit_test_hook("save_continue_after_stage")`）→7，stdout 有 `agora:<S>`，outbox 留著，Drive 不變；另一個行程**真的持有** `upload.lock` 的 flock 並記錄別 owner（同 `tests/unit/test_lease_owner_728.py` 的做法）→7＋`agora-uploader-owner`（只一行，N-8）、stdout 有 id、條目在 outbox；detached→0，之後 `publish-results.jsonl` 出現 S 的一行 | 三案；detached 案等上傳器結束（有界輪詢，不靠 sleep 猜） |
@@ -360,6 +361,7 @@ agora import session --external-session-id <E> --agent opencode|claude|agy|codex
 - **R-3**：上傳時 S 剛被刪，既有救援另存新 ULID（`_rescue_deleted`），記在 `publish-results.jsonl` 的 `rescued` 與 `rescued_as`，不是靜默；保留救援（不丟內容）。
 - **R-4**：不守租約的寫者（舊版 agora、未設 owner 的機器）仍可能覆寫；同 #695。
 - **R-5**：`mode=off` 下 `--session` 沒有用處；要等 #2244 的 enforce 決定（本人）。
+- **L-1（PR-1 審查）結論**：舊 raw 的段在 Drive 上已被清掉時，`--session` 回 8 `unverified`、不印 `agora-remote-offline`（Drive 有回答，不是離線），也不追新的 manifest。理由：追新 manifest 就要讀新的 `session.md`，那正是他機前進的跡象；拒絕並讓重試從第 1 步重新檢查（多半會在第 4 步得 7 `stale-base`），比在寫前改 mirror 安全。
 - **R-6**：寫後被拒的 `stale-base` 會卡在 outbox，要人工處理（§5.2）；發生條件是秒級空檔或 inline。
 - **R-7**：`--session` 不補存接續紀錄；別的 session 的紀錄要等下一個一般指令。S 自己的紀錄造成 8 `pending` 時，補救見 §8 M-2（N-14；「sidecar 本來就頻繁跑 agora」是推論，未驗，所以給了明確的補救而不是靠它）。`recover_pending(notice_only=True)` 印的通知「下一個不帶 --no-sync 的指令會補存」（`cli.py:2497`）對 `--session` 仍然成立，不改字（N-13）。
 - **R-8**：鎖內快照變化回 8 時，sidecar 重試；若同機一直有寫入 S 的行程（不應該，S 是崩潰的那個 agent 的），會重試到上限後分叉。

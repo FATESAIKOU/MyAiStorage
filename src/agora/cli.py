@@ -4,6 +4,7 @@
 
     agora search   session [--filter KEY=VALUE | --filter KEY~=TEXT]... [--no-sync | --strict] [--json]
     agora import   session --external-session-id <id> --agent opencode|claude [--header-file F] [--header K=V]...
+    agora import   session --external-session-id <id> --agent <a> --session <S>   (write back into S, #826)
     agora merge    session <id> ... [--header-file F] [--header K=V]...
     agora continue session <id> --agent opencode|claude [--dir <dir>] [--fork] [--header-file F] [--header K=V]...
     agora delete   session <id> --yes [--force]
@@ -45,7 +46,7 @@ from agora import fork_ops
 from agora import header as h
 from agora import lease
 from agora import orphan_guard
-from agora import private_tmp, publish
+from agora import private_tmp, publish, session_writeback
 from agora import store
 from agora import deadline as dl
 from agora.continue_shell import (CONTINUE_LOG, RoundChildDead, StartChildDead, _apply_diff,
@@ -55,8 +56,8 @@ from agora.errors import InputError
 from agora.agents.codex import CODEX_CONTINUE_LATER, CODEX_MERGE_LATER
 from agora.agents.agy import AGY_CROSS_AGENT, AGY_HEADLESS_LATER, AGY_READ_ONLY
 from agora.agents.opencode import CONFIG_CONTENT_ENV, merge_config_content
-from agora.agents.base import (NO_REPLY, Agent, AgentError, Exported, Launch, collect_increment, merge_turns,
-                               reading, reading_of, turns_of, env_seconds)
+from agora.agents.base import (NO_REPLY, Agent, AgentError, Exported, Launch, collect_increment, content_turn_count,
+                               merge_turns, reading, reading_of, turns_of, env_seconds)
 
 AGENTS = ("opencode", "claude", "agy", "codex")
 TYPES = ("session",)
@@ -274,7 +275,7 @@ def _updates(args) -> dict:
 
 def _save(paths: store.Paths, hdr: dict, body: str, raw: bytes | Path | None, *,
           update: bool = False, kind: str = "", plan: dict | None = None,
-          upload: bool = True) -> tuple[str, bool | None]:
+          upload: bool = True, base: "str | None | object" = store.BASE_UNSET) -> tuple[str, bool | None]:
     """Keep the whole session here, then let the background send it (local-first-writes).
 
     `update` says this overwrites a session Drive already has - the caller knows, and
@@ -287,12 +288,17 @@ def _save(paths: store.Paths, hdr: dict, body: str, raw: bytes | Path | None, *,
 
     `upload=False` stages and remembers only and answers None: the caller holds the
     session's write lock (#684) and must send after it is let go, so no upload runs under it.
+
+    `base` (#826) is a base the caller has already verified against Drive: it goes into `.update`
+    as given, and with it the entry is always an update (the caller knows Drive has the session,
+    even when what waits in the outbox was never confirmed).
     """
     # change local-first-writes「還沒被 Drive 確認過的」: what is still waiting in the outbox
     # unmarked is a session Drive has never confirmed, so writing it back is still new.
     # Read before `stage`, which would leave a fresh folder that never has the marker.
-    update = update and not store.never_confirmed(paths, _ulid_of(hdr["id"]))
-    folder = store.stage(paths, hdr, body, raw, update=update, kind=kind, plan=plan)
+    if base is store.BASE_UNSET:
+        update = update and not store.never_confirmed(paths, _ulid_of(hdr["id"]))
+    folder = store.stage(paths, hdr, body, raw, update=update, kind=kind, plan=plan, base=base)
     if kind == "continue":
         fork_ops.hit_test_hook("save_continue_after_stage")
     store.remember(paths, folder)
@@ -828,6 +834,8 @@ def cmd_import(args, paths: store.Paths) -> int:
     ids = [i.strip() for raw in args.external_session_id for i in raw.split(",") if i.strip()]
     if not ids:
         raise InputError("--external-session-id 沒有內容")
+    if getattr(args, "session", None) is not None:
+        return _import_into_session(args, paths, agent, ids, updates, add_tags)
     # Once, throttled: a command should not stand in front of Drive just to look for
     # other machines' imports (S6 relaxed by the local-first-writes batch delta). The
     # import we are about to write starts the uploader itself.
@@ -848,14 +856,95 @@ def cmd_import(args, paths: store.Paths) -> int:
     return first_bad
 
 
-def _content_turn_count(turns: list[tuple[str, list[str]]]) -> int:
-    """Turns with at least one line of content (N1).
+def _report_refusal(paths: store.Paths, refusal: session_writeback.Refusal, agora_id: str) -> int:
+    """Say a `--session` refusal the way the marker lines of the other commands are said (C-14).
 
-    A legit undo/revert/rewind makes empty turns disappear - an assistant with
-    only reasoning/step markers, a user row with empty text - and that must not
-    count as "less conversation". Only turns that say something count.
+    The deadline and offline lines come first, then the marker and its JSON line, then the
+    explanation. Nothing was written. A locked refusal is the `LockedError` `main` already maps to 4."""
+    ulid = _ulid_of(agora_id)
+    if refusal.deadline is not None:
+        _deadline_marker("import-session", refusal.deadline, agora_id)
+    if refusal.offline_rc is not None:
+        print(f"agora-remote-offline {agora_id} rc={refusal.offline_rc}", file=sys.stderr)
+    if refusal.kind == "locked":
+        raise _locked(paths, agora_id)
+    if refusal.kind == "lease":
+        publish.REFUSED[ulid] = refusal.code
+        code = _lease_exit([agora_id])
+    elif refusal.kind == "remote-miss":
+        print(f"agora-remote-miss {agora_id}", file=sys.stderr)
+        code = refusal.exit
+    else:
+        print(f"{session_writeback.REFUSED_MARKER} {agora_id}", file=sys.stderr)
+        print(json.dumps({"id": agora_id, "code": refusal.code}, ensure_ascii=False), file=sys.stderr)
+        code = refusal.exit
+    print(f"[agora] {refusal.message}", file=sys.stderr)
+    return code
+
+
+def _import_into_session(args, paths: store.Paths, agent: Agent, ids: list[str], updates: dict,
+                         add_tags: list[str]) -> int:
+    """`import --session <S>` (#826): write E into the existing session S, or refuse and write nothing.
+
+    The judgement is `session_writeback`'s; this only exports E (once), takes S's write lock,
+    writes and prints. Before the write nothing is created and stdout stays empty; after it
+    stdout has `agora:<S>` and the usual 0/3/7/8 of the upload apply.
     """
-    return sum(1 for _, lines in turns if any(line.strip() for line in lines))
+    if len(ids) != 1:
+        raise InputError("--session 只能配一個 --external-session-id（不接逗號分隔的多個）")
+    if getattr(args, "as_new", False):
+        raise InputError("--session 不能和 --as-new 同用")
+    external_id = ids[0]
+    ulid = lease.session_id(args.session)
+    agora_id = f"agora:{ulid}"
+    drive = store.Drive(paths, deadline=_remote_deadline())
+    index = store.Index(paths)
+    try:
+        target = session_writeback.check_target(paths, index, ulid, drive)
+        if isinstance(target, session_writeback.Refusal):
+            return _report_refusal(paths, target, agora_id)
+        exporter = getattr(agent, "export_increment", None)
+        if exporter is not None:
+            increment = exporter(external_id, None, store.read_cursor(paths, ulid))
+            exported = increment.exported
+        else:
+            increment = None
+            exported = agent.export(external_id)
+        if exported.message_count <= 0:
+            raise InputError(f"{external_id} 沒有任何訊息，不寫回")
+        refusal = session_writeback.check_lineage(paths, index, target, agent, exported, drive)
+        if refusal is not None:
+            return _report_refusal(paths, refusal, agora_id)
+    except store.DeadlineExceeded as e:
+        return _report_refusal(paths, session_writeback.Refusal(
+            EXIT_LEASE_UNVERIFIED, "lease", "unverified", "遠端期限用完，沒有寫入", deadline=e), agora_id)
+    if session_writeback.is_noop(target.header, exported, updates, add_tags):
+        if ulid not in store.outbox_folders(paths):
+            store.say_out(agora_id)
+            return 0
+        return _emit((agora_id, _uploaded(paths, ulid)))     # what waits for the uploader goes up now
+    body = reading_of(agent, exported)
+    plan = None
+    if increment is not None and increment.cursor is not None:
+        plan = {"append_from": increment.append_from, "seal_upto": increment.seal_upto,
+                "cursor": increment.cursor, "cursor_ulid": ulid}
+    fork_ops.hit_test_hook("import_session_before_lock")
+    try:
+        with cas_edit.session_write_lock(paths, ulid):
+            checked = session_writeback.recheck(paths, target)
+            if isinstance(checked, session_writeback.Refusal):
+                return _report_refusal(paths, checked, agora_id)
+            latest = cas_edit.read_latest(paths, ulid)
+            if latest is None:
+                raise InputError(f"找不到 {agora_id}")
+            hdr = latest[0]                 # the newest header, read under the lock (#684 C-12)
+            _apply_writeback_fields(hdr, agent, exported, body)
+            hdr = h.apply_user_overlay(hdr, updates, add_tags=add_tags)
+            saved = _save(paths, hdr, body, exported.raw_source(), update=True, kind="continue",
+                          plan=plan, upload=False, base=checked.base)
+    except cas_edit.EditLockTimeout:
+        raise LockedError(agora_id, f"{agora_id} 的寫鎖被別的寫入占住（寫鎖逾時），這次沒有寫入") from None
+    return _emit((saved[0], _uploaded(paths, ulid)))
 
 
 def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Paths,
@@ -921,11 +1010,11 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
             # so the old raw is only fetched when something actually changed (L-4).
             # The new export already carried its turns, so the reading version needs
             # no second parse (impl-mem B1b-2).
-            new_content = _content_turn_count(turns_of(agent, exported))
+            new_content = content_turn_count(turns_of(agent, exported))
             if not unchanged:
                 try:
                     old_raw = store.fetch_raw(paths, store.Drive(paths), existing[0], old)
-                    old_content = _content_turn_count(agent.turns(old_raw))
+                    old_content = content_turn_count(agent.turns(old_raw))
                 except (store.StoreError, AgentError):
                     print(f"[agora] 舊 raw 讀不到，沒做「變少不覆蓋」比對就更新：{existing[0]}",
                           file=sys.stderr)
@@ -1983,27 +2072,7 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             if same_id:
                 hdr = _latest_under_lock(paths, run, lock_ulid, target_id)
             fork_ops.hit_test_hook("save_continue_locked")
-            agora = h.agora_of(hdr)
-            old = agora.get("source") or {}
-            if old.get("session_id") and old.get("session_id") != exported.session_id:
-                # the agent session it came from is not "not imported" now: the import tab leaves
-                # it out. Listed once each: a write-back every few minutes would otherwise append
-                # the same id again and again (design「一次寫回」P5).
-                previous = [s for s in agora.setdefault("previous_sources", []) if s != f"{old.get('agent')}:{old['session_id']}"]
-                agora["previous_sources"] = [*previous, f"{old.get('agent')}:{old['session_id']}"]
-            if agora.get("relation") == "merge":   # a continued merge is that conversation now, not its summary
-                agora["relation"] = "continue"
-                agora.pop("merge", None)
-                hdr.pop("status", None)
-            agora["source"] = _source(agent, exported)
-            agora["updated_at"] = h.now_iso()
-            actor = _actor(agent.name, exported.model)
-            hdr["generated"] = {"by": actor, "at": exported.created_at or h.now_iso()}
-            sources = [s for s in hdr.get("sources") or [] if not str(s.get("id", "")).startswith(f"{agent.name}:")]
-            hdr["sources"] = [{"id": f"{agent.name}:{exported.session_id}", "title": f"{agent.name} session",
-                               "author": actor, "last_modified": h.now_iso()[:10]}, *sources]
-            if not hdr.get("description"):
-                hdr["description"] = _description(body)
+            _apply_writeback_fields(hdr, agent, exported, body)
             # The user's header_updates and add_tags are the first write's to make (C-12): a later
             # round writes the conversation fields over the newest header, so a tag changed by a
             # CAS edit in between is not undone.
@@ -2032,6 +2101,36 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             # first (L-5).
             store._put_back(paths.outbox / f".done-{old_ulid}", paths.outbox / old_ulid)
     return saved, note
+
+
+def _apply_writeback_fields(hdr: dict, agent: Agent, exported: Exported, body: str) -> None:
+    """The header fields a write-back of `exported` into an existing session sets, in place (#826).
+
+    Shared by `continue`'s write-back and `import --session`: the content is that session's
+    continuation, so the header says the same thing in both. The user's own fields are the
+    caller's to lay over it.
+    """
+    agora = h.agora_of(hdr)
+    old = agora.get("source") or {}
+    if old.get("session_id") and old.get("session_id") != exported.session_id:
+        # the agent session it came from is not "not imported" now: the import tab leaves
+        # it out. Listed once each: a write-back every few minutes would otherwise append
+        # the same id again and again (design「一次寫回」P5).
+        previous = [s for s in agora.setdefault("previous_sources", []) if s != f"{old.get('agent')}:{old['session_id']}"]
+        agora["previous_sources"] = [*previous, f"{old.get('agent')}:{old['session_id']}"]
+    if agora.get("relation") == "merge":   # a continued merge is that conversation now, not its summary
+        agora["relation"] = "continue"
+        agora.pop("merge", None)
+        hdr.pop("status", None)
+    agora["source"] = _source(agent, exported)
+    agora["updated_at"] = h.now_iso()
+    actor = _actor(agent.name, exported.model)
+    hdr["generated"] = {"by": actor, "at": exported.created_at or h.now_iso()}
+    sources = [s for s in hdr.get("sources") or [] if not str(s.get("id", "")).startswith(f"{agent.name}:")]
+    hdr["sources"] = [{"id": f"{agent.name}:{exported.session_id}", "title": f"{agent.name} session",
+                       "author": actor, "last_modified": h.now_iso()[:10]}, *sources]
+    if not hdr.get("description"):
+        hdr["description"] = _description(body)
 
 
 def _plan_of(run: "_Run", exported: Exported) -> dict | None:
@@ -2447,7 +2546,8 @@ def _unheld(path: Path) -> bool:
 def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                     only: str | None = None,
                     report: str | None = None,
-                    deadline: dl.Deadline | None = None, strict_deadline: bool = False) -> str | None:
+                    deadline: dl.Deadline | None = None, strict_deadline: bool = False,
+                    keep_tmp: bool = False) -> str | None:
     """Finish continue runs whose agora and agent both ended before collecting (S3).
 
     The lock is held by agora and inherited by the agent (pass_fds), so it is
@@ -2468,6 +2568,9 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
     every Drive call of a finish runs inside it, and once it is gone the remaining records are
     left exactly as they are (not renamed, not quarantined) with one `補存延後` line each.
     None - every other command - finishes records as it always did.
+
+    `keep_tmp` (#826): `import --session` writes nothing before its write, so the old-tmp cleanup
+    is skipped too. Every other command cleans as it always did.
     """
     if strict_deadline and deadline is not None and deadline.expired():
         raise store._deadline_error(deadline, "復原")
@@ -2475,7 +2578,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
         return None
     reason: str | None = None
     skipped = 0
-    for tmp in paths.pending.glob("*.json.tmp"):   # left by a crash before the link, or before the tmp is unlinked
+    for tmp in ([] if keep_tmp else paths.pending.glob("*.json.tmp")):   # left by a crash before the link, or before the tmp is unlinked
         if store.now() - tmp.stat().st_mtime > 86400:
             tmp.unlink(missing_ok=True)
     for path in sorted(paths.pending.glob("*.json")):
@@ -3883,6 +3986,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--as-new", action="store_true",
                    help="import：遷移用——忽略同來源的舊格式 Session，重新匯入成新的（已有同來源的新格式就回它）；"
                         "舊的一個位元組都不動")
+    p.add_argument("--session", default=None, metavar="ID",
+                   help="import：把 --external-session-id 的對話寫回既有的這個 Session（agora:<ULID> 或 ULID），"
+                        "原地更新、不新建；Drive 上的租約不是自己有效持有、或雲端較新就拒絕（結束碼見 README）。"
+                        "只有 import 吃")
     p.add_argument("--yes", action="store_true", help="delete：確定要移到 Drive 垃圾桶")
     p.add_argument("--force", action="store_true",
                    help="delete：連正在接續中的一起刪（要加 --yes；刪掉之後那個 agent 的寫回會另存成新的 Session）")
@@ -4039,6 +4146,8 @@ def _prepare_deadlines(args, cas: bool) -> None:
         _writeback_deadline()                                    # validate only
     if args.action in _FAIL_CLOSED_ACTIONS and (args.action != "edit" or cas):
         _remote_deadline()                                       # validate only
+    if args.action == "import" and args.session is not None:
+        _remote_deadline()                                       # #826: the Drive checks of --session; validate only
     if _UPLOAD_BUDGET["on"] and os.environ.get("AGORA_UPLOAD") == "inline":
         _writeback_deadline()                                    # the inline upload's own budget
 
@@ -4135,6 +4244,16 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"[agora] {args.action} 不吃 --add-tag（只有 {'、'.join(ADD_TAG_ACTIONS)} 吃）；"
               f"要改 tags 請用 edit session <id> --add-tag，或 --header 'tags=[…]'", file=sys.stderr)
         return EXIT_INPUT
+    if args.session is not None:
+        # #826: --session is import's, same rule as --add-tag above; refused before anything runs.
+        if args.action != "import":
+            print(f"[agora] {args.action} 不吃 --session（只有 import 吃）", file=sys.stderr)
+            return EXIT_INPUT
+        try:
+            lease.session_id(args.session)
+        except ValueError:
+            print(f"[agora] --session 要是 agora:<ULID> 或 ULID，現在是 {args.session!r}", file=sys.stderr)
+            return EXIT_INPUT
     if args.json and args.action != "search":
         # #301: --json is search's output form; a flag nobody reads must not look like it worked
         # (same rule as --add-tag, #153). Refused before anything runs.
@@ -4192,7 +4311,9 @@ def _main(argv: list[str] | None = None) -> int:
             # #608 C-1 / C-13: the opening continue takes only its own record. Without --agent it is
             # refused anyway, so it keeps the finish of every record (only=None).
             only = report if report is not None and args.agent else None
-            args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync, only=only, report=report,
+            args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync or args.session is not None,
+                                                  only=only, report=report,
+                                                  **({"keep_tmp": True} if args.session is not None else {}),
                                                   **_kw(deadline=args.deadline),
                                                   **({"strict_deadline": True} if args.action == "push" else {}))
             if args.action == "push" and args.deadline.expired():

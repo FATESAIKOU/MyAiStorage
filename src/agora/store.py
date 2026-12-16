@@ -1314,9 +1314,13 @@ def _previous_raw(paths: Paths, ulid: str, folder: Path) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
+#: `stage(base=)` default: read the base the way `publish.stage_base` does (None is a value: unknown).
+BASE_UNSET: object = object()
+
+
 def stage(paths: Paths, header: dict, body: str,
           raw: bytes | Path | None, *, update: bool = False, kind: str = "",
-          plan: dict | None = None) -> Path:
+          plan: dict | None = None, base: "str | None | object" = BASE_UNSET) -> Path:
     """Write a complete session into the outbox and return its folder.
 
     `raw` may be the whole bytes, or a file path that holds them. When it is a path,
@@ -1329,6 +1333,9 @@ def stage(paths: Paths, header: dict, body: str,
     cursor and, if it does not add up, the version is cut whole instead. The cursor is
     written only after the swap, so a stage that fails leaves the old one in place.
 
+    `base` (#826): the base md5 to write into `.update`, when the caller has already verified
+    one (`--session` write-back); left out, it is read from `publish.stage_base` as before.
+
     `update`／`kind` say what `mark_update` says, and are written into the folder that
     is about to go in, before the swap: the uploader reads the outbox whenever it likes,
     and a version that was in there for the moment between this call and a later
@@ -1340,7 +1347,8 @@ def stage(paths: Paths, header: dict, body: str,
     ulid = header["id"].split(":", 1)[1]
     from agora import publish          # function-local: publish imports this module
     # The base is read before the mirror changes (#695 C-6), under the session's write lock.
-    base = publish.stage_base(paths, ulid) if update else None
+    if base is BASE_UNSET:
+        base = publish.stage_base(paths, ulid) if update else None
     paths.outbox.mkdir(parents=True, exist_ok=True)
     folder = paths.outbox / ulid
     tmp = paths.outbox / f".tmp-{ulid}"
@@ -2295,6 +2303,9 @@ def _folder_state(look: _Look) -> str:
     if not look.files:
         return "empty"
     return "alive" if "session.md" in look.files else "orphans"
+
+
+folder_state = _folder_state       # public name for `lease.Leases.held` (#826 L-5)
 
 
 def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = None, *, warn=warn) -> dict | None:
@@ -4744,3 +4755,78 @@ def _join_segments(paths: Paths, ulid: str, raw: dict, segdir: Path) -> Path:
 def fetch_raw(paths: Paths, drive: Drive, ulid: str, header: dict, *, retry: bool = True) -> bytes:
     """Download a session's raw on demand and verify it against the header (bytes)."""
     return ensure_raw_file(paths, drive, ulid, header, retry=retry).read_bytes()
+
+
+#: Under `paths.state`: where `read_raw_readonly` puts the segments it is checking (#826).
+READ_SEGMENTS_DIR = "read-segments"
+_READ_SEGMENTS_STALE = 24 * 3600
+
+
+def _sweep_read_segments(scratch: Path) -> None:
+    """Remove what a killed `read_raw_readonly` left: its own old `tmp*` directories, nothing else.
+
+    "Old" keeps this from taking the segments of another run that is reading right now."""
+    cutoff = time.time() - _READ_SEGMENTS_STALE
+    for old in scratch.glob("tmp*"):
+        try:
+            if old.is_dir() and not old.is_symlink() and old.stat().st_mtime < cutoff:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> bytes:
+    """The raw `header` names, verified, **without writing anything under the mirror** (#826).
+
+    `fetch_raw` caches the joined raw in `mirror/<ULID>/` and, when a segment is gone from
+    Drive, follows a newer manifest by overwriting `mirror/<ULID>/session.md` (`_fresh_raw`).
+    A refused `import --session` must leave the mirror alone: its next try takes the mirror's
+    session.md as the base it was written over. So: the mirror's own raw if it is there and
+    whole; otherwise the segments go to a temporary directory, are checked against the manifest
+    and joined in memory. A segment that is gone is a failure (StoreError, no newer manifest
+    is followed); the caller refuses and the next try starts again from the top.
+    `StoreError.rclone_returncode` carries the rclone status of a failed download (not
+    `returncode`, which `classify` reads); `StoreError.segments_gone` says the download
+    failed because Drive no longer has the segments - not an offline remote.
+    """
+    raw = h.agora_of(header).get("raw")
+    if raw is None:
+        raise StoreError(f"{ulid} 沒有 raw")
+    if raw_kind(raw) == "legacy":
+        raise StoreError(f"{ulid}：{LEGACY_RAW_MESSAGE}")
+    local = paths.mirror / ulid / raw_name(raw)
+    if local.is_file() and md5_file(local) == raw.get("md5"):
+        return local.read_bytes()
+    wanted = [(s["file"], s["md5"]) for s in raw_segments(raw)]
+    # `raw_kind` above has run `_manifest_ok`. A name is checked again where it becomes a path:
+    # nothing below may open a file that is not a segment of `segdir`, whatever that let through.
+    if not all(_safe_basename(name) and _is_segment_name(name, md5) for name, md5 in wanted):
+        raise StoreError(f"{ulid} 的 raw 清單有不合法的段名，不讀")
+    # Not under the system TMPDIR: a segment is private conversation text, and a killed run
+    # leaves its directory behind - here a later call sweeps what is old (`state/read-segments`).
+    scratch = paths.state / READ_SEGMENTS_DIR
+    scratch.mkdir(parents=True, exist_ok=True)
+    _sweep_read_segments(scratch)
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+        segdir = Path(tmp)
+        try:
+            drive.download_segments(ulid, [name for name, _ in wanted], segdir)
+        except DeadlineExceeded:
+            raise
+        except StoreError as e:
+            if _segments_gone(drive, ulid, [name for name, _ in wanted]):
+                failed = StoreError(f"{ulid} 的 raw 段已不在 Drive 上（被清掉了），不讀")
+                failed.segments_gone = True     # Drive answered: this is not an offline remote
+            else:
+                failed = StoreError(f"{ulid} 的 raw 段下載失敗：{e}")
+                failed.rclone_returncode = e.returncode
+            raise failed from None
+        data = bytearray()
+        for name, md5 in wanted:
+            piece = (segdir / name).read_bytes()
+            if hashlib.md5(piece).hexdigest() != md5:
+                raise StoreError(f"{ulid} 的段 {name} 下載後 md5 不符，不拼半份")
+            data += piece
+    if hashlib.md5(data).hexdigest() != raw.get("md5") or len(data) != raw.get("size"):
+        raise StoreError(f"{ulid} 的 raw 接起來 md5／大小和 header 不符，不讀")
+    return bytes(data)

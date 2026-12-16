@@ -99,6 +99,7 @@ agora import session --external-session-id 0f1e…-uuid --agent claude
 agora import session --external-session-id 0f1e…-uuid --agent agy   # agy 的 id 是 conversations/<id>.db 的檔名
 agora import session --external-session-id ses_a,ses_b --external-session-id ses_c --agent opencode
 agora import session --external-session-id 0f1e…-uuid --agent claude --as-new   # 搬遷：忽略同來源的舊格式 Session，重匯成新的
+agora import session --external-session-id 0f1e…-uuid --agent claude --session agora:<ULID>   # #826：把這段對話寫回既有的 Session（原地取代，不新建；結束碼見下）
 agora migrate inventory --json --must-keep ~/keep.txt   # 搬遷盤點（唯讀）：哪些舊格式 Session 可以丟；流程見 docs/migration.md
 
 # 找：--filter KEY=VALUE 是全等，KEY~=TEXT 是包含；text 是全文
@@ -213,9 +214,13 @@ agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session
 | 5 | `continue` 的 agent 子行程死掉（`returncode != 0`，130／143／-2／-15 除外，見下）：寫回照做，stderr 印一行 `agora-agent-failed rc=<原碼>`；寫回成功回 5，寫回失敗回 3（同樣印那一行） |
 | 7 | 另一台持有租約，或寫入所依據的版本已不在（拒絕，不要自動重試）：stderr 印 `agora-lease-conflict <id>`（`occupied`／`lost`／`stale-base`） |
 | 8 | 租約或基底無法確認、不寫入；這筆還在本機（outbox 或 mirror），可重試的未知：stderr 印 `agora-lease-unverified <id>` |
-| 11 | 遠端讀取或寫回前置檢查超過期限（#744）：stderr 第一個機器行 `agora-deadline <op> [<id>] budget_seconds=<N> elapsed_seconds=<N>`；期限由 `AGORA_REMOTE_DEADLINE_SECONDS`（預設 60，`show`／`show --remote`／`search --strict`／`lease inspect`，以及 `edit` CAS、`delete`、`continue` 最後寫回的 fail-closed 檢查）與 `AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS`（預設 15，`import`／`merge`／`continue`／`fork`／`edit` 的寫回前置同步，逾時不是 11：放棄同步、用本機索引照常存 outbox）決定；逾時不寫入的命令（fail-closed）回 11 |
+| 11 | 遠端讀取或寫回前置檢查超過期限（#744）：stderr 第一個機器行 `agora-deadline <op> [<id>] budget_seconds=<N> elapsed_seconds=<N>`；期限由 `AGORA_REMOTE_DEADLINE_SECONDS`（預設 60，`show`／`show --remote`／`search --strict`／`lease inspect`，以及 `edit` CAS、`delete`、`continue` 最後寫回的 fail-closed 檢查）與 `AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS`（預設 15，`import`／`merge`／`continue`／`fork`／`edit` 的寫回前置同步，逾時不是 11：放棄同步、用本機索引照常存 outbox）決定；逾時不寫入的命令（fail-closed）回 11；`import --session` 例外：逾時回 8，`agora-deadline import-session <id> …` 行照印 |
 | 13 | 遠端連不上（`show --remote`，或 `show` 本機沒有該 id 且同步離線）：`agora-remote-offline [<id>] rc=<n>` |
 | 14 | 遠端明確沒有這個 session（`show --remote`）：`agora-remote-miss <id>` |
+
+- `import session --session <S>`（#826）：把 `--external-session-id` 的對話寫回既有的 S（原地取代、ULID 不變；`--external-session-id` 恰好一個，不能和 `--as-new` 同用；`--session` 只有 `import` 吃，其他指令收到回 1）。本指令**不同步**，只查本機索引與 Drive 上 S 的一層列表（有租約時再下載一次 `lease.json`）；租約不是自己有效持有、或 Drive 上的版本不是本機這一版所依據的就拒絕，不覆寫。能力偵測：`agora capabilities --json` 的 `cli.import_session_flag` 為 `true`。呼叫方**以結束碼分類，stderr 機器行只當資訊**；**stdout 有沒有 `agora:<S>`** 分辨「寫前」與「寫後」：
+  - 寫前（stdout 空；S 的 mirror（`session.md` 與 raw 快取都不動）、outbox、索引、Drive、`pending/` 都不寫，也不新建 session；索引內容不動（讀取就會變的只有 WAL 的 `-shm`）；本機只有兩處會有東西：看到租約時建的 `state/lease-seen/<S>` 記號，以及舊 raw 若 mirror 沒有時比對用的暫存下載目錄 `state/read-segments/`（用完就刪，不快取、不進 mirror；行程被殺而殘留的，一天後由下一次比對清掉））：**1**＝確定做不到（參數錯、E 沒有訊息，或 `agora-writeback-refused agora:<S>` 加一行 JSON，`code` 是 `not-local`／`deleted`／`old-format`／`source-elsewhere`／`less-content`）；**4**＝S 正在這台機器上被接續，或 S 的寫鎖等了 `AGORA_EDIT_LOCK_TIMEOUT` 仍被占（`agora-locked agora:<S>`）；**7**＝租約不是自己有效持有（`occupied`、`lost`＝沒有租約或自己的已過期）、Drive 的版本不是這次寫回所依據的（`stale-base`），或 E 已是 S 的舊來源（`stale-base`）；**8**＝無法確認（離線先印 `agora-remote-offline agora:<S> rc=<n>`，逾時先印 `agora-deadline import-session agora:<S> budget_seconds=<N> elapsed_seconds=<N>`，之後 `agora-lease-unverified agora:<S>`），或舊 raw 的段已被 Drive 清掉（不印 `agora-remote-offline`；重試時從頭再檢查），或 S 有一筆沒人持鎖、還沒補存的接續紀錄（`agora-writeback-refused`，`code` 為 `pending`；先跑一次會補存的指令，例如 `agora push session agora:<S>`，再重試）；**14**＝Drive 明確沒有 S（`agora-remote-miss agora:<S>`）。
+  - 寫後（stdout 是 `agora:<S>`，S 的新版本已在本機 mirror＋outbox）：**0**＝已交給上傳器或已上 Drive，或內容沒變且沒有待送的版本；**3**＝上傳器起不來或 inline 沒送完；**7**＝inline 上傳被拒（`agora-lease-conflict`），或正在跑的上傳器屬於別的 owner（`agora-uploader-owner`，條目在 outbox 等同 owner 的上傳器）；**8**＝inline 上傳時 `unverified`。寫後**不要**另存成新的 Session；背景上傳（預設）的拒絕不反映在結束碼，結果在 `publish-results.jsonl`。
 
 - `continue` 的 agent 失敗（#76）：舊行為是只看寫回結果，agent 死掉又沒有新內容時回 0；第一版改成回 agent 原碼，但原碼會與 agora 自己的 1／2／3／4 撞碼。新行為是寫回仍然照做（死前的內容不丟），但 agent 以 `returncode != 0` 結束（排除 130／143、-2／-15，以及轉送過 SIGTERM／SIGHUP 之後的結束（不論 agent 回什麼碼）；-9／-11 都算失敗）時，stderr 印固定一行 `agora-agent-failed rc=<原碼>`（負值照印，如 `rc=-9`），寫回成功回固定的 5，寫回失敗維持 3。正常結束（0）、使用者離開、被 SIGTERM 溫和停下（exit 0；#107 之後 headless 與互動版都一樣，互動版連 SIGHUP 也當同一個訊號）不變。0／1／2／3／4 的原語意完全不變：絕不把 agent 原碼當 exit code，sidecar 靠 exit 4＝locked 判斷不受影響。
 
