@@ -490,8 +490,8 @@ def test_c6_external_interface_same_for_both_paths(world, tmp_path, monkeypatch,
     assert out_directed == out_whole
     assert err_directed == err_whole
     assert "iface-edit" in (world / "agora" / "sessions" / u / "session.md").read_text(encoding="utf-8")
-    # 探針不廣告新能力：#789 不新增能力；12 來自 #792
-    assert fingerprint.capabilities_payload()["capabilities"]["version"] == 12
+    # 探針不廣告新能力：#789 不新增能力；版本號只斷言 >=（#826 C-13）
+    assert fingerprint.capabilities_payload()["capabilities"]["version"] >= 12
 
 
 # ---------------------------------------------------------------------------
