@@ -19,6 +19,10 @@ REFUSED: dict[str, str] = {}
 #: `cli._owner_mismatch_exit` reads it.
 OWNER_MISMATCH: dict[str, str] = {}
 
+#: #826 C-H2: the same IDs -> the uploader's host, when the lock line had one (`/2`); only for the
+#: human line, so that an owner-equal, host-different mismatch can say which host.
+OWNER_MISMATCH_HOST: dict[str, str] = {}
+
 #: What a refused update says, by C-8's code (`{}` is the bare ULID). The marker is first (C-8),
 #: and the ID is written `agora:<ULID>` as the foreground stderr writes it, so upload.log and the
 #: foreground read the same way.

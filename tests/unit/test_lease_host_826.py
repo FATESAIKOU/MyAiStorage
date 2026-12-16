@@ -183,12 +183,87 @@ def test_c_h3_capabilities_fields(capsys):
     assert fingerprint.capabilities_payload()["capabilities"]["lease_host_env"] is True
 
 
+_PIN = re.compile(r"""(?:\[['"]version['"]\]|\.get\(\s*['"]version['"]\s*(?:,[^)]*)?\))\s*==\s*\d""")
+_TAKE = re.compile(r"""(\w+)\s*=\s*[^=\n]*(?:\[['"]version['"]\]|\.get\(\s*['"]version['"])""")
+
+
+def _pinned_version_lines(text: str) -> list[tuple[int, str]]:
+    """Lines that assert the capabilities version `== <n>`: directly (`["version"] == 12`,
+    `.get("version") == 12`), or through a variable the version was first read into (`v = …["version"]`)."""
+    lines = text.splitlines()
+    names = {m.group(1) for line in lines for m in [_TAKE.search(line)] if m}
+    by_name = [re.compile(rf"\b{re.escape(n)}\s*==\s*\d") for n in names]
+    return [(n, line) for n, line in enumerate(lines, 1)
+            if _PIN.search(line) or any(r.search(line) for r in by_name)]
+
+
 def test_c_h3_no_test_pins_the_capabilities_version():
     """C-13 / N-4: two PRs bump the version in either order, so no test may assert `["version"] == <n>`."""
-    pin = re.compile(r"""\[['"]version['"]\]\s*==\s*\d""")
     tests = _p.Path(__file__).resolve().parents[1]
     bad = [f"{p.relative_to(tests)}:{n}: {line.strip()}"
            for p in sorted(tests.rglob("*.py")) if p.name != "test_lease_host_826.py"
            for text in [p.read_text(encoding="utf-8")] if "capabilities" in text
-           for n, line in enumerate(text.splitlines(), 1) if pin.search(line)]
+           for n, line in _pinned_version_lines(text)]
     assert bad == []
+
+
+@pytest.mark.parametrize("source", [
+    'assert caps["version"] == 12',
+    "assert fingerprint.capabilities_payload()['capabilities']['version'] == 12",
+    'assert caps.get("version") == 12',
+    'assert caps.get("version", 0) == 12',
+    'v = caps["version"]\nassert v == 12',
+    'v = payload.get("version")\nassert v == 13',
+])
+def test_c_h3_guard_catches_the_pinned_shapes(source):
+    assert _pinned_version_lines(source)
+
+
+@pytest.mark.parametrize("source", [
+    'assert caps["version"] >= 12',
+    'assert caps.get("version") >= 12',
+    'v = caps["version"]\nassert v >= 12',
+    'assert data["version"] == data2["version"]',
+])
+def test_c_h3_guard_lets_the_loose_shapes_through(source):
+    assert not _pinned_version_lines(source)
+
+
+# ---- #826 review low-1: the owner-equal, host-different mismatch says the hosts ---------------
+
+
+def test_c_h2_same_owner_other_host_line_names_both_hosts(env, monkeypatch, capsys):
+    from test_cli import _import
+    from test_lease_owner_728 import _stub_popen
+    paths = store.Paths.from_env()
+    monkeypatch.delenv("AGORA_UPLOAD", raising=False)
+    _stub_popen(monkeypatch, lambda *a, **kw: None)
+    monkeypatch.setenv("AGORA_LEASE_OWNER", A)
+    monkeypatch.setenv("AGORA_LEASE_HOST", "host-me")
+    lock = _hold(paths, _rec(A, "host-up"))
+    try:
+        code, out, err = _import(capsys)
+    finally:
+        lock.close()
+    lines = err.splitlines()
+    i = lines.index(f"agora-uploader-owner {out}")                      # marker and JSON as before
+    assert json.loads(lines[i + 1]) == {"id": out, "code": "owner-mismatch"}
+    assert code == 7
+    assert f"[agora] 背景 uploader 以 owner {A} 運作，本行程是 {A}（host 不同：uploader 是 host-up，本行程是 host-me）" in lines
+
+
+def test_c_h2_different_owner_line_has_no_host_note(env, monkeypatch, capsys):
+    from test_cli import _import
+    from test_lease_owner_728 import _stub_popen
+    paths = store.Paths.from_env()
+    monkeypatch.delenv("AGORA_UPLOAD", raising=False)
+    _stub_popen(monkeypatch, lambda *a, **kw: None)
+    monkeypatch.setenv("AGORA_LEASE_OWNER", B)
+    monkeypatch.setenv("AGORA_LEASE_HOST", "host-me")
+    lock = _hold(paths, _rec(A, "host-up"))
+    try:
+        code, out, err = _import(capsys)
+    finally:
+        lock.close()
+    assert code == 7
+    assert f"[agora] 背景 uploader 以 owner {A} 運作，本行程是 {B}" in err.splitlines()
