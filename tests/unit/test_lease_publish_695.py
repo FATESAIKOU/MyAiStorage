@@ -326,15 +326,18 @@ def test_a_lease_seen_mark_is_created_when_a_lease_is_seen_and_dropped_when_it_i
 
 
 def test_an_offline_round_with_a_mark_is_refused_and_without_one_only_waits(world, tmp_path, monkeypatch):
-    """C-7: offline with a mark on the session is 8; offline with no mark is the existing wait."""
+    """C-7: offline with a mark on the session is 8; offline with no mark is the existing wait.
+
+    PR-3 (C-13): a ≤K update round asks one directed look per update and no whole listing,
+    so "offline" is a look that fails (`Drive.list_one`); the round's answer is unchanged."""
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})
     lease.mark_seen(a, ulid)
 
-    def offline(self):
+    def offline(self, *args, **kwargs):
         raise store.StoreError("離線")
-    monkeypatch.setattr(store.Drive, "list_sessions_with_ids", offline)
+    monkeypatch.setattr(store.Drive, "list_one", offline)
     _edit(a, ulid, "離線有記號")
     left, refusals, _ = _publish(a)
     assert left == [ulid] and refusals == {ulid: "unverified"}
@@ -394,8 +397,11 @@ def test_a_raw_less_mirror_push_with_a_mark_and_no_way_to_look_is_8(world, tmp_p
 
 
 def test_an_ordinary_update_round_looks_only_to_confirm(world, tmp_path, monkeypatch):
-    """T-7 -> C-2 (#817): no lease and no mark - the pre-copy checks read the listing and
-    the lease gate adds no look; the one directed look is the confirmation's."""
+    """T-7 -> C-2 (#817) -> C-13 (#787): no lease and no mark, so the lease gate adds no look.
+
+    The three looks of a ≤K update round are the existence check, the state right before
+    the copies, and the confirmation - all of them the same folder, and none of them a
+    lease look."""
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})
@@ -407,7 +413,7 @@ def test_an_ordinary_update_round_looks_only_to_confirm(world, tmp_path, monkeyp
     monkeypatch.setattr(store, "_confirmation_look",
                         lambda drive, u: looks.append(u) or real_confirmation(drive, u))
     assert _publish(a)[0] == []
-    assert looks == [ulid], f"只有確認那一次定向查詢，租約檢查沒有加：{looks}"
+    assert looks == [ulid] * 3, f"送出前 2 次、確認 1 次，租約檢查沒有加：{looks}"
 
 
 # --- T-6 mechanical: every write to a session is behind a check of that ID ----------

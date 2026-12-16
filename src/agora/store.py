@@ -2271,7 +2271,8 @@ def _confirmation_look(drive: Drive, ulid: str) -> _Look:
     """The look that confirms a push (#787 C-2): one `list_one`, `confirm_look_timeout()`.
 
     Same reading as `_directed_look`; only the budget is its own, because a failed
-    confirmation look costs the whole version again.
+    confirmation look costs the whole version again. PR-3's two pre-copy checks use it
+    too (`_prepare_updates`, C-13): their failure costs the same whole version.
     """
     return _look_at(drive, ulid, confirm_look_timeout())   # a bad value is a setting error too
 
@@ -2886,6 +2887,397 @@ def _warn_legacy_once(paths: Paths, ulid: str, say, notices: bool, corrupt: bool
         pass
 
 
+def _sessions_verdict(drive: Drive) -> str:
+    """A look at `sessions/` itself, after one update's look said its folder is not there.
+
+    "gone"    rclone says `sessions/` is not there: a Drive with no `sessions/` at all
+              (N12), not evidence that this one session was deleted - the copy re-creates
+              it, as the `remote is None` round always did.
+    "there"   it answers: the folder itself is the one that is gone (a deletion to rescue).
+    "unknown" the look failed: not seeing is not seeing it gone (V6); the update waits.
+    """
+    state = _folder_state(_directed_look(drive, ""))
+    if state == "gone":
+        return "gone"
+    return "unknown" if state == "failed" else "there"
+
+
+def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
+                     manifests: dict, updates: list[str], left: list[str],
+                     say, notices, rec, unpaired: set[str],
+                     ) -> tuple[list[str], "_Listing | None", dict[str, str]]:
+    """The two checks an update goes through before its copies (#787 C-4, C-13).
+
+    Stage one is L7 - the id must still be there, or we would put back what another machine
+    deleted; stage two is the same question asked again right before the copies, plus the
+    folder IDs #164 compares and any purge an earlier crashed round aimed us at.
+
+    Which source answers them follows `directed_batch()` of **this round's updates** (C-13,
+    C-9(c)). A round with at most `DIRECTED_BATCH_MAX` updates asks one directed look at a
+    time - two of them per update, read through the five answers C-4 lists - and takes the
+    folder IDs from the round's one `drive.folder_ids()`. Above it the round keeps `main`'s
+    two whole listings. The confirmation counts `len(entries)` instead and decides its own
+    branch later (C-2/C-11), so the two stages of one round may differ on purpose.
+
+    Returns `(updates, again, ids_before)`. `entries`, `documents`, `manifests` and `left` are
+    updated in place; `updates` comes back empty when a failed whole listing took them all
+    out, and `again` is the listing (or `None` for a Drive without `sessions/`) the
+    confirmation and the cleanup compare against.
+    """
+    again = None                 # the listing the confirmation compares against (resurrect)
+    ids_before: dict[str, str] = {}   # {ulid: folder ID} from that listing, before the copies
+    if not updates:
+        return updates, again, ids_before
+    from agora import publish          # function-local: publish imports this module
+    directed = directed_batch(len(updates))
+    verdict: dict[str, str] = {}     # one look at `sessions/` answers for the whole round
+
+    def folder_is_gone(ulid: str, look: "_Look") -> bool:
+        """A look said the folder is not there: is it the folder, or all of `sessions/`?
+
+        Writes the wait down and answers False for a look that could not tell and for the
+        N12 round (`sessions/` itself is not there: forget the record and let the copy
+        create it).
+        """
+        if "sessions" not in verdict:
+            verdict["sessions"] = _sessions_verdict(drive)
+        answer = verdict["sessions"]
+        if answer == "unknown":
+            say(f"存在檢查 {ulid}：資料夾不在，直接查 sessions/ 也失敗（{look.error}），"
+                f"當成看不到，留到下一輪")
+            entries.pop(ulid, None)
+            if (paths.outbox / ulid).is_dir():
+                left.append(ulid)
+            return False
+        if answer == "gone":
+            # N12: no `sessions/` on this Drive at all - not a deleted session. A record
+            # from an earlier round would read the folder our copy re-creates as "purged
+            # and re-created by us" and take a live session down (#166), so it goes.
+            _forget_folder_record(paths, ulid)
+            return False
+        return True
+
+    if directed:
+        # Stage one (L7), one look per update: the three shapes a whole listing answered
+        # here are the five `_folder_state` answers, and none of them costs a second look.
+        gone: list[str] = []
+        for ulid in updates:
+            with drive.stage("列表"):
+                look = _confirmation_look(drive, ulid)
+            state = _folder_state(look)
+            if state == "alive":
+                continue
+            if state == "failed":
+                say(f"存在檢查 {ulid}：直接查失敗（{look.error}），當成看不到，留到下一輪")
+                publish.unverified_if_seen(paths, [ulid])
+                entries.pop(ulid, None)
+                if (paths.outbox / ulid).is_dir():
+                    left.append(ulid)
+                continue
+            if state == "empty":
+                # An empty folder is not proof of anything (V6, #152 B1).
+                say(f"存在檢查 {ulid}：直接查是空的，不能確認被刪，留到下一輪")
+                entries.pop(ulid, None)
+                if (paths.outbox / ulid).is_dir():
+                    left.append(ulid)
+                continue
+            if state == "orphans" and "lease.json" in look.files:
+                # #695 C-6: a lease in a folder with no session.md is not a deletion to
+                # rescue from; it is unverified until a directed look says what it is.
+                code = publish.refuse(drive, paths, [(ulid, look.files)], unpaired).get(ulid)
+                if code is not None:
+                    say(publish.REFUSAL_WORDS[code].format(ulid))
+                    entries.pop(ulid, None)
+                    if (paths.outbox / ulid).is_dir():
+                        left.append(ulid)
+                    continue
+            if state == "gone" and not folder_is_gone(ulid, look):
+                continue
+            if state == "orphans":
+                say(f"存在檢查 {ulid}：資料夾裡只剩沒有 session.md 的檔（孤兒），當成不在了")
+            gone.append(ulid)
+        rescued = {}
+        for ulid in gone:
+            say(f"存在檢查 {ulid}：不在了")
+            rescued[ulid] = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+            rec.rescued(ulid, rescued[ulid])
+            _forget_folder_record(paths, ulid)
+            entries.pop(ulid, None)
+        # Y went into the outbox while we were here: this round takes it too, so a
+        # foreground `push` ends with the edit in Drive rather than still waiting.
+        for ulid, new_id in rescued.items():
+            if new_id and new_id not in entries and (paths.outbox / new_id).exists():
+                _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
+        # X still in the outbox was not rescued: an edit landed while we were reading it,
+        # or we could not read it. Either way it is still waiting - the next round meets
+        #「.update 而 Drive 沒有」again - and Y goes up in this one (V1).
+        left.extend(u for u in gone if (paths.outbox / u).is_dir())
+    else:
+        # L7: an update needs its id to still be there, or we would put back what
+        # another machine deleted.
+        with drive.stage("列表"):
+            remote = _listing_with_md5(drive)
+            drive.check_deadline()
+        if isinstance(remote, StoreError):
+            # V6 (PM): not being able to see is not seeing it there either. Sending now
+            # could put back what another machine just deleted, so the updates wait for
+            # a round whose listing works; the new ids go up as usual.
+            say(f"列不出 Drive 的檔案，{len(updates)} 筆更新留在 outbox 等下一次：{remote}")
+            publish.unverified_if_seen(paths, updates)
+            for u in updates:
+                entries.pop(u, None)
+            left.extend(updates)
+            updates = []
+        # None: Drive has no sessions/ at all - not evidence of a deletion (N12)
+        gone = []
+        # A folder with files but no session.md is not a session either (#164, 2.3): it
+        # is what a purge leaves when the first big copy after it broke, and completing
+        # it would bring the purged session back. `really_gone` settles both the same way.
+        for ulid in (u for u in updates
+                     if remote is not None
+                     and (u not in remote or "session.md" not in remote[u])):
+            if "lease.json" in (remote.get(ulid) or {}):
+                # #695 C-6: a lease in a folder with no session.md is not a deletion to rescue
+                # from; it is unverified until a directed look says what it is.
+                code = publish.refuse(drive, paths, [(ulid, remote.get(ulid))], unpaired).get(ulid)
+                if code is not None:
+                    say(publish.REFUSAL_WORDS[code].format(ulid))
+                    entries.pop(ulid, None)
+                    if (paths.outbox / ulid).is_dir():
+                        left.append(ulid)
+                    continue
+            if not really_gone(drive, ulid, say):
+                # The listing missed it or the look failed. Do not send it from a list
+                # we know is wrong, and do not rescue it: it waits for the next round.
+                entries.pop(ulid, None)
+                if (paths.outbox / ulid).is_dir():
+                    left.append(ulid)
+                continue
+            gone.append(ulid)
+        rescued = {}
+        for ulid in gone:
+            say(f"存在檢查 {ulid}：不在了")
+            rescued[ulid] = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+            rec.rescued(ulid, rescued[ulid])
+            _forget_folder_record(paths, ulid)
+            entries.pop(ulid, None)
+        # Y went into the outbox while we were here: this round takes it too, so a
+        # foreground `push` ends with the edit in Drive rather than still waiting.
+        for ulid, new_id in rescued.items():
+            if new_id and new_id not in entries and (paths.outbox / new_id).exists():
+                _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
+        # X still in the outbox was not rescued: an edit landed while we were reading it,
+        # or we could not read it. Either way it is still waiting - the next round meets
+        #「.update 而 Drive 沒有」again - and Y goes up in this one (V1).
+        left.extend(u for u in gone if (paths.outbox / u).is_dir())
+
+    if not any(u in entries for u in updates):
+        return updates, again, ids_before
+
+    # Stage two: the copies below only land after a whole batch of them, and another
+    # machine may delete one in between, which would put the session back (review
+    # resurrect). So look once more, right here, and rescue on the spot whatever is
+    # already gone; the window shrinks to this one look plus the copies, which are small
+    # and fast now that a pass sends only what each entry names (review N1).
+    if directed:
+        staying = [u for u in updates if u in entries]
+        with drive.stage("列表"):
+            looks = {u: _confirmation_look(drive, u) for u in staying}
+        drive.check_deadline()
+        again = _Listing()
+        # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
+        # version it was written over, and no other machine may hold its lease. Unmanaged
+        # sessions are not decided here (publish.refuse returns nothing for them).
+        checked = [(u, looks[u].files) for u in staying
+                   if _folder_state(looks[u]) == "alive"]
+        for u, code in publish.refuse(drive, paths, checked, unpaired).items():
+            say(publish.REFUSAL_WORDS[code].format(u))
+            entries.pop(u, None)
+            left.append(u)
+        no_sessions = False
+        for ulid in [u for u in staying if u in entries]:
+            look = looks[ulid]
+            state = _folder_state(look)
+            if state == "alive":
+                again[ulid] = look.files
+                if look.mtimes:
+                    again.mtimes[ulid] = look.mtimes
+                say(f"存在檢查 {ulid}：還在，這一輪送出")
+                continue
+            if state == "failed":
+                # Same rule as the first check (#152): a failed look is not proof. It waits.
+                say(f"存在檢查 {ulid}：直接查失敗（{look.error}），當成看不到，留到下一輪")
+                entries.pop(ulid, None)
+                if (paths.outbox / ulid).is_dir():
+                    left.append(ulid)
+                continue
+            if state == "empty":
+                say(f"存在檢查 {ulid}：直接查是空的，不能確認被刪，留到下一輪")
+                entries.pop(ulid, None)
+                if (paths.outbox / ulid).is_dir():
+                    left.append(ulid)
+                continue
+            if state == "gone":
+                if "sessions" not in verdict:
+                    verdict["sessions"] = _sessions_verdict(drive)
+                answer = verdict["sessions"]
+                if answer == "unknown":
+                    say(f"存在檢查 {ulid}：資料夾不在，直接查 sessions/ 也失敗（{look.error}），"
+                        f"當成看不到，留到下一輪")
+                    entries.pop(ulid, None)
+                    if (paths.outbox / ulid).is_dir():
+                        left.append(ulid)
+                    continue
+                if answer == "gone":
+                    # N12: the round writes into a `sessions/` that is not there yet; no
+                    # earlier record may be compared with the folder this round creates.
+                    _forget_folder_record(paths, ulid)
+                    no_sessions = True
+                    continue
+            if state == "orphans":
+                say(f"存在檢查 {ulid}：資料夾裡只剩沒有 session.md 的檔（孤兒），當成不在了")
+            say(f"存在檢查 {ulid}：不在了")
+            new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+            rec.rescued(ulid, new_id)
+            _forget_folder_record(paths, ulid)
+            entries.pop(ulid, None)
+            if new_id and new_id not in entries and (paths.outbox / new_id).exists():
+                _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
+            if (paths.outbox / ulid).is_dir():
+                left.append(ulid)
+        if no_sessions:
+            # Nothing to compare against this round: the copy creates `sessions/` and no
+            # folder ID is required (the `again is None` round of `main`).
+            return updates, None, ids_before
+        # The folder IDs the confirmation compares against (#164, 2.2). An update whose
+        # folder has no ID we can read is not sent: without it the copy window has no
+        # purge detection, so it waits for a round that can see (fail-closed). C-3/C-13:
+        # this branch has no listing, so the round reads them once with `folder_ids()`.
+        staying = [u for u in updates if u in entries]
+        if staying:
+            try:
+                found = drive.folder_ids()
+            except DeadlineExceeded:
+                raise
+            except StoreError as e:
+                say(f"讀資料夾 ID 失敗：{e}")
+                found = {}
+            ids_before = {u: found[u] for u in staying if u in found}
+    else:
+        # The second whole listing the update round always made (U > K).
+        with drive.stage("列表"):
+            again = _listing_with_md5(drive)
+            drive.check_deadline()
+        if isinstance(again, dict):
+            # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
+            # version it was written over, and no other machine may hold its lease. Unmanaged
+            # sessions are not decided here (publish.refuse returns nothing for them).
+            checked = [(u, again.get(u)) for u in updates
+                       if u in entries and "session.md" in (again.get(u) or {})]
+            for u, code in publish.refuse(drive, paths, checked, unpaired).items():
+                say(publish.REFUSAL_WORDS[code].format(u))
+                entries.pop(u)
+                left.append(u)
+        if isinstance(again, StoreError):
+            # Same rule as above (V6): a listing that fails is not seeing it there
+            # either, so the updates wait for a round that can see.
+            pending = [u for u in updates if u in entries]
+            say(f"上傳前再列一次 Drive 失敗，{len(pending)} 筆更新留在 outbox 等下一次：{again}")
+            publish.unverified_if_seen(paths, pending)
+            for u in pending:
+                entries.pop(u)
+                left.append(u)
+        elif again is None:
+            # Drive has no sessions/ at all: not evidence of a deletion (N12), and no folder ID to
+            # work with this round. A record from an earlier round would then be compared with the
+            # ID of a folder *we* are about to re-create, and read as "purged and re-created by
+            # us" - taking a live session down. So the stale records go; this round writes none
+            # (no ID), and a later round starts from the folder as it is then.
+            for u in [u for u in updates if u in entries]:
+                _forget_folder_record(paths, u)
+        elif isinstance(again, dict):
+            for ulid in [u for u in updates if u in entries]:
+                if ulid not in again or "session.md" not in again[ulid]:
+                    if not really_gone(drive, ulid, say):
+                        # Same rule as the first check (#152): one listing missing an
+                        # id is not proof, and a failed look is not either. It waits.
+                        entries.pop(ulid, None)
+                        if (paths.outbox / ulid).is_dir():
+                            left.append(ulid)
+                        continue
+                    say(f"存在檢查 {ulid}：不在了")
+                    new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+                    rec.rescued(ulid, new_id)
+                    _forget_folder_record(paths, ulid)
+                    entries.pop(ulid, None)
+                    if new_id and new_id not in entries and (paths.outbox / new_id).exists():
+                        _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
+                    if (paths.outbox / ulid).is_dir():
+                        left.append(ulid)
+                else:
+                    say(f"存在檢查 {ulid}：還在，這一輪送出")
+            # The folder IDs the confirmation compares against (#164, 2.2). An update
+            # whose folder has no ID we can read is not sent: without it the copy window
+            # has no purge detection, so it waits for a round that can see (fail-closed).
+            staying = [u for u in updates if u in entries]
+            ids_before = _ids_of(drive, again, staying, say)
+        # None: Drive has no sessions/ at all - not evidence of a deletion (N12).
+
+    # The folder-ID check and the purge decision, shared by both stage-two branches: the
+    # source of `ids_before` is the only thing that differs (C-3, C-13). A round that saw
+    # no `sessions/` has no ID to check and writes none (its copy creates the folder).
+    for ulid in ([] if again is None else [u for u in updates if u in entries]):
+        if ulid not in ids_before:
+            say(f"{ulid} 拿不到資料夾 ID，沒辦法偵測 copy 期間被刪，"
+                f"這筆更新留在 outbox 等下一次")
+            entries.pop(ulid, None)
+            if (paths.outbox / ulid).is_dir():
+                left.append(ulid)
+            continue
+        # An earlier round of this entry died (or could not confirm) after it started
+        # copying: the folder ID it was aimed at is on disk. A different ID now means the
+        # folder was purged and re-created since - by our own copy landing on a deleted
+        # session - and nothing else would tell, because what stands there looks alive
+        # (#166, design B.5.7). Same rule as the confirmation: only our own files on it
+        # and the directed look agree -> take it down and keep the work as a session of
+        # its own; anything else waits.
+        record = _read_folder_record(paths, ulid)
+        if record is not None and record["folder_id"] != ids_before[ulid]:
+            ours = ({"session.md"} | {seg["file"] for seg in manifests.get(ulid, [])}
+                    | set(record["sent"]))
+            blocked: list[str] = []
+            if not _recreated_by_us(drive, ulid, ours, say, blocked):
+                if blocked:
+                    _note_blocked_wait(paths, ulid, record, ids_before[ulid], blocked, say, notices)
+                entries.pop(ulid, None)
+                if (paths.outbox / ulid).is_dir():
+                    left.append(ulid)
+                continue
+            say(f"{ulid} 上一輪送到一半時資料夾被別台刪掉又被我們重建，剛寫回去的資料夾已清掉")
+            try:
+                drive._run("purge", f"gdrive:sessions/{ulid}")
+            except DeadlineExceeded:
+                raise
+            except StoreError as e:
+                # The old folder may still be there: rescuing now would leave X alive
+                # on Drive AND save the work as Y. Keep the record and the entry; the
+                # next round judges again.
+                say(f"{ulid} 清掉剛寫回去的資料夾失敗，不另存，留在 outbox 下一輪再判斷：{e}")
+                entries.pop(ulid, None)
+                if (paths.outbox / ulid).is_dir():
+                    left.append(ulid)
+                continue
+            new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+            rec.rescued(ulid, new_id)
+            entries.pop(ulid, None)
+            _forget_folder_record(paths, ulid)
+            if new_id and new_id not in entries and (paths.outbox / new_id).exists():
+                _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
+            if (paths.outbox / ulid).is_dir():
+                left.append(ulid)
+    return updates, again, ids_before
+
+
 def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *, selected: set[str] | None = None) -> list[str]:
     """Send the whole outbox in a fixed number of rclone calls (spec「一批只連固定幾次 Drive」).
 
@@ -2951,181 +3343,12 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             manifests[ulid] = copy.deepcopy(raw_segments(raw_block))
 
     updates = [u for u in entries if _is_update(paths.outbox / u)]
-    again = None                 # the listing the confirmation compares against (resurrect)
-    ids_before = {}              # {ulid: folder ID} from that listing, before the copies
-    if updates:
-        # L7: an update needs its id to still be there, or we would put back what
-        # another machine deleted.
-        with drive.stage("列表"):
-            remote = _listing_with_md5(drive)
-            drive.check_deadline()
-        if isinstance(remote, StoreError):
-            # V6 (PM): not being able to see is not seeing it there either. Sending now
-            # could put back what another machine just deleted, so the updates wait for
-            # a round whose listing works; the new ids go up as usual.
-            say(f"列不出 Drive 的檔案，{len(updates)} 筆更新留在 outbox 等下一次：{remote}")
-            publish.unverified_if_seen(paths, updates)
-            entries = {u: m for u, m in entries.items() if u not in updates}
-            left.extend(updates)
-            updates = []
-        # None: Drive has no sessions/ at all - not evidence of a deletion (N12)
-        gone = []
-        # A folder with files but no session.md is not a session either (#164, 2.3): it
-        # is what a purge leaves when the first big copy after it broke, and completing
-        # it would bring the purged session back. `really_gone` settles both the same way.
-        for ulid in (u for u in updates
-                     if remote is not None
-                     and (u not in remote or "session.md" not in remote[u])):
-            if "lease.json" in (remote.get(ulid) or {}):
-                # #695 C-6: a lease in a folder with no session.md is not a deletion to rescue
-                # from; it is unverified until a directed look says what it is.
-                code = publish.refuse(drive, paths, [(ulid, remote.get(ulid))], unpaired).get(ulid)
-                if code is not None:
-                    say(publish.REFUSAL_WORDS[code].format(ulid))
-                    entries.pop(ulid, None)
-                    if (paths.outbox / ulid).is_dir():
-                        left.append(ulid)
-                    continue
-            if not really_gone(drive, ulid, say):
-                # The listing missed it or the look failed. Do not send it from a list
-                # we know is wrong, and do not rescue it: it waits for the next round.
-                entries.pop(ulid, None)
-                if (paths.outbox / ulid).is_dir():
-                    left.append(ulid)
-                continue
-            gone.append(ulid)
-        rescued = {}
-        for ulid in gone:
-            say(f"存在檢查 {ulid}：不在了")
-            rescued[ulid] = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
-            rec.rescued(ulid, rescued[ulid])
-            _forget_folder_record(paths, ulid)
-        entries = {u: m for u, m in entries.items() if u not in gone}
-        # Y went into the outbox while we were here: this round takes it too, so a
-        # foreground `push` ends with the edit in Drive rather than still waiting.
-        for ulid, new_id in rescued.items():
-            if new_id and new_id not in entries and (paths.outbox / new_id).exists():
-                _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
-        # X still in the outbox was not rescued: an edit landed while we were reading it,
-        # or we could not read it. Either way it is still waiting - the next round meets
-        #「.update 而 Drive 沒有」again - and Y goes up in this one (V1).
-        left.extend(u for u in gone if (paths.outbox / u).is_dir())
-
-    if any(u in entries for u in updates):
-        # The listing above decided these ids were still there, but the copies below
-        # only land after a whole batch of them - and another machine may delete one
-        # in between, which would put the session back (review resurrect). So look
-        # once more, right here, and rescue on the spot whatever is already gone;
-        # the window shrinks to this one listing plus the copies, which are small
-        # and fast now that a pass sends only what each entry names (review N1).
-        # What is still left over - one call between this look and the copies - is
-        # written down in the design's Risks; the next round's L7 catches it.
-        with drive.stage("列表"):
-            again = _listing_with_md5(drive)
-            drive.check_deadline()
-        if isinstance(again, dict):
-            # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
-            # version it was written over, and no other machine may hold its lease. Unmanaged
-            # sessions are not decided here (publish.refuse returns nothing for them).
-            checked = [(u, again.get(u)) for u in updates
-                       if u in entries and "session.md" in (again.get(u) or {})]
-            for u, code in publish.refuse(drive, paths, checked, unpaired).items():
-                say(publish.REFUSAL_WORDS[code].format(u))
-                entries.pop(u)
-                left.append(u)
-        if isinstance(again, StoreError):
-            # Same rule as above (V6): a listing that fails is not seeing it there
-            # either, so the updates wait for a round that can see.
-            pending = [u for u in updates if u in entries]
-            say(f"上傳前再列一次 Drive 失敗，{len(pending)} 筆更新留在 outbox 等下一次：{again}")
-            publish.unverified_if_seen(paths, pending)
-            for u in pending:
-                entries.pop(u)
-                left.append(u)
-        elif again is None:
-            # Drive has no sessions/ at all: not evidence of a deletion (N12), and no folder ID to
-            # work with this round. A record from an earlier round would then be compared with the
-            # ID of a folder *we* are about to re-create, and read as "purged and re-created by
-            # us" - taking a live session down. So the stale records go; this round writes none
-            # (no ID), and a later round starts from the folder as it is then.
-            for u in [u for u in updates if u in entries]:
-                _forget_folder_record(paths, u)
-        elif isinstance(again, dict):
-            for ulid in [u for u in updates if u in entries]:
-                if ulid not in again or "session.md" not in again[ulid]:
-                    if not really_gone(drive, ulid, say):
-                        # Same rule as the first check (#152): one listing missing an
-                        # id is not proof, and a failed look is not either. It waits.
-                        entries.pop(ulid, None)
-                        if (paths.outbox / ulid).is_dir():
-                            left.append(ulid)
-                        continue
-                    say(f"存在檢查 {ulid}：不在了")
-                    new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
-                    rec.rescued(ulid, new_id)
-                    _forget_folder_record(paths, ulid)
-                    entries.pop(ulid, None)
-                    if new_id and new_id not in entries and (paths.outbox / new_id).exists():
-                        _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
-                    if (paths.outbox / ulid).is_dir():
-                        left.append(ulid)
-                else:
-                    say(f"存在檢查 {ulid}：還在，這一輪送出")
-            # The folder IDs the confirmation compares against (#164, 2.2). An update
-            # whose folder has no ID we can read is not sent: without it the copy window
-            # has no purge detection, so it waits for a round that can see (fail-closed).
-            staying = [u for u in updates if u in entries]
-            ids_before = _ids_of(drive, again, staying, say)
-            for ulid in staying:
-                if ulid not in ids_before:
-                    say(f"{ulid} 拿不到資料夾 ID，沒辦法偵測 copy 期間被刪，"
-                        f"這筆更新留在 outbox 等下一次")
-                    entries.pop(ulid, None)
-                    if (paths.outbox / ulid).is_dir():
-                        left.append(ulid)
-                    continue
-                # An earlier round of this entry died (or could not confirm) after it started
-                # copying: the folder ID it was aimed at is on disk. A different ID now means the
-                # folder was purged and re-created since - by our own copy landing on a deleted
-                # session - and nothing else would tell, because what stands there looks alive
-                # (#166, design B.5.7). Same rule as the confirmation: only our own files on it
-                # and the directed look agree -> take it down and keep the work as a session of
-                # its own; anything else waits.
-                record = _read_folder_record(paths, ulid)
-                if record is not None and record["folder_id"] != ids_before[ulid]:
-                    ours = ({"session.md"} | {seg["file"] for seg in manifests.get(ulid, [])}
-                            | set(record["sent"]))
-                    blocked: list[str] = []
-                    if not _recreated_by_us(drive, ulid, ours, say, blocked):
-                        if blocked:
-                            _note_blocked_wait(paths, ulid, record, ids_before[ulid], blocked, say, notices)
-                        entries.pop(ulid, None)
-                        if (paths.outbox / ulid).is_dir():
-                            left.append(ulid)
-                        continue
-                    say(f"{ulid} 上一輪送到一半時資料夾被別台刪掉又被我們重建，剛寫回去的資料夾已清掉")
-                    try:
-                        drive._run("purge", f"gdrive:sessions/{ulid}")
-                    except DeadlineExceeded:
-                        raise
-                    except StoreError as e:
-                        # The old folder may still be there: rescuing now would leave X alive
-                        # on Drive AND save the work as Y. Keep the record and the entry; the
-                        # next round judges again.
-                        say(f"{ulid} 清掉剛寫回去的資料夾失敗，不另存，留在 outbox 下一輪再判斷：{e}")
-                        entries.pop(ulid, None)
-                        if (paths.outbox / ulid).is_dir():
-                            left.append(ulid)
-                        continue
-                    new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
-                    rec.rescued(ulid, new_id)
-                    entries.pop(ulid, None)
-                    _forget_folder_record(paths, ulid)
-                    if new_id and new_id not in entries and (paths.outbox / new_id).exists():
-                        _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
-                    if (paths.outbox / ulid).is_dir():
-                        left.append(ulid)
-        # None: Drive has no sessions/ at all - not evidence of a deletion (N12).
+    # #787 C-13: the two checks before the copies follow this round's *updates* (C-9(c));
+    # up to `DIRECTED_BATCH_MAX` of them are asked one directed look at a time, above it
+    # the round keeps the two whole listings `main` made. The confirmation counts its own
+    # entries and may take the other branch (C-2/C-11) - the two are counted separately.
+    updates, again, ids_before = _prepare_updates(drive, paths, entries, documents, manifests,
+                                                 updates, left, say, notices, rec, unpaired)
 
     # What Drive already has of each entry's segments (only an update was listed above): the
     # rest is cut from the entry's whole raw into this round's batch dir. Segments are

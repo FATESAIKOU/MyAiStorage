@@ -374,16 +374,17 @@ def test_t11_c11_upload_batch_keeps_the_update_and_confirms_nothing(
     _update_session(paths, env, x, "還沒上傳的新版", data=data_of(1, tag=9))
     y, _ = _stage(paths, data_of(1, tag=7))
     before = _purges(tmp_path / "remote")
-    # Every whole listing (the update's L7 check) and the new id's confirmation look are
-    # undecodable; C-2 (#817) made that confirmation a directed look, so both replies are
-    # the same failure at the same boundary.
+    # The update's own looks (C-13: existence, re-check, confirmation - PR-3 dropped the
+    # whole listing they used to be) and the new id's confirmation look are undecodable;
+    # C-2 (#817) made that confirmation a directed look too. Every one of them is the same
+    # failure at the same boundary: a reply that cannot be read is not an answer.
     body = tmp_path / "undecodable.reply"
     body.write_bytes(b"\xff")
     wrapper = tmp_path / "rclone-bytes"
     wrapper.write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        f'  *"{RECURSIVE}"*|*"lsjson gdrive:sessions/{y}"*)\n'
+        f'  *"lsjson gdrive:sessions/{x} "*|*"lsjson gdrive:sessions/{y}"*)\n'
         f'    cat "{body}"\n'
         "    exit 0;;\n"
         "esac\n"
@@ -399,6 +400,9 @@ def test_t11_c11_upload_batch_keeps_the_update_and_confirms_nothing(
     assert (paths.outbox / x).is_dir() and (paths.outbox / y).is_dir()
     assert _drive_folder(tmp_path / "remote", y).is_dir(), "the new id's files did go up"
     assert _purges(tmp_path / "remote") == before
+    # x could not be asked at all (its look was unreadable); y went up but its
+    # confirmation could not read the answer.
+    assert "直接查失敗" in err and f"存在檢查 {x}" in err
     assert "列不出 Drive 的檔案" in err and "沒能確認" in err
 
 

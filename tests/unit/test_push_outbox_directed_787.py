@@ -96,10 +96,10 @@ def test_c1_append_path_no_whole_listing_and_one_copy(world, tmp_path, monkeypat
     assert cache.push(a, [ulid], {}) == (1, 0)
     made = _calls(tmp_path)[before:]
 
-    # update 自己的 2 次（送出前、copy 前）；確認已改成定向（PR-2，#817），PR-3 再拿掉前面兩次
-    assert _count_whole(made) == 2, made
-    # 本輪已發布 ⇒ 沒有 mirror push；這 1 次 look 是送出後的確認，不是 mirror 的
-    assert _count_list_one(made, ulid) == 1, made
+    # C-13（PR-3）：送出前兩段改逐筆定向，整庫 0 次；確認也是定向（PR-2）
+    assert _count_whole(made) == 0, made
+    # 本輪已發布 ⇒ 沒有 mirror push；3 次 look = 送出前 2 次 ＋ 送出後確認 1 次
+    assert _count_list_one(made, ulid) == 3, made
     assert _count_session_md_copies(tmp_path, ulid) == copies_before + 1
     # 雲端是剛送上去的那一版，不是 mirror 的舊版
     assert "v2-787" in (world / "agora" / "sessions" / ulid / "session.md").read_text(encoding="utf-8")
@@ -130,8 +130,10 @@ def test_c1h_waiting_in_left_is_not_pushed(world, tmp_path, monkeypatch, capsys)
     err = capsys.readouterr().err
     assert "還沒上傳成功，仍在 outbox" in err, err
     assert f"agora-upload-failed agora:{ulid}" in err, err
-    # 沒有做 mirror push：沒有定向 look，Drive 上的 session.md 還是前一版
-    assert _count_list_one(made, ulid) == 0, made
+    # 沒有做 mirror push：逐筆守門先擋下，所以沒有第三次 look（那會是 mirror push 的
+    # 定向查詢）；這 2 次是 C-13 送出前的存在檢查與 copy 前狀態。Drive 上的 session.md
+    # 還是前一版。
+    assert _count_list_one(made, ulid) == 2, made
     assert _drive_md5(world, ulid) == v1
     assert _count_session_md_copies(tmp_path, ulid) == 1, _copies(tmp_path)
 

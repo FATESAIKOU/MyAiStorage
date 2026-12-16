@@ -719,7 +719,14 @@ def test_the_background_puts_back_what_a_crashed_uploader_renamed_aside(env, cap
 def test_an_update_waits_when_drive_cannot_be_listed_but_a_new_session_goes(env, monkeypatch, capsys):
     """V6 (PM): a failed listing is not proof that the id is still there. Sending the
     update anyway could put back what another machine just deleted, so it stays in the
-    outbox for a round whose listing works; a new session has no such risk and goes."""
+    outbox for a round whose listing works; a new session has no such risk and goes.
+
+    PR-3 (C-13) makes a U=1 round ask directed looks instead of the two whole listings
+    (those now belong to the U > K branch). K is lowered to 0 here on purpose: this
+    judgement - a listing that fails is not a deletion - lives in the branch that still
+    lists, and the ≤K branch's own answer to a failed look is
+    `test_push_prepare_directed_818.py::test_c4_update_states_without_whole_listing`.
+    """
     paths = store.Paths.from_env()
     old = _stage(paths, "既有的")
     assert store.upload_batch(store.Drive(paths), paths) == []
@@ -728,6 +735,7 @@ def test_an_update_waits_when_drive_cannot_be_listed_but_a_new_session_goes(env,
     new = _stage(paths, "新的")
     real = store._listing_with_md5
     calls = []
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)      # the U > K branch
 
     def listing(drive):
         calls.append(1)
@@ -969,12 +977,14 @@ def test_obsolete_segments_are_cleaned_even_when_the_entry_still_holds_the_old_r
     assert on_drive == sorted([*current, "session.md"]), on_drive
 
 def test_an_update_round_decides_from_a_late_listing(env, monkeypatch):
-    """The round's decision about updates comes from listings, and the last word is
-    the re-check right before the copies: a purge between the first listing and the
-    copies must still meet a rescue, not a blind send (review resurrect). So an
-    update round lists sessions twice before copying (existence, re-check) plus the
-    confirmation afterwards - no more, no fewer."""
+    """The round's last word about an update is its state right before the copies.
+
+    K is lowered to 0 so this round takes the U > K branch (C-13): `main`'s two whole
+    listings (existence, re-check) plus the confirmation's one - three reads of `sessions/`
+    and no per-folder look. That branch has to stay exactly as it was; what a ≤K round asks
+    instead is pinned in `test_push_prepare_directed_818.py` (C-4, C-13)."""
     paths = store.Paths.from_env()
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)      # the U > K branch
     ulid = _stage(paths, "原本的")
     assert store.upload_batch(store.Drive(paths), paths) == []   # confirmed
     folder = store.stage(paths, _kept_header(ulid, "改過了"), "## user\n改過了\n", b'{"v": 2}')
@@ -1036,28 +1046,31 @@ def test_an_update_deleted_under_the_copies_is_taken_down_again(env, monkeypatch
 
 def test_two_stages_between_the_list_and_the_copy_still_send(env, monkeypatch):
     """R4: the send list is filtered to what is there when it is built. A version
-    superseded twice over between the round's listing and its copies must not turn
-    the whole batch into `source not found` with no session.md sent at all - the
-    round sends what it still has, and the newest version follows next round."""
+    superseded twice over between the round's first state check and its copies must not
+    turn the whole batch into `source not found` with no session.md sent at all - the
+    round sends what it still has, and the newest version follows next round.
+
+    PR-3 (C-13): the ≤K round's first state check is a directed look, so what the two
+    `stage`s land behind is that look (it reads the outbox before they happen)."""
     paths = store.Paths.from_env()
     ulid = _stage(paths, "第一版")
     assert store.upload_batch(store.Drive(paths), paths) == []   # v1 confirmed
     folder = store.stage(paths, _kept_header(ulid, "第二版"), "## user\n第二版\n", b'{"v": 2}')
     store.remember(paths, folder)
     store.mark_update(folder)
-    real_listing = store._listing_with_md5
+    real_look = store.Drive.list_one
     swapped = {"done": False}
 
-    def list_then_swap_twice(drive):
+    def look_then_swap_twice(self, looked_at, **kw):
         if not swapped["done"]:
             swapped["done"] = True
             # two rounds land between the entries this batch read and its copies:
             # the listed raw is gone from the folder by the time rclone reads it
             store.stage(paths, _kept_header(ulid, "第三版"), "## user\n第三版\n", b'{"v": 3}')
             store.stage(paths, _kept_header(ulid, "第四版"), "## user\n第四版\n", b'{"v": 4}')
-        return real_listing(drive)
+        return real_look(self, looked_at, **kw)
 
-    monkeypatch.setattr(store, "_listing_with_md5", list_then_swap_twice)
+    monkeypatch.setattr(store.Drive, "list_one", look_then_swap_twice)
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
@@ -1470,6 +1483,10 @@ def test_a_listing_that_misses_a_live_update_waits_instead_of_rescuing(env, monk
     folder out of it (twice for real), and the edit was saved as a new session while X
     was still on Drive - two continues diverging. The directed look says X is there,
     so the entry waits for a round whose listing works, and X keeps its id."""
+    # K=0: this round takes the U > K branch (C-13) - the one that still makes the two
+    # whole listings these tests break. The ≤K branch answers the same question from a
+    # directed look; `test_push_prepare_directed_818.py` pins that side (C-4).
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)
@@ -1492,6 +1509,10 @@ def test_a_recheck_that_misses_a_live_update_waits_instead_of_rescuing(env, monk
     """#152's second check, right before the copies: the first listing saw X, the
     re-check silently lost it. It must not rescue X either - the folder is still there,
     and the next round sends the same id."""
+    # K=0: this round takes the U > K branch (C-13) - the one that still makes the two
+    # whole listings these tests break. The ≤K branch answers the same question from a
+    # directed look; `test_push_prepare_directed_818.py` pins that side (C-4).
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)
@@ -1573,6 +1594,10 @@ def test_a_failed_directed_look_after_a_missed_listing_waits(env, monkeypatch):
     """#152 / V6: not seeing it is not seeing it gone. The listing missed X and the
     directed look failed too; that is not proof of a deletion, so no rescue - X waits
     in the outbox for a round that can see."""
+    # K=0: this round takes the U > K branch (C-13) - the one that still makes the two
+    # whole listings these tests break. The ≤K branch answers the same question from a
+    # directed look; `test_push_prepare_directed_818.py` pins that side (C-4).
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)
@@ -1589,6 +1614,10 @@ def test_a_failed_directed_look_after_a_missed_listing_waits(env, monkeypatch):
 def test_a_failed_directed_look_at_the_recheck_also_waits(env, monkeypatch):
     """#152: the same rule at the second check - a failed look there leaves X in the
     outbox, never rescued on a listing alone."""
+    # K=0: this round takes the U > K branch (C-13) - the one that still makes the two
+    # whole listings these tests break. The ≤K branch answers the same question from a
+    # directed look; `test_push_prepare_directed_818.py` pins that side (C-4).
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_OMIT", ulid)
@@ -1695,7 +1724,8 @@ def test_a_confirmation_that_loses_a_file_is_not_a_deletion(env, monkeypatch):
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
 
     assert left == [], f"ID 沒變，這一輪就該確認：{left}"
-    assert looks == [ulid], f"確認就是那一次定向查詢，沒有別的：{looks}"
+    # C-13: existence check, the state right before the copies, and the confirmation.
+    assert looks == [ulid] * 3, f"三次都在同一筆，沒有別的：{looks}"
     assert _session_folder_names(env) == [ulid], "活的資料夾不該被清掉或另存"
     assert not any("copy 期間被別台刪掉" in s for s in said), said
     assert "改過了" in (env / "agora" / "sessions" / ulid / "session.md").read_text(
@@ -1741,10 +1771,10 @@ def test_an_id_change_with_an_empty_directed_look_does_not_purge(env, monkeypatc
     looks: list[str] = []
 
     def empty_after_the_confirmation(self, looked_at, **kw):
-        # C-2 (#817): the confirmation is the round's first directed look; the empty
-        # answer stands for the *following* one (#164's `_recreated_by_us` re-check).
+        # C-2/C-13: calls 1 and 2 are the pre-copy checks, 3 is the confirmation; the
+        # empty answer stands for the *following* one (#164's `_recreated_by_us` re-check).
         looks.append(looked_at)
-        return real_look(self, looked_at, **kw) if len(looks) == 1 else {}
+        return real_look(self, looked_at, **kw) if len(looks) <= 3 else {}
 
     monkeypatch.setattr(store.Drive, "list_one", empty_after_the_confirmation)
     said: list[str] = []
@@ -1770,10 +1800,10 @@ def test_an_id_change_with_a_failed_directed_look_does_not_purge(env, monkeypatc
     looks: list[str] = []
 
     def failed_after_the_confirmation(self, looked_at, **kw):
-        # C-2 (#817): call 1 is the confirmation (it must see the files); the injected
-        # failure is the `_recreated_by_us` re-check that follows the moved ID.
+        # C-2/C-13: calls 1-3 (the two pre-copy checks and the confirmation) must see the
+        # files; the injected failure is the `_recreated_by_us` re-check after the moved ID.
         looks.append(looked_at)
-        if len(looks) == 1:
+        if len(looks) <= 3:
             return real_look(self, looked_at, **kw)
         raise store.StoreError("injected failure")
 
@@ -1799,10 +1829,11 @@ def test_an_id_change_with_a_not_found_look_waits_for_the_next_round(env, monkey
     looks: list[str] = []
 
     def gone_after_the_confirmation(self, looked_at, **kw):
-        # C-2 (#817): call 1 is the confirmation; the rc=3 answer contradicts the
-        # listing at the `_recreated_by_us` re-check, which is the contradiction it says.
+        # C-2/C-13: calls 1-3 are the round's own; the rc=3 answer contradicts what the
+        # confirmation just saw at the `_recreated_by_us` re-check, which is the
+        # contradiction it says.
         looks.append(looked_at)
-        if len(looks) == 1:
+        if len(looks) <= 3:
             return real_look(self, looked_at, **kw)
         raise store.StoreError("error listing: object not found", returncode=3)
 
@@ -1856,16 +1887,22 @@ def test_a_normal_update_round_confirms_with_one_directed_look(env, monkeypatch)
 
     monkeypatch.setattr(store.Drive, "list_one", spy)
     assert store.upload_batch(store.Drive(paths), paths) == []
-    assert looks == [ulid], f"確認恰一次定向查詢：{looks}"
+    # C-13: existence check, the state right before the copies, then the confirmation.
+    assert looks == [ulid] * 3, f"三次定向查詢，每次都在同一筆：{looks}"
     assert ulid not in store.outbox_ulids(paths)
 
 # --- #164: folder IDs, and the existence check that needs a session.md ------------------
 
 
 def test_a_listing_without_directory_ids_falls_back_to_dirs_only(env, monkeypatch):
-    """#164 2.1: the recursive listing carried no directory `ID`: the update asks
-    `lsjson gdrive:sessions --dirs-only` once before the copies and once for the
-    confirmation, and the round goes through as usual."""
+    """#164 2.1: the folder IDs come from `lsjson gdrive:sessions --dirs-only` once before
+    the copies and once for the confirmation, and the round goes through as usual.
+
+    PR-3 (C-13): a ≤K update round makes no whole listing at all, so these two calls are
+    the round's `ids_before` (`drive.folder_ids()`) and the confirmation's `ids_after`;
+    the count is still `2`, but neither one is a fallback for a listing any more.
+    `FAKE_RCLONE_NO_DIR_ID=1` only drops IDs from the recursive listing, which this branch
+    no longer makes - it stays here so the count is taken under the same fake as before."""
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_NO_DIR_ID", "1")
@@ -1899,27 +1936,28 @@ def test_an_update_without_any_folder_id_is_not_sent(env, monkeypatch):
 
 def test_an_id_that_vanishes_at_the_confirmation_keeps_the_entry(env, monkeypatch):
     """#164 2.1: the IDs were there before the copies but the confirmation cannot read
-    them (listing without IDs, `--dirs-only` failing). The copies are done, but whether
-    the folder was purged meanwhile is unknown, so nothing leaves the outbox."""
+    them (`--dirs-only` failing). The copies are done, but whether the folder was purged
+    meanwhile is unknown, so nothing leaves the outbox.
+
+    PR-3 (C-13): a ≤K round reads the IDs with `drive.folder_ids()` twice - the round's
+    `ids_before` and the confirmation's `ids_after` - so the second call is the one that
+    breaks; the first one has to succeed or the copies never happen."""
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
-    real = store.Drive.list_sessions_with_ids
+    real = store.Drive.folder_ids
     seen = {"n": 0}
 
-    def third_without_ids(self):
-        got = real(self)
+    def second_without_ids(self):
         seen["n"] += 1
-        if got is not None and seen["n"] >= 3:
-            got.ids.clear()
-        return got
+        return real(self) if seen["n"] == 1 else {}
 
-    monkeypatch.setattr(store.Drive, "list_sessions_with_ids", third_without_ids)
-    monkeypatch.setattr(store.Drive, "folder_ids", lambda self: {})
+    monkeypatch.setattr(store.Drive, "folder_ids", second_without_ids)
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
 
     assert left == [ulid] and ulid in store.outbox_ulids(paths)
+    assert seen["n"] == 2, f"送出前一次、確認一次：{seen}"
     assert _session_folder_names(env) == [ulid]
     assert any("確認時拿不到資料夾 ID" in s for s in said), said
 
@@ -1946,6 +1984,10 @@ def test_a_folder_with_only_orphan_files_is_gone_not_resumed(env, monkeypatch):
 def test_a_listing_that_hides_session_md_waits_when_the_look_sees_it(env, monkeypatch):
     """#164 2.3 + #152: the listing shows the folder without its session.md (a Drive
     error), the directed look finds it. A listing error, not an orphan: no rescue."""
+    # K=0: this round takes the U > K branch (C-13) - the one that still makes the two
+    # whole listings these tests break. The ≤K branch answers the same question from a
+    # directed look; `test_push_prepare_directed_818.py` pins that side (C-4).
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_OMIT_FILES", "session.md")
@@ -1977,6 +2019,10 @@ def test_a_listing_that_exits_non_zero_makes_no_deletion_call(env, monkeypatch):
     """#164 2.2: every whole listing fails (rc != 0, an rclone error and not an empty
     answer). A listing that did not come back is never a complete one: the update
     stays in the outbox, nothing is purged or rescued, and Drive is unchanged."""
+    # K=0: this round takes the U > K branch (C-13) - the one that still makes the two
+    # whole listings these tests break. The ≤K branch answers the same question from a
+    # directed look; `test_push_prepare_directed_818.py` pins that side (C-4).
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     before = (env / "agora" / "sessions" / ulid / "session.md").read_bytes()

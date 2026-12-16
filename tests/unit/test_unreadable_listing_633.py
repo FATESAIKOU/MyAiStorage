@@ -292,7 +292,15 @@ def _update_waiting(env):
 
 
 def test_t9_first_listing_unreadable_keeps_the_update_and_sends_nothing(env, tmp_path, monkeypatch, capsys):
+    """A whole listing the first check could not read is a query failure, never "not there".
+
+    C-13 (#787): a ≤K update round asks directed looks instead of these two listings, so K
+    is lowered to 0 here - this is the U > K branch, which keeps `main`'s two listings and
+    must answer a failed one exactly as before. The ≤K branch's own answer to a failed look
+    is `test_push_prepare_directed_818.py::test_c4_update_states_without_whole_listing`.
+    """
     paths, x = _update_waiting(env)
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
     before = _purges(tmp_path / "remote")
     _reply(tmp_path, monkeypatch, "not json", match=RECURSIVE_IDS)
 
@@ -306,7 +314,9 @@ def test_t9_first_listing_unreadable_keeps_the_update_and_sends_nothing(env, tmp
 
 
 def test_t9_second_listing_unreadable_keeps_the_update(env, tmp_path, monkeypatch, capsys):
+    """The same rule at the U > K branch's second whole listing (C-13 keeps that branch)."""
     paths, x = _update_waiting(env)
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
     _reply(tmp_path, monkeypatch, "not json", match=RECURSIVE_IDS, nth=2)
 
     left = store.upload_batch(store.Drive(paths), paths)
@@ -320,7 +330,9 @@ def test_t9_second_listing_unreadable_keeps_the_update(env, tmp_path, monkeypatc
 def test_t10_confirmation_look_unreadable_says_so_and_keeps_the_update(env, tmp_path, monkeypatch, capsys):
     paths, x = _update_waiting(env)
     # C-2 (#817): the confirmation is one directed look at the folder, not a whole listing.
-    _reply(tmp_path, monkeypatch, "not json", match=f"lsjson gdrive:sessions/{x} ")
+    # C-13 (#787): a ≤K round asks two more looks of the same folder before the copies, so
+    # the unreadable answer is pinned on the 3rd one - the confirmation's (nth=3).
+    _reply(tmp_path, monkeypatch, "not json", match=f"lsjson gdrive:sessions/{x} ", nth=3)
     before = _purges(tmp_path / "remote")
 
     left = store.upload_batch(store.Drive(paths), paths)
@@ -342,6 +354,19 @@ def test_t11_folder_ids_unreadable_before_the_copies_fails_closed(env, tmp_path,
 
     left = store.upload_batch(store.Drive(paths), paths)
 
+    err = capsys.readouterr().err
+    assert x in left and (paths.outbox / x).is_dir()
+    # C-13 (#787): the ≤K pre-copy stage has no listing, so `ids_before` is the round's one
+    # `drive.folder_ids()` - no `_ids_of` and no「補查」in this branch.
+    assert "讀資料夾 ID 失敗" in err and "拿不到資料夾 ID" in err
+    assert _copies(tmp_path / "remote") == copies_before and drive_file.read_bytes() == before
+
+    # The U > K branch still asks `_ids_of` to fill in what the listing did not carry, and
+    # that is where the「補查」wording lives (C-13 keeps `_ids_of`).
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
+    _reply(tmp_path, monkeypatch, "not json", match=DIRS_ONLY, nth=1,
+           name="rclone-listing-k")
+    left = store.upload_batch(store.Drive(paths), paths)
     err = capsys.readouterr().err
     assert x in left and (paths.outbox / x).is_dir()
     assert "補查資料夾 ID 失敗" in err and "拿不到資料夾 ID" in err

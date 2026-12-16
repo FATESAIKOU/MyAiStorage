@@ -365,7 +365,11 @@ def test_slow_listing_model_stops_before_later_work(env, monkeypatch):
         return store._Look(True, {'session.md': 'present'})
     monkeypatch.setattr(store, '_listing_with_md5', list_slow)
     monkeypatch.setattr(store, '_confirmation_look', look_slow)
+    # C-13 (#787): a <=K update round asks two directed looks before the copies and takes
+    # the folder IDs from `drive.folder_ids()`, not from a listing (`_ids_of` is the >K
+    # branch's). `_ids_of` is patched too so the >K shape stays covered by the same stub.
     monkeypatch.setattr(store, '_ids_of', lambda *a: {ulid: 'folder'})
+    monkeypatch.setattr(store.Drive, 'folder_ids', lambda self: {ulid: 'folder'})
     monkeypatch.setattr(store, '_copy_batch', lambda *a, **kw: None)
     with pytest.raises(store.DeadlineExceeded):
         store.upload_batch(drive, paths, selected={ulid})
@@ -376,7 +380,10 @@ def test_slow_listing_model_stops_before_later_work(env, monkeypatch):
 
 @pytest.mark.parametrize('listing_number', [1, 2])
 def test_expiry_during_either_update_listing_starts_no_copy(env, monkeypatch, listing_number):
+    """C-13 (#787): the two whole listings before the copies are the U > K branch's now, so
+    K is lowered to 0 here - this test pins that branch's deadline behaviour, unchanged."""
     paths = store.Paths.from_env()
+    monkeypatch.setattr(store, 'DIRECTED_BATCH_MAX', 0)
     ulid = _stage(paths)
     store.mark_update(paths.outbox / ulid)
     clock = Clock()

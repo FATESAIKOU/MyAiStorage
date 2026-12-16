@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from agora import background, store
-from test_upload_batch import env, _kept_header, _stage  # noqa: F401
+from test_upload_batch import env, _stage  # noqa: F401
 
 
 @pytest.fixture
@@ -26,6 +26,17 @@ def time_limit():
 
 
 def test_real_hung_background_list_is_killed_and_retry_succeeds(env, monkeypatch, tmp_path, time_limit):
+    """#785: a whole listing that hangs is killed at its 300 s limit, the lock comes free and
+    the next round sends what the killed one did not.
+
+    PR-3 (C-13) moved the two pre-copy whole listings of an update round to directed looks,
+    so the recursive listing a background round still makes is the confirmation's - and a
+    round of more than `DIRECTED_BATCH_MAX` entries is the one that keeps it (C-11). The
+    hang is staged there: 17 new sessions in the outbox, no update, so the round's own
+    copies land and its confirmation is the `lsjson -R` that hangs. Everything #785 guards
+    is unchanged: the child is killed, the lock is released, and the next round sends the
+    entries the killed one left behind.
+    """
     real_communicate = store._communicate
 
     def finite_limit(cmd, timeout):  # every rclone wait, setup included, must have a finite limit
@@ -34,13 +45,8 @@ def test_real_hung_background_list_is_killed_and_retry_succeeds(env, monkeypatch
 
     monkeypatch.setattr(store, '_communicate', finite_limit)
     paths = store.Paths.from_env()
-    ulid = _stage(paths)
-    # #817 (PR-2): a new session's round no longer makes a whole listing, so the hang is
-    # staged on an update round - the one place a 300 s recursive listing still runs.
-    assert store.upload_batch(store.Drive(paths), paths) == []
-    folder = store.stage(paths, _kept_header(ulid, "改過的"), "## user\n改過的\n",
-                         b'{"v": 2}', update=True, kind="edit")
-    store.remember(paths, folder)
+    entries = [_stage(paths) for _ in range(store.DIRECTED_BATCH_MAX + 1)]
+    assert len(store.outbox_ulids(paths)) == len(entries) == 17
     store.Drive(paths).folder_id()  # establish root before enabling the gate
 
     fifo = tmp_path / 'ready.fifo'
@@ -73,7 +79,7 @@ def test_real_hung_background_list_is_killed_and_retry_succeeds(env, monkeypatch
 
     monkeypatch.setattr(store.subprocess, 'Popen', ControlledPopen)
     assert background.run(paths) == 0
-    assert seen and seen[0][1] == 300
+    assert seen and seen[0][1] == 300, seen
 
     parent, child = map(int, pids.read_text().split())
     assert parent == seen[0][0]
@@ -85,7 +91,7 @@ def test_real_hung_background_list_is_killed_and_retry_succeeds(env, monkeypatch
             return False
 
     assert not alive(parent) and not alive(child)
-    assert (paths.outbox / ulid).exists()
+    assert sorted(store.outbox_ulids(paths)) == sorted(entries)
 
     lock = store.hold_upload_lock(paths)
     assert lock is not None
@@ -96,4 +102,4 @@ def test_real_hung_background_list_is_killed_and_retry_succeeds(env, monkeypatch
         monkeypatch.delenv(key)
 
     assert background.run(paths) == 0
-    assert not (paths.outbox / ulid).exists()
+    assert store.outbox_ulids(paths) == set()

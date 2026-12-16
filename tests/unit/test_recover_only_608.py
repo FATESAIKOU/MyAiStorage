@@ -252,10 +252,13 @@ def test_t10_search_with_other_pending_records(env, capsys, calls_log):
     print("\n(t10 search)", dict(counts))
     # S1 / C-7: search finishes all five. PR-2 (C-3): each record's existence check
     # (_lost_in_cloud) is one directed look, not the whole listing it used to be (design 9.7);
-    # before that, per record was 3 full + 1 directed + 2 copies. PR-2 (C-2) also confirms each
+    # before that, per record was 3 full + 1 directed + 2 copies. PR-2 (C-2) confirms each
     # finished record with one directed look instead of a whole listing, and (C-3) the update's
     # `ids_after` becomes one `lsjson … --dirs-only` (the ids used to ride on that listing).
-    # Per record now: 2 full (the two pre-copy listings of the finished update, PR-3's) + 2
-    # directed (existence, confirmation) + 1 flat + 2 other (the two copies) = 7; five records:
-    # full 10, directed 10, flat 5, other 10. This pin changes on purpose.
-    assert counts == Counter({"full": 10, "directed": 10, "flat": 5, "other": 10}), counts
+    # PR-3 (C-13) then drops the two pre-copy whole listings of that finished update: they are
+    # two more looks at the same folder, and its `ids_before` is a second flat listing.
+    # Per record now: 0 full + 4 directed (existence, the two pre-copy checks, confirmation)
+    # + 2 flat (ids_before, ids_after) + 2 other (the two copies) = 8; five records:
+    # directed 20, flat 10, other 10 and no whole listing at all. This pin changes on purpose.
+    assert counts == Counter({"directed": 20, "flat": 10, "other": 10}), counts
+    assert counts.get("full", 0) == 0, counts
