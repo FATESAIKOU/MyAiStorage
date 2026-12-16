@@ -26,7 +26,8 @@ FINISHED = "foreground"      # ran right here, and there is nothing left
 DEADLINE = "deadline"        # (inline) the caller's deadline ran out before the outbox was empty (#744 C-22)
 FAILED = "failed"            # could not start, or (inline) did not get through
 OWNER_MISMATCH = "owner-mismatch"   # #728 C-5: a running uploader holds the lease as another owner
-OWNER_PREFIX = "agora-uploader-owner/1"
+OWNER_PREFIX_V1 = "agora-uploader-owner/1"   # `<owner>`: what an uploader before #826 PR-H left; read, never written
+OWNER_PREFIX = "agora-uploader-owner/2"      # `<owner> <host>` (#826 C-H2)
 
 
 def _trim_log(paths: store.Paths) -> None:
@@ -40,13 +41,13 @@ def _trim_log(paths: store.Paths) -> None:
 
 
 def _record_owner(lock) -> None:
-    """#728 C-5: the holder's own lease owner, as the lock file's content (one write).
+    """#728 C-5, #826 C-H2: the holder's own lease owner and host, as the lock file's content (one write).
 
-    An owner that does not resolve, or a write that fails, leaves the file empty: "not recorded".
+    An owner or host that does not resolve, or a write that fails, leaves the file empty: "not recorded".
     """
     from agora import lease      # lazy: lease imports store, and this module is kept light
     try:
-        os.write(lock.fileno(), f"{OWNER_PREFIX} {lease.owner_id()}\n".encode("utf-8"))
+        os.write(lock.fileno(), f"{OWNER_PREFIX} {lease.owner_id()} {lease.host_id()}\n".encode("utf-8"))
     except (OSError, ValueError):
         pass
 
@@ -58,10 +59,11 @@ def _clear_owner(lock) -> None:
         pass
 
 
-def uploader_owner(paths: store.Paths) -> str | None:
-    """The owner the running uploader recorded in `upload.lock`, or None (#728 C-5).
+def uploader_identity(paths: store.Paths) -> tuple[str, str | None] | None:
+    """`(owner, host)` the running uploader recorded in `upload.lock`, or None (#728 C-5, #826 C-H2).
 
-    Only a complete line with the exact prefix counts; the caller has already seen the lock held.
+    Only a complete line with an exact prefix counts; the caller has already seen the lock held.
+    `/2` carries `<owner> <host>`; the older `/1` carries the owner only, so its host is None.
     """
     try:
         raw = (paths.state / "upload.lock").read_bytes()
@@ -70,10 +72,21 @@ def uploader_owner(paths: store.Paths) -> str | None:
         return None
     if not text.endswith("\n") or text.count("\n") != 1:
         return None
-    prefix, sep, owner = text[:-1].partition(" ")
-    if prefix != OWNER_PREFIX or not sep or not owner:
+    prefix, sep, rest = text[:-1].partition(" ")
+    if not sep or not rest:
         return None
-    return owner
+    if prefix == OWNER_PREFIX_V1:
+        return (rest, None) if " " not in rest else None
+    if prefix == OWNER_PREFIX:
+        owner, sep, host = rest.partition(" ")
+        return (owner, host) if owner and sep and host and " " not in host else None
+    return None
+
+
+def uploader_owner(paths: store.Paths) -> str | None:
+    """The owner the running uploader recorded in `upload.lock`, or None (#728 C-5)."""
+    found = uploader_identity(paths)
+    return found[0] if found else None
 
 
 def _waiting(paths: store.Paths) -> set[tuple[str, str | None]]:
@@ -165,13 +178,18 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
 
 
 def _owner_differs(paths: store.Paths) -> bool:
-    """#728 C-5: the uploader recorded a valid owner and ours is valid and different."""
+    """#728 C-5, #826 C-H2: the uploader recorded a valid owner (and host) and ours is valid and different.
+
+    A `/1` line has no host, so only the owner is compared; with `/2` a different host counts too.
+    """
     from agora import lease
-    theirs = uploader_owner(paths)
+    theirs = uploader_identity(paths)
     if theirs is None:
         return False
     try:
-        return lease.owner_id() != theirs
+        if lease.owner_id() != theirs[0]:
+            return True
+        return theirs[1] is not None and lease.host_id() != theirs[1]
     except ValueError:
         return False
 

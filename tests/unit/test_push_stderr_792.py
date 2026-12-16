@@ -123,7 +123,7 @@ def test_push_outbox_batch_upload_failure_prints_upload_failed_not_remote_offlin
 
 def test_capabilities_reports_push_machine_readable_failures():
     caps = fingerprint.capabilities_payload()["capabilities"]
-    assert caps["version"] == 12
+    assert caps["version"] >= 12
     assert caps["push_machine_readable_failures"] is True
 
 

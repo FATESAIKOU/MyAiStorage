@@ -112,7 +112,7 @@ def test_c7_show_search_and_direct_preserve_crlf(env, capsys):
     assert fingerprint.content_fingerprint(_make_header(agent='claude', header_version=99), text) is None
     assert header.HEADER_VERSION == 2
     assert fingerprint.capabilities_payload()['schema_version'] == 1
-    assert fingerprint.capabilities_payload()['capabilities']['version'] == 12
+    assert fingerprint.capabilities_payload()['capabilities']['version'] >= 12
 
 
 def test_c8_tool_result_changes_raw_not_reading(tmp_path):

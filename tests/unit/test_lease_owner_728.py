@@ -1,5 +1,5 @@
 """#728: `AGORA_LEASE_OWNER` (C-1..C-7). Fake Drive, no real uploader: the tests that need a running
-uploader hold `upload.lock` themselves and write what the uploader would (`agora-uploader-owner/1 A`)."""
+uploader hold `upload.lock` themselves and write what the uploader would (`agora-uploader-owner/2 A <host>`, #826 C-H2)."""
 
 from __future__ import annotations
 
@@ -116,6 +116,11 @@ def bg(tmp_path, monkeypatch):
     return spawned
 
 
+def _rec(owner: str, host: str | None = None) -> bytes:
+    """What an uploader of `owner` on `host` (default: this machine's) records in `upload.lock` (#826 C-H2)."""
+    return f"{background.OWNER_PREFIX} {owner} {host or lease.host_id()}\n".encode()
+
+
 def _hold(paths, content: bytes | None):
     lock = store.hold_upload_lock(paths)
     assert lock is not None
@@ -128,7 +133,7 @@ def _hold(paths, content: bytes | None):
 def test_c5_mismatch_when_recorded_owner_differs(env, bg, monkeypatch):
     paths = store.Paths.from_env()
     monkeypatch.setenv("AGORA_LEASE_OWNER", B)
-    lock = _hold(paths, f"{background.OWNER_PREFIX} {A}\n".encode())
+    lock = _hold(paths, _rec(A))
     try:
         assert background.start(paths) == background.OWNER_MISMATCH
         assert bg == []
@@ -151,7 +156,7 @@ def test_c5_unreadable_content_is_not_a_mismatch(env, bg, monkeypatch, content):
 def test_c5_own_owner_invalid_is_not_a_mismatch(env, bg, monkeypatch):
     paths = store.Paths.from_env()
     monkeypatch.setenv("AGORA_LEASE_OWNER", "a b")
-    lock = _hold(paths, f"{background.OWNER_PREFIX} {A}\n".encode())
+    lock = _hold(paths, _rec(A))
     try:
         assert background.start(paths) == background.STARTED
     finally:
@@ -162,7 +167,7 @@ def test_c5_same_effective_owner_is_not_a_mismatch(env, bg, monkeypatch):
     paths = store.Paths.from_env()
     monkeypatch.setenv("AGORA_LEASE_OWNER", A)
     monkeypatch.setenv("ANGAREION_IDENTITY", "different-identity")
-    lock = _hold(paths, f"{background.OWNER_PREFIX} {A}\n".encode())
+    lock = _hold(paths, _rec(A))
     try:
         assert background.start(paths) == background.STARTED
     finally:
@@ -172,7 +177,7 @@ def test_c5_same_effective_owner_is_not_a_mismatch(env, bg, monkeypatch):
 def test_c5_stale_content_is_cleared_by_the_next_holder(env, bg, monkeypatch):
     paths = store.Paths.from_env()
     monkeypatch.setenv("AGORA_LEASE_OWNER", B)
-    _hold(paths, f"{background.OWNER_PREFIX} {A}\n".encode()).close()     # "crashed": no truncate
+    _hold(paths, _rec(A)).close()     # "crashed": no truncate
     assert (paths.state / "upload.lock").read_text().strip() != ""
     lock = store.hold_upload_lock(paths)          # a foreground push takes it, writes nothing
     try:
@@ -190,7 +195,7 @@ def test_c5_run_writes_owner_while_holding_and_clears_after(env, monkeypatch):
     monkeypatch.setattr(store, "restore_done",
                         lambda p: seen.append((paths.state / "upload.lock").read_text()))
     background.run(paths)
-    assert seen == [f"{background.OWNER_PREFIX} {A}\n"]
+    assert seen == [f"{background.OWNER_PREFIX} {A} {lease.host_id()}\n"]
     assert (paths.state / "upload.lock").read_text() == ""
 
 
@@ -216,7 +221,7 @@ def mismatch(env, monkeypatch):
     spawned = []
     _stub_popen(monkeypatch, lambda *a, **kw: spawned.append(a))
     monkeypatch.setenv("AGORA_LEASE_OWNER", B)
-    lock = _hold(paths, f"{background.OWNER_PREFIX} {A}\n".encode())
+    lock = _hold(paths, _rec(A))
     yield spawned
     lock.close()
 
@@ -242,7 +247,7 @@ def test_c5d_edit_exits_7(env, capsys, monkeypatch):
     monkeypatch.delenv("AGORA_UPLOAD")
     _stub_popen(monkeypatch, lambda *a, **kw: None)
     monkeypatch.setenv("AGORA_LEASE_OWNER", B)
-    lock = _hold(store.Paths.from_env(), f"{background.OWNER_PREFIX} {A}\n".encode())
+    lock = _hold(store.Paths.from_env(), _rec(A))
     try:
         code, out, err = run(capsys, "edit", "session", sid, "--add-tag", "t1")
     finally:
@@ -269,7 +274,7 @@ def _delete_twice(capsys, monkeypatch, first: str, second: str):
     _stub_popen(monkeypatch, lambda *a, **kw: None)
     base = run(capsys, "delete", "session", first, "--yes")
     monkeypatch.setenv("AGORA_LEASE_OWNER", B)
-    lock = _hold(paths, f"{background.OWNER_PREFIX} {A}\n".encode())
+    lock = _hold(paths, _rec(A))
     try:
         mism = run(capsys, "delete", "session", second, "--yes")
     finally:
@@ -354,7 +359,7 @@ def _headless_exit(claude_lab, capsys, tmp_path, monkeypatch, script):
         pass
     monkeypatch.delenv("AGORA_UPLOAD")
     monkeypatch.setenv("AGORA_LEASE_OWNER", B)
-    lock = _hold(paths, f"{background.OWNER_PREFIX} {A}\n".encode())
+    lock = _hold(paths, _rec(A))
     monkeypatch.setenv("FAKE_AGENT_SCRIPT", script)
     try:
         headless = Headless(claude_lab, tmp_path, a, "claude")

@@ -156,6 +156,11 @@ def isolated_home(tmp_path, monkeypatch, request):
     # opencode finds its database through XDG_* too; never let a unit test reach it (OC11).
     for var in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR"):
         monkeypatch.delenv(var, raising=False)
+    # #826 PR-H: who a lease says we are (owner and host) comes from these two; an outer shell
+    # (a sidecar-managed agent has them set) must not decide what a test sees. A test that
+    # needs them sets them again with monkeypatch.setenv.
+    for var in ("AGORA_LEASE_HOST", "AGORA_LEASE_OWNER"):
+        monkeypatch.delenv(var, raising=False)
     # #366: fixtures build throwaway repos and push to refs/heads/main in them. A
     # worker's /etc/gitconfig sets core.hooksPath to hooks that refuse that push, so
     # keep every git a test starts off the machine's system and user config. The

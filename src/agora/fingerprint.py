@@ -16,7 +16,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 12,                      # #792 push machine-readable offline/upload-failed stderr
+        "version": 13,                      # #826 PR-H lease_host_env (12: #792 push machine-readable stderr)
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -26,6 +26,8 @@ CAPABILITIES_PAYLOAD = {
         "set_tags_atomic_cas": True,
         "lease_owner_env": True,                    # #728
         "lease_owner_env_name": lease.OWNER_ENV,
+        "lease_host_env": True,                      # #826 PR-H
+        "lease_host_env_name": lease.HOST_ENV,
         "publish_results_jsonl": True,
         "publish_results_file": publish_results.RESULTS_FILE,
         "push_deadline_env": deadline.PUSH_ENV,

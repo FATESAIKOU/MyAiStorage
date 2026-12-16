@@ -79,6 +79,7 @@ def test_owner_and_diagnostic_are_separate_and_snapshot_may_be_stale(monkeypatch
     paths = store.Paths.from_env()
     monkeypatch.setattr(store.time, 'time', lambda: 1000)
     monkeypatch.setenv('AGORA_LEASE_OWNER', 'worker-test')
+    monkeypatch.setenv('AGORA_LEASE_HOST', 'host-test')
     lock = store.hold_upload_lock(paths)
     try:
         background._record_owner(lock)
@@ -86,7 +87,7 @@ def test_owner_and_diagnostic_are_separate_and_snapshot_may_be_stale(monkeypatch
         data = json.loads((paths.state / 'upload.lock.info').read_text())
         assert data['pid'] > 0 and data['started'] == 1000
         assert owner == 'worker-test'
-        assert (paths.state / 'upload.lock').read_text() == 'agora-uploader-owner/1 worker-test\n'
+        assert (paths.state / 'upload.lock').read_text() == 'agora-uploader-owner/2 worker-test host-test\n'
         monkeypatch.setattr(store.time, 'time', lambda: 1010)
         assert '10 秒' in store.upload_holder_snapshot(paths)
         assert '快照可能過期' in store.upload_holder_snapshot(paths)

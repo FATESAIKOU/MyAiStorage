@@ -331,6 +331,9 @@ def _uploaded(paths: store.Paths, ulid: str, *, deadline: dl.Deadline | None = N
         # another owner; `main()` turns this into the marker lines and exit 7.
         if ulid not in publish.OWNER_MISMATCH:
             publish.OWNER_MISMATCH[ulid] = background.uploader_owner(paths) or "?"
+            found = background.uploader_identity(paths)
+            if found and found[1]:
+                publish.OWNER_MISMATCH_HOST[ulid] = found[1]
         return True
     # Only what this call wrote counts: an entry that never uploads must not turn
     # someone else's successful import into a failure (review P6).
@@ -3988,12 +3991,21 @@ def _owner_mismatch_exit(rc: int) -> int:
         print(f"agora-uploader-owner agora:{ulid}", file=sys.stderr)
         print(json.dumps({"id": f"agora:{ulid}", "code": "owner-mismatch"}, ensure_ascii=False),
               file=sys.stderr)
-    theirs = next(iter(publish.OWNER_MISMATCH.values()))
+    first = next(iter(publish.OWNER_MISMATCH))
+    theirs = publish.OWNER_MISMATCH[first]
     try:
         mine = lease.owner_id()
     except ValueError:
         mine = "?"
-    print(f"[agora] 背景 uploader 以 owner {theirs} 運作，本行程是 {mine}", file=sys.stderr)
+    note = ""
+    their_host = publish.OWNER_MISMATCH_HOST.get(first)
+    if theirs == mine and their_host:       # #826 C-H2: the same owner on another host
+        try:
+            my_host = lease.host_id()
+        except ValueError:
+            my_host = "?"
+        note = f"（host 不同：uploader 是 {their_host}，本行程是 {my_host}）"
+    print(f"[agora] 背景 uploader 以 owner {theirs} 運作，本行程是 {mine}{note}", file=sys.stderr)
     return EXIT_LEASE_CONFLICT if rc == 0 else rc
 
 
@@ -4058,6 +4070,7 @@ def _terminate_push(signum, frame) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     publish.OWNER_MISMATCH.clear()
+    publish.OWNER_MISMATCH_HOST.clear()
     # `_main` installs `_terminate_push` for the push it parses; this puts the old handler back.
     old_handler = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
     try:
