@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
-from memrecall import graph
+from memrecall import graph, scope as scope_mod
 from memrecall.agora_cli import AgoraCli, CredScan, ShowFailed, Unavailable, ulid_of
 from memrecall.store import DEFERRED_NOTE, Store
 
@@ -32,6 +32,10 @@ class IndexResult:
     blocked: list[str] = field(default_factory=list)
     deleted: list[str] = field(default_factory=list)
     purged: list[str] = field(default_factory=list)
+    in_scope: int = 0                                   # #833: rows the scope covers
+    descoped: int = 0                                   # #833: nodes dropped because they left it
+    roles_unlisted: list[str] = field(default_factory=list)
+    only_unlisted: list[str] = field(default_factory=list)
 
 
 def show_limit() -> int:
@@ -65,16 +69,59 @@ def chunk_text(body: str, limit: int = CHUNK_CHARS) -> list[str]:
     return [c for c in chunks if c.strip()]
 
 
-def roles_of(tags: Sequence[str]) -> list[str]:
-    """Every `role:` tag value, sorted (C-25: a session may carry several)."""
-    return sorted({t[len("role:"):] for t in tags if isinstance(t, str) and t.startswith("role:")})
-
-
 def _blocked_note(hits: dict[str, int]) -> str:
     return ",".join(f"{n}={c}" for n, c in sorted(hits.items()))
 
 
-def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.time,
+def _listed_graph(by_ulid: dict, scope: scope_mod.Scope) -> tuple[dict[str, graph.NodeInfo], list[graph.Edge]]:
+    """The listing as plain graph data (#833 3.1): every row that is not `missing_in_cloud`, with its
+    roles and its E1 edges from the row's `parents`. A scope with `role:` items needs `parents` on
+    every such row: this is checked before anything is written."""
+    nodes: dict[str, graph.NodeInfo] = {}
+    e1: list[graph.Edge] = []
+    for ulid, row in by_ulid.items():
+        if row.get("missing_in_cloud") is True:
+            continue
+        parents = row.get("parents")
+        if scope.roles and not isinstance(parents, list):
+            raise scope_mod.ScopeError("agora listing has no parents; a scoped index needs a newer agora")
+        tags = row.get("tags") if isinstance(row.get("tags"), list) else []
+        created = row.get("created_at")
+        nodes[ulid] = graph.NodeInfo(frozenset(graph.roles_of(tags)), str(created) if created else None)
+        e1 += graph.derive_e1(ulid, parents)
+    return nodes, e1
+
+
+def _unlisted(scope: scope_mod.Scope, nodes: dict[str, graph.NodeInfo]) -> tuple[list[str], list[str]]:
+    """The `--role` ids no listed row carries, and the `--only` ULIDs that are not listed."""
+    carried = {r for n in nodes.values() for r in n.roles}
+    return sorted(scope.roles - carried), sorted(u for u in scope.only if u not in nodes)
+
+
+def dry_run_scope(cli: AgoraCli, scope: scope_mod.Scope) -> tuple[list[str], list[str], list[str]]:
+    """(the ULIDs the scope covers, unlisted roles, unlisted ULIDs) from one listing; nothing is
+    shown, opened or written. Soft-deleted bridges are not known without the index (#833 2.5)."""
+    by_ulid = {ulid_of(r["id"]): r for r in cli.list_sessions()}
+    nodes, e1 = _listed_graph(by_ulid, scope)
+    roles_unlisted, only_unlisted = _unlisted(scope, nodes)
+    return sorted(scope_mod.members(nodes, e1, scope)), roles_unlisted, only_unlisted
+
+
+def _members(store: Store, nodes: dict[str, graph.NodeInfo], e1: list[graph.Edge], t: int,
+             scope: scope_mod.Scope) -> set[str]:
+    """The scope over the listing plus the soft-deleted nodes still inside their retention: those
+    only bridge (a row that is briefly missing must not cut its subtree off); callers keep the listed ones."""
+    nodes, e1 = dict(nodes), list(e1)
+    for ulid in sorted(store.all_ulids() - nodes.keys()):
+        node = store.node(ulid)
+        if node["state"] != "deleted" or t - (node["deleted_at"] or t) >= RETENTION_S:
+            continue
+        nodes[ulid] = graph.NodeInfo(frozenset(store.roles_of(ulid)), node["created_at"])
+        e1 += [graph.Edge(ulid, dst, graph.DERIVE, ev) for dst, ev in store.derive_edges_of(ulid)]
+    return scope_mod.members(nodes, e1, scope)
+
+
+def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Callable[[], float] = time.time,
               credscan: CredScan | None = None, max_show: int | None = None) -> IndexResult:
     max_show = show_limit() if max_show is None else max_show
     try:
@@ -88,6 +135,8 @@ def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.ti
     result = IndexResult(listed=True)
     t = int(now())
     by_ulid = {ulid_of(r["id"]): r for r in rows}
+    nodes, e1 = _listed_graph(by_ulid, scope)       # may raise ScopeError: nothing is written yet
+    result.roles_unlisted, result.only_unlisted = _unlisted(scope, nodes)
 
     # Deletion marks (C-D3): only from a listing that was read whole.
     for ulid in sorted(store.all_ulids()):
@@ -101,6 +150,16 @@ def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.ti
             store.hard_delete(ulid)
             result.purged.append(ulid)
 
+    # What the scope covers (#833): marks first, so a row that just left the listing still bridges.
+    covered = _members(store, nodes, e1, t, scope)
+    listed = covered & nodes.keys()
+    result.in_scope = len(listed)
+    for ulid in sorted(store.all_ulids()):
+        if ulid in nodes and ulid not in listed:        # in the listing, outside the scope: not kept
+            store.descope(ulid)
+            result.descoped += 1
+    by_ulid = {u: r for u, r in by_ulid.items() if u in listed}
+
     rnd = int(store.get_meta("round") or 0) + 1
     store.set_meta("round", str(rnd))
     chosen = _choose_fetches(store, by_ulid, max_show, rnd)
@@ -109,7 +168,7 @@ def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.ti
             continue
         node = store.node(ulid)
         tags = row.get("tags") if isinstance(row.get("tags"), list) else []
-        if _needs_show(node, row, roles_of(tags)):
+        if _needs_show(node, row, graph.roles_of(tags)):
             if ulid not in chosen:
                 if not _is_failed(node):      # a failed row keeps its own note and waits its turn
                     store.upsert_node(ulid, state="unindexed", note=DEFERRED_NOTE)
@@ -120,6 +179,8 @@ def run_index(store: Store, cli: AgoraCli, *, now: Callable[[], float] = time.ti
         _index_one(store, cli, credscan, ulid, row, t, result)
         _refresh_title_refs(store, ulid)
 
+    if not scope.whole:
+        store.forget_evidence_outside(covered)
     rebuild_edges(store, t)
     store.set_meta("last_run_at", str(t))
     store.set_meta("last_run_ok", "1")
@@ -164,7 +225,7 @@ def _choose_fetches(store: Store, by_ulid: dict, max_show: int, rnd: int) -> set
             continue
         node = store.node(ulid)
         tags = row.get("tags") if isinstance(row.get("tags"), list) else []
-        if not _needs_show(node, row, roles_of(tags)):
+        if not _needs_show(node, row, graph.roles_of(tags)):
             continue
         (failed if _is_failed(node) else healthy).append((ulid, node))
     healthy.sort(key=lambda p: not (p[1] and p[1]["indexed_at"] is not None))   # stable
@@ -250,7 +311,7 @@ def _gate_meta(store, credscan, ulid, node, title, tags, relation, roles, result
 
 def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
     tags = row.get("tags") if isinstance(row.get("tags"), list) else []
-    roles = roles_of(tags)
+    roles = graph.roles_of(tags)
     relation = row.get("relation")
     node = store.node(ulid)
     title = row.get("title")

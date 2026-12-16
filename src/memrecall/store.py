@@ -18,6 +18,8 @@ DB_NAME = "index.sqlite3"
 NEW_NAME = DB_NAME + ".new"      # a rebuild is written here and swapped in whole (C-26)
 LOCK_NAME = "index.lock"
 SCHEMA_VERSION = 3   # 3: node_roles, edges, refs, dropped (#738 PR-2)
+SCOPE_META, SCOPE_RULE_META = "index_scope", "index_scope_rule"   # #833; a file without them is `all`, `-`
+SCOPE_ALL, SCOPE_NO_RULE = "all", "-"
 DEFERRED_NOTE = "deferred"   # unindexed only because the round's show budget ran out (C-22)
 INDEX_INCOMPLETE = "索引不完整"
 INDEX_COMPLETE = "索引完整"
@@ -118,9 +120,15 @@ class IndexLock:
 
 
 class Store:
-    def __init__(self, state_dir: Path, *, create: bool = True, readonly: bool = False):
+    def __init__(self, state_dir: Path, *, create: bool = True, readonly: bool = False,
+                 scope: tuple[str, str] | None = None):
         """`readonly=True` (the query side, PR-3): the file must exist and carry the current
-        schema; it is opened `mode=ro` and `query_only`, never created, tightened, rebuilt or written."""
+        schema; it is opened `mode=ro` and `query_only`, never created, tightened, rebuilt or written.
+
+        `scope=(canonical, rule)` (#833, the writing side): the file records what it covers; a file
+        that covers something else is rebuilt beside (C-26). The rule only counts for a scope with
+        `role:` items (rule != `-`). Without `scope` an existing file is taken as it is and a new one
+        is `all`."""
         self.state_dir = Path(state_dir)
         self.path = self.state_dir / DB_NAME
         if _under_forbidden(Path(os.path.realpath(self.state_dir))):
@@ -150,7 +158,7 @@ class Store:
                     row = self.db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
                 except sqlite3.Error:
                     row = None
-                if row is None or row[0] != str(SCHEMA_VERSION):
+                if row is None or row[0] != str(SCHEMA_VERSION) or self._scope_differs(scope):
                     self.db.close()
                     if not create:
                         raise StateDirError("index version mismatch: rerun memrecall index")
@@ -165,9 +173,28 @@ class Store:
                     new = True
             self.db.executescript(SCHEMA)
             if new:
-                self.set_meta("schema_version", str(SCHEMA_VERSION))
+                canonical, rule = scope or (SCOPE_ALL, SCOPE_NO_RULE)
+                self.db.execute("BEGIN")      # the schema version and what the file covers go in together
+                try:
+                    self.set_meta("schema_version", str(SCHEMA_VERSION))
+                    self.set_meta(SCOPE_META, canonical)
+                    self.set_meta(SCOPE_RULE_META, rule)
+                    self.db.execute("COMMIT")
+                except BaseException:
+                    self.db.execute("ROLLBACK")
+                    raise
         except sqlite3.Error as exc:
             raise StateDirError(f"index unusable: {type(exc).__name__}") from None
+
+    def _scope_differs(self, scope: tuple[str, str] | None) -> bool:
+        if scope is None:
+            return False
+        have, have_rule = self.index_scope()
+        return have != scope[0] or (scope[1] != SCOPE_NO_RULE and have_rule != scope[1])
+
+    def index_scope(self) -> tuple[str, str]:
+        """(canonical scope, rule) this file covers; a file from before #833 covers `all`."""
+        return (self.get_meta(SCOPE_META) or SCOPE_ALL, self.get_meta(SCOPE_RULE_META) or SCOPE_NO_RULE)
 
     def _open_readonly(self, missing: bool) -> None:
         if missing:
@@ -255,6 +282,34 @@ class Store:
         self.db.execute("DELETE FROM refs WHERE src=?", (ulid,))
         self.db.execute("DELETE FROM edges WHERE src=? OR dst=?", (ulid, ulid))
         self.db.execute("DELETE FROM nodes WHERE ulid=?", (ulid,))
+
+    def descope(self, ulid: str) -> None:
+        """A node that left the scope (#833): only its own data goes. Edges that start at it go; so do
+        derived edges that point at it (they are recomputed every round). A child's E1 edge into it
+        stays, as its child's own edge, but loses the evidence: the parent is outside now."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.drop_chunks(ulid)
+            self.db.execute("DELETE FROM node_roles WHERE ulid=?", (ulid,))
+            self.db.execute("DELETE FROM refs WHERE src=?", (ulid,))
+            self.db.execute("DELETE FROM edges WHERE src=? OR (dst=? AND kind != 'derive')", (ulid, ulid))
+            self.db.execute("UPDATE edges SET evidence=NULL WHERE dst=? AND kind='derive'", (ulid,))
+            self.db.execute("DELETE FROM nodes WHERE ulid=?", (ulid,))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def forget_evidence_outside(self, inside: set[str]) -> None:
+        """E1 edges whose parent is not in `inside` keep no `raw_md5` of it (#833)."""
+        rows = self.db.execute("SELECT src, dst FROM edges WHERE kind='derive' AND evidence IS NOT NULL").fetchall()
+        self.db.executemany("UPDATE edges SET evidence=NULL WHERE src=? AND dst=? AND kind='derive'",
+                            [(r["src"], r["dst"]) for r in rows if r["dst"] not in inside])
+
+    def derive_edges_of(self, ulid: str) -> list[tuple[str, str | None]]:
+        """E1 of one node as stored: (parent ulid, evidence)."""
+        return [(r["dst"], r["evidence"]) for r in self.db.execute(
+            "SELECT dst, evidence FROM edges WHERE src=? AND kind='derive' ORDER BY dst", (ulid,))]
 
     def chunk_texts(self, ulid: str) -> list[str]:
         return [r["text"] for r in self.db.execute(

@@ -16,6 +16,7 @@ from typing import Iterable, Mapping, Sequence
 DERIVE, SUCCEEDS, CITES, TICKET = "derive", "succeeds", "cites", "ticket"
 DROP_CYCLE, DROP_REDUNDANT = "dropped:cycle", "dropped:redundant"
 
+_ULID = re.compile(r"[0-9A-Za-z]{26}")
 _ULID_REF = re.compile(r"(?<![0-9A-Za-z])agora:([0-9A-Za-z]{26})(?![0-9A-Za-z])")
 # only the form with a repo prefix; a bare `#12` names nothing
 _TICKET_REF = re.compile(r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]*[A-Za-z0-9_-])#(\d+)(?!\w)")
@@ -51,6 +52,19 @@ class Derived:
 
 def _ulid(agora_id: str) -> str:
     return agora_id[len("agora:"):] if agora_id.startswith("agora:") else agora_id
+
+
+def parse_ulid(text: str) -> str:
+    """A session ULID, with or without the `agora:` prefix; anything else is a `ValueError`."""
+    ulid = _ulid(text)
+    if not _ULID.fullmatch(ulid):
+        raise ValueError(f"not a session ULID: {text!r}")
+    return ulid
+
+
+def roles_of(tags: Sequence[str]) -> list[str]:
+    """Every `role:` tag value, sorted (C-25: a session may carry several)."""
+    return sorted({t[len("role:"):] for t in tags if isinstance(t, str) and t.startswith("role:")})
 
 
 def derive_e1(ulid: str, parents: object) -> list[Edge]:
@@ -187,6 +201,24 @@ def role_tree(role: str, nodes: Mapping[str, NodeInfo], e1: Iterable[Edge]) -> s
     while queue:
         cur = queue.popleft()
         for nxt in adj.get(cur, ()):
+            if nxt not in members and compliant(nodes[nxt], role):
+                members.add(nxt)
+                queue.append(nxt)
+    return members
+
+
+def role_ancestors(role: str, nodes: Mapping[str, NodeInfo], e1: Iterable[Edge]) -> set[str]:
+    """The narrower reading of a role tree (#833 `ancestors`): every node carrying the role, plus
+    what an E1 path reaches going only towards parents (child -> parent), through compliant nodes."""
+    up: dict[str, set[str]] = {}
+    for e in e1:
+        if e.src in nodes and e.dst in nodes:
+            up.setdefault(e.src, set()).add(e.dst)
+    members = {u for u, n in nodes.items() if role in n.roles}
+    queue = deque(sorted(members))
+    while queue:
+        cur = queue.popleft()
+        for nxt in up.get(cur, ()):
             if nxt not in members and compliant(nodes[nxt], role):
                 members.add(nxt)
                 queue.append(nxt)

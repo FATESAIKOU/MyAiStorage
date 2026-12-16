@@ -68,7 +68,7 @@ def test_c26_rebuild_writes_new_file_and_swaps_in_only_after_the_round(world, en
         return real_commit(self)
     monkeypatch.setattr(AgoraCli, "list_sessions", spy_list)
     monkeypatch.setattr(store.Store, "commit_rebuild", spy_commit)
-    assert env("index")[0] == 0
+    assert env("index", "--all")[0] == 0
     assert seen["list"] == (*before, "0o600") and seen["commit"] == before     # old file untouched until the swap
     assert not (world.state / store.NEW_NAME).exists()
     assert oct(path.stat().st_mode & 0o777) == "0o600"
@@ -82,7 +82,7 @@ def test_c26_listing_failure_leaves_the_old_bytes_and_find_still_exits_3(world, 
     path = stale_version(world)
     before = path.read_bytes()
     world.set(search_exit=1)
-    code, _out, err = env("index")
+    code, _out, err = env("index", "--all")
     assert code == 3 and "agora unavailable" in err
     assert path.read_bytes() == before and not (world.state / store.NEW_NAME).exists()
     code, out, err = env("find", "old body")
@@ -96,7 +96,7 @@ def test_c26_a_leftover_new_file_is_overwritten_and_find_never_reads_it(world, e
     junk.chmod(0o644)
     assert env("find", "old body")[0] == 3                      # `.new` is not an index
     assert junk.read_bytes() == b"crashed last time"
-    assert env("index")[0] == 0
+    assert env("index", "--all")[0] == 0
     assert not junk.exists() and sqlite3.connect(path).execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == str(store.SCHEMA_VERSION)
 
 
@@ -147,7 +147,7 @@ def _start_holder(state, ready):
 def _index_subprocess(tmp_path, timeout=60):
     """`memrecall index` in its own process: a lock regression that blocks fails fast, not hangs."""
     try:
-        return subprocess.run([sys.executable, "-c", f"import sys; from memrecall import cli, store; store.FORBIDDEN_ROOTS = ({str(tmp_path / 'forbidden')!r},); sys.exit(cli.main(['index']))"],
+        return subprocess.run([sys.executable, "-c", f"import sys; from memrecall import cli, store; store.FORBIDDEN_ROOTS = ({str(tmp_path / 'forbidden')!r},); sys.exit(cli.main(['index', '--all']))"],
                               capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         pytest.fail(f"second index blocked for {timeout}s instead of returning at once (C-28)")
@@ -169,7 +169,7 @@ def test_c28_second_index_does_nothing_while_the_lock_is_held(world, env, tmp_pa
         holder.stdin.close()
         holder.wait(timeout=30)
     assert oct((world.state / store.LOCK_NAME).stat().st_mode & 0o777) == "0o600"
-    assert env("index")[0] == 0 and len(world.calls()) > argv_calls              # released: runs again
+    assert env("index", "--all")[0] == 0 and len(world.calls()) > argv_calls              # released: runs again
 
 
 def test_c28_lock_is_released_when_the_holder_is_killed(world, env, tmp_path):
@@ -179,7 +179,7 @@ def test_c28_lock_is_released_when_the_holder_is_killed(world, env, tmp_path):
     holder.kill()                                                                 # our own child's pid
     holder.wait(timeout=30)
     assert _index_subprocess(tmp_path).returncode == 0
-    assert env("index")[0] == 0
+    assert env("index", "--all")[0] == 0
 
 
 # --- C-26 (error path): the swap-in fails ------------------------------------------------------
@@ -193,11 +193,11 @@ def test_c26_swap_failure_is_exit_3_and_leaves_the_old_file(world, env, monkeypa
     def boom(src, dst):
         raise OSError(30, "read-only file system")
     monkeypatch.setattr(store.os, "replace", boom)
-    code, out, err = env("index")
+    code, out, err = env("index", "--all")
     assert code == 3 and "unavailable" in err and len(err.strip().splitlines()) == 1 and out == ""
     assert sha(path) == before
     monkeypatch.setattr(store.os, "replace", real_replace)
-    assert env("index")[0] == 0 and sha(path) != before                           # a leftover `.new` is overwritten
+    assert env("index", "--all")[0] == 0 and sha(path) != before                           # a leftover `.new` is overwritten
 
 
 # --- C-29: one transaction ---------------------------------------------------------------------

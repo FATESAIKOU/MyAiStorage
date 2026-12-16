@@ -289,6 +289,20 @@ CLI 預設以 best-effort 記錄每次 REST transport 嘗試；設定 `ANGAREION
 
 `memrecall` 是先前 session 的唯讀召回（本機索引，不寫 session）；`skills/session-recall/SKILL.md` 是教 agent 何時查、怎麼查、查不到時怎麼辦的技能。設計見 [docs/design-notes/738-memrecall.md](docs/design-notes/738-memrecall.md)。
 
+建索引要明示範圍（#833；設計見 [docs/design-notes/833-memrecall-index-scope.md](docs/design-notes/833-memrecall-index-scope.md)）：
+
+```bash
+memrecall index --role <id> [--role <id>...] [--only <ULID>...]   # 這些角色的角色樹（加上指定的 session）
+memrecall index --all                                              # 全庫（不給範圍會 exit 2 拒絕）
+memrecall index --role <id> --dry-run                              # 只列範圍有多大：不 show、不開索引、不取鎖
+```
+
+- 沒有旗標時讀環境變數 `MEMRECALL_INDEX_SCOPE`（逗號分隔的 `role:<id>`、`ulid:<ULID>`，或單獨的 `all`）；命令列給了任何一個範圍旗標，就不讀它。
+- 範圍外的 session 一次 `show` 都不呼叫，也不進索引。`--role` 的範圍是 `scope.ROLE_RULE`（預設 `full`＝完整角色樹；`ancestors`＝只取祖先）；索引檔記下範圍與規則，換了就在旁邊重建。
+- 一個索引檔只有一個範圍；要同時留兩個範圍，用不同的 `MEMRECALL_STATE_DIR`。
+- `memrecall status` 最後兩行印 `index_scope`、`index_scope_rule`；`find`／`neighbors` 在範圍不是 `all` 時多一行「索引範圍」，`--json` 多 `index_scope` 與 `scoped`。`scoped: true` 時空結果不代表全庫沒有相關；`find --scope role --role Y` 而索引不含 Y 時 exit 3（`index-scope-excludes`）。
+- 列表要帶 `parents`（較新的 agora）；舊的 agora 搭 `--role` 會 exit 3。
+
 ## 檔案放哪
 
 | 位置 | 內容 |

@@ -283,7 +283,7 @@ def test_c11_indexer_that_never_succeeded_makes_find_exit_3_not_an_empty_answer(
     monkeypatch.setenv("MEMRECALL_AGORA_CMD", f"{sys.executable} {world.cli.cmd[1]}")
     world.set(search_exit=1)                                     # agora answers non-zero
     world.store.close()
-    assert cli.main(["index"]) == 3                              # the index side: exit 3, not 0
+    assert cli.main(["index", "--all"]) == 3                              # the index side: exit 3, not 0
     code, out, err = q("find", "needle")
     assert code == 3 and out == "" and "memrecall index" in err
 
@@ -292,7 +292,7 @@ def test_c11_indexer_with_a_non_json_listing_is_exit_3(world, q, monkeypatch):
     monkeypatch.setenv("MEMRECALL_AGORA_CMD", f"{sys.executable} {world.cli.cmd[1]}")
     world.set(search_raw="not json at all")
     world.store.close()
-    assert cli.main(["index"]) == 3
+    assert cli.main(["index", "--all"]) == 3
     assert q("find", "needle")[0] == 3
 
 

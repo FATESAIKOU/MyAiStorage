@@ -49,7 +49,7 @@ def test_c22_existing_update_precedes_new_and_retains_deferred_content(world, mo
 def test_c22_invalid_limit_is_usage_error(world, monkeypatch, capsys, value):
     monkeypatch.setenv('MEMRECALL_STATE_DIR', str(world.state))
     monkeypatch.setenv('MEMRECALL_MAX_SHOW_PER_RUN', value)
-    assert cli.main(['index']) == 2
+    assert cli.main(['index', '--all']) == 2
     assert 'MEMRECALL_MAX_SHOW_PER_RUN' in capsys.readouterr().err
 
 
@@ -64,7 +64,7 @@ def test_c23_version_mismatch_status_and_rebuild(world, monkeypatch, capsys, ver
     world.store.close()
     assert cli.main(['status']) == 3
     assert 'memrecall index' in capsys.readouterr().err
-    assert cli.main(['index']) == 0
+    assert cli.main(['index', '--all']) == 0
     world.store = store.Store(world.state)
     assert world.store.get_meta('schema_version') == str(store.SCHEMA_VERSION)
     assert world.store.chunk_texts(ULID_A) == ['rebuilt']
@@ -164,7 +164,7 @@ def test_c22_deferred_node_with_unchanged_body_is_not_rescanned(world, monkeypat
 def test_unbalanced_quotes_in_agora_cmd_is_unavailable(world, monkeypatch, capsys):
     monkeypatch.setenv('MEMRECALL_STATE_DIR', str(world.state))
     monkeypatch.setenv('MEMRECALL_AGORA_CMD', '"unbalanced')
-    assert cli.main(['index']) == 3
+    assert cli.main(['index', '--all']) == 3
     assert 'unavailable' in capsys.readouterr().err
 
 

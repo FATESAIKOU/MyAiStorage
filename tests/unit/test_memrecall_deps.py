@@ -13,9 +13,10 @@ ALLOWED = {
     "agora_cli": set(),
     "store": set(),
     "graph": set(),
-    "indexer": {"agora_cli", "store", "graph"},
-    "retrieve": {"store", "graph"},
-    "cli": {"indexer", "retrieve", "store", "agora_cli"},
+    "scope": {"graph"},
+    "indexer": {"agora_cli", "store", "graph", "scope"},
+    "retrieve": {"store", "graph", "scope"},
+    "cli": {"indexer", "retrieve", "store", "agora_cli", "scope"},
     "__main__": {"cli"},
     "__init__": set(),
 }
