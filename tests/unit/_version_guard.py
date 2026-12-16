@@ -2,14 +2,17 @@
 
 Two PRs bump the version in either order, so a test may say `>=` and never `== <n>`. Used by
 `test_import_session_826.py` and `test_lease_host_826.py`; both carry sample lines that look like
-pins, so the scan skips them (`GUARD_TESTS`) and each tests the guard on its own samples.
+pins. Those lines end in a `# guard-sample` comment and only they are skipped: every other line of
+those files is scanned like the rest of the tree, and each file tests the guard on its own samples.
 """
 
 import re
 from pathlib import Path
 
-#: The files that quote pinned shapes as samples for the guard itself (and the guard itself).
-GUARD_TESTS = frozenset({"test_import_session_826.py", "test_lease_host_826.py", "_version_guard.py"})
+#: A line that ends in this comment is a sample for the guard itself: the scan skips that line only.
+SAMPLE_MARK = "# guard-sample"
+#: The guard module's own docstring quotes pinned shapes; it holds no test.
+GUARD_MODULE = "_version_guard.py"
 
 _KEY = r"""(?:\[\s*['"]version['"]\s*\]|\.get\(\s*['"]version['"]\s*(?:,[^)]*)?\))"""
 _IS = r"\bis\b(?!\s+not\b)"
@@ -30,11 +33,11 @@ _DIRECT = _compared(_KEY)
 
 
 def version_pins(text: str) -> list[int]:
-    """Line numbers that compare a capabilities `version` to a literal number: directly
+    """Line numbers (a line ending in `# guard-sample` is skipped) that compare a capabilities `version` to a literal number: directly
     (`caps["version"] == 12`, `caps.get("version") is 12`, `... in (12,)`, `12 == caps["version"]`),
     through a variable bound from it (`v = caps.get("version")` ... `assert v == 12`), or as a
     whole dict (`caps == {"version": 12, ...}`, one line)."""
-    lines = text.splitlines()
+    lines = [("" if line.rstrip().endswith(SAMPLE_MARK) else line) for line in text.splitlines()]
     names = {m.group(1) for line in lines if (m := _BIND.search(line))}
     by_name = [p for n in names for p in _compared(rf"\b{re.escape(n)}\b")]
     return [i for i, line in enumerate(lines, 1)
@@ -42,10 +45,10 @@ def version_pins(text: str) -> list[int]:
 
 
 def pinned_in_tests(tests_dir: Path) -> list[str]:
-    """`<file>:<line>` for every pin in the test tree (the guard's own sample files left out)."""
+    """`<file>:<line>` for every pin in the test tree (only the lines marked `# guard-sample` left out)."""
     found = []
     for path in sorted(tests_dir.rglob("*.py")):
-        if path.name in GUARD_TESTS:
+        if path.name == GUARD_MODULE:
             continue
         text = path.read_text(encoding="utf-8")
         if "capabilities" in text:

@@ -190,12 +190,12 @@ def test_c_h3_no_test_pins_the_capabilities_version():
 
 
 @pytest.mark.parametrize("source", [
-    'assert caps["version"] == 12',
-    "assert fingerprint.capabilities_payload()['capabilities']['version'] == 12",
-    'assert caps.get("version") == 12',
-    'assert caps.get("version", 0) == 12',
-    'v = caps["version"]\nassert v == 12',
-    'v = payload.get("version")\nassert v == 13',
+    'assert caps["version"] == 12',  # guard-sample
+    "assert fingerprint.capabilities_payload()['capabilities']['version'] == 12",  # guard-sample
+    'assert caps.get("version") == 12',  # guard-sample
+    'assert caps.get("version", 0) == 12',  # guard-sample
+    'v = caps["version"]\nassert v == 12',  # guard-sample
+    'v = payload.get("version")\nassert v == 13',  # guard-sample
 ])
 def test_c_h3_guard_catches_the_pinned_shapes(source):
     assert version_pins(source)

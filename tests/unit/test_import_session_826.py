@@ -837,8 +837,14 @@ def test_t2_an_illegal_segment_name_is_refused_before_any_file_is_read(w, monkey
     hdr = _tampered(_no_mirror_raw(w), lambda raw: _first_segment(raw, bad))
     if layer == "name-check-at-the-read":
         monkeypatch.setattr(store, "_manifest_ok", lambda raw: True)    # the read-site check has to hold alone
-    # whatever the download did, nothing may be opened from the name
-    monkeypatch.setattr(store.Drive, "download_segments", lambda self, ulid, names, dest: dest.mkdir(parents=True, exist_ok=True))
+    # whatever the download did, nothing may be opened from the name - and no illegal name goes to the download
+    downloads = []
+
+    def fake_download(self, ulid, names, dest):
+        downloads.append(list(names))
+        dest.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(store.Drive, "download_segments", fake_download)
     reads = []
     real_read = Path.read_bytes
 
@@ -851,6 +857,7 @@ def test_t2_an_illegal_segment_name_is_refused_before_any_file_is_read(w, monkey
     with pytest.raises(store.StoreError):
         store.read_raw_readonly(w.paths, store.Drive(w.paths), w.S, hdr)
     assert reads == [], f"a file was read for an illegal segment name: {reads}"
+    assert downloads == [], f"an illegal segment name was sent to the download: {downloads}"
     monkeypatch.setattr(Path, "read_bytes", real_read)
     assert tree(w.paths.mirror) == before
     _scratch_is_empty(w)
@@ -1186,22 +1193,22 @@ def test_c13_capabilities_say_import_session_and_nothing_else_changed(capsys):
 
 
 @pytest.mark.parametrize("line", [
-    'assert caps["version"] == 12',
-    "assert caps['version']==12",
-    'assert payload["capabilities"]["version"] == 13',
-    'assert caps.get("version") == 12',
-    'assert caps.get("version", 0) == 12',
-    'v = caps.get("version")\n    assert v == 12',
-    'version = data["capabilities"]["version"]\nassert version == 13',
+    'assert caps["version"] == 12',  # guard-sample
+    "assert caps['version']==12",  # guard-sample
+    'assert payload["capabilities"]["version"] == 13',  # guard-sample
+    'assert caps.get("version") == 12',  # guard-sample
+    'assert caps.get("version", 0) == 12',  # guard-sample
+    'v = caps.get("version")\n    assert v == 12',  # guard-sample
+    'version = data["capabilities"]["version"]\nassert version == 13',  # guard-sample
     # L-4 (review 2): the four shapes the guard used to miss
-    'assert 12 == caps["version"]',
-    'assert caps["version"] in (12,)',
-    'assert caps == {"version": 12, "lease_v1": "best_effort"}',
-    'assert {"lease_v1": "best_effort", "version": 12} == caps',
-    'assert caps["version"] is 12',
-    'assert caps.get("version") is 12',
-    'v = caps.get("version")\nassert v in (12, 13)',
-    'v = caps.get("version")\nassert 12 == v'])
+    'assert 12 == caps["version"]',  # guard-sample
+    'assert caps["version"] in (12,)',  # guard-sample
+    'assert caps == {"version": 12, "lease_v1": "best_effort"}',  # guard-sample
+    'assert {"lease_v1": "best_effort", "version": 12} == caps',  # guard-sample
+    'assert caps["version"] is 12',  # guard-sample
+    'assert caps.get("version") is 12',  # guard-sample
+    'v = caps.get("version")\nassert v in (12, 13)',  # guard-sample
+    'v = caps.get("version")\nassert 12 == v'])  # guard-sample
 def test_c13_the_guard_catches_every_way_to_pin_the_version(line):
     assert version_pins(line) != []
 
@@ -1225,6 +1232,39 @@ def test_c13_the_guard_leaves_the_other_comparisons_alone(line):
 def test_c13_no_test_pins_the_capabilities_version_to_an_exact_number():
     offenders = pinned_in_tests(Path(__file__).resolve().parent.parent)
     assert offenders == [], f"pin the version with >=, not ==: {offenders}"
+
+
+def _tree_with_826_file(tmp_path, *extra_lines):
+    """A tests dir whose `test_import_session_826.py` is the real marked samples plus `extra_lines`."""
+    src = Path(__file__).read_text(encoding="utf-8").splitlines()
+    samples = [line for line in src if line.rstrip().endswith("# guard-sample")]
+    (tmp_path / "test_import_session_826.py").write_text(
+        "\n".join(["# capabilities", *samples, *extra_lines]) + "\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_c13_826_s_own_sample_lines_alone_are_not_offenders(tmp_path):
+    root = _tree_with_826_file(tmp_path)
+    assert (root / "test_import_session_826.py").read_text().count("# guard-sample") >= 15
+    assert pinned_in_tests(root) == []
+
+
+@pytest.mark.parametrize("extra", [
+    ['    assert caps["version"] == 12'],  # guard-sample
+    ['    v = caps.get("version")', "    assert v == 12"],  # guard-sample
+    ['    assert caps == {"version": 12, "lease_v1": "best_effort"}']])  # guard-sample
+def test_c13_a_real_pin_in_this_file_is_caught_next_to_the_samples(tmp_path, extra):
+    root = _tree_with_826_file(tmp_path, *extra)
+    found = pinned_in_tests(root)
+    assert found and all(f.startswith("test_import_session_826.py:") for f in found)
+    first = int(found[0].rsplit(":", 1)[1])
+    assert first > len([ln for ln in (root / "test_import_session_826.py").read_text().splitlines()
+                        if ln.endswith("# guard-sample")]), "a sample line was reported, not the real pin"
+
+
+def test_c13_the_real_826_file_has_no_unmarked_pin_line():
+    text = Path(__file__).read_text(encoding="utf-8")
+    assert version_pins(text) == []
 
 
 def test_c13_the_exit_codes_session_writeback_names_are_the_cli_ones():
