@@ -136,7 +136,7 @@ memrecall index [--once] [--dry-run] --all
 
 1. **刪除**（#738 C-D3，只在整份列表讀成時才做，§3.1 第 1 步已保證）：節點的列不在列表、或是 `missing_in_cloud` → 照 C-D3 軟刪（保留 30 天），**不論在不在 M**。
    - 優先序寫死：C-D3 先判，所以「在列表但 `missing_in_cloud`」的列一律走軟刪，不走下一步的硬刪。這些內容本來就是在範圍內時合法讀到的，保留規則與全庫索引一致（中-2 的優先序問題）。
-2. **退出範圍**：節點的列**在**列表、不是 `missing_in_cloud`、但不在 M → **立刻用 `store.descope(ulid)` 刪掉**，計入 `descoped`。`descope` 與 #738 的 `hard_delete` 不同，**只刪這個節點自己的資料**（複審中-1）：
+2. **退出範圍**：節點的列**在**列表、不是 `missing_in_cloud`、但不在 M → **立刻用 `store.descope(ulid)` 刪掉**，計入 `descoped`。`descope` 與 #738 的 `hard_delete` 不同：**刪這個節點的資料與碰到它的邊，唯一保留的是別的節點指向它的 `derive` 邊**（複審中-1；字樣以實作 `store.descope` 為準）：
    - 刪：它的 chunks、FTS 列、`node_roles`、`refs`（`src=` 它）、`nodes` 列，以及 `src=` 它的所有邊（它自己的 E1、以它為起點的衍生邊）。
    - **保留**：別的節點指向它的 `derive` 邊（`dst=` 它、`kind='derive'`，例如範圍內的子 P2→P1）。它們是子節點自己的 E1，只在子節點被 `show` 時才會重寫；刪了之後子節點內容沒變就不會補回。保留的同時把這些邊的 `evidence` 改成 NULL：dst 已經在範圍外，與 §3.2 第 4 步「dst 不在 M 的 E1 存 NULL」一致。
    - 指向它的衍生邊（`succeeds`／`cites`／`ticket`，`dst=` 它）也刪：這些由 `rebuild_edges` 每輪從零重算（`store.apply_derived`），它不是節點，就不會再被算出來。
@@ -150,8 +150,13 @@ memrecall index [--once] [--dry-run] --all
      - `Store.scrub_fts()`：旗標在時，在**一個交易**（`BEGIN IMMEDIATE`）裡做 `INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')` 與 `DELETE FROM meta WHERE key='fts_scrub_pending'`，然後 COMMIT；旗標不在就什麼都不做（`--all`、沒有刪除的輪次零成本）。`optimize` 把所有段合併成一段、丟掉刪除標記，釋出的舊段頁面由頁面層的 `secure_delete` 覆寫。
      - 呼叫點兩處：`indexer.run_index` 在 `rebuild_edges` 之後、寫 `last_run_at` 之前；`Store` 開寫入連線、建表之後。旗標與刪除同一個交易、清除與清旗標同一個交易，所以刪除與清除之間在任何一點中斷，檔案不是「已刪、沒旗標」，也不是「旗標已清、段還在」，下次開檔會重做（W-2）。
      - 不依賴 FTS5 的 `secure-delete` 選項，所以沒有 SQLite 版本下限的守門（W-3）：下限回到 #738 原有的要求（FTS5 與 trigram tokenizer）。平台的記憶體安全修補（例如發行版對 FTS5 的 CVE 修補）由部署方負責，memrecall 不檢查版本，README 寫一句。
-     - 結果：`descope` 或硬刪的那一輪結束後，範圍外原文與它的三字片段在索引檔（含 `-wal`／`-shm`／`-journal`，若有）裡 0 處。測試（C-4、C-7、C-19 與 `scrub` 一組）讀索引檔原始位元組：30 份以上的隨機 body 同批刪除（只刪一兩份可能碰巧不留殘留），已刪 body 與存活 body、schema 文字用不相交的字母，三字片段與長 marker 都斷言為 0；拿掉 `PRAGMA secure_delete`、拿掉 `optimize`、拿掉任一處 `scrub_fts` 呼叫、把 `optimize` 與清旗標拆成兩個交易、旗標在刪除交易之外寫入，都要轉紅（連線在第 k 句死掉的掃描測試）。
-     - **不宣稱的部分**：換範圍重建（C-9）以 `os.replace` 換掉的舊檔、檔案系統／快照／SSD 的已釋出區塊、rollback journal 在交易期間的舊頁面映像，都不在這版的保證內（舊檔不先覆寫，因為要維持「換入前舊檔不動」的原子性，C-9）；要連這些也清，需要加密儲存或專用的清除步驟，另案。**沒有 `PRAGMA secure_delete` 的版本寫過的檔**（W-1）也不在保證內：那些版本刪過的頁面，之後不會被覆寫，`optimize` 只重寫 FTS 段。只有未合併的中間 commit（bf56bc55，memrecall 還沒有 `secure_delete` 的版本）會寫出這種「有範圍、之後同範圍續用」的檔；main 上的 #738 索引都是 `--all`，換成任何範圍都會重建（C-9），重建出的新檔是乾淨的。程式不處理這種檔；如果有，刪掉那個 state 目錄裡的索引重建，或換一個範圍讓它重建。
+     - 結果：`descope` 或硬刪的那一輪結束後，範圍外原文與它的三字片段在**仍存在的**索引檔（含 `-wal`／`-shm`／`-journal`，若有）裡 0 處；交易期間的 rollback journal 見下面「不宣稱的部分」。測試（C-4、C-7、C-19 與 `scrub` 一組）讀索引檔原始位元組：30 份以上的隨機 body 同批刪除（只刪一兩份可能碰巧不留殘留），已刪 body 與存活 body、schema 文字用不相交的字母，三字片段與長 marker 都斷言為 0；拿掉 `PRAGMA secure_delete`、拿掉 `optimize`、拿掉任一處 `scrub_fts` 呼叫、把 `optimize` 與清旗標拆成兩個交易、旗標在刪除交易之外寫入，都要轉紅（連線在第 k 句死掉的掃描測試）。
+     - **不宣稱的部分**（PM 12-16 接受，審查 REVIEW-833-impl-4 W-1、W-2）：
+       - **rollback journal**：每一次 `descope`／`hard_delete` 的交易期間，SQLite 先把要改的頁面原樣寫進 `index.sqlite3-journal`，所以那段時間裡 journal 含被刪 body 的原文（審查探針：交易中途 journal 裡找得到被刪 body 的長標記 2 處）。COMMIT 後 journal 被刪除（unlink），但它佔過的檔案系統區塊**不會被覆寫**。這是每一次刪除的常態路徑，不只換範圍。
+       - **換範圍重建（C-9）**：以 `os.replace` 換掉的舊檔（含另一個範圍的 body）只是被 unlink，不會被覆寫。
+       - 檔案系統／快照／SSD 的已釋出區塊。
+
+       以上都不在這版的保證內（舊檔不先覆寫，因為要維持「換入前舊檔不動」的原子性，C-9）；要連這些也清，需要加密儲存或專用的清除步驟，另案。**沒有 `PRAGMA secure_delete` 的版本寫過的檔**（W-1）也不在保證內：那些版本刪過的頁面，之後不會被覆寫，`optimize` 只重寫 FTS 段。這包括兩種檔：(1) 未合併的中間 commit（bf56bc55，memrecall 還沒有 `secure_delete` 的版本）寫出、之後同範圍續用的檔；(2) **main 上 #738 寫的 `--all` 索引繼續以 `--all` 續用**（審查 N-1）：它沒有範圍鍵、視為 `all`，`--all` 不會觸發重建，`scrub_fts` 只看旗標，所以 #738 留下的頁面與 FTS 段殘留不會被清。換成任何範圍會重建（C-9），重建出的新檔是乾淨的。程式不處理這種檔；如果有，刪掉那個 state 目錄裡的索引重建，或換一個範圍讓它重建。
 3. **取內容只看 M**：`_choose_fetches` 與逐列迴圈只走 M 裡的列。範圍外的列：
    - 一次 `show` 都不呼叫；
    - 沒有節點、沒有 title／tags、沒有 chunks、不進 FTS（J-3）；
@@ -185,7 +190,7 @@ memrecall index [--once] [--dry-run] --all
 | `graph.py` | 搬入 `roles_of(tags)`（原 `indexer.roles_of`，indexer 改 import）；新增公開的 `parse_ulid(text) -> str`（格式不合法丟 `ValueError`，`retrieve.parse_ulid` 改成包它並轉 `QueryError`）；新增 `role_ancestors(role, nodes, e1)` | 與 id、role、圖有關的純函式。`roles_of` 與**驗證版**的 ULID 解析各只留一份（`graph.parse_ulid`）；只剝 `agora:` 前綴的小函式仍有兩份（`agora_cli.ulid_of`、`graph._ulid`），因為 `agora_cli` 依 `ALLOWED` 不能 import `graph`（複審低-5） | 不讀檔 |
 | `scope.py`（新，純函式，估 100～150 行） | 新增 | `Scope`（roles、only、all）；`ROLE_RULE`；`from_args`、`from_env`（§2.1、§2.2 的驗證，ULID 用 `graph.parse_ulid`）；`canonical()`；`members(nodes, e1, scope)`；`parse_canonical(text) -> Scope`（給 retrieve 判斷 `covers_role`）；`ScopeError` | 不讀檔、不碰 store、不碰列的 dict、不呼叫 agora |
 | `indexer.py` | `run_index(store, cli, *, scope, …)`：`scope` 是**必填關鍵字** | 把列與軟刪節點組成 `nodes`／`e1`、呼叫 `scope.members`、退出範圍硬刪、只對 M 選名額與 `show`、`evidence` 的 NULL 規則；`dry_run_scope(cli, scope)` | 不決定預設範圍 |
-| `store.py` | `descope(ulid)`（§3.2 第 2 步：只刪該節點自己的資料，保留別人指向它的 `derive` 邊並把 evidence 改 NULL）；`SCOPE_META`、`SCOPE_RULE_META`；`Store(state_dir, …, scope: tuple[str, str] \| None = None)`：寫入端傳 `(canonical, rule)`，和 meta 不同就走 C-26 重建；新檔在同一個交易寫 schema_version 與兩個範圍鍵 | 只存字串 | 不解析範圍 |
+| `store.py` | `descope(ulid)`（§3.2 第 2 步：刪該節點的資料與碰到它的邊，只保留別人指向它的 `derive` 邊並把 evidence 改 NULL；指向它的 `succeeds`／`cites`／`ticket` 一併刪除，由 `rebuild_edges` 每輪重算）；`hard_delete`、`descope` 各在刪除的同一個交易寫 `SCRUB_META`；`scrub_fts()`；`SCOPE_META`、`SCOPE_RULE_META`；`Store(state_dir, …, scope: tuple[str, str] \| None = None)`：寫入端傳 `(canonical, rule)`，和 meta 不同就走 C-26 重建；新檔在同一個交易寫 schema_version 與兩個範圍鍵 | 只存字串 | 不解析範圍 |
 | `retrieve.py` | `Found` 加 `index_scope`；render 加標示；`ScopeExcluded`（獨立例外） | 讀兩個 meta 鍵；用 `scope.parse_canonical` 判斷 role 是否在範圍內 | 不寫 |
 | `cli.py` | `index` 的 `--role`／`--only`／`--all`／`--dry-run`；環境變數；取鎖前驗；`status` 多兩行；`ScopeExcluded` 的 handler | 組合 | — |
 | `tests/unit/test_memrecall_deps.py` | `ALLOWED` 加 `"scope": {"graph"}`；`indexer`、`retrieve`、`cli` 各加 `scope` | — | — |
@@ -213,7 +218,7 @@ memrecall index [--once] [--dry-run] --all
 | C-5 | 範圍內的召回與走訪（`full`）：`find "<P1 的片段>"` 命中 P1；`find --from P1 --hops 1` 經 E1 雙向找到 A 與 F（#738 C-9）。另建一個 `--all` 的索引，比較兩邊：兩端都在 M 的邊的集合（`edge_rows`）相同，`dropped` 只比 `role == R` 的列且相同。fixture 另加一條跨 role 的 E1：`P3`(R) fork 自 `O1`(Q)。P3 本身帶 R，所以在 M；O1 不在 M。時鐘一致時，兩邊的邊仍相同（期望照 `role_tree` 算好寫死） | 把規則改成 `ancestors` 而沒改期望即紅 |
 | C-6 | 名額：`MEMRECALL_MAX_SHOW_PER_RUN=1`，M 有 4 列 → 第一輪 `show` 1 次而且是 M 裡的；範圍外的列沒有 `deferred` 節點；4 輪之後 M 全部 `active` | 名額算進範圍外的列即紅 |
 | C-7 | 退出範圍是連通性的後果：第一輪建好；第二輪把 P2 的 tag 改成 `role:Q`（列還在）→ `full` 時 P2 **與 F** 都被硬刪（node、chunks、FTS、node_roles、refs、邊都不見），stdout `descoped: 2`，兩者的 `show` 次數不增；`ancestors` 時只有 P2（F 本來就不在 M），`descoped: 1`。另一案把 P2 的 tag 拿掉（變成無 tag）→ `full` 時 F 仍連得到，`descoped: 0`；`ancestors` 時 P2 已不是任何 R 節點的祖先，`descoped: 1`（中-1） | 只看節點自己的 tag、或改成軟刪即紅 |
-| C-19 | 退出範圍不刪子節點的 E1（複審中-1）：`full`，第一輪建好；第二輪把 **P1**（P2 的父）的 tag 改成 `role:Q` → P1 被 descope（`descoped` 計入 P1 與 A；A 只經 P1 連到 R），而 `edges` 裡 `P2→P1`（`derive`）**還在**、`evidence` 是 NULL；第三輪把 P1 的 tag 改回 R → P1、A 重新 `show`，**P2 的 `show` 次數不增**，`P2→P1` 仍在，`find --from P2 --hops 1` 找得到 P1 | 用 `hard_delete`（`dst=` 一起刪）即紅 |
+| C-19 | 退出範圍不刪子節點的 E1（複審中-1）；指向它的衍生邊（`succeeds`／`cites`／`ticket`）照刪（store 層測試 `test_c19_descope_removes_only_the_nodes_own_data` 斷言：`P2→P1` 的 `succeeds` 不見、`P2→P1` 的 `derive` 留下且 evidence 為 NULL）：`full`，第一輪建好；第二輪把 **P1**（P2 的父）的 tag 改成 `role:Q` → P1 被 descope（`descoped` 計入 P1 與 A；A 只經 P1 連到 R），而 `edges` 裡 `P2→P1`（`derive`）**還在**、`evidence` 是 NULL；第三輪把 P1 的 tag 改回 R → P1、A 重新 `show`，**P2 的 `show` 次數不增**，`P2→P1` 仍在，`find --from P2 --hops 1` 找得到 P1 | 用 `hard_delete`（`dst=` 一起刪）即紅 |
 | C-8 | 橋暫時不在列表（中-2；`full`）：fixture 改成 `F←B←P1(R)`（B 無 tag）；第一輪建好；第二輪假 agora 的列表少了 B → B 照 C-D3 軟刪；F **不**被硬刪（`descoped: 0`，F 的 chunks 還在）；第三輪 B 回來 → B 標回 active，F 的 `show` 次數不增 | 成員計算不把軟刪節點當橋即紅 |
 | C-9 | 換範圍（J-4）：先 `--role R` 建好；再跑 `--role Q` → 列表之前 `index.sqlite3` 的 sha256 不變；完成後 `meta.index_scope == "role:Q"`，P1 的內容不在 FTS；假 agora 的列表失敗 → exit 3，舊檔位元組不變，`status` 仍印 `index_scope: role:R`。另一案：只改 `ROLE_RULE`（monkeypatch）→ 同樣重建；但 `--all` 與 `--only X` 的索引在改 `ROLE_RULE` 後**不**重建（檔案 sha256 不變），舊檔（缺鍵）跑 `--all` 也不重建（複審低-3） | 改成就地累加、或對非角色範圍也比規則即紅 |
 | C-10 | 舊檔遷移（L-7）：用今天的程式（`--all` 路徑）建一個沒有 `index_scope` 鍵的全庫檔，再跑 `--role R` → 完成後 O1／X 的 body 不在 FTS、`meta.index_scope == "role:R"`；這次列表失敗 → 舊檔位元組不變 | 把缺鍵當成「與任何範圍相同」即紅 |
@@ -300,7 +305,7 @@ memrecall index [--once] [--dry-run] --all
 
 | 項 | 處理 | 位置 |
 |---|---|---|
-| 中-1 | 退出範圍改用新的 `store.descope`：只刪該節點自己的資料與 `src=` 它的邊；別人指向它的 `derive` 邊保留、`evidence` 改 NULL；指向它的衍生邊由 `rebuild_edges` 重算。新增 C-19（P1 退出又回來，P2→P1 還在，P2 不重 show） | §3.2 第 2 步、§5、C-19 |
+| 中-1 | 退出範圍改用新的 `store.descope`：刪該節點的資料、`src=` 它的邊與指向它的衍生邊；別人指向它的 `derive` 邊保留、`evidence` 改 NULL；指向它的衍生邊由 `rebuild_edges` 重算。新增 C-19（P1 退出又回來，P2→P1 還在，P2 不重 show） | §3.2 第 2 步、§5、C-19 |
 | 低-1 | 順序寫死（C-D3 標記 → 算 M → 退出範圍 → 取內容 → 邊）；`in_scope`、`show` 候選與退出範圍判斷用 `M_listed`，橋只參與連通性 | §3.1 第 5 步、§3.2 開頭 |
 | 低-2 | 寫明 dry-run 不含軟刪的橋，`in_scope` 是乾淨狀態下的範圍 | §2.5 |
 | 低-3 | `index_scope_rule` 只在範圍含 `role:` 時寫與比；`all`／只有 `ulid:` 的寫 `-`；C-9、C-16 補斷言 | §2.3、C-9、C-16 |
