@@ -1208,7 +1208,8 @@ def test_c13_capabilities_say_import_session_and_nothing_else_changed(capsys):
     'assert caps["version"] is 12',  # guard-sample
     'assert caps.get("version") is 12',  # guard-sample
     'v = caps.get("version")\nassert v in (12, 13)',  # guard-sample
-    'v = caps.get("version")\nassert 12 == v'])  # guard-sample
+    'v = caps.get("version")\nassert 12 == v',  # guard-sample
+])
 def test_c13_the_guard_catches_every_way_to_pin_the_version(line):
     assert version_pins(line) != []
 
@@ -1250,9 +1251,17 @@ def test_c13_826_s_own_sample_lines_alone_are_not_offenders(tmp_path):
 
 
 @pytest.mark.parametrize("extra", [
-    ['    assert caps["version"] == 12'],  # guard-sample
-    ['    v = caps.get("version")', "    assert v == 12"],  # guard-sample
-    ['    assert caps == {"version": 12, "lease_v1": "best_effort"}']])  # guard-sample
+    (
+        '    assert caps["version"] == 12',  # guard-sample
+    ),
+    (
+        '    v = caps.get("version")',  # guard-sample
+        "    assert v == 12",  # guard-sample
+    ),
+    (
+        '    assert caps == {"version": 12, "lease_v1": "best_effort"}',  # guard-sample
+    ),
+])
 def test_c13_a_real_pin_in_this_file_is_caught_next_to_the_samples(tmp_path, extra):
     root = _tree_with_826_file(tmp_path, *extra)
     found = pinned_in_tests(root)
@@ -1260,6 +1269,35 @@ def test_c13_a_real_pin_in_this_file_is_caught_next_to_the_samples(tmp_path, ext
     first = int(found[0].rsplit(":", 1)[1])
     assert first > len([ln for ln in (root / "test_import_session_826.py").read_text().splitlines()
                         if ln.endswith("# guard-sample")]), "a sample line was reported, not the real pin"
+
+
+@pytest.mark.parametrize("line", [
+    'assert caps["version"] == 12  # guard-sample',  # guard-sample
+    'assert caps.get("version") == 12  # guard-sample',  # guard-sample
+    'assert caps["version"] is 12  # guard-sample',  # guard-sample
+    'assert 12 == caps["version"]  # guard-sample',  # guard-sample
+    'assert caps == {"version": 12, "lease_v1": "best_effort"}  # guard-sample',  # guard-sample
+    'assert {"lease_v1": "best_effort", "version": 12} == caps  # guard-sample',  # guard-sample
+    'assert "x" and caps["version"] == 12, "y"  # guard-sample',  # guard-sample
+    '"a" if caps["version"] == 12 else "b",  # guard-sample',  # guard-sample
+    'x = ("pin", caps["version"] == 12)  # guard-sample',  # guard-sample
+    'v = caps.get("version")  # guard-sample\nassert v == 12',  # guard-sample
+    'v = caps.get("version")\nassert v == 12  # guard-sample',  # guard-sample
+    'v = caps.get("version")  # guard-sample\nassert v == 12  # guard-sample',  # guard-sample
+])
+def test_c13_the_mark_after_real_code_exempts_nothing(line):
+    assert version_pins(line) != []
+
+
+def test_c13_a_string_literal_sample_line_is_exempt():
+    pin = (
+        'assert caps["version"] == 12'  # guard-sample
+    )
+    for literal in (repr(pin), '"' + pin.replace('"', "'") + '"', repr(pin) + ","):
+        assert version_pins(f"    {literal}  # guard-sample\n") == []
+        assert version_pins(f"    {literal}\n") == [1]  # no mark: scanned like any line
+    assert version_pins(f"{pin}\n") == [1]
+    assert version_pins(f"{pin}  # guard-sample\n") == [1]
 
 
 def test_c13_the_real_826_file_has_no_unmarked_pin_line():
