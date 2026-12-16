@@ -36,8 +36,12 @@ M_OF = {"full": {A, P1, P2, F}, "ancestors": {A, P1, P2}}
 OUTSIDE = (O1, O2, X)
 
 
+# a three-letter fragment that is in one node's text and nowhere else (FTS5 keeps trigrams, not only words)
+TRI = {A: "qja", P1: "qjb", P2: "qjc", F: "qjd", O1: "qje", O2: "qjf", X: "qjg", P3: "qjh", B: "qji"}
+
+
 def body(ulid: str) -> str:
-    return f"body of {NAMES.get(ulid, ulid)} zq{ulid[-3:]}marker\n"
+    return f"body of {NAMES.get(ulid, ulid)} zq{ulid[-3:]}marker {TRI.get(ulid, '')}\n"
 
 
 def marker(ulid: str) -> str:
@@ -52,7 +56,7 @@ def build(w, *, p2_tags=RT, p1_tags=RT, with_p3=False):
     w.put(F, body(F), tags=(), parents=(P2,), created_at="2026-01-01T00:00:04Z")
     w.put(O1, body(O1), tags=QT, created_at="2026-01-01T00:00:05Z")
     w.put(O2, body(O2), tags=QT, parents=(O1,), created_at="2026-01-01T00:00:06Z")
-    w.put(X, "private diary entry " + marker(X) + "\n", tags=(), created_at="2026-01-01T00:00:07Z")
+    w.put(X, "private diary entry " + marker(X) + " " + TRI[X] + "\n", tags=(), created_at="2026-01-01T00:00:07Z")
     if with_p3:                                                       # R's seat forked from Q's O1
         w.put(P3, body(P3), tags=RT, parents=(O1,), created_at="2026-01-01T00:00:08Z")
 
@@ -102,6 +106,11 @@ def raw_count(ix, needle: str) -> int:
     data = b"".join(p.read_bytes() for p in (base, *(base.with_name(base.name + s) for s in ("-wal", "-shm", "-journal")))
                     if p.exists())
     return data.count(needle.encode())
+
+
+def fts_secure_delete(ix, state=None):
+    rows = ix.q("SELECT v FROM chunks_fts_config WHERE k='secure-delete'", state=state)
+    return rows[0][0] if rows else None
 
 
 def sha(path) -> str:
@@ -214,6 +223,8 @@ def test_c4_outside_data_is_not_in_the_index(world, ix, rule):
     assert all(raw_count(ix, marker(u)) == 0 for u in OUTSIDE)    # not in the file's bytes either
     assert raw_count(ix, "private diary") == 0
     assert all(raw_count(ix, marker(u)) > 0 for u in M_OF[rule])  # (the counter does see what is inside)
+    assert all(raw_count(ix, TRI[u]) > 0 for u in M_OF[rule])
+    assert fts_secure_delete(ix) == 1
 
 
 def test_c4_a_new_scope_rebuild_leaves_no_outside_bytes(world, ix, rule):
@@ -223,6 +234,7 @@ def test_c4_a_new_scope_rebuild_leaves_no_outside_bytes(world, ix, rule):
     assert ix.run("index", "--role", R)[0] == 0                   # rebuilt beside, swapped in
     assert not (world.state / store.NEW_NAME).exists()
     assert all(raw_count(ix, marker(u)) == 0 for u in OUTSIDE)
+    assert all(raw_count(ix, TRI[u]) == 0 for u in OUTSIDE) and fts_secure_delete(ix) == 1
 
 
 # --- C-5 ----------------------------------------------------------------------------------------
@@ -297,6 +309,9 @@ def test_c7_leaving_the_scope_is_a_matter_of_connectivity(world, ix, rule):
     assert ix.node_ulids() == (M_OF[rule] - gone)
     assert all(raw_count(ix, marker(u)) == 0 for u in gone)       # the bytes are gone too (secure_delete)
     assert all(raw_count(ix, marker(u)) > 0 for u in M_OF[rule] - gone)
+    assert all(raw_count(ix, TRI[u]) == 0 for u in gone)          # and the FTS5 trigrams (secure-delete)
+    assert all(raw_count(ix, TRI[u]) > 0 for u in M_OF[rule] - gone)
+    assert fts_secure_delete(ix) == 1
 
 
 def test_c7_an_untagged_node_stays_connected_only_under_the_full_rule(world, ix, rule):
@@ -326,6 +341,7 @@ def test_c19_leaving_the_scope_keeps_the_child_edge_and_coming_back_costs_no_chi
     assert code == 0 and "descoped: 2" in out and ix.shown(before) == []
     assert gone_from_index(ix, P1) and gone_from_index(ix, A)
     assert raw_count(ix, marker(P1)) == 0 and raw_count(ix, marker(A)) == 0 and raw_count(ix, marker(P2)) > 0
+    assert raw_count(ix, TRI[P1]) == 0 and raw_count(ix, TRI[A]) == 0 and raw_count(ix, TRI[P2]) > 0
     assert edge() == [(None,)]                                     # the child's own edge stays, without the hash
     p2_shows = ix.shown().count(P2)
     before = ix.ncalls()
@@ -676,6 +692,64 @@ def test_scope_canonical_is_sorted_and_stable():
     assert Scope.all().canonical() == "all" and scope_mod.parse_canonical("all").whole
     with pytest.raises(scope_mod.ScopeArgError):
         scope_mod.parse_canonical(f"ulid:agora:{P1}")
+
+
+def old_file(path, texts):
+    """An index file as it was before FTS5 `secure-delete` was switched on: no such config row;
+    `texts` {ulid: text} were indexed, and then each of those in `gone` was deleted."""
+    path.mkdir(mode=0o700)
+    con = sqlite3.connect(path / store.DB_NAME, isolation_level=None)
+    con.executescript(store.SCHEMA)
+    con.execute("INSERT INTO meta VALUES ('schema_version', ?)", (str(store.SCHEMA_VERSION),))
+    for ulid, text in texts.items():
+        con.execute("INSERT INTO chunks VALUES (?, 0, ?)", (ulid, text))
+        con.execute("INSERT INTO chunks_fts (ulid, seq, text) VALUES (?, 0, ?)", (ulid, text))
+    con.execute("PRAGMA secure_delete=ON")                         # the page-level setting alone leaves the trigrams
+    con.execute("DELETE FROM chunks_fts WHERE ulid=?", (P2,))
+    con.execute("DELETE FROM chunks WHERE ulid=?", (P2,))
+    assert con.execute("SELECT COUNT(*) FROM chunks_fts_config WHERE k='secure-delete'").fetchone()[0] == 0
+    con.close()
+
+
+def test_fts_secure_delete_is_switched_on_for_a_new_file_and_stays(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "FORBIDDEN_ROOTS", (str(tmp_path / "forbidden"),))
+    path = tmp_path / "s" / store.DB_NAME
+    store.Store(tmp_path / "s").close()
+    con = sqlite3.connect(path)
+    assert con.execute("SELECT v FROM chunks_fts_config WHERE k='secure-delete'").fetchone() == (1,)
+    con.close()
+    st = store.Store(tmp_path / "s")                                # opened again: nothing to do, still on
+    st.replace_chunks(P1, ["qjb alone"])
+    st.drop_chunks(P1)
+    st.close()
+    assert path.read_bytes().count(b"qjb") == 0
+    con = sqlite3.connect(path)
+    assert con.execute("SELECT v FROM chunks_fts_config WHERE k='secure-delete'").fetchone() == (1,)
+    con.close()
+
+
+def test_fts_secure_delete_upgrade_cleans_what_an_old_file_still_holds(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "FORBIDDEN_ROOTS", (str(tmp_path / "forbidden"),))
+    state = tmp_path / "s"
+    old_file(state, {P1: "kept text qjb", P2: "dropped text qjc"})
+    path = state / store.DB_NAME
+    assert path.read_bytes().count(b"qjc") > 0                      # the leftovers the architect measured
+    store.Store(state).close()                                      # no scope: the file is taken as it is
+    assert path.read_bytes().count(b"qjc") == 0
+    assert path.read_bytes().count(b"qjb") > 0                      # what is indexed is still there
+    con = sqlite3.connect(path)
+    assert con.execute("SELECT v FROM chunks_fts_config WHERE k='secure-delete'").fetchone() == (1,)
+    assert con.execute("SELECT ulid FROM chunks_fts WHERE chunks_fts MATCH '\"qjb\"'").fetchall() == [(P1,)]
+    con.close()
+
+
+def test_a_sqlite_without_fts5_secure_delete_is_refused_before_any_file_is_made(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "FORBIDDEN_ROOTS", (str(tmp_path / "forbidden"),))
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 43, 2))
+    monkeypatch.setattr(sqlite3, "sqlite_version", "3.43.2")
+    with pytest.raises(store.StateDirError, match="too old"):
+        store.Store(tmp_path / "s")
+    assert not (tmp_path / "s").exists()
 
 
 def test_c19_descope_removes_only_the_nodes_own_data(tmp_path, monkeypatch):

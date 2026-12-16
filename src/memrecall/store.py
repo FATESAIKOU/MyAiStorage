@@ -17,6 +17,7 @@ STATE_DIR_ENV = "MEMRECALL_STATE_DIR"
 DB_NAME = "index.sqlite3"
 NEW_NAME = DB_NAME + ".new"      # a rebuild is written here and swapped in whole (C-26)
 LOCK_NAME = "index.lock"
+FTS_SECURE_DELETE_MIN = (3, 44, 0)   # FTS5's own `secure-delete` option needs SQLite 3.44
 SCHEMA_VERSION = 3   # 3: node_roles, edges, refs, dropped (#738 PR-2)
 SCOPE_META, SCOPE_RULE_META = "index_scope", "index_scope_rule"   # #833; a file without them is `all`, `-`
 SCOPE_ALL, SCOPE_NO_RULE = "all", "-"
@@ -140,6 +141,9 @@ class Store:
         if readonly:
             self._open_readonly(new)
             return
+        if sqlite3.sqlite_version_info < FTS_SECURE_DELETE_MIN:   # before any file is made or touched
+            raise StateDirError(f"SQLite {sqlite3.sqlite_version} is too old: FTS5 secure-delete needs "
+                                f"{'.'.join(map(str, FTS_SECURE_DELETE_MIN))}")
         if new:
             if not create:
                 raise StateDirError("no index yet: run `memrecall index`")
@@ -170,6 +174,7 @@ class Store:
                     self.db = self._connect_rw(fresh)
                     new = True
             self.db.executescript(SCHEMA)
+            self._fts_secure_delete()
             if new:
                 canonical, rule = scope or (SCOPE_ALL, SCOPE_NO_RULE)
                 self.db.execute("BEGIN")      # the schema version and what the file covers go in together
@@ -192,6 +197,18 @@ class Store:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA secure_delete=ON")
         return db
+
+    def _fts_secure_delete(self) -> None:
+        """FTS5 keeps a deleted row's trigrams in its index segments until they are merged away;
+        `PRAGMA secure_delete` does not reach them. FTS5's own `secure-delete` option removes them
+        at DELETE time (#833). A file made before the option existed may hold such leftovers, so the
+        first time it is switched on the index is also optimized. Too old a SQLite fails loudly
+        rather than claim a clean file (checked in `__init__`)."""
+        row = self.db.execute("SELECT v FROM chunks_fts_config WHERE k='secure-delete'").fetchone()
+        if row is not None and row[0] == 1:
+            return
+        self.db.execute("INSERT INTO chunks_fts(chunks_fts, rank) VALUES('secure-delete', 1)")
+        self.db.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
 
     def _scope_differs(self, scope: tuple[str, str] | None) -> bool:
         if scope is None:
