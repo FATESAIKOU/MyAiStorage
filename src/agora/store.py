@@ -4757,6 +4757,24 @@ def fetch_raw(paths: Paths, drive: Drive, ulid: str, header: dict, *, retry: boo
     return ensure_raw_file(paths, drive, ulid, header, retry=retry).read_bytes()
 
 
+#: Under `paths.state`: where `read_raw_readonly` puts the segments it is checking (#826).
+READ_SEGMENTS_DIR = "read-segments"
+_READ_SEGMENTS_STALE = 24 * 3600
+
+
+def _sweep_read_segments(scratch: Path) -> None:
+    """Remove what a killed `read_raw_readonly` left: its own old `tmp*` directories, nothing else.
+
+    "Old" keeps this from taking the segments of another run that is reading right now."""
+    cutoff = time.time() - _READ_SEGMENTS_STALE
+    for old in scratch.glob("tmp*"):
+        try:
+            if old.is_dir() and not old.is_symlink() and old.stat().st_mtime < cutoff:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> bytes:
     """The raw `header` names, verified, **without writing anything under the mirror** (#826).
 
@@ -4768,7 +4786,8 @@ def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> by
     and joined in memory. A segment that is gone is a failure (StoreError, no newer manifest
     is followed); the caller refuses and the next try starts again from the top.
     `StoreError.rclone_returncode` carries the rclone status of a failed download (not
-    `returncode`, which `classify` reads).
+    `returncode`, which `classify` reads); `StoreError.segments_gone` says the download
+    failed because Drive no longer has the segments - not an offline remote.
     """
     raw = h.agora_of(header).get("raw")
     if raw is None:
@@ -4778,18 +4797,29 @@ def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> by
     local = paths.mirror / ulid / raw_name(raw)
     if local.is_file() and md5_file(local) == raw.get("md5"):
         return local.read_bytes()
-    if not _manifest_ok(raw):
-        raise StoreError(f"{ulid} 的 raw 清單不合法（檔名、大小或 md5 有問題），不讀")
     wanted = [(s["file"], s["md5"]) for s in raw_segments(raw)]
-    with tempfile.TemporaryDirectory() as tmp:
+    # `raw_kind` above has run `_manifest_ok`. A name is checked again where it becomes a path:
+    # nothing below may open a file that is not a segment of `segdir`, whatever that let through.
+    if not all(_safe_basename(name) and _is_segment_name(name, md5) for name, md5 in wanted):
+        raise StoreError(f"{ulid} 的 raw 清單有不合法的段名，不讀")
+    # Not under the system TMPDIR: a segment is private conversation text, and a killed run
+    # leaves its directory behind - here a later call sweeps what is old (`state/read-segments`).
+    scratch = paths.state / READ_SEGMENTS_DIR
+    scratch.mkdir(parents=True, exist_ok=True)
+    _sweep_read_segments(scratch)
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
         segdir = Path(tmp)
         try:
             drive.download_segments(ulid, [name for name, _ in wanted], segdir)
         except DeadlineExceeded:
             raise
         except StoreError as e:
-            failed = StoreError(f"{ulid} 的 raw 段下載失敗：{e}")
-            failed.rclone_returncode = e.returncode
+            if _segments_gone(drive, ulid, [name for name, _ in wanted]):
+                failed = StoreError(f"{ulid} 的 raw 段已不在 Drive 上（被清掉了），不讀")
+                failed.segments_gone = True     # Drive answered: this is not an offline remote
+            else:
+                failed = StoreError(f"{ulid} 的 raw 段下載失敗：{e}")
+                failed.rclone_returncode = e.returncode
             raise failed from None
         data = bytearray()
         for name, md5 in wanted:

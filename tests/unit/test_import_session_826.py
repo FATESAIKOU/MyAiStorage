@@ -7,6 +7,8 @@ agent, a pinned clock, no settle wait. Nothing here reaches a real Drive or a re
 
 import _guard  # noqa: F401
 
+import copy
+import dataclasses
 import json
 import os
 import re
@@ -22,6 +24,7 @@ import pytest
 from agora import background, cli, fingerprint, fork_ops, lease, publish, session_writeback, store
 from agora import header as h
 from agora.agents import codex
+from _version_guard import pinned_in_tests, version_pins
 
 FAKES = Path(__file__).resolve().parents[1] / "fakes"
 FIX = Path(__file__).resolve().parents[1] / "fixtures" / "codex" / "rollout-sample.jsonl"
@@ -749,6 +752,205 @@ def test_c8_l1_a_downloaded_old_raw_is_read_without_being_cached_in_the_mirror(w
     assert tree(w.paths.mirror) == before
 
 
+# -- review 2 (T-1..T-3, L-1, L-3): what `read_raw_readonly` checks, and what it leaves behind
+
+def _no_mirror_raw(w) -> dict:
+    """S's header, with its raw gone from the mirror: the next read has to download the segments."""
+    hdr, _ = w.document()
+    (w.paths.mirror / w.S / store.raw_name(hdr["agora"]["raw"])).unlink()
+    return hdr
+
+
+def _scratch_is_empty(w) -> None:
+    scratch = w.paths.state / store.READ_SEGMENTS_DIR
+    assert not scratch.exists() or list(scratch.iterdir()) == [], list(scratch.iterdir())
+
+
+def _tampered(hdr: dict, edit) -> dict:
+    out = copy.deepcopy(hdr)
+    edit(h.agora_of(out)["raw"])
+    return out
+
+
+def _index_says(w, monkeypatch, edit) -> None:
+    """The header the checks hand on (`Target.header`) names a raw that is not what Drive has."""
+    real = session_writeback.check_target
+
+    def check_target(*args, **kw):
+        got = real(*args, **kw)
+        if isinstance(got, session_writeback.Target):
+            got = dataclasses.replace(got, header=_tampered(got.header, edit))
+        return got
+
+    monkeypatch.setattr(session_writeback, "check_target", check_target)
+
+
+def _flip_a_byte(path: Path) -> None:
+    data = path.read_bytes()
+    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))      # the same size, other bytes
+
+
+def _first_segment(raw: dict, name: str) -> None:
+    raw["segments"][0]["file"] = name
+
+
+def test_t1_a_segment_whose_content_changed_on_drive_is_8_and_the_mirror_does_not_move(w):
+    _no_mirror_raw(w)
+    _flip_a_byte(sorted(w.sdir.glob("seg-*"))[0])
+    before = w.state()
+    code, out, err = w.writeback()
+    assert (code, out) == (8, ""), err
+    assert "agora-lease-unverified" in err
+    assert w.state() == before and w.writes() == []
+    _scratch_is_empty(w)
+
+
+def test_t1_the_reader_names_a_segment_whose_md5_is_off_and_joins_nothing(w):
+    hdr = _no_mirror_raw(w)
+    _flip_a_byte(sorted(w.sdir.glob("seg-*"))[0])
+    before = tree(w.paths.mirror)
+    with pytest.raises(store.StoreError, match="下載後 md5 不符"):
+        store.read_raw_readonly(w.paths, store.Drive(w.paths), w.S, hdr)
+    assert tree(w.paths.mirror) == before
+    _scratch_is_empty(w)
+
+
+def test_t1_a_whole_raw_md5_that_does_not_match_the_header_is_8(w, monkeypatch):
+    hdr = _no_mirror_raw(w)
+    wrong = lambda raw: raw.update(md5="0" * 32)                       # noqa: E731 - the segments are all fine
+    with pytest.raises(store.StoreError, match="接起來 md5"):
+        store.read_raw_readonly(w.paths, store.Drive(w.paths), w.S, _tampered(hdr, wrong))
+    _index_says(w, monkeypatch, wrong)
+    before = w.state()
+    code, out, err = w.writeback()
+    assert (code, out) == (8, ""), err
+    assert w.state() == before and w.writes() == []
+    _scratch_is_empty(w)
+
+
+@pytest.mark.parametrize("bad", ["../x", "ABS", "sub/seg-0001-0001-aaaaaaaaaaaa.part", "session.md", ".hidden"])
+@pytest.mark.parametrize("layer", ["raw-kind-gate", "name-check-at-the-read"])
+def test_t2_an_illegal_segment_name_is_refused_before_any_file_is_read(w, monkeypatch, bad, layer):
+    canary = w.tmp / "canary.txt"
+    canary.write_bytes(b"not a segment")
+    bad = str(canary) if bad == "ABS" else bad
+    hdr = _tampered(_no_mirror_raw(w), lambda raw: _first_segment(raw, bad))
+    if layer == "name-check-at-the-read":
+        monkeypatch.setattr(store, "_manifest_ok", lambda raw: True)    # the read-site check has to hold alone
+    # whatever the download did, nothing may be opened from the name
+    monkeypatch.setattr(store.Drive, "download_segments", lambda self, ulid, names, dest: dest.mkdir(parents=True, exist_ok=True))
+    reads = []
+    real_read = Path.read_bytes
+
+    def spy(self):
+        reads.append(str(self))
+        return real_read(self)
+
+    before = tree(w.paths.mirror)
+    monkeypatch.setattr(Path, "read_bytes", spy)
+    with pytest.raises(store.StoreError):
+        store.read_raw_readonly(w.paths, store.Drive(w.paths), w.S, hdr)
+    assert reads == [], f"a file was read for an illegal segment name: {reads}"
+    monkeypatch.setattr(Path, "read_bytes", real_read)
+    assert tree(w.paths.mirror) == before
+    _scratch_is_empty(w)
+
+
+def test_t2_a_manifest_whose_sizes_do_not_add_up_is_refused_by_the_raw_kind_gate_before_any_download(w, monkeypatch):
+    hdr = _tampered(_no_mirror_raw(w), lambda raw: raw.update(size=raw["size"] + 1))
+    monkeypatch.setattr(store.Drive, "download_segments",
+                        lambda *a, **kw: pytest.fail("a segment was downloaded for a manifest that is not whole"))
+    with pytest.raises(store.StoreError, match="舊格式或未知格式"):
+        store.read_raw_readonly(w.paths, store.Drive(w.paths), w.S, hdr)
+    _scratch_is_empty(w)
+
+
+@pytest.mark.parametrize("bad", ["../x", "ABS"])
+def test_t2_a_header_with_an_illegal_segment_name_is_8_and_nothing_moves(w, monkeypatch, bad):
+    canary = w.tmp / "canary.txt"
+    canary.write_bytes(b"not a segment")
+    bad = str(canary) if bad == "ABS" else bad
+    _no_mirror_raw(w)
+    _index_says(w, monkeypatch, lambda raw: _first_segment(raw, bad))
+    before = w.state()
+    code, out, err = w.writeback()
+    assert (code, out) == (8, ""), err
+    assert w.state() == before and w.writes() == []
+    assert canary.read_bytes() == b"not a segment"
+    _scratch_is_empty(w)
+
+
+def test_t3_a_deadline_that_runs_out_during_the_old_raw_download_is_8_with_the_deadline_line(w, monkeypatch):
+    _no_mirror_raw(w)
+    monkeypatch.setenv("AGORA_REMOTE_DEADLINE_SECONDS", "0.5")
+    monkeypatch.setenv("FAKE_RCLONE_DELAY_MATCH", store.READ_SEGMENTS_DIR)     # only the download: its target dir
+    monkeypatch.setenv("FAKE_RCLONE_DELAY_SECONDS", "3")
+    monkeypatch.setattr(store, "_segments_gone",         # a spent deadline is the answer; Drive is not asked again
+                        lambda *a, **kw: pytest.fail("Drive was asked again after the deadline ran out"))
+    before = w.state()
+    code, out, err = w.writeback()
+    ls = lines_of(err)
+    assert (code, out) == (8, ""), err
+    line = next((x for x in ls if x.startswith(f"agora-deadline import-session agora:{w.S} budget_seconds=")), None)
+    assert line is not None and "elapsed_seconds=" in line, err
+    assert ls.index(line) < ls.index(f"agora-lease-unverified agora:{w.S}")
+    assert w.state() == before and w.writes() == []
+    _scratch_is_empty(w)
+
+
+@pytest.mark.parametrize("silent", [False, True])
+def test_l1_segments_that_drive_no_longer_has_are_not_reported_as_an_offline_remote(w, monkeypatch, silent):
+    _segments_cleared(w)
+    if silent:                           # rclone 1.69: exits 0 and leaves the missing name out (#256)
+        monkeypatch.setenv("FAKE_RCLONE_FILES_FROM_SILENT", "1")
+    before = w.state()
+    code, out, err = w.writeback()
+    ls = lines_of(err)
+    assert (code, out) == (8, ""), err
+    assert not any(x.startswith("agora-remote-offline") for x in ls), err
+    assert f"agora-lease-unverified agora:{w.S}" in ls
+    assert any("段已不在 Drive 上" in x for x in ls), err
+    assert w.state() == before and w.writes() == []
+
+
+def test_l1_a_download_that_fails_while_the_segments_are_there_is_still_offline(w, monkeypatch):
+    _no_mirror_raw(w)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "seg-")
+    code, out, err = w.writeback()
+    assert (code, out) == (8, ""), err
+    assert f"agora-remote-offline agora:{w.S} rc=1" in lines_of(err)
+    assert "段已不在 Drive 上" not in err
+
+
+def test_l3_the_segments_are_checked_under_the_state_directory_not_the_system_tmpdir(w, monkeypatch):
+    hdr = _no_mirror_raw(w)
+    seen = []
+    real = store.Drive.download_segments
+
+    def spy(self, ulid, names, dest):
+        seen.append(dest)
+        return real(self, ulid, names, dest)
+
+    monkeypatch.setattr(store.Drive, "download_segments", spy)
+    store.read_raw_readonly(w.paths, store.Drive(w.paths), w.S, hdr)
+    assert [d.parent for d in seen] == [w.paths.state / store.READ_SEGMENTS_DIR]
+    _scratch_is_empty(w)
+
+
+def test_l3_a_directory_a_killed_read_left_behind_is_swept_later_and_only_when_old(w):
+    hdr = _no_mirror_raw(w)
+    scratch = w.paths.state / store.READ_SEGMENTS_DIR
+    old, fresh, other = scratch / "tmpold", scratch / "tmpfresh", scratch / "keep-me"
+    for d in (old, fresh, other):
+        d.mkdir(parents=True)
+        (d / "seg-x.part").write_bytes(b"x")
+    two_days = 2 * 24 * 3600
+    os.utime(old, (store.time.time() - two_days,) * 2)
+    os.utime(other, (store.time.time() - two_days,) * 2)
+    store.read_raw_readonly(w.paths, store.Drive(w.paths), w.S, hdr)
+    assert not old.exists() and fresh.exists() and other.exists()
+
+
 def test_c2_l2_an_old_pending_tmp_is_not_deleted_by_a_refused_session_write_back(w):
     w.paths.pending.mkdir(parents=True, exist_ok=True)
     tmp = w.paths.pending / f"{h.new_ulid()}.json.tmp"
@@ -896,7 +1098,7 @@ def test_c11_an_uploader_of_another_owner_is_7_with_one_marker_and_the_entry_wai
     lock = store.hold_upload_lock(w.paths)
     assert lock is not None
     w.cleanups.append(lock.close)
-    os.write(lock.fileno(), f"{background.OWNER_PREFIX} {OTHER}\n".encode())
+    os.write(lock.fileno(), f"{background.OWNER_PREFIX} {OTHER} other-host\n".encode())
     code, out, err = w.writeback()
     assert code == 7 and out == f"agora:{w.S}", err
     assert lines_of(err).count(f"agora-uploader-owner agora:{w.S}") == 1
@@ -961,7 +1163,8 @@ def test_c12_a_plain_import_still_finishes_every_unlocked_pending_record(w, monk
 
 CAPS = {"lease_v1": "best_effort", "pre_write_check": True, "min_ttl": 600, "max_ttl": 3600,
         "fingerprint_stable": True, "live_fork_no_spawn": True, "set_tags_atomic_cas": True,
-        "lease_owner_env": True, "lease_owner_env_name": "AGORA_LEASE_OWNER", "publish_results_jsonl": True,
+        "lease_owner_env": True, "lease_owner_env_name": "AGORA_LEASE_OWNER",
+        "lease_host_env": True, "lease_host_env_name": "AGORA_LEASE_HOST", "publish_results_jsonl": True,
         "publish_results_file": "publish-results.jsonl", "push_deadline_env": "AGORA_PUSH_DEADLINE_SECONDS",
         "rclone_call_timeout_env": "AGORA_RCLONE_CALL_TIMEOUT_SECONDS",
         "remote_deadline_env": "AGORA_REMOTE_DEADLINE_SECONDS",
@@ -982,21 +1185,6 @@ def test_c13_capabilities_say_import_session_and_nothing_else_changed(capsys):
     assert {k: v for k, v in data["cli"].items() if k != "import_session_flag"} == CLI_CAPS
 
 
-_KEY = r"""\[\s*['"]version['"]\s*\]|\.get\(\s*['"]version['"]\s*(?:,[^)]*)?\)"""
-_PIN = re.compile(rf"(?:{_KEY})\s*==\s*\d")
-_BIND = re.compile(rf"\b(\w+)\s*=\s*[^=\n]*(?:{_KEY})")
-
-
-def version_pins(text: str) -> list[int]:
-    """Line numbers that compare a capabilities `version` to a literal with `==`: directly
-    (`caps["version"] == 12`, `caps.get("version") == 12`) or through a variable bound from it."""
-    lines = text.splitlines()
-    names = {m.group(1) for line in lines if (m := _BIND.search(line))}
-    pin_names = [re.compile(rf"\b{re.escape(n)}\s*==\s*\d") for n in names]
-    return [n for n, line in enumerate(lines, 1)
-            if _PIN.search(line) or any(p.search(line) for p in pin_names)]
-
-
 @pytest.mark.parametrize("line", [
     'assert caps["version"] == 12',
     "assert caps['version']==12",
@@ -1004,7 +1192,16 @@ def version_pins(text: str) -> list[int]:
     'assert caps.get("version") == 12',
     'assert caps.get("version", 0) == 12',
     'v = caps.get("version")\n    assert v == 12',
-    'version = data["capabilities"]["version"]\nassert version == 13'])
+    'version = data["capabilities"]["version"]\nassert version == 13',
+    # L-4 (review 2): the four shapes the guard used to miss
+    'assert 12 == caps["version"]',
+    'assert caps["version"] in (12,)',
+    'assert caps == {"version": 12, "lease_v1": "best_effort"}',
+    'assert {"lease_v1": "best_effort", "version": 12} == caps',
+    'assert caps["version"] is 12',
+    'assert caps.get("version") is 12',
+    'v = caps.get("version")\nassert v in (12, 13)',
+    'v = caps.get("version")\nassert 12 == v'])
 def test_c13_the_guard_catches_every_way_to_pin_the_version(line):
     assert version_pins(line) != []
 
@@ -1015,21 +1212,18 @@ def test_c13_the_guard_catches_every_way_to_pin_the_version(line):
     'v = caps.get("version")\nassert v >= 12',
     'assert data["schema_version"] == 1',
     'assert json.loads(x)["version"] != 3 or True',
-    'assert payload["lease_v1"] == "best_effort"'])
+    'assert payload["lease_v1"] == "best_effort"',
+    'assert caps["version"] is not None',
+    'assert caps["version"] in range(12, 20)',
+    'assert caps == {"lease_v1": "best_effort"}',
+    'assert {"version": 12}["lease_v1"] == caps',
+    'assert 12 <= caps["version"]'])
 def test_c13_the_guard_leaves_the_other_comparisons_alone(line):
     assert version_pins(line) == []
 
 
 def test_c13_no_test_pins_the_capabilities_version_to_an_exact_number():
-    tests = Path(__file__).resolve().parent.parent
-    offenders = []
-    for path in sorted(tests.rglob("*.py")):
-        if path == Path(__file__).resolve():
-            continue
-        text = path.read_text(encoding="utf-8")
-        if "capabilities" not in text:
-            continue
-        offenders += [f"{path.name}:{n}" for n in version_pins(text)]
+    offenders = pinned_in_tests(Path(__file__).resolve().parent.parent)
     assert offenders == [], f"pin the version with >=, not ==: {offenders}"
 
 

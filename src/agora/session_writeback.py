@@ -171,6 +171,9 @@ def check_lineage(paths: store.Paths, index: store.Index, target: Target, agent:
     except AgentError as e:
         return _refused("old-format", f"agora:{ulid} 的舊 raw 解析失敗：{e}")
     except store.StoreError as e:
+        if getattr(e, "segments_gone", False):      # Drive answered and lacks them: not offline
+            return _unverified(f"agora:{ulid} 的舊 raw 段已不在 Drive 上（被清掉了），沒做「變少不覆蓋」比對，"
+                               "沒有寫入")
         failed_rc = _offline(e)
         return _unverified(f"agora:{ulid} 的舊 raw 讀不到，沒做「變少不覆蓋」比對，沒有寫入",
                            offline_rc=None if failed_rc == -1 else failed_rc)
