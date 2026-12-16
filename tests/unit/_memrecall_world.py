@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from memrecall import indexer, store
+from memrecall.scope import Scope
 from memrecall.agora_cli import AgoraCli
 
 FAKE = Path(__file__).resolve().parents[1] / "fakes" / "fake_agora_cli.py"
@@ -38,12 +39,15 @@ class World:
 
     def put(self, ulid, body_raw="hello world\n", *, title="T", tags=(), relation="import",
             created_at="2026-01-01T00:00:00Z", updated_at="2026-01-02T00:00:00Z",
-            fp="auto", in_outbox=False, missing=False, show_exit=0, parents=()):
-        """Add or replace one session in the listing and in the show answers."""
+            fp="auto", in_outbox=False, missing=False, show_exit=0, parents=(), row_parents=True):
+        """Add or replace one session in the listing and in the show answers. The listing row carries
+        `parents` and `created_at` like a real agora; `row_parents=False` is an agora without them."""
         fingerprint = raw_fp(body_raw) if fp == "auto" else fp
         row = {"id": f"agora:{ulid}", "relation": relation, "tags": list(tags),
                "updated_at": updated_at, "title": title, "in_outbox": in_outbox,
-               "missing_in_cloud": missing, "content_fingerprint": fingerprint}
+               "missing_in_cloud": missing, "content_fingerprint": fingerprint, "created_at": created_at}
+        if row_parents:
+            row["parents"] = [{"id": f"agora:{p}", "raw_md5": f"md5-{p[-2:]}"} for p in parents]
         self.sc["rows"] = [r for r in self.sc["rows"] if r["id"] != row["id"]] + [row]
         header = {"id": f"agora:{ulid}", "title": title, "tags": list(tags),
                   "agora": {"header": 2, "relation": relation, "updated_at": updated_at}}
@@ -63,6 +67,7 @@ class World:
         self.save()
 
     def run(self, **kw):
+        kw.setdefault("scope", Scope.all())
         return indexer.run_index(self.store, self.cli, now=lambda: self.now, **kw)
 
     def calls(self) -> list[list[str]]:

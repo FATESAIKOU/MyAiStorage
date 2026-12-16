@@ -13,6 +13,7 @@ import pytest
 
 from memrecall import graph, indexer, store
 from memrecall.graph import Edge, NodeInfo
+from memrecall.scope import Scope
 from _memrecall_world import world  # noqa: F401
 
 
@@ -207,7 +208,7 @@ def test_c5_indexer_rounds_in_any_order_equal_a_from_scratch_index(world, tmp_pa
     for _ in range(10):                                   # let the deferred rows catch up
         world.run()
     fresh = store.Store(tmp_path / "scratch-state")
-    indexer.run_index(fresh, world.cli, now=lambda: world.now, max_show=100)
+    indexer.run_index(fresh, world.cli, scope=Scope.all(), now=lambda: world.now, max_show=100)
     assert _snapshot(world.store) == _snapshot(fresh)
     fresh.close()
 
@@ -221,7 +222,7 @@ def test_c5_index_completed_after_incomplete_equals_from_scratch(world, tmp_path
     for _ in range(4):
         world.run(max_show=2)
     fresh = store.Store(tmp_path / "scratch-state")
-    indexer.run_index(fresh, world.cli, now=lambda: world.now, max_show=100)
+    indexer.run_index(fresh, world.cli, scope=Scope.all(), now=lambda: world.now, max_show=100)
     assert world.store.counts()["unindexed"] == 0 and _snapshot(world.store) == _snapshot(fresh)
     assert world.store.edge_rows() != partial[0]
     fresh.close()
@@ -472,7 +473,7 @@ def test_c23_a_version_2_index_file_is_rebuilt_with_the_new_tables(world, monkey
     world.store.close()
     reopened = store.Store(world.state)
     assert reopened.node(U(1)) is None and reopened.roles_of(U(1)) == set()
-    indexer.run_index(reopened, world.cli, now=lambda: world.now)
+    indexer.run_index(reopened, world.cli, scope=Scope.all(), now=lambda: world.now)
     assert reopened.roles_of(U(1)) == {"r"}
     reopened.close()
     world.store = store.Store(world.state)

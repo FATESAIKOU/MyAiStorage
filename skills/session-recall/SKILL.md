@@ -31,3 +31,5 @@ description: Look up earlier decisions and details from past sessions when you a
 5. 不寫 session、不加 tag、不呼叫會同步的 agora 子指令；本技能只讀。
 6. 不為隊員（impl／rev）放寬範圍：工單與限制段照舊，召回到的舊決定不能凌駕工單。
 7. 結束碼 2＝參數錯（例如查詢太短），改正參數即可，與 3 不同。
+8. **索引可能只涵蓋一部分（#833）。** `--json` 的 `scoped: true`（文字輸出多一行「索引範圍：…」）＝索引只建了 `index_scope` 列的範圍：空結果或沒找到不代表全庫沒有相關，回報時註明範圍。
+9. `find --scope role --role Y` 回 exit 3 且 stderr 是 `index-scope-excludes role:Y …`＝這個索引不含 Y，不是壞掉也不是「沒有相關」：照現況工作並回報「索引不含該角色」。不同範圍的索引用不同的 `MEMRECALL_STATE_DIR`。

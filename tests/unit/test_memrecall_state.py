@@ -18,7 +18,7 @@ def test_c14_state_dir_under_tmp_is_refused_with_exit_3(monkeypatch, capsys):
     for var in ("XDG_STATE_HOME",):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("MEMRECALL_STATE_DIR", "/tmp/memrecall-test-must-not-exist")
-    assert cli.main(["index"]) == 3
+    assert cli.main(["index", "--all"]) == 3
     assert not os.path.exists("/tmp/memrecall-test-must-not-exist")
     assert "/tmp" in capsys.readouterr().err
     with pytest.raises(store.StateDirError):
@@ -90,12 +90,12 @@ def test_cli_index_then_status_and_agora_down_is_exit_3(world, monkeypatch, caps
     monkeypatch.setenv("MEMRECALL_STATE_DIR", str(world.state))
     monkeypatch.setenv("MEMRECALL_AGORA_CMD", f"{sys.executable} {world.cli.cmd[1]}")
     world.put(ULID_A, "some text\n")
-    assert cli.main(["index", "--once"]) == 0
+    assert cli.main(["index", "--once", "--all"]) == 0
     assert cli.main(["status"]) == 0
     out = capsys.readouterr().out
     assert "索引完整" in out and "nodes: 1" in out and "last_run_ok: 1" in out
     world.set(search_exit=1)
-    assert cli.main(["index"]) == 3
+    assert cli.main(["index", "--all"]) == 3
     assert cli.main(["status"]) == 0
     assert "last_run_ok: 0" in capsys.readouterr().out
 
