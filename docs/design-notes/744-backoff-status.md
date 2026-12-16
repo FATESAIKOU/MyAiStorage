@@ -291,7 +291,7 @@ JSON（`v` 為格式版本；新增欄位只能加在末尾且不改 `v`，改�
 - C-31（opt-in 重試旗標）：**C0 一律寬鬆**（複審 L4）。壞值在任何呼叫端（前景、背景、`lease`、tui、`sync_child`）都當「未設」，stderr 或 upload.log 留一行 `[agora] AGORA_RCLONE_RETRIES 的值不合法，當作未設`，不 exit。前景嚴格驗證（exit 1）移到 C1，與 C-38 一起。
 - C-35 (a)＋C-60：窗內不新起上傳器，結束碼不變（v3 寫明位置，見 C-60）。
 - C-54（已在跑的上傳器在窗內結束；v3 刪除佇列遇 `Hold` 就停）。
-- C-37、C-53、C-55。
+- C-37、C-53、C-55。**C0 下讀這些契約的方式**：凡原文寫「exit 12」「標記行」「C-33 的對應結果」之處（C-35 (a) 的「exit 3、印 op `upload` 標記行」、C-37 (a) 的「各自 exit 12」），在 C0 一律改成「結束碼與今天相同、沒有新的標記行」；C0 只斷言 calls.log 筆數、狀態檔與 outbox／mirror 的雜湊。C-35 (a) 的結束碼以 C-60 為準。
 - C-58（`agora lease` 指令豁免閘門）。
 - C-39（部分：`capabilities.version` 加一、`backoff_state_file`、`backoff_scope: "per-state-dir"`、`backoff_env` 只列 `AGORA_BACKOFF_BASE_SECONDS`／`AGORA_BACKOFF_MAX_SECONDS`／`AGORA_RCLONE_RETRIES`／`AGORA_RCLONE_LOW_LEVEL_RETRIES`）、C-41（說明的誠實性）。
 - `AGORA_BACKOFF_BASE_SECONDS`、`AGORA_BACKOFF_MAX_SECONDS` 同樣一律寬鬆（壞值用預設、留一行）。
