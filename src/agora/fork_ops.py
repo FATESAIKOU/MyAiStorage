@@ -17,7 +17,11 @@ MAX_SNAPSHOT_RETRIES = 3
 
 
 def hit_test_hook(name: str, attempt: int | None = None) -> None:
-    """Optional named barrier hook gated by AGORA_TEST_HOOK_DIR (zero-cost when unset)."""
+    """Optional named barrier hook gated by AGORA_TEST_HOOK_DIR (zero-cost when unset).
+
+    `import_session_before_lock` (#826) is called by `import session --session` after the Drive
+    checks and before S's write lock is taken; a no-op in a real run.
+    """
     hook_dir = os.environ.get("AGORA_TEST_HOOK_DIR")
     if not hook_dir:
         return

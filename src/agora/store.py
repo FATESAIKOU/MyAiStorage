@@ -1314,9 +1314,13 @@ def _previous_raw(paths: Paths, ulid: str, folder: Path) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
+#: `stage(base=)` default: read the base the way `publish.stage_base` does (None is a value: unknown).
+BASE_UNSET: object = object()
+
+
 def stage(paths: Paths, header: dict, body: str,
           raw: bytes | Path | None, *, update: bool = False, kind: str = "",
-          plan: dict | None = None) -> Path:
+          plan: dict | None = None, base: "str | None | object" = BASE_UNSET) -> Path:
     """Write a complete session into the outbox and return its folder.
 
     `raw` may be the whole bytes, or a file path that holds them. When it is a path,
@@ -1329,6 +1333,9 @@ def stage(paths: Paths, header: dict, body: str,
     cursor and, if it does not add up, the version is cut whole instead. The cursor is
     written only after the swap, so a stage that fails leaves the old one in place.
 
+    `base` (#826): the base md5 to write into `.update`, when the caller has already verified
+    one (`--session` write-back); left out, it is read from `publish.stage_base` as before.
+
     `update`／`kind` say what `mark_update` says, and are written into the folder that
     is about to go in, before the swap: the uploader reads the outbox whenever it likes,
     and a version that was in there for the moment between this call and a later
@@ -1340,7 +1347,8 @@ def stage(paths: Paths, header: dict, body: str,
     ulid = header["id"].split(":", 1)[1]
     from agora import publish          # function-local: publish imports this module
     # The base is read before the mirror changes (#695 C-6), under the session's write lock.
-    base = publish.stage_base(paths, ulid) if update else None
+    if base is BASE_UNSET:
+        base = publish.stage_base(paths, ulid) if update else None
     paths.outbox.mkdir(parents=True, exist_ok=True)
     folder = paths.outbox / ulid
     tmp = paths.outbox / f".tmp-{ulid}"
@@ -2295,6 +2303,9 @@ def _folder_state(look: _Look) -> str:
     if not look.files:
         return "empty"
     return "alive" if "session.md" in look.files else "orphans"
+
+
+folder_state = _folder_state       # public name for `lease.Leases.held` (#826 L-5)
 
 
 def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = None, *, warn=warn) -> dict | None:
@@ -4675,7 +4686,10 @@ def _ensure_segmented(paths: Paths, drive: Drive, ulid: str, raw: dict, *,
                 have[name] = md5
             if failure is not None:
                 if not _segments_gone(drive, ulid, missing) or attempt + 1 >= (2 if retry else 1):
-                    raise StoreError(f"{ulid} 的 raw 段下載失敗：{failure}") from None
+                    failed = StoreError(f"{ulid} 的 raw 段下載失敗：{failure}")
+                    # Not `returncode`: `classify` reads that, and this error was never classified.
+                    failed.rclone_returncode = failure.returncode      # #826: lets `--session` say rc=<n>
+                    raise failed from None
                 raw = _fresh_raw(paths, drive, ulid)    # 404: follow the newer manifest
                 keep = {seg.get("file") for seg in raw_segments(raw)}
                 have = {n: m for n, m in have.items() if n in keep}
