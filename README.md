@@ -302,6 +302,7 @@ memrecall index --role <id> --dry-run                              # 只列範�
 - 一個索引檔只有一個範圍；要同時留兩個範圍，用不同的 `MEMRECALL_STATE_DIR`。
 - `memrecall status` 最後兩行印 `index_scope`、`index_scope_rule`；`find`／`neighbors` 在範圍不是 `all` 時多一行「索引範圍」，`--json` 多 `index_scope` 與 `scoped`。`scoped: true` 時空結果不代表全庫沒有相關；`find --scope role --role Y` 而索引不含 Y 時 exit 3（`index-scope-excludes`）。
 - 列表要帶 `parents`（較新的 agora）；舊的 agora 搭 `--role` 會 exit 3。
+- 索引檔用到 SQLite 的 FTS5（trigram）；SQLite 的記憶體安全修補由平台提供（uv 的 Python 或系統的 SQLite），memrecall 不檢查版本。
 
 ## 檔案放哪
 

@@ -140,12 +140,18 @@ memrecall index [--once] [--dry-run] --all
    - 刪：它的 chunks、FTS 列、`node_roles`、`refs`（`src=` 它）、`nodes` 列，以及 `src=` 它的所有邊（它自己的 E1、以它為起點的衍生邊）。
    - **保留**：別的節點指向它的 `derive` 邊（`dst=` 它、`kind='derive'`，例如範圍內的子 P2→P1）。它們是子節點自己的 E1，只在子節點被 `show` 時才會重寫；刪了之後子節點內容沒變就不會補回。保留的同時把這些邊的 `evidence` 改成 NULL：dst 已經在範圍外，與 §3.2 第 4 步「dst 不在 M 的 E1 存 NULL」一致。
    - 指向它的衍生邊（`succeeds`／`cites`／`ticket`，`dst=` 它）也刪：這些由 `rebuild_edges` 每輪從零重算（`store.apply_derived`），它不是節點，就不會再被算出來。
-   - #738 的 `hard_delete`（C-D3 保留期滿）不改，它的 `dst=` 刪除是 #738 既有的行為，不在本單範圍。
+   - #738 的 `hard_delete`（C-D3 保留期滿）的 `dst=` 刪除不改，那是 #738 既有的行為，不在本單範圍；它只多包成一個交易並寫待清旗標（見下面「位元組層」）。
    - 退出範圍是**連通性**的後果，不只看這個節點自己的 tag：橋斷了，橋後面的節點一起退出。
    - 列「暫時不在列表」不會觸發這一步：那一列走第 1 步軟刪，同時在 §3.1 第 2 步當作橋，下游照樣連得上（中-2）。
    - 會觸發這一步的只有列表上的真實變化（tag、parents 改了，或橋那一列變成 `missing_in_cloud`、保留期滿被硬刪）。這時重新 `show` 的成本，也就是名額內逐輪補回，是可以接受的代價。
    - **例外窗口**（複審低-4）：已在第 1 步軟刪的節點，即使同時已不在範圍內，也照 C-D3 留到保留期滿才硬刪。這是「範圍外內容不留」唯一的例外，內容是它在範圍內時合法讀到的，最多多留 30 天。
-   - **位元組層**（實作審查中-1；審查 M-1 修正）：「不留」含索引檔的位元組，分兩層。**頁面層**：`Store` 的每條寫入連線開啟時 `PRAGMA secure_delete=ON`，`DELETE` 釋出的頁面被覆寫。**FTS5 索引段**：頁面層覆寫不到它——FTS5 刪一列只寫刪除標記，被刪文字的 trigram 片段（三字，帶位置）留在 `chunks_fts_data` 的段裡，直到下次 merge（架構師實測：刪除後 trigram `zqx`、`iar` 各 2 處）。所以 `Store` 每次開寫入連線、建表之後，另外啟用 FTS5 自己的 `secure-delete`（`INSERT INTO chunks_fts(chunks_fts, rank) VALUES('secure-delete', 1)`，設定存在 `chunks_fts_config`，之後的 `DELETE` 直接從段裡移除 token）。**舊檔升級**：`chunks_fts_config` 裡還沒有 `secure-delete`（= 這個檔還沒啟用過，可能留著舊殘留；範圍沒變所以不會重建）→ 啟用的同時跑一次 `INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')` 清掉既有殘留，之後不再跑。**SQLite 需要 3.44 以上**（FTS5 `secure-delete` 的版本）：更舊的版本在開寫入連線前就明確失敗（`StateDirError`，exit 3，不建任何檔），不降級、不宣稱已清。結果：`descope` 後範圍外原文與它的三字片段在索引檔（含 `-wal`／`-shm`／`-journal`，若有）裡 0 處（C-4、C-7、C-19 以原始位元組斷言長 marker 與只出現在範圍外 body 的三字片段，另斷言 `chunks_fts_config` 的 `secure-delete` 為 1；FTS5 的 term 有前綴壓縮，位元組計數單獨為 0 不足以證明，所以設定值的斷言必要）。**不宣稱的部分**：換範圍重建（C-9）以 `os.replace` 換掉的舊檔、檔案系統／快照／SSD 的已釋出區塊、rollback journal 在交易期間的舊頁面映像，都不在這版的保證內（舊檔不先覆寫，因為要維持「換入前舊檔不動」的原子性，C-9）；要連這些也清，需要加密儲存或專用的清除步驟，另案。
+   - **位元組層**（實作審查中-1；審查 M-1、W-1～W-3 修正）：「不留」含索引檔的位元組，分兩層。**頁面層**：`Store` 的每條寫入連線開啟時 `PRAGMA secure_delete=ON`，`DELETE` 釋出的頁面被覆寫。**FTS5 索引段**：頁面層覆寫不到它——FTS5 刪一列只寫刪除標記，被刪文字的 trigram 片段（三字，帶位置）留在 `chunks_fts_data` 的段裡，直到下次 merge（架構師實測：30 份隨機 body 刪除後，只開 pragma 的檔案裡仍有 43 個不同的三字片段）。做法是**刪除時記下待清旗標，同輪（或下次開檔）以 FTS5 `optimize` 合併段落**，不用 FTS5 的 `secure-delete` 選項，也不用 `VACUUM`：
+     - `descope` 與 `hard_delete`（保留期滿的硬刪）各在**自己刪資料的同一個交易**裡寫 `meta[fts_scrub_pending]='1'`（`store.SCRUB_META`）。`replace_chunks`（範圍內的內容更新）不寫：舊版本是範圍內合法的內容。
+     - `Store.scrub_fts()`：旗標在時，在**一個交易**（`BEGIN IMMEDIATE`）裡做 `INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')` 與 `DELETE FROM meta WHERE key='fts_scrub_pending'`，然後 COMMIT；旗標不在就什麼都不做（`--all`、沒有刪除的輪次零成本）。`optimize` 把所有段合併成一段、丟掉刪除標記，釋出的舊段頁面由頁面層的 `secure_delete` 覆寫。
+     - 呼叫點兩處：`indexer.run_index` 在 `rebuild_edges` 之後、寫 `last_run_at` 之前；`Store` 開寫入連線、建表之後。旗標與刪除同一個交易、清除與清旗標同一個交易，所以刪除與清除之間在任何一點中斷，檔案不是「已刪、沒旗標」，也不是「旗標已清、段還在」，下次開檔會重做（W-2）。
+     - 不依賴 FTS5 的 `secure-delete` 選項，所以沒有 SQLite 版本下限的守門（W-3）：下限回到 #738 原有的要求（FTS5 與 trigram tokenizer）。平台的記憶體安全修補（例如發行版對 FTS5 的 CVE 修補）由部署方負責，memrecall 不檢查版本，README 寫一句。
+     - 結果：`descope` 或硬刪的那一輪結束後，範圍外原文與它的三字片段在索引檔（含 `-wal`／`-shm`／`-journal`，若有）裡 0 處。測試（C-4、C-7、C-19 與 `scrub` 一組）讀索引檔原始位元組：30 份以上的隨機 body 同批刪除（只刪一兩份可能碰巧不留殘留），已刪 body 與存活 body、schema 文字用不相交的字母，三字片段與長 marker 都斷言為 0；拿掉 `PRAGMA secure_delete`、拿掉 `optimize`、拿掉任一處 `scrub_fts` 呼叫、把 `optimize` 與清旗標拆成兩個交易、旗標在刪除交易之外寫入，都要轉紅（連線在第 k 句死掉的掃描測試）。
+     - **不宣稱的部分**：換範圍重建（C-9）以 `os.replace` 換掉的舊檔、檔案系統／快照／SSD 的已釋出區塊、rollback journal 在交易期間的舊頁面映像，都不在這版的保證內（舊檔不先覆寫，因為要維持「換入前舊檔不動」的原子性，C-9）；要連這些也清，需要加密儲存或專用的清除步驟，另案。**沒有 `PRAGMA secure_delete` 的版本寫過的檔**（W-1）也不在保證內：那些版本刪過的頁面，之後不會被覆寫，`optimize` 只重寫 FTS 段。只有未合併的中間 commit（bf56bc55，memrecall 還沒有 `secure_delete` 的版本）會寫出這種「有範圍、之後同範圍續用」的檔；main 上的 #738 索引都是 `--all`，換成任何範圍都會重建（C-9），重建出的新檔是乾淨的。程式不處理這種檔；如果有，刪掉那個 state 目錄裡的索引重建，或換一個範圍讓它重建。
 3. **取內容只看 M**：`_choose_fetches` 與逐列迴圈只走 M 裡的列。範圍外的列：
    - 一次 `show` 都不呼叫；
    - 沒有節點、沒有 title／tags、沒有 chunks、不進 FTS（J-3）；
@@ -300,3 +306,11 @@ memrecall index [--once] [--dry-run] --all
 | 低-3 | `index_scope_rule` 只在範圍含 `role:` 時寫與比；`all`／只有 `ulid:` 的寫 `-`；C-9、C-16 補斷言 | §2.3、C-9、C-16 |
 | 低-4 | 寫明軟刪節點是「範圍外內容不留」唯一的例外窗口（最多 30 天）；只有 `ulid:` 的範圍不檢查 `parents` | §3.1 第 3 步、§3.2 第 2 步 |
 | 低-5 | 「各只留一份」改成「`roles_of` 與驗證版 ULID 解析各一份」，剝前綴的小函式仍有兩份，寫明原因 | §5、§10 |
+
+## 14. v4 修訂對照（REVIEW-833-impl-3.md W-1／W-2／W-3、ARCH-833-w3.md）
+
+| 項 | 處理 | 位置 |
+|---|---|---|
+| W-1 | 不寫程式處理；「不宣稱的部分」寫明沒有 `PRAGMA secure_delete` 的版本寫過的檔不在保證內，並說明哪些檔會中招與處置 | §3.2 第 2 步「位元組層」 |
+| W-2 | 拿掉「先設選項再 optimize」的兩段式升級；刪除與待清旗標同一個交易，`optimize` 與清旗標同一個交易，中斷後下次開檔重做 | 同上、`store.scrub_fts` |
+| W-3 | 不再依賴 FTS5 `secure-delete` 選項，拿掉版本守門；版本下限回到 #738 原要求，記憶體安全修補由平台負責 | 同上、README |

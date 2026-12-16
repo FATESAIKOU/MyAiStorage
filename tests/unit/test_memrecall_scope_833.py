@@ -11,6 +11,8 @@ import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve
 
 import hashlib
 import json
+import random
+import shutil
 import sqlite3
 import sys
 
@@ -102,10 +104,7 @@ class Ix:
 
 def raw_count(ix, needle: str) -> int:
     """How often `needle` is in the index file's own bytes, plus its -wal/-shm/-journal if any."""
-    base = ix.path()
-    data = b"".join(p.read_bytes() for p in (base, *(base.with_name(base.name + s) for s in ("-wal", "-shm", "-journal")))
-                    if p.exists())
-    return data.count(needle.encode())
+    return file_bytes(ix.path()).count(needle.encode())
 
 
 def fts_secure_delete(ix, state=None):
@@ -224,7 +223,7 @@ def test_c4_outside_data_is_not_in_the_index(world, ix, rule):
     assert raw_count(ix, "private diary") == 0
     assert all(raw_count(ix, marker(u)) > 0 for u in M_OF[rule])  # (the counter does see what is inside)
     assert all(raw_count(ix, TRI[u]) > 0 for u in M_OF[rule])
-    assert fts_secure_delete(ix) == 1
+    assert fts_secure_delete(ix) is None                          # nothing depends on FTS5's own option
 
 
 def test_c4_a_new_scope_rebuild_leaves_no_outside_bytes(world, ix, rule):
@@ -234,7 +233,7 @@ def test_c4_a_new_scope_rebuild_leaves_no_outside_bytes(world, ix, rule):
     assert ix.run("index", "--role", R)[0] == 0                   # rebuilt beside, swapped in
     assert not (world.state / store.NEW_NAME).exists()
     assert all(raw_count(ix, marker(u)) == 0 for u in OUTSIDE)
-    assert all(raw_count(ix, TRI[u]) == 0 for u in OUTSIDE) and fts_secure_delete(ix) == 1
+    assert all(raw_count(ix, TRI[u]) == 0 for u in OUTSIDE)
 
 
 # --- C-5 ----------------------------------------------------------------------------------------
@@ -309,9 +308,9 @@ def test_c7_leaving_the_scope_is_a_matter_of_connectivity(world, ix, rule):
     assert ix.node_ulids() == (M_OF[rule] - gone)
     assert all(raw_count(ix, marker(u)) == 0 for u in gone)       # the bytes are gone too (secure_delete)
     assert all(raw_count(ix, marker(u)) > 0 for u in M_OF[rule] - gone)
-    assert all(raw_count(ix, TRI[u]) == 0 for u in gone)          # and the FTS5 trigrams (secure-delete)
+    assert all(raw_count(ix, TRI[u]) == 0 for u in gone)          # and the FTS5 trigrams (scrub_fts)
     assert all(raw_count(ix, TRI[u]) > 0 for u in M_OF[rule] - gone)
-    assert fts_secure_delete(ix) == 1
+    assert ix.meta(store.SCRUB_META) is None                      # scrubbed in the same run
 
 
 def test_c7_an_untagged_node_stays_connected_only_under_the_full_rule(world, ix, rule):
@@ -694,63 +693,279 @@ def test_scope_canonical_is_sorted_and_stable():
         scope_mod.parse_canonical(f"ulid:agora:{P1}")
 
 
-def old_file(path, texts):
-    """An index file as it was before FTS5 `secure-delete` was switched on: no such config row;
-    `texts` {ulid: text} were indexed, and then each of those in `gone` was deleted."""
-    path.mkdir(mode=0o700)
-    con = sqlite3.connect(path / store.DB_NAME, isolation_level=None)
-    con.executescript(store.SCHEMA)
-    con.execute("INSERT INTO meta VALUES ('schema_version', ?)", (str(store.SCHEMA_VERSION),))
-    for ulid, text in texts.items():
-        con.execute("INSERT INTO chunks VALUES (?, 0, ?)", (ulid, text))
-        con.execute("INSERT INTO chunks_fts (ulid, seq, text) VALUES (?, 0, ?)", (ulid, text))
-    con.execute("PRAGMA secure_delete=ON")                         # the page-level setting alone leaves the trigrams
-    con.execute("DELETE FROM chunks_fts WHERE ulid=?", (P2,))
-    con.execute("DELETE FROM chunks WHERE ulid=?", (P2,))
-    assert con.execute("SELECT COUNT(*) FROM chunks_fts_config WHERE k='secure-delete'").fetchone()[0] == 0
-    con.close()
+# --- the FTS5 scrub (#833: descope and purge leave no text in the file's bytes) ---------------------------
+# FTS5 keeps a deleted row's trigrams in its segments until they are merged away; `PRAGMA secure_delete`
+# alone does not reach them. The deletes leave `fts_scrub_pending` in their own transaction, and `scrub_fts`
+# merges (`optimize`) and clears the flag in one transaction. These tests read the file's raw bytes with
+# many random bodies deleted together (a lone body or a few can happen to leave nothing behind), and the
+# dead bodies use letters the live ones and the schema do not (so a hit is a leftover, not a coincidence).
+
+DEAD_ALPHA, LIVE_ALPHA = "qrstuvwxyz", "abcdefgh "
 
 
-def test_fts_secure_delete_is_switched_on_for_a_new_file_and_stays(tmp_path, monkeypatch):
-    monkeypatch.setattr(store, "FORBIDDEN_ROOTS", (str(tmp_path / "forbidden"),))
-    path = tmp_path / "s" / store.DB_NAME
-    store.Store(tmp_path / "s").close()
-    con = sqlite3.connect(path)
-    assert con.execute("SELECT v FROM chunks_fts_config WHERE k='secure-delete'").fetchone() == (1,)
-    con.close()
-    st = store.Store(tmp_path / "s")                                # opened again: nothing to do, still on
-    st.replace_chunks(P1, ["qjb alone"])
-    st.drop_chunks(P1)
+def rnd_text(rnd, alpha, n=700):
+    return "".join(rnd.choice(alpha) for _ in range(n))
+
+
+def trigrams(text):
+    return {text[i:i + 3] for i in range(len(text) - 2)}
+
+
+def file_bytes(db_path):
+    """The index file's own bytes plus its -wal/-shm/-journal, if any."""
+    return b"".join(p.read_bytes() for p in (db_path, *(db_path.with_name(db_path.name + s)
+                                                          for s in ("-wal", "-shm", "-journal"))) if p.exists())
+
+
+def present(db_path, needles):
+    data = file_bytes(db_path)
+    return sum(1 for n in needles if n.encode() in data)
+
+
+def residue_file(state, n=30):
+    """A state directory whose index holds `n` bodies that were descoped one by one (so the scrub flag is
+    set and the FTS5 leftovers are still in the file), and one live body. Returns (dead trigrams, live text)."""
+    rnd = random.Random(833)
+    st = store.Store(state)
+    live = "live " + rnd_text(rnd, LIVE_ALPHA)
+    st.upsert_node("LIVE", state="active", roles=[R])
+    st.replace_chunks("LIVE", [live])
+    baseline = file_bytes(st.path)                                  # schema and the live body: not leftovers
+    dead = {f"DEAD{i:03d}": rnd_text(rnd, DEAD_ALPHA) for i in range(n)}
+    st.db.execute("BEGIN")                                          # together, as a real round indexes them
+    for u, t in dead.items():
+        st.upsert_node(u, state="active", roles=[R])
+        st.replace_chunks(u, [t])
+    st.db.execute("COMMIT")
+    tris = {g for t in dead.values() for g in trigrams(t) if g.encode() not in baseline}
+    assert len(tris) > 400 and present(st.path, tris) > 400         # (the counter does see them while indexed)
+    for u in dead:
+        st.descope(u)
+    assert st.get_meta(store.SCRUB_META) == "1"
     st.close()
-    assert path.read_bytes().count(b"qjb") == 0
-    con = sqlite3.connect(path)
-    assert con.execute("SELECT v FROM chunks_fts_config WHERE k='secure-delete'").fetchone() == (1,)
-    con.close()
+    return tris, live
 
 
-def test_fts_secure_delete_upgrade_cleans_what_an_old_file_still_holds(tmp_path, monkeypatch):
+@pytest.fixture
+def forbidden(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "FORBIDDEN_ROOTS", (str(tmp_path / "forbidden"),))
+
+
+def flag_of(state):
+    con = sqlite3.connect(state / store.DB_NAME)
+    try:
+        row = con.execute("SELECT value FROM meta WHERE key=?", (store.SCRUB_META,)).fetchone()
+        return row[0] if row else None
+    finally:
+        con.close()
+
+
+def test_the_page_level_setting_alone_leaves_trigrams_and_scrub_fts_removes_them(tmp_path, forbidden):
     state = tmp_path / "s"
-    old_file(state, {P1: "kept text qjb", P2: "dropped text qjc"})
+    tris, live = residue_file(state)
     path = state / store.DB_NAME
-    assert path.read_bytes().count(b"qjc") > 0                      # the leftovers the architect measured
-    store.Store(state).close()                                      # no scope: the file is taken as it is
-    assert path.read_bytes().count(b"qjc") == 0
-    assert path.read_bytes().count(b"qjb") > 0                      # what is indexed is still there
-    con = sqlite3.connect(path)
-    assert con.execute("SELECT v FROM chunks_fts_config WHERE k='secure-delete'").fetchone() == (1,)
-    assert con.execute("SELECT ulid FROM chunks_fts WHERE chunks_fts MATCH '\"qjb\"'").fetchall() == [(P1,)]
-    con.close()
+    assert present(path, tris) > 0                                  # descoped, pragma on, not yet scrubbed: leftovers
+    assert flag_of(state) == "1"
+    st = store.Store(state)                                         # opening a file with the flag does the work
+    try:
+        assert present(path, tris) == 0
+        assert st.get_meta(store.SCRUB_META) is None
+        assert st.fts_hits(live[5:20]) == ["LIVE"]                  # what is indexed is still searchable
+        assert file_bytes(path).count(live[5:25].encode()) > 0
+        assert st.db.execute("SELECT COUNT(*) FROM chunks_fts_config WHERE k='secure-delete'").fetchone()[0] == 0
+    finally:
+        st.close()
 
 
-def test_a_sqlite_without_fts5_secure_delete_is_refused_before_any_file_is_made(tmp_path, monkeypatch):
-    monkeypatch.setattr(store, "FORBIDDEN_ROOTS", (str(tmp_path / "forbidden"),))
-    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 43, 2))
-    monkeypatch.setattr(sqlite3, "sqlite_version", "3.43.2")
-    with pytest.raises(store.StateDirError, match="too old"):
-        store.Store(tmp_path / "s")
-    assert not (tmp_path / "s").exists()
+class Crash(Exception):
+    pass
 
+
+class CrashAt:
+    """A connection that dies at its `k`-th statement, as a killed process does: the connection is closed
+    on the spot (an open transaction is rolled back by SQLite) and every later statement fails too."""
+
+    def __init__(self, real, k):
+        self.real, self.k, self.log, self.dead = real, k, [], False
+
+    def execute(self, sql, *args):
+        if self.dead:
+            raise Crash
+        self.log.append(sql)
+        if len(self.log) == self.k:
+            self.dead = True
+            self.real.close()
+            raise Crash
+        return self.real.execute(sql, *args)
+
+    def executemany(self, sql, *args):
+        if self.dead:
+            raise Crash
+        self.log.append(sql)
+        if len(self.log) == self.k:
+            self.dead = True
+            self.real.close()
+            raise Crash
+        return self.real.executemany(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def crash_everywhere(src, tmp_path, monkeypatch, action):
+    """Run `action(store)` on a copy of `src` with the connection dying at statement 1, 2, ... until the
+    action finishes. Yields (k, copy of the state directory, finished, the statements it ran)."""
+    k = 1
+    while True:
+        dst = tmp_path / f"crash{k}"
+        shutil.copytree(src, dst)
+        with monkeypatch.context() as m:
+            m.setattr(store.Store, "scrub_fts", lambda self: None)       # opening must not do the work itself
+            st = store.Store(dst)
+        st.db = CrashAt(st.db, k)
+        try:
+            action(st)
+            finished = True
+        except Crash:
+            finished = False
+        log = st.db.log
+        st.close()
+        yield k, dst, finished, log
+        if finished:
+            return
+        k += 1
+
+
+def test_scrub_fts_is_one_transaction_and_a_stop_anywhere_is_redone(tmp_path, monkeypatch, forbidden):
+    src = tmp_path / "src"
+    tris, live = residue_file(src)
+    seen = []
+    for k, dst, finished, log in crash_everywhere(src, tmp_path, monkeypatch, lambda st: st.scrub_fts()):
+        seen.append(k)
+        cleared = flag_of(dst) is None
+        clean = present(dst / store.DB_NAME, tris) == 0
+        assert cleared == clean, (k, "the flag is cleared exactly when the leftovers are gone", log)
+        assert finished == cleared, k
+        if not finished:                                            # the next opening redoes what was stopped
+            store.Store(dst).close()
+            assert flag_of(dst) is None and present(dst / store.DB_NAME, tris) == 0, k
+    assert len(seen) >= 4 and finished
+    kinds = [s.split()[0].upper() for s in log]
+    assert kinds == ["SELECT", "BEGIN", "INSERT", "DELETE", "COMMIT"], log   # optimize and the flag: one transaction
+    assert "optimize" in log[2] and "BEGIN IMMEDIATE" in log[1].upper()
+
+
+def one_node_with_data(state, ulid="N1"):
+    st = store.Store(state)
+    st.upsert_node(ulid, state="active", roles=[R])
+    st.replace_chunks(ulid, ["text of the node"])
+    st.set_refs(ulid, "body", [("ticket", "ticket:o/r#1", "o/r#1")])
+    st.set_derive_edges(ulid, [("PARENT", "md5")], 1)
+    st.set_derive_edges("CHILD", [(ulid, "md5-n")], 1)
+    st.close()
+
+
+@pytest.mark.parametrize("how", ["descope", "hard_delete"])
+def test_a_delete_and_the_scrub_flag_are_one_transaction(tmp_path, monkeypatch, forbidden, how):
+    src = tmp_path / "src"
+    one_node_with_data(src)
+    assert flag_of(src) is None
+    seen = []
+    for k, dst, finished, log in crash_everywhere(src, tmp_path, monkeypatch, lambda st: getattr(st, how)("N1")):
+        seen.append(k)
+        con = sqlite3.connect(dst / store.DB_NAME)
+        try:
+            deleted = con.execute("SELECT (SELECT COUNT(*) FROM nodes WHERE ulid='N1'), "
+                                  "(SELECT COUNT(*) FROM chunks WHERE ulid='N1'), "
+                                  "(SELECT COUNT(*) FROM node_roles WHERE ulid='N1'), "
+                                  "(SELECT COUNT(*) FROM refs WHERE src='N1')").fetchone()
+        finally:
+            con.close()
+        assert (deleted == (0, 0, 0, 0)) or (deleted == (1, 1, 1, 1)), (k, deleted)   # all or nothing
+        assert (flag_of(dst) == "1") == (deleted == (0, 0, 0, 0)), (k, how, deleted, log)
+        assert finished == (deleted == (0, 0, 0, 0)), k
+    assert len(seen) >= 6 and finished
+
+
+def test_purge_after_the_retention_scrubs_too(world, tmp_path, ix):
+    world.store.close()
+    world.store = store.Store(world.state)                          # a Store that does not hold the deleted file
+    rnd = random.Random(5)
+    live_text = "live " + rnd_text(rnd, LIVE_ALPHA)
+    dead = {U(200 + i): rnd_text(rnd, DEAD_ALPHA) for i in range(30)}
+    world.put(U(199), live_text + "\n")
+    world.run()
+    baseline = file_bytes(world.state / store.DB_NAME)
+    for u, t in dead.items():
+        world.put(u, t + "\n")
+    world.run()
+    tris = {g for t in dead.values() for g in trigrams(t) if g.encode() not in baseline}
+    assert len(tris) > 400 and present(world.state / store.DB_NAME, tris) > 400
+    for u, t in dead.items():
+        world.put(u, t + "\n", missing=True)
+    r = world.run()
+    assert len(r.deleted) == 30 and r.purged == []                  # marked, kept for the retention
+    world.now += indexer.RETENTION_S
+    r = world.run()
+    assert len(r.purged) == 30
+    assert world.store.get_meta(store.SCRUB_META) is None
+    assert present(world.state / store.DB_NAME, tris) == 0
+    assert world.store.fts_hits(live_text[5:20]) == [U(199)]
+
+
+def test_c7_thirty_descoped_bodies_leave_no_trigram_in_the_bytes(world, ix):
+    rnd = random.Random(7)
+    live_text = "live " + rnd_text(rnd, LIVE_ALPHA)
+    world.put(U(150), live_text + "\n", tags=RT)
+    assert ix.run("index", "--role", R)[0] == 0
+    baseline = file_bytes(ix.path())
+    dead = {U(100 + i): f"ZZdead{i:03d}QQ " + rnd_text(rnd, DEAD_ALPHA) for i in range(30)}
+    for u, t in dead.items():
+        world.put(u, t + "\n", tags=RT)
+    assert ix.run("index", "--role", R)[0] == 0
+    tris = {g for t in dead.values() for g in trigrams(t.split(" ", 1)[1]) if g.encode() not in baseline}
+    assert len(tris) > 400 and present(ix.path(), tris) > 400
+    for u, t in dead.items():
+        world.put(u, t + "\n", tags=QT)                             # all leave the scope in one round
+    code, out, err = ix.run("index", "--role", R)
+    assert code == 0, err
+    assert "descoped: 30" in out
+    assert present(ix.path(), tris) == 0
+    assert present(ix.path(), [f"ZZdead{i:03d}QQ" for i in range(30)]) == 0
+    assert ix.meta(store.SCRUB_META) is None
+    assert ix.q("SELECT ulid FROM chunks_fts WHERE chunks_fts MATCH ?", f'"{live_text[5:20]}"') == [(U(150),)]
+
+
+def traced_connections(monkeypatch):
+    """Every statement any writing connection runs, in order."""
+    stmts: list[str] = []
+    orig = store.Store._connect_rw
+
+    def connect(path):
+        db = orig(path)
+        db.set_trace_callback(stmts.append)
+        return db
+
+    monkeypatch.setattr(store.Store, "_connect_rw", staticmethod(connect))
+    return stmts
+
+
+def test_a_round_without_deletes_never_runs_optimize(world, ix, monkeypatch, rule):
+    stmts = traced_connections(monkeypatch)
+    optimizes = lambda: sum("'optimize'" in s for s in stmts)       # noqa: E731
+    build(world)
+    assert ix.run("index", "--role", R)[0] == 0
+    assert ix.run("index", "--role", R)[0] == 0
+    assert ix.run("index", "--all")[0] == 0                         # a new scope: rebuilt beside, nothing deleted
+    assert ix.run("index", "--all")[0] == 0
+    assert optimizes() == 0 and ix.meta(store.SCRUB_META) is None
+    assert ix.run("index", "--role", R)[0] == 0                     # back: rebuilt again
+    build(world, p2_tags=QT)
+    code, out, _err = ix.run("index", "--role", R)
+    assert code == 0 and "descoped:" in out and "descoped: 0" not in out
+    assert optimizes() == 1 and ix.meta(store.SCRUB_META) is None   # once, by the run that deleted
+    assert ix.run("index", "--role", R)[0] == 0
+    assert optimizes() == 1                                         # nothing pending: opening and the run add none
 
 def test_c19_descope_removes_only_the_nodes_own_data(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "FORBIDDEN_ROOTS", (str(tmp_path / "forbidden"),))

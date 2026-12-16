@@ -182,6 +182,7 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
     if not scope.whole:
         store.forget_evidence_outside(covered)
     rebuild_edges(store, t)
+    store.scrub_fts()                 # after this round's deletes: their FTS5 leftovers are merged away
     store.set_meta("last_run_at", str(t))
     store.set_meta("last_run_ok", "1")
     store.commit_rebuild()
