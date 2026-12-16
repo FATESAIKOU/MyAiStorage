@@ -165,7 +165,7 @@ def check_lineage(paths: store.Paths, index: store.Index, target: Target, agent:
         return None                     # the same bytes: not less, and the old raw need not be read (L-3)
     new_content = content_turn_count(turns_of(agent, exported))
     try:
-        old_content = content_turn_count(agent.turns(store.fetch_raw(paths, drive, ulid, target.header)))
+        old_content = content_turn_count(agent.turns(store.read_raw_readonly(paths, drive, ulid, target.header)))
     except store.DeadlineExceeded as e:
         return _from_deadline(e, "讀舊 raw")
     except AgentError as e:

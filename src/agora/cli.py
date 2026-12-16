@@ -2546,7 +2546,8 @@ def _unheld(path: Path) -> bool:
 def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                     only: str | None = None,
                     report: str | None = None,
-                    deadline: dl.Deadline | None = None, strict_deadline: bool = False) -> str | None:
+                    deadline: dl.Deadline | None = None, strict_deadline: bool = False,
+                    keep_tmp: bool = False) -> str | None:
     """Finish continue runs whose agora and agent both ended before collecting (S3).
 
     The lock is held by agora and inherited by the agent (pass_fds), so it is
@@ -2567,6 +2568,9 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
     every Drive call of a finish runs inside it, and once it is gone the remaining records are
     left exactly as they are (not renamed, not quarantined) with one `補存延後` line each.
     None - every other command - finishes records as it always did.
+
+    `keep_tmp` (#826): `import --session` writes nothing before its write, so the old-tmp cleanup
+    is skipped too. Every other command cleans as it always did.
     """
     if strict_deadline and deadline is not None and deadline.expired():
         raise store._deadline_error(deadline, "復原")
@@ -2574,7 +2578,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
         return None
     reason: str | None = None
     skipped = 0
-    for tmp in paths.pending.glob("*.json.tmp"):   # left by a crash before the link, or before the tmp is unlinked
+    for tmp in ([] if keep_tmp else paths.pending.glob("*.json.tmp")):   # left by a crash before the link, or before the tmp is unlinked
         if store.now() - tmp.stat().st_mtime > 86400:
             tmp.unlink(missing_ok=True)
     for path in sorted(paths.pending.glob("*.json")):
@@ -4309,6 +4313,7 @@ def _main(argv: list[str] | None = None) -> int:
             only = report if report is not None and args.agent else None
             args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync or args.session is not None,
                                                   only=only, report=report,
+                                                  **({"keep_tmp": True} if args.session is not None else {}),
                                                   **_kw(deadline=args.deadline),
                                                   **({"strict_deadline": True} if args.action == "push" else {}))
             if args.action == "push" and args.deadline.expired():

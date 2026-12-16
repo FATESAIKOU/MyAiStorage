@@ -277,6 +277,14 @@ def sc_agent_error(w, mp):
     return dict(exit=1, code="old-format")
 
 
+def sc_old_raw_downloaded_then_less(w, mp):
+    """The mirror has no raw, so the old one is downloaded to compare: nothing of it may stay (#826 L-1)."""
+    hdr, _ = w.document()
+    (w.paths.mirror / w.S / store.raw_name(hdr["agora"]["raw"])).unlink()
+    w.rollout(E2, SHORT)
+    return dict(ext=E2, exit=1, code="less-content")
+
+
 def sc_gone(w, mp):
     shutil.rmtree(w.sdir)
     return dict(exit=14, code=None)
@@ -668,6 +676,93 @@ def test_c8_a_raw_that_cannot_be_downloaded_is_8_not_2(w, monkeypatch):
     assert w.state() == before
 
 
+def _segments_cleared(w) -> list:
+    """Drop S's raw from the mirror and its segments from Drive (another machine cleaned up)."""
+    hdr, _ = w.document()
+    (w.paths.mirror / w.S / store.raw_name(hdr["agora"]["raw"])).unlink()
+    moved = []
+    keep = w.tmp / "segments-away"
+    keep.mkdir()
+    for p in sorted(w.sdir.glob("seg-*")):
+        moved.append((p.name, keep / p.name))
+        shutil.move(str(p), str(keep / p.name))
+    assert moved
+    return moved
+
+
+def _race_r2_before_the_raw_read(w, monkeypatch):
+    """Another machine publishes R2 between the Drive checks and the read of the old raw."""
+    newer = w.r2("他機在檢查與讀 raw 之間發佈")
+    real = session_writeback.check_lineage
+
+    def raced(*a, **kw):
+        (w.sdir / "session.md").write_bytes(newer)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(session_writeback, "check_lineage", raced)
+    return newer, real
+
+
+def test_c8_h1_a_segment_gone_from_drive_refuses_and_leaves_the_mirror_session_md_alone(w, monkeypatch):
+    _segments_cleared(w)
+    newer, _ = _race_r2_before_the_raw_read(w, monkeypatch)
+    mirror_md = (w.paths.mirror / w.S / "session.md").read_bytes()
+    before = w.state()
+    code, out, err = w.writeback()
+    assert (code, out) == (8, ""), err
+    assert (w.paths.mirror / w.S / "session.md").read_bytes() == mirror_md, "a refused write-back rewrote the mirror"
+    assert (w.sdir / "session.md").read_bytes() == newer
+    assert w.state()["mirror"] == before["mirror"] and w.state()["outbox"] == before["outbox"]
+    assert not (w.paths.cache / "segments").exists() or not list((w.paths.cache / "segments").iterdir())
+
+
+def test_c8_h1_the_retry_after_that_refusal_does_not_overwrite_the_newer_drive_version(w, monkeypatch):
+    moved = _segments_cleared(w)
+    newer, real = _race_r2_before_the_raw_read(w, monkeypatch)
+    assert w.writeback()[0] == 8
+    monkeypatch.setattr(session_writeback, "check_lineage", real)
+    for name, away in moved:                       # the segments are back; the race is over
+        shutil.move(str(away), str(w.sdir / name))
+    code, out, err = w.writeback()
+    assert (code, out) == (7, ""), err
+    assert '"code": "stale-base"' in err
+    assert (w.sdir / "session.md").read_bytes() == newer, "Drive's newer version was overwritten by the retry"
+
+
+def test_c8_h1_the_read_only_reader_never_follows_a_newer_manifest_or_writes_the_mirror(w):
+    _segments_cleared(w)
+    hdr, _ = w.document()
+    before = tree(w.paths.mirror)
+    drive = store.Drive(w.paths)
+    with pytest.raises(store.StoreError):
+        store.read_raw_readonly(w.paths, drive, w.S, hdr)
+    assert tree(w.paths.mirror) == before
+
+
+def test_c8_l1_a_downloaded_old_raw_is_read_without_being_cached_in_the_mirror(w):
+    hdr, _ = w.document()
+    name = store.raw_name(hdr["agora"]["raw"])
+    expected = (w.paths.mirror / w.S / name).read_bytes()
+    (w.paths.mirror / w.S / name).unlink()
+    before = tree(w.paths.mirror)
+    assert store.read_raw_readonly(w.paths, store.Drive(w.paths), w.S, hdr) == expected
+    assert tree(w.paths.mirror) == before
+
+
+def test_c2_l2_an_old_pending_tmp_is_not_deleted_by_a_refused_session_write_back(w):
+    w.paths.pending.mkdir(parents=True, exist_ok=True)
+    tmp = w.paths.pending / f"{h.new_ulid()}.json.tmp"
+    tmp.write_text("{}")
+    os.utime(tmp, (NOW - 200_000, NOW - 200_000))
+    w.lease(owner=OTHER)
+    assert w.writeback()[0] == 7
+    assert tmp.exists(), "--session wrote (deleted) something before its write"
+    w.lease()
+    w.rollout(E0, LONG)
+    assert w.run("import", "session", "--agent", "codex", "--external-session-id", E0)[0] == 0
+    assert not tmp.exists(), "a plain import keeps cleaning old tmp files as before"
+
+
 # ---------------------------------------------------------------------------------------------
 # C-9: what is written
 # ---------------------------------------------------------------------------------------------
@@ -887,8 +982,45 @@ def test_c13_capabilities_say_import_session_and_nothing_else_changed(capsys):
     assert {k: v for k, v in data["cli"].items() if k != "import_session_flag"} == CLI_CAPS
 
 
+_KEY = r"""\[\s*['"]version['"]\s*\]|\.get\(\s*['"]version['"]\s*(?:,[^)]*)?\)"""
+_PIN = re.compile(rf"(?:{_KEY})\s*==\s*\d")
+_BIND = re.compile(rf"\b(\w+)\s*=\s*[^=\n]*(?:{_KEY})")
+
+
+def version_pins(text: str) -> list[int]:
+    """Line numbers that compare a capabilities `version` to a literal with `==`: directly
+    (`caps["version"] == 12`, `caps.get("version") == 12`) or through a variable bound from it."""
+    lines = text.splitlines()
+    names = {m.group(1) for line in lines if (m := _BIND.search(line))}
+    pin_names = [re.compile(rf"\b{re.escape(n)}\s*==\s*\d") for n in names]
+    return [n for n, line in enumerate(lines, 1)
+            if _PIN.search(line) or any(p.search(line) for p in pin_names)]
+
+
+@pytest.mark.parametrize("line", [
+    'assert caps["version"] == 12',
+    "assert caps['version']==12",
+    'assert payload["capabilities"]["version"] == 13',
+    'assert caps.get("version") == 12',
+    'assert caps.get("version", 0) == 12',
+    'v = caps.get("version")\n    assert v == 12',
+    'version = data["capabilities"]["version"]\nassert version == 13'])
+def test_c13_the_guard_catches_every_way_to_pin_the_version(line):
+    assert version_pins(line) != []
+
+
+@pytest.mark.parametrize("line", [
+    'assert caps["version"] >= 12',
+    'assert caps.get("version") >= 12',
+    'v = caps.get("version")\nassert v >= 12',
+    'assert data["schema_version"] == 1',
+    'assert json.loads(x)["version"] != 3 or True',
+    'assert payload["lease_v1"] == "best_effort"'])
+def test_c13_the_guard_leaves_the_other_comparisons_alone(line):
+    assert version_pins(line) == []
+
+
 def test_c13_no_test_pins_the_capabilities_version_to_an_exact_number():
-    pin = re.compile(r"""\[['"]version['"]\]\s*==\s*\d""")
     tests = Path(__file__).resolve().parent.parent
     offenders = []
     for path in sorted(tests.rglob("*.py")):
@@ -897,7 +1029,7 @@ def test_c13_no_test_pins_the_capabilities_version_to_an_exact_number():
         text = path.read_text(encoding="utf-8")
         if "capabilities" not in text:
             continue
-        offenders += [f"{path.name}:{n}" for n, line in enumerate(text.splitlines(), 1) if pin.search(line)]
+        offenders += [f"{path.name}:{n}" for n in version_pins(text)]
     assert offenders == [], f"pin the version with >=, not ==: {offenders}"
 
 

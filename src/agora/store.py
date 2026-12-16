@@ -4686,10 +4686,7 @@ def _ensure_segmented(paths: Paths, drive: Drive, ulid: str, raw: dict, *,
                 have[name] = md5
             if failure is not None:
                 if not _segments_gone(drive, ulid, missing) or attempt + 1 >= (2 if retry else 1):
-                    failed = StoreError(f"{ulid} 的 raw 段下載失敗：{failure}")
-                    # Not `returncode`: `classify` reads that, and this error was never classified.
-                    failed.rclone_returncode = failure.returncode      # #826: lets `--session` say rc=<n>
-                    raise failed from None
+                    raise StoreError(f"{ulid} 的 raw 段下載失敗：{failure}") from None
                 raw = _fresh_raw(paths, drive, ulid)    # 404: follow the newer manifest
                 keep = {seg.get("file") for seg in raw_segments(raw)}
                 have = {n: m for n, m in have.items() if n in keep}
@@ -4758,3 +4755,48 @@ def _join_segments(paths: Paths, ulid: str, raw: dict, segdir: Path) -> Path:
 def fetch_raw(paths: Paths, drive: Drive, ulid: str, header: dict, *, retry: bool = True) -> bytes:
     """Download a session's raw on demand and verify it against the header (bytes)."""
     return ensure_raw_file(paths, drive, ulid, header, retry=retry).read_bytes()
+
+
+def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> bytes:
+    """The raw `header` names, verified, **without writing anything under the mirror** (#826).
+
+    `fetch_raw` caches the joined raw in `mirror/<ULID>/` and, when a segment is gone from
+    Drive, follows a newer manifest by overwriting `mirror/<ULID>/session.md` (`_fresh_raw`).
+    A refused `import --session` must leave the mirror alone: its next try takes the mirror's
+    session.md as the base it was written over. So: the mirror's own raw if it is there and
+    whole; otherwise the segments go to a temporary directory, are checked against the manifest
+    and joined in memory. A segment that is gone is a failure (StoreError, no newer manifest
+    is followed); the caller refuses and the next try starts again from the top.
+    `StoreError.rclone_returncode` carries the rclone status of a failed download (not
+    `returncode`, which `classify` reads).
+    """
+    raw = h.agora_of(header).get("raw")
+    if raw is None:
+        raise StoreError(f"{ulid} 沒有 raw")
+    if raw_kind(raw) == "legacy":
+        raise StoreError(f"{ulid}：{LEGACY_RAW_MESSAGE}")
+    local = paths.mirror / ulid / raw_name(raw)
+    if local.is_file() and md5_file(local) == raw.get("md5"):
+        return local.read_bytes()
+    if not _manifest_ok(raw):
+        raise StoreError(f"{ulid} 的 raw 清單不合法（檔名、大小或 md5 有問題），不讀")
+    wanted = [(s["file"], s["md5"]) for s in raw_segments(raw)]
+    with tempfile.TemporaryDirectory() as tmp:
+        segdir = Path(tmp)
+        try:
+            drive.download_segments(ulid, [name for name, _ in wanted], segdir)
+        except DeadlineExceeded:
+            raise
+        except StoreError as e:
+            failed = StoreError(f"{ulid} 的 raw 段下載失敗：{e}")
+            failed.rclone_returncode = e.returncode
+            raise failed from None
+        data = bytearray()
+        for name, md5 in wanted:
+            piece = (segdir / name).read_bytes()
+            if hashlib.md5(piece).hexdigest() != md5:
+                raise StoreError(f"{ulid} 的段 {name} 下載後 md5 不符，不拼半份")
+            data += piece
+    if hashlib.md5(data).hexdigest() != raw.get("md5") or len(data) != raw.get("size"):
+        raise StoreError(f"{ulid} 的 raw 接起來 md5／大小和 header 不符，不讀")
+    return bytes(data)
