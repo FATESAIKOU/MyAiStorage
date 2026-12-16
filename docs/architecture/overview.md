@@ -382,7 +382,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ## #744 遠端讀寫的期限與退避（設計已核准、未實作）
 
-新增葉模組 `src/agora/deadline.py`（單一單調期限，只依賴標準庫）；PR-C 預計新增 `src/agora/backoff.py`（未實作）（限流退避狀態 `<state>/rate-state.json`，只依賴標準庫與 `errors`，不依賴 `store`）、`remote_exit.py`（標記行單一出口與 `RemoteStop`→退出碼）、`show_remote.py`（自 `cli.py` 抽出）。依賴方向：`deadline`、`backoff` ← `store` ← `remote_exit`、`lease`、`background`、`show_remote`、`cli`，無環。`DeadlineExceeded` 在 `store.py`。公開介面新增：`show session <id> --remote`（定向唯讀取得）、退出碼 11／12／13／14（12 為 PR-C 的限流）、標記行 `agora-deadline`／`agora-remote-*`，PR-D 預計新增 `agora outbox status [--json]`（純讀的 outbox 狀態快照，模組 `outbox_status.py`）。細節與契約見 `docs/design-notes/744-deadline-backoff.md`（PR-B）與 `docs/design-notes/744-backoff-status.md`（PR-C、PR-D）；尚未實作，行數待實作後補。12-16 重開複核：PR-C 拆成 PR-C0（先擋風暴：分類、`rate-state.json` 閘門在 `Drive._run`、上傳器遇限流即結束；不改結束碼）與 PR-C1（其餘），D-744-1。
+新增葉模組 `src/agora/deadline.py`（單一單調期限，只依賴標準庫）；PR-C 預計新增 `src/agora/backoff.py`（未實作）（限流退避狀態 `<state>/rate-state.json`，只依賴標準庫與 `errors`，不依賴 `store`）、`remote_exit.py`（標記行單一出口與 `RemoteStop`→退出碼）、`show_remote.py`（自 `cli.py` 抽出）。依賴方向：`deadline`、`backoff` ← `store` ← `remote_exit`、`lease`、`background`、`show_remote`、`cli`，無環。`DeadlineExceeded` 在 `store.py`。公開介面新增：`show session <id> --remote`（定向唯讀取得）、退出碼 11／12／13／14（12 為 PR-C 的限流）、標記行 `agora-deadline`／`agora-remote-*`，PR-D 預計新增 `agora outbox status [--json]`（純讀的 outbox 狀態快照，模組 `outbox_status.py`）。細節與契約見 `docs/design-notes/744-deadline-backoff.md`（PR-B）與 `docs/design-notes/744-backoff-status.md`（PR-C、PR-D）；尚未實作，行數待實作後補。12-16 重開複核：PR-C 拆成 PR-C0（先擋風暴：分類、`rate-state.json` 閘門在 `Drive._run`、上傳器在窗內結束、`store.sync` 整庫列表前寫嘗試戳（同機單飛）、`lease_cli` 的 Drive 豁免閘門；不改結束碼）與 PR-C1（其餘），D-744-1。
 
 ### Angareion 首讀窗口（#775）
 
