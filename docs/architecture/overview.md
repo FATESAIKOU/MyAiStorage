@@ -25,7 +25,7 @@
 | `orphan_guard.py` | 298 | agora 被 `kill -9` 時不讓 agent 變成孤兒 |
 | `private_tmp.py` | 259 | agora 自己 state 底下的私有暫存目錄與殘留清掃 |
 | `credscan.py` | 221 | 匯入前的憑證樣式掃描（只報名稱和數量） |
-| `session_writeback.py`（#826，設計 v2、未實作） | 約 250～400 | `import --session` 的寫前判斷：本機前提、基底快照、S 的一次定向查（經 `lease.Leases.held`：存在、租約、基底）、來源關係，以及鎖內重比快照；回傳可寫（含寫入基底）或拒絕（code／exit／marker）；不 stage、不上傳、不取鎖、不接手租約 |
+| `session_writeback.py`（#826，設計 v3、未實作） | 約 250～400 | `import --session` 的寫前判斷：`check_target`（接續紀錄、本機前提、基底快照、經 `lease.Leases.held` 的一次定向查）、`check_lineage`（來源關係、變少）、`recheck`（鎖內重比快照，O 剛送完時改基底）；回傳 `Target`（含寫入基底）或拒絕（code／exit／marker）；不匯出、不 stage、不上傳、不取鎖、不接手租約 |
 | `agents/base.py` | 334 | agent 介面（`Agent` Protocol、`Exported`、`Launch`、`AgentError`、`env_seconds`…） |
 | `agents/claude.py` | 1222 | Claude Code adapter：找檔、session 解析（turns／標題／`_Facts`）、一趟式匯出 `_stream_raw`、啟動、還原 |
 | `agents/claude_raw.py`（#342） | 185 | claude raw 封包格式：`FORMAT`、`_pack_raw`／`_unpack_raw`、`_RAW_HEAD`／`_AUX_SEP`、aux 串流編碼 `_iter_aux`、`_aux_files`、`PackedRaw` |
@@ -57,6 +57,7 @@ continue_shell  → header, store, errors, agents.base                   [#341�
 cli             → header, orphan_guard, private_tmp, store, agents.agy, agents.opencode, agents.base,
                   continue_shell[#341], errors[#341]
                   lazy: background, cache, migrate, tui, agents.claude, agents.agy_store
+session_writeback → lease, publish, store, header, errors, agents.base   [#826 設計中；不得 import cli、cas_edit、background]
 round_child     → cli, private_tmp, store, continue_shell[#341]
 start_child     → cli, store
 agents/claude   → agents.base, private_tmp, store, agents.claude_raw[#342]；lazy: store
@@ -101,7 +102,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 - **技能**：`skills/session-recall/SKILL.md`（#738，設計提案）。
 - **agent 介面**：`agents/base.py` 的 `Agent`（Protocol）：`export`、`turns`、`native`、`append_native`、`list_sessions`、`last_message`、`search_text`、`summarize`、`start_native`、`collect`；`Exported`（raw 的載體：`raw_file`／`raw_md5`／`raw_size`／`raw`，以及 `turns`；`raw_digest()`、`raw_source()` 統一「有檔用檔、否則 bytes」，#340）；模組函式 `turns_of`、`reading_of`、`reading`。
 - **push 期限（#777）**：環境變數 `AGORA_PUSH_DEADLINE_SECONDS`（前景 push 的總期限，預設 240 秒、最大 86400 秒，到期 exit 11）與 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS`（每次 rclone 呼叫的上限，有限正數；無效值 exit 1）。`agora capabilities` 的 version 是 12，公布 `push_deadline_env`、`rclone_call_timeout_env`。
-- **import 寫回既有 session（#826，設計 v2、未實作；D-69）**：`agora import session --external-session-id <E> --agent <a> --session <S>`；寫前拒絕（stdout 空、不寫、不新建）回 1（`agora-writeback-refused`＋JSON code）／4／7／8／14，寫後（stdout `agora:<S>`）回 0／3／7／8，沿用既有 marker；`store.stage` 多一個關鍵字 `base=`；capability `cli.import_session_flag`。另案 `AGORA_LEASE_HOST`（capability `lease_host_env`／`lease_host_env_name`）。
+- **import 寫回既有 session（#826，設計 v3、未實作；D-69）**：`agora import session --external-session-id <E> --agent <a> --session <S>`；寫前拒絕（stdout 空、不寫、不新建）回 1（`agora-writeback-refused`＋JSON code）／4／7／8／14，寫後（stdout `agora:<S>`）回 0／3／7／8，沿用既有 marker；`store.stage` 多一個關鍵字 `base=`；`lease.Leases.held`、`publish.base_snapshot` 新公開；capability `cli.import_session_flag`。另案 `AGORA_LEASE_HOST`（capability `lease_host_env`／`lease_host_env_name`）。
 - **store**：`Paths`、`StoreError`、`Drive`（`folder_id`、`list_sessions` …）、`Index`、`stage`、`remember`、`index_pending`、`upload_batch`、`push_outbox`、`kick_uploader`、`hold_upload_lock`、`sync`。不變式見 decisions D-1～D-7。`Index` 的「雲端沒有」標記只有增量的 `add_missing(ulids)`／`unmark_missing(ulids)`（#600 起沒有 `mark_missing`，沒有清空整張 `cloud_missing` 的入口）；讀仍是 `cloud_has`、`missing_in_cloud`。`Drive.list_one(ulid, *, timeout=None)`。見下面「agora sync 的缺失確認」。（#602，PR #606）`seen_current(paths, index, ulid, drive=None, *, warn=warn) -> dict | None`、`Index.row(ulid)` 與唯讀的 `Drive.known_root() -> str | None`，見「agora continue 的開啟單查」。
 - **continue 的子行程協議**（在 continue_shell）：stdin 送一份 JSON 狀態，stdout 回一份 JSON payload；round 的 payload 必含 `ROUND_DIFF_KEYS`；load 的錯誤用 `{"err": {"kind", "text"}}` 回報。
 
