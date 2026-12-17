@@ -183,15 +183,16 @@ class ResultRecorder:
         """#744 C-49: `outbox-errors.json` holds only IDs still waiting. Never raises: a failure is one warning."""
         global _warned_errors
         try:
-            from agora import store
+            from agora import publish, store
             state, outbox = self.paths.state, self.paths.outbox
             status, old = outbox_errors.read(state)
             left = {u for u, (result, _) in self._events.items() if result in ("sent", "quarantined", "rescued")}
+            refused = set(publish.REFUSED)                  # C-49: a lease refusal is said by the `refused` row, never by this file
             keep = {u: e for u, e in old.items() if u not in left and (outbox / u).is_dir()}
             if self._failure:
                 at = int(store.now())
                 keep.update({u: {"kind": self._failure, "at": at}
-                             for u in self._ids if u not in left and (outbox / u).is_dir()})
+                             for u in self._ids if u not in left and u not in refused and (outbox / u).is_dir()})
             if keep != old or status == "invalid":          # a broken file is replaced, a missing one stays missing
                 outbox_errors.write(state, keep)
         except Exception as e:                                        # noqa: BLE001 - a side channel must not break a publish

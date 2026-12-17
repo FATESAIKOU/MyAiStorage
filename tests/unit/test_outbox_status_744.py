@@ -608,6 +608,9 @@ def test_c46_the_text_is_utf8_one_line_with_one_newline_and_the_same_input_gives
     full_state(paths)
     a, b = outbox_status.render_json(snap(paths)), outbox_status.render_json(snap(paths))
     assert a == b and a.endswith("}\n") and not a.endswith("\n\n") and a.count("\n") == 1
+    text = outbox_status.render_text(snap(paths))                                      # the text form: lines, then one newline
+    assert text == outbox_status.render_text(snap(paths)) and text.endswith("\n") and not text.endswith("\n\n")
+    assert text.count("\n") == len(text.splitlines()) and outbox_status.render_text(snap(paths)).count("\n") >= 3
     assert "擁有者-é" in a and "\\u" not in a                                         # UTF-8 as it is, not \\u escapes
     outs = [run_cli(capsys, "outbox", "status", "--json") for _ in range(2)]
     assert outs[0][1] == outs[1][1] and outs[0][0] == 0                               # pinned AGORA_NOW: even snapshot_at is the same
@@ -1323,3 +1326,99 @@ def test_c52_every_way_to_reach_utc_stamp_outside_backoff_is_on_the_allow_list()
             seen_here = seen
     assert sorted(seen_here) == sorted(["backoff.utc_stamp(now)", "backoff.utc_stamp(record.writes_at)",
                                         "backoff.utc_stamp(record.at('read'))", "backoff.utc_stamp(record.writes_at)"])
+
+
+# ---- a value of the right type that is out of range is broken, not an internal error (C-44 (3), C-50) ----------
+
+def both_modes(capsys) -> tuple[dict, str]:
+    """Run the command in both forms: each is exit 0 with a line on stderr; returns the `--json` object and the text."""
+    code, text, err = run_cli(capsys, "outbox", "status")
+    assert code == 0 and text and err.startswith("agora-outbox-status "), (code, err)
+    code, out, err = run_cli(capsys, "outbox", "status", "--json")
+    assert code == 0 and err.startswith("agora-outbox-status "), (code, err)
+    return json.loads(out), text
+
+
+@pytest.mark.parametrize("at", [1e300, -1e13, -1, outbox_errors.MAX_AT + 1])
+def test_c44_an_outbox_errors_time_that_cannot_be_a_date_is_invalid_and_the_command_still_answers(paths, capsys, at):
+    mk(paths, u(1))
+    put_errors(paths, {u(1): {"kind": "other", "at": at}})
+    assert outbox_errors.read(paths.state) == ("invalid", {})
+    s, text = both_modes(capsys)
+    assert s["sources"]["outbox_errors"] == "invalid" and entry(s, u(1))["last_error"] is None
+    assert f"agora:{u(1)} stage=staged kind=-" in text
+
+
+def test_c44_the_first_and_the_last_time_that_can_be_printed_are_still_taken(paths):
+    mk(paths, u(1))
+    mk(paths, u(2))
+    put_errors(paths, {u(1): {"kind": "other", "at": 0}, u(2): {"kind": "offline", "at": outbox_errors.MAX_AT}})
+    s = snap(paths)
+    assert s["sources"]["outbox_errors"] == "ok"
+    assert entry(s, u(1))["last_error"] == {"kind": "other", "at": "1970-01-01T00:00:00Z"}
+    assert entry(s, u(2))["last_error"] == {"kind": "offline", "at": "9999-12-31T23:59:59Z"}
+
+
+@pytest.mark.parametrize("ts", ["2026-02-30T00:00:00Z", "2027-13-01T00:00:00Z", "2027-01-15T24:00:00Z", "0000-01-01T00:00:00Z"])
+def test_c44_a_row_time_that_is_no_date_is_no_time_and_the_command_still_answers(paths, capsys, ts):
+    mk(paths, u(1))
+    put_errors(paths, {u(1): {"kind": "other", "at": NOW - 5}})
+    put_results(paths, [row(u(1), ts=ts)])
+    s, _ = both_modes(capsys)
+    e = entry(s, u(1))
+    assert e["last_attempt_at"] is None and e["last_error"] == {"kind": "other", "at": "2027-01-15T07:59:55Z"}
+    put_results(paths, [row(u(1), ts=ts, result="refused", code="occupied")])         # a refusal at no time says nothing
+    s, _ = both_modes(capsys)
+    assert entry(s, u(1))["last_error"] == {"kind": "other", "at": "2027-01-15T07:59:55Z"}
+    assert entry(s, u(1))["last_attempt_at"] is None
+
+
+def test_c44_a_directory_time_that_cannot_be_printed_is_null_and_the_command_still_answers(paths, capsys, monkeypatch):
+    class Folder:                                                                   # a file system keeps no such time; a stat could still say it
+        name = u(1)
+
+        def stat(self):
+            return type("St", (), {"st_mtime": 1e300})()
+    monkeypatch.setattr(store, "outbox_folders", lambda p: {u(1): Folder()})
+    s, _ = both_modes(capsys)
+    assert entry(s, u(1))["staged_at"] is None and entry(s, u(1))["id"] == f"agora:{u(1)}"
+
+
+def test_c44_the_helpers_give_none_not_an_error_for_a_moment_that_does_not_exist():
+    assert outbox_status._epoch("2026-02-30T00:00:00Z") is None and outbox_status._epoch("2027-01-15T08:00:00Z") == NOW
+    assert outbox_status._past(1e300) is None and outbox_status._past(-1e13) is None and outbox_status._past(NOW) == "2027-01-15T08:00:00Z"
+    assert not outbox_status._is_stamp("2026-02-30T00:00:00Z") and outbox_status._is_stamp("2027-01-15T08:00:00Z")
+
+
+# ---- C-49: a lease refusal is not an upload error ------------------------------------------------------------------
+
+def test_c49_a_lease_refused_id_is_not_written_into_the_file_when_the_same_batch_failed(paths, monkeypatch):
+    mk(paths, u(1))
+    mk(paths, u(2))
+    monkeypatch.setitem(publish.REFUSED, u(1), "occupied")
+    rec = publish_results.ResultRecorder(paths, background=False)
+    rec.begin([u(1), u(2)])
+    rec.failed(store.RateLimited(backoff.Hold(next_retry_at=NOW + 9, retry_after=9, consecutive=1, scope="default")))
+    rec.flush()
+    assert errors_file(paths)["entries"] == {u(2): {"kind": "rate-limited", "at": int(NOW)}}
+    last = {json.loads(l)["id"]: json.loads(l) for l in (paths.state / "publish-results.jsonl").read_text().splitlines()}
+    assert last[f"agora:{u(1)}"]["result"] == "refused" and last[f"agora:{u(2)}"]["result"] == "waiting"
+
+
+# ---- C-47: the text is one decision (`window_over`) and one newline --------------------------------------------------
+
+def test_c47_the_window_line_follows_the_snapshots_own_window_over_and_nothing_else(paths):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35.4)
+    s = snap(paths, now=NOW + 35.3)                                                 # both stamps are :36, the window is still open
+    assert s.window_over is False and "限流：下次 " in outbox_status.render_text(s)
+    s.window_over = True
+    assert "限流：窗已過（" in outbox_status.render_text(s)
+    s = snap(paths, now=NOW + 35.5)
+    assert s.window_over is True and "限流：窗已過（" in outbox_status.render_text(s)
+
+
+def test_c47_the_readme_says_both_limit_lines_and_what_a_set_aside_entry_is():
+    assert "限流：窗已過（<時刻>，連續 <n> 次），下次呼叫即可重試" in README and "限流：下次 <時刻> 連續 <n> 次" in README
+    assert "沒人持鎖且是一般 outbox 資料夾＝`staged`" in README and "沒人持鎖又沒有更具體的判定時是 `unknown`" in README
+    assert "改名、刪除或改型別要升 `v`" in README

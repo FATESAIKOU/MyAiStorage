@@ -41,13 +41,23 @@ _STAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
 
-def _past(t: float) -> str:
-    """A moment that has happened, to the second it fell in (a window still to come is `backoff.utc_stamp`)."""
-    return dt.datetime.fromtimestamp(math.floor(t), dt.timezone.utc).strftime(_STAMP_FORMAT)
+def _past(t: float) -> str | None:
+    """A moment that has happened, to the second it fell in (a window still to come is `backoff.utc_stamp`);
+    None when it is not a time that can be printed."""
+    try:
+        return dt.datetime.fromtimestamp(math.floor(t), dt.timezone.utc).strftime(_STAMP_FORMAT)
+    except (OverflowError, ValueError, OSError):
+        return None
 
 
-def _epoch(stamp: str) -> float:
-    return float(calendar.timegm(time.strptime(stamp, _STAMP_FORMAT)))
+def _epoch(stamp: str) -> float | None:
+    """Seconds since the epoch of a `YYYY-MM-DDTHH:MM:SSZ` stamp; None when no such moment exists (`2026-02-30`)."""
+    if not isinstance(stamp, str) or _STAMP.match(stamp) is None:
+        return None
+    try:
+        return float(calendar.timegm(time.strptime(stamp, _STAMP_FORMAT)))
+    except (ValueError, OverflowError):
+        return None
 
 
 def read_proc_locks() -> str | None:
@@ -113,18 +123,21 @@ def _results(paths) -> tuple[str, dict[str, dict]]:
 
 def _last_error(ulid: str, row: dict | None, errors: dict[str, dict]) -> dict | None:
     """C-44 (5): the last row says it when a lease refused it; otherwise the upload path's record, if not older."""
-    if row and row.get("result") == "refused" and row.get("code") in _REFUSED_KIND and _is_stamp(row.get("ts")):
-        return {"kind": _REFUSED_KIND[row["code"]], "at": row["ts"]}
+    row_ts = row.get("ts") if row else None
+    if row and row.get("result") == "refused" and row.get("code") in _REFUSED_KIND and _is_stamp(row_ts):
+        return {"kind": _REFUSED_KIND[row["code"]], "at": row_ts}
     found = errors.get(ulid)
     if found is None:
         return None
-    if row and _is_stamp(row.get("ts")) and found["at"] < _epoch(row["ts"]):
+    row_at = _epoch(row_ts) if row else None
+    if row_at is not None and found["at"] < row_at:
         return None                                        # an attempt after it said nothing went wrong: it is old
-    return {"kind": found["kind"], "at": _past(found["at"])}
+    at = _past(found["at"])
+    return None if at is None else {"kind": found["kind"], "at": at}
 
 
 def _is_stamp(value: object) -> bool:
-    return isinstance(value, str) and _STAMP.match(value) is not None
+    return isinstance(value, str) and _epoch(value) is not None
 
 
 def _number(value: float) -> float | int:
@@ -154,7 +167,7 @@ class Snapshot(dict):
 
 
 def snapshot(paths, *, wall: Callable[[], float] = time.time,
-             proc_locks: Callable[[], str | None] = read_proc_locks) -> dict:
+             proc_locks: Callable[[], str | None] = read_proc_locks) -> Snapshot:
     """The whole picture (C-44, C-45), read now; the clock and `/proc/locks` are injected."""
     now = wall()
     sources = {}
@@ -217,7 +230,7 @@ def _word(value: object) -> str:
     return (re.sub(r"\s+", "_", str(value)) or "-") if value is not None else "-"
 
 
-def render_text(snap: dict) -> str:
+def render_text(snap: Snapshot) -> str:
     """C-47: one fixed shape per line, `-` for null."""
     lines = [f"outbox: {len(snap['entries'])} 筆（快照 {snap['snapshot_at']}，可能已過期）"]
     up = snap["uploader"]
@@ -226,8 +239,7 @@ def render_text(snap: dict) -> str:
     if limit is not None:
         # the time the next write may go (D-g): the write timer, the same moment as a `retry-wait` entry's `next_retry`
         until, count = limit["write_not_before"], limit["consecutive"]
-        over = snap.window_over if isinstance(snap, Snapshot) else snap["snapshot_at"] >= until     # a plain dict: the stamps are all it has
-        if over:
+        if snap.window_over:
             lines.append(f"限流：窗已過（{until}，連續 {count} 次），下次呼叫即可重試")
         else:
             lines.append(f"限流：下次 {until} 連續 {count} 次")

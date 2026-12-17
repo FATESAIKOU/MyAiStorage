@@ -21,12 +21,13 @@ FILE = "outbox-errors.json"                  # relative to the state directory (
 VERSION = 1
 KINDS = ("deadline", "rate-limited", "offline", "other")
 MAX_BYTES = 1 << 20                          # a bigger file is not ours
+MAX_AT = 253_402_300_799                     # 9999-12-31T23:59:59Z: a later (or negative) "at" is not a time we could print
 
 
 def read(state_dir) -> tuple[str, dict[str, dict]]:
     """`(status, entries)`: status is `ok`, `missing` or `invalid`; anything but `ok` has no entries.
 
-    Opens the file for reading only. A wrong version, a wrong shape or an unreadable file is `invalid`
+    Opens the file for reading only. A wrong version, a wrong shape, a time out of range or an unreadable file is `invalid`
     (taken as no record), never repaired."""
     try:
         with open(Path(state_dir) / FILE, "rb") as f:
@@ -49,7 +50,7 @@ def read(state_dir) -> tuple[str, dict[str, dict]]:
             return "invalid", {}
         at = item.get("at")
         if (not isinstance(ulid, str) or item.get("kind") not in KINDS or isinstance(at, bool)
-                or not isinstance(at, (int, float)) or not math.isfinite(at)):
+                or not isinstance(at, (int, float)) or not math.isfinite(at) or not 0 <= at <= MAX_AT):
             return "invalid", {}
     return "ok", {ulid: {"kind": item["kind"], "at": item["at"]} for ulid, item in entries.items()}
 
