@@ -23,7 +23,7 @@ class Clock:
 
 
 def test_push_budget_setting_is_checked_only_for_push(monkeypatch):
-    args = SimpleNamespace(action='push')
+    args = SimpleNamespace(action='push', no_sync=False)
     monkeypatch.delenv(deadline.PUSH_ENV, raising=False)
     cli._prepare_deadlines(args, False)
     assert args.deadline.budget() == 240
@@ -33,7 +33,7 @@ def test_push_budget_setting_is_checked_only_for_push(monkeypatch):
     monkeypatch.setenv(deadline.PUSH_ENV, 'invalid')
     with pytest.raises(InputError):
         cli._prepare_deadlines(args, False)
-    cli._prepare_deadlines(SimpleNamespace(action='pull'), False)
+    cli._prepare_deadlines(SimpleNamespace(action='pull', no_sync=False), False)
 
 
 @pytest.mark.parametrize('value', ['0', '-1', 'nan', 'inf', '86401'])

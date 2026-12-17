@@ -1178,7 +1178,7 @@ CAPS = {"lease_v1": "best_effort", "pre_write_check": True, "min_ttl": 600, "max
         "writeback_sync_deadline_env": "AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS",
         "push_machine_readable_failures": True,
         "backoff_state_file": "rate-state.json", "backoff_scope": "per-state-dir",    # #744 PR-C0 C-39
-        "backoff_env": ["AGORA_BACKOFF_BASE_SECONDS", "AGORA_BACKOFF_MAX_SECONDS",
+        "backoff_env": ["AGORA_BACKOFF_BASE_SECONDS", "AGORA_BACKOFF_MAX_SECONDS", "AGORA_UPLOAD_YIELD_SECONDS",
                         "AGORA_RCLONE_RETRIES", "AGORA_RCLONE_LOW_LEVEL_RETRIES"]}
 CLI_CAPS = {"fork_command": True, "show_fingerprint_flag": True, "search_fingerprint_flag": True,
             "edit_expect_flags": True, "cas_conflict_exit_code": 6, "show_local_only_flag": True,

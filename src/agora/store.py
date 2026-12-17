@@ -764,9 +764,9 @@ def backoff_for(paths: Paths) -> "backoff.Backoff":
                            wall=now)
 
 
-def rate_hold(paths: Paths) -> "backoff.Hold | None":
-    """The back-off window of this state directory, if one is open now (C-35, C-54)."""
-    return backoff_for(paths).check()
+def rate_hold(paths: Paths, kind: backoff.Kind = "write") -> "backoff.Hold | None":
+    """The back-off window of this state directory for a call of `kind`, if one is open now (C-35, C-54, C-71)."""
+    return backoff_for(paths).check(kind)
 
 
 def classify(err: StoreError) -> str:
@@ -861,10 +861,13 @@ class Drive:
         deadline = self.deadline
         if deadline is not None and deadline.expired():     # C-3: before anything, rclone not started
             raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone"))
+        kind = remote_words.intent(args)     # C-29: what this call does decides which timer it waits for
         if not self.bypass_backoff:
-            hold = self.backoff.check()      # C-29: before folder_id(), whose mkdir/lsjson are calls too
+            hold = self.backoff.check(kind)      # before folder_id(), whose mkdir/lsjson are calls too
             if hold is not None:
                 raise RateLimited(hold)
+        if kind == "read":
+            self.backoff.touch_intent()          # C-36: a long read keeps its read-intent file fresh
         cmd = [self.rclone, "--config", str(self.conf), "--ask-password=false", *backoff.rclone_retry_flags()]
         if root:
             try:
@@ -894,7 +897,7 @@ class Drive:
             # C-56: what rclone said before it was stopped can still be a rate limit. Priority: the
             # command's deadline first (the record is still written), then RateLimited, then the plain timeout.
             tail = (timed_out.stderr or b"").decode("utf-8", "replace").strip()[-remote_words.TAIL_CHARS:]
-            hold = (self.backoff.failed(started_at=started_at, hint_seconds=backoff.parse_hint(tail))
+            hold = (self.backoff.failed(started_at=started_at, hint_seconds=backoff.parse_hint(tail), kind=kind)
                     if _rate_limited(-signal.SIGKILL, tail) else None)     # no rc of its own: any non-0/3
             if deadline is not None and deadline_is_limit:
                 raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone")) from None
@@ -918,7 +921,7 @@ class Drive:
             failure = StoreError(f"rclone {args[0]} 失敗（rc={proc.returncode}）：{tail}", returncode=proc.returncode)
             if _rate_limited(proc.returncode, tail):
                 # C-30: remember it first, so the next call - ours or another process's - waits
-                hold = self.backoff.failed(started_at=started_at, hint_seconds=backoff.parse_hint(tail))
+                hold = self.backoff.failed(started_at=started_at, hint_seconds=backoff.parse_hint(tail), kind=kind)
                 raise RateLimited(hold) from failure
             raise failure
         self.backoff.succeeded(started_at=started_at)

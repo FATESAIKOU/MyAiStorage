@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 
 from agora import backoff, publish_results, store
 from agora.deadline import Deadline
@@ -119,12 +120,28 @@ def _stop_if_limited(paths: store.Paths, hold=None) -> bool:
 
     `hold` is the one a `RateLimited` carried (C-70 ⑤): writing the record is best effort, so a
     window that was just opened may not be readable here."""
-    hold = hold or store.rate_hold(paths)
+    hold = hold or store.rate_hold(paths, "write")
     if hold is None:
         return False
     print(f"[agora] 遠端限流中，到 {_until(hold)} 再試；剩下 {len(_waiting(paths))} 筆留在 outbox",
           file=sys.stderr, flush=True)
     return True
+
+
+def _give_way_to_reads(paths: store.Paths, sleep=None) -> float:
+    """C-36: a read command is running, so wait a little before taking the upload lock; seconds waited.
+
+    Best effort and bounded: at most `AGORA_UPLOAD_YIELD_SECONDS` (0 turns it off) in steps of half a
+    second, looking again each time, so the wait ends the moment the last read does. Nothing is held
+    while it sleeps."""
+    bo = store.backoff_for(paths)
+    allowed = bo.config.yield_seconds
+    waited = 0.0
+    while waited < allowed and bo.reads_pending():
+        step = min(backoff.YIELD_STEP, allowed - waited)
+        (sleep or time.sleep)(step)
+        waited += step
+    return waited
 
 
 def process_trash_queue(paths: store.Paths, drive: store.Drive) -> None:
@@ -139,7 +156,7 @@ def process_trash_queue(paths: store.Paths, drive: store.Drive) -> None:
     up the ones behind it.
     """
     for ulid in sorted(store.queued_for_trash(paths)):
-        if store.rate_hold(paths) is not None:
+        if store.rate_hold(paths, "write") is not None:
             return                      # C-54: in a back-off window every purge would be refused; the rest wait quietly
         try:
             store.delete_session(paths, drive, ulid,
@@ -166,9 +183,13 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
     """
     paths = paths or store.Paths.from_env()
     print("[agora] 背景上傳開始", file=sys.stderr, flush=True)
+    if notices and (bad := backoff.background_warning()):   # C-38: the detached uploader cannot exit 1
+        print(bad, file=sys.stderr, flush=True)
     held = True       # F1: a run that never got the lock has no "剩下" to report
     limited = False
     while True:
+        if notices:
+            _give_way_to_reads(paths)       # C-36: only the detached uploader; inline and push are in someone's way already
         lock = store.hold_upload_lock(paths)
         if lock is None:
             # P8 / T7 F1: not a run of our own, so no start/finish pair that reads like
@@ -258,13 +279,13 @@ def start(paths: store.Paths | None = None, *, deadline: Deadline | None = None)
             return DEADLINE         # a swallowed per-call timeout left entries behind: same answer
         if not _waiting(paths):
             return FINISHED
-        return RATE_LIMITED if store.rate_hold(paths) is not None else FAILED     # C-72: inline, the window is why
+        return RATE_LIMITED if store.rate_hold(paths, "write") is not None else FAILED     # C-72: inline, the window is why
     paths.state.mkdir(parents=True, exist_ok=True)
     if not store.uploader_is_running(paths):
         _trim_log(paths)     # P7: rewriting the file under a running uploader loses lines
     elif _owner_differs(paths):
         return OWNER_MISMATCH    # #728 C-5: best effort; nothing is spawned, the entry stays in the outbox
-    hold = store.rate_hold(paths)    # C-60: after the owner check, so exit 7 still wins; before the Popen
+    hold = store.rate_hold(paths, "write")    # C-60: after the owner check, so exit 7 still wins; before the Popen
     if hold is not None:
         _say_limited_once(hold)
         return RATE_LIMITED

@@ -42,7 +42,7 @@ from pathlib import Path
 
 import jsonschema
 
-from agora import cas_edit
+from agora import backoff, cas_edit
 from agora import fork_ops
 from agora import header as h
 from agora import lease
@@ -172,6 +172,22 @@ def _upload_deadline_of(args):
         yield
     finally:
         _UPLOAD_DEADLINE.reset(token)
+
+
+@contextlib.contextmanager
+def _read_intent_of(args, paths: store.Paths):
+    """C-36: a command that reads Drive for a person says so, so the detached uploader gives way."""
+    reading = args.action == "show" or (args.action == "search" and args.strict and not args.no_sync)
+    with store.backoff_for(paths).read_intent() if reading else contextlib.nullcontext():
+        yield
+
+
+def _validate_backoff_env() -> None:
+    """C-38, C-31: a foreground command that calls Drive refuses a bad back-off or rclone-retry setting - before any IO."""
+    try:
+        backoff.validate_env()
+    except ValueError as e:
+        raise InputError(str(e)) from None
 
 
 def _upload_deadline() -> dl.Deadline | None:
@@ -329,7 +345,7 @@ def _uploaded(paths: store.Paths, ulid: str, *, deadline: dl.Deadline | None = N
         # C-60/C-72: the entry waits in the outbox and `start` said so. The machine line names it too;
         # a detached uploader that has not failed yet always answered 0 (data saved, just not sent),
         # an inline run that did not get through answers 3 like any other upload that did not.
-        hold = store.rate_hold(paths)
+        hold = store.rate_hold(paths, "write")
         if hold is not None:
             remote_exit.emit(store.RateLimited(hold), "upload", f"agora:{ulid}")
         if os.environ.get("AGORA_UPLOAD") == "inline":
@@ -3382,7 +3398,7 @@ def cmd_delete(args, paths: store.Paths) -> int:
         # Nothing queued means the uploader was only for the outbox (G4): say that.
         what = "移到 Drive 垃圾桶" if queued else "outbox 的上傳"
         if state == background.RATE_LIMITED:
-            hold = store.rate_hold(paths)
+            hold = store.rate_hold(paths, "write")
             if hold is not None:
                 remote_exit.emit(store.RateLimited(hold), "upload")    # C-72/C-73, as `_uploaded` does
         print(f"[agora] 背景上傳啟動失敗，{what}要等之後的指令", file=sys.stderr)
@@ -3950,8 +3966,9 @@ def cmd_migrate(argv: list[str]) -> int:
                      help="必保清單（repo 外的本機檔，一行一個 agora:<ULID> 或 <ULID>）；讀不進來就不給候選")
     args = parser.parse_args(argv)
     try:
+        _validate_backoff_env()
         report = migrate.inventory(store.Paths.from_env(), args.must_keep)
-    except migrate.MigrateError as e:
+    except (migrate.MigrateError, InputError) as e:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_INPUT
     except store.RemoteStop as e:           # C-33 (D): the listing was stopped; not a MigrateError, not exit 2
@@ -4051,6 +4068,8 @@ def _prepare_deadlines(args, cas: bool) -> None:
         store.rclone_call_limit(None)       # #777 C-8: every command may call Drive; a bad per-call limit is an input error here
     except store.StoreError as e:
         raise InputError(str(e)) from None
+    if args.action == "show" or not args.no_sync:   # `show --no-sync` still syncs (it only skips the index recovery)
+        _validate_backoff_env()             # C-38: the commands that never call Drive do not read these variables
     if args.action == "push":
         args.deadline = dl.from_env(dl.PUSH_ENV, dl.PUSH_DEFAULT)
     elif args.action == "show" and not args.no_sync:
@@ -4219,7 +4238,7 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_INPUT
     try:
-        with _held_stderr(held, cas), _upload_deadline_of(args):
+        with _held_stderr(held, cas), _upload_deadline_of(args), _read_intent_of(args, paths):
             # #608 C-19: a continue of exactly one Session names that record, so its refusal can
             # say why it is unsaved. Anything else passes no name (the same finish as before).
             report = _ulid_of(args.ids[0].rstrip(",")) if args.action in ("continue", "fork") and len(args.ids) == 1 else None
