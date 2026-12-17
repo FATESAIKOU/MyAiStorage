@@ -31,7 +31,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with store.terminal_may_be_gone():
-            store.sync(paths, throttle=True, warn=warn)
+            index = store.sync(paths, throttle=True, warn=warn)
+            offline = offline or index.offline_error is not None     # C-34 v2: a rate limit falls back too
     except KeyboardInterrupt:
         return 130
     except Exception as e:

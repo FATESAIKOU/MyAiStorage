@@ -141,9 +141,10 @@ def test_c54_the_trash_queue_stops_at_the_first_limit_and_keeps_the_rest_quiet(e
     pin(monkeypatch)
     fail_with(monkeypatch, "purge")
     capsys.readouterr()
-    background.process_trash_queue(paths, store.Drive(paths))
+    with pytest.raises(store.RateLimited):          # C1c (C-70 ⑤): the stop leaves; `background.run` ends the run with it
+        background.process_trash_queue(paths, store.Drive(paths))
     err = capsys.readouterr().err
-    assert err.count("移到 Drive 垃圾桶失敗") == 1                    # the one that was limited says so; the rest do not
+    assert err.count("移到 Drive 垃圾桶失敗") == 0                    # nobody says "failed": the limited one and the rest all wait
     assert len(_purges(env)) == 1
     assert store.queued_for_trash(paths) == set(queued)
     assert has_record()
@@ -211,13 +212,15 @@ def test_c55_a_window_makes_no_call_and_changes_nothing_and_the_exit_code_is_the
     fail_with(monkeypatch, "--config")
     limited = _send(monkeypatch, capsys, pending)
     assert has_record() and snapshot(paths, env) == before
-    assert limited[:2] == plain[:2], (plain, limited)
+    # C1c (C-72, C-33 (D)): the inline upload that did not get through because of a window says so
+    # (RATE_LIMITED, still exit-3 material for `_uploaded`), and `push` stops with 12 - C0 answered FAILED and 2
+    assert limited[:2] == (background.RATE_LIMITED, cli.EXIT_RATE_LIMITED), (plain, limited)
     # (3) inside the window: no rclone is started at all, and nothing but the back-off files is touched
     n = count(env)
     clear_failures(monkeypatch)
     inside = _send(monkeypatch, capsys, pending)
     assert count(env) == n and snapshot(paths, env) == before
-    assert inside[:2] == plain[:2], (plain, inside)
+    assert inside[:2] == limited[:2], (limited, inside)
     assert store.outbox_ulids(paths) == pending and store.queued_for_trash(paths) == {gone}      # no ULID was minted or lost
 
 
@@ -228,7 +231,8 @@ def test_c55_upload_batch_alone_in_a_window_does_nothing(env, monkeypatch):
     open_window()
     before = snapshot(paths, env)
     calls_before = (env.parent / "calls.log").exists()
-    store.upload_batch(store.Drive(paths), paths)
+    with pytest.raises(store.RateLimited):         # C1c (C-35 (c)): the batch stops with the stop, it does not swallow it
+        store.upload_batch(store.Drive(paths), paths)
     assert snapshot(paths, env) == before
     assert (env.parent / "calls.log").exists() == calls_before
 
@@ -303,8 +307,9 @@ def test_c58_the_uploaders_own_lease_look_is_gated(monkeypatch, tmp_path):
     _lease_window()
     n = len(_calls_in(folder))
     service = lease.Leases(store.Drive(store.Paths.from_env()))          # a Drive that does not bypass
-    row = service.inspect(folder.name)
-    assert row["state"] == "unknown" and len(_calls_in(folder)) == n
+    with pytest.raises(store.RateLimited):         # C1c (C-40): the stop goes on to the uploader (entry `waiting`), no "unknown" row
+        service.inspect(folder.name)
+    assert len(_calls_in(folder)) == n
 
 
 # ---- C-60: a save inside the window starts no uploader and answers as it always did ----------------------
@@ -357,13 +362,14 @@ def test_c60_another_owners_uploader_is_still_owner_mismatch_inside_the_window(e
         lock.close()
 
 
-def test_c60_inline_in_a_window_still_answers_failed(env, monkeypatch):
+def test_c60_inline_in_a_window_answers_rate_limited(env, monkeypatch):
+    """C-72: an inline run that stopped at a window is RATE_LIMITED (it was FAILED in C0); `_uploaded` makes it exit 3."""
     paths = store.Paths.from_env()
     _staged(paths)
     pin(monkeypatch)
     open_window()
     monkeypatch.setenv("AGORA_UPLOAD", "inline")
-    assert background.start(paths) == background.FAILED
+    assert background.start(paths) == background.RATE_LIMITED
 
 
 def test_c60_a_save_in_the_window_exits_zero_with_the_id_and_one_line(env, monkeypatch, spawned, capsys):

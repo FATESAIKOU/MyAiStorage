@@ -473,6 +473,8 @@ def _listing(paths: store.Paths) -> dict:
         raise MigrateError("這台還沒連過 Drive（沒有 folder id）；先跑一次一般指令（例如 agora search session）")
     try:
         listing = drive.list_sessions()
+    except store.RemoteStop:
+        raise                      # C-70: a stop is the command's answer (12), not "can't list"
     except store.StoreError as e:
         raise MigrateError(f"列不出 Drive 的檔案：{e}") from None
     if listing is None:

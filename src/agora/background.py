@@ -114,9 +114,12 @@ def _until(hold) -> str:
     return backoff.utc_stamp(hold.next_retry_at)
 
 
-def _stop_if_limited(paths: store.Paths) -> bool:
-    """C-54: the back-off window is open, so the uploader has nothing it may do: say so once and stop."""
-    hold = store.rate_hold(paths)
+def _stop_if_limited(paths: store.Paths, hold=None) -> bool:
+    """C-54: the back-off window is open, so the uploader has nothing it may do: say so once and stop.
+
+    `hold` is the one a `RateLimited` carried (C-70 ⑤): writing the record is best effort, so a
+    window that was just opened may not be readable here."""
+    hold = hold or store.rate_hold(paths)
     if hold is None:
         return False
     print(f"[agora] 遠端限流中，到 {_until(hold)} 再試；剩下 {len(_waiting(paths))} 筆留在 outbox",
@@ -183,10 +186,14 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
                 if limited := _stop_if_limited(paths):   # C-54: asked before and after each call to Drive,
                     break                                #   so a window that opens mid-run ends the run
                 drive = store.Drive(paths, deadline=deadline)
-                store.push_outbox(drive, paths, notices=notices)   # outbox first, then
-                if limited := _stop_if_limited(paths):
+                try:
+                    store.push_outbox(drive, paths, notices=notices)   # outbox first, then
+                    if limited := _stop_if_limited(paths):
+                        break
+                    process_trash_queue(paths, drive)   # the trash queue
+                except store.RateLimited as e:   # C-70 ⑤: the same end as a window seen before the call
+                    limited = _stop_if_limited(paths, e.hold)
                     break
-                process_trash_queue(paths, drive)   # the trash queue
                 if limited := _stop_if_limited(paths):
                     break
         finally:
@@ -249,7 +256,9 @@ def start(paths: store.Paths | None = None, *, deadline: Deadline | None = None)
             return DEADLINE
         if deadline is not None and deadline.expired() and _waiting(paths):
             return DEADLINE         # a swallowed per-call timeout left entries behind: same answer
-        return FINISHED if not _waiting(paths) else FAILED
+        if not _waiting(paths):
+            return FINISHED
+        return RATE_LIMITED if store.rate_hold(paths) is not None else FAILED     # C-72: inline, the window is why
     paths.state.mkdir(parents=True, exist_ok=True)
     if not store.uploader_is_running(paths):
         _trim_log(paths)     # P7: rewriting the file under a running uploader loses lines

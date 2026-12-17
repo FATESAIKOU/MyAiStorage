@@ -113,14 +113,14 @@ class DeadlineExceeded(RemoteStop):
         self.holder = holder              # who held the upload lock, when the wait for it ran out (#777 C-9)
 
 
-class RateLimited(StoreError):
-    """Drive said "too many requests", or this state directory already knows it did (#744 PR-C0, C-26).
+class RateLimited(RemoteStop):
+    """Drive said "too many requests", or this state directory already knows it did (#744, C-26).
 
-    A plain `StoreError` in C0, so every caller keeps the path it has for "Drive failed" - and that
-    is safe because of what this is not: `returncode` is always None (rclone's own status and words
-    stay in `__cause__`, never in the message), so no `rc == 3` or "directory not found" check can read
-    a rate limit as "it is not there" (C-53). Two sources, one type: the gate in `Drive._run` (no
-    rclone was started) and a run that was just limited (the record was written first).
+    A `RemoteStop` since C1c, so it leaves every place a `DeadlineExceeded` leaves (C-24, C-70) and
+    the command layer answers exit 12 (C-33). `returncode` is always None (rclone's own status and
+    words stay in `__cause__`, never in the message), so no `rc == 3` or "directory not found" check
+    can read a rate limit as "it is not there" (C-53). Two sources, one type: the gate in
+    `Drive._run` (no rclone was started) and a run that was just limited (the record was written first).
     """
 
     def __init__(self, hold: "backoff.Hold"):
@@ -770,9 +770,13 @@ def rate_hold(paths: Paths) -> "backoff.Hold | None":
 
 
 def classify(err: StoreError) -> str:
-    """"deadline" | "offline" | "not-found" | "other" - what a failed rclone run means."""
+    """"deadline" | "rate-limited" | "offline" | "not-found" | "other" - what a failed run means.
+
+    By type, not by words (C-23 v2): the words are read once, in `Drive._run`, which raises `RateLimited`."""
     if isinstance(err, DeadlineExceeded):
         return "deadline"
+    if isinstance(err, RateLimited):
+        return "rate-limited"
     text = str(err)
     if err.returncode == 3 or "directory not found" in text:
         return "not-found"
@@ -2528,10 +2532,10 @@ def _confirm_missing(paths: Paths, drive: Drive, index: Index, pending: list[str
             asked += 1
             try:
                 is_gone = really_gone(drive, ulid, say)
-            except RemoteStop:
-                # #744 C-5: a look that ran out of budget is a failed look (`there` None), never
-                # "not there": unmarked, the cursor stays, the next round asks again.
-                say(f"存在檢查 {ulid}：期限用完，當成看不到，留到下一輪")
+            except RemoteStop as stop:
+                # #744 C-5: a look that ran out of budget (or was refused by a rate limit) is a failed
+                # look (`there` None), never "not there": unmarked, the cursor stays, the next round asks again.
+                say(f"存在檢查 {ulid}：{'遠端限流中' if isinstance(stop, RateLimited) else '期限用完'}，當成看不到，留到下一輪")
                 break
             if is_gone:
                 index.add_missing([ulid])      # on disk before the next look; then the cursor
@@ -4425,8 +4429,16 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         if got == "busy":
             say("另一個 agora 正在列 Drive，這次用本機索引")
             return index
-        return _sync_round(paths, drive, index, kick=kick, strict=strict,
-                           strict_missing=strict_missing, say=say, deadline=deadline)
+        try:
+            return _sync_round(paths, drive, index, kick=kick, strict=strict,
+                               strict_missing=strict_missing, say=say, deadline=deadline)
+        except RateLimited as e:
+            if strict or strict_missing or deadline is not None or (drive is not None and drive.deadline is not None):
+                raise                    # C-34 v2: the one place a rate limit becomes "use the local index"
+            say(f"遠端限流中，改查本機索引（{backoff.utc_stamp(e.hold.next_retry_at)} 之後再試）")
+            index = Index(paths)         # what the round indexed before it was stopped is in
+            index.offline_error = e
+            return index
 
 
 def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, strict: bool,

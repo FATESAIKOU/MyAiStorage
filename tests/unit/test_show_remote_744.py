@@ -260,12 +260,14 @@ def test_c10_other_failure_is_exit_2(world, env, monkeypatch, run):
     assert code == cli.EXIT_ERROR and out == "" and marker_lines(err) == []
 
 
-def test_c10_rate_limit_words_stay_exit_2_in_this_version(world, env, monkeypatch, run):
+def test_c10_rate_limit_words_are_exit_12_with_one_marker_line(world, env, monkeypatch, run):
+    """C1c (C-33 (R), C-23 v2): a rate limit is exit 12 and its own marker line; it was a plain 2 until C1c."""
     (ulid,) = world(1)
     monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
     monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", "googleapi: Error 429: rateLimitExceeded")
     code, out, err = run("show", "session", _id(ulid), "--remote")
-    assert code == cli.EXIT_ERROR and marker_lines(err) == []
+    assert code == cli.EXIT_RATE_LIMITED == 12 and out == ""
+    assert len(marker_lines(err)) == 1 and marker_lines(err)[0].startswith(f"agora-rate-limited show-remote {_id(ulid)} next=")
 
 
 # ---- C-19 --------------------------------------------------------------------------------
