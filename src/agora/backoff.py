@@ -60,11 +60,11 @@ class BackoffConfig:
 _warned: set[str] = set()      # a bad setting is said once per process, not once per call
 
 
-def _warn_once(name: str, what: str) -> None:
+def _warn_once(name: str, what: str, prefix: str = "的值不合法，") -> None:
     if name in _warned:
         return
     _warned.add(name)
-    print(f"[agora] {name} 的值不合法，{what}", file=sys.stderr)
+    print(f"[agora] {name} {prefix}{what}", file=sys.stderr)
 
 
 def _number(name: str, low_open: float, high: float) -> float | None:
@@ -90,7 +90,7 @@ def _cap_from_env() -> float:
     except ValueError:
         value = math.nan
     if math.isfinite(value) and value > MAX_CAP:
-        _warn_once(CAP_ENV, f"超過上限 {int(MAX_CAP)}，改用上限")
+        _warn_once(CAP_ENV, "改用上限", f"超過上限 {int(MAX_CAP)}，")
         return MAX_CAP
     return _number(CAP_ENV, 0.0, MAX_CAP) or DEFAULT_CAP
 

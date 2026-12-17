@@ -411,12 +411,17 @@ def test_c38_c0_bad_backoff_numbers_mean_the_default(monkeypatch, capsys, name, 
     assert capsys.readouterr().err == f"[agora] {name} 的值不合法，改用預設\n"
 
 
+def test_hard_max_window_is_pinned_to_one_and_a_half_max_cap():
+    # The longest window a writer can write; changing either constant must be a deliberate edit of this line.
+    assert backoff.HARD_MAX_WINDOW_S == 1.5 * backoff.MAX_CAP
+
+
 @pytest.mark.parametrize("value", ["86401", "1e9"])
 def test_c38_c0_a_cap_above_the_limit_is_held_at_the_limit_and_said_once(monkeypatch, capsys, value):
     monkeypatch.setenv(backoff.CAP_ENV, value)
     assert backoff.config_from_env().cap == backoff.MAX_CAP
     backoff.config_from_env()
-    assert capsys.readouterr().err == f"[agora] {backoff.CAP_ENV} 的值不合法，超過上限 86400，改用上限\n"
+    assert capsys.readouterr().err == f"[agora] {backoff.CAP_ENV} 超過上限 86400，改用上限\n"
 
 
 def test_c38_c0_a_cap_that_is_not_a_number_is_still_the_default(monkeypatch, capsys):
