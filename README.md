@@ -308,13 +308,13 @@ memrecall index --role <id> --dry-run                              # 只列範�
 
 Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時，agora 把這件事記在 state 目錄的 `rate-state.json`（旁邊的 `rate-state.lock` 只是寫檔時的鎖），並在退避窗內暫停對 Drive 的呼叫：
 
-- 窗長從 5 秒起、連續被限流就加倍、最長 300 秒，再加最多一半的隨機抖動；窗內碰 Drive 的指令不啟動 rclone，快速失敗（結束碼與沒有這個機制時相同，沒有新的 exit code 與標記行），已存的 Session 留在 outbox，窗過了之後的下一個指令會送；背景上傳器遇到窗就結束，剩下的留在 outbox。
+- 窗長從 5 秒起、連續被限流就加倍、最長 300 秒，再加最多一半的隨機抖動；窗內碰 Drive 的指令不啟動 rclone，快速失敗：結束碼 **12**，並在 stderr 印一行 `agora-rate-limited <op> [<id>] next=<時刻>`（每個行程至多一行，取第一個）；已存的 Session 留在 outbox，窗過了之後的下一個指令會送；背景上傳器遇到窗就結束，剩下的留在 outbox。例外：`agora lease` 仍回 8（帶 `agora-lease-unverified`）、`import --session` 仍回 8（另多一行 `agora-rate-limited import-session`）；窗內的非 inline 存檔（例如 `import`）把 Session 存進 outbox 後結束碼是 0，並帶一行 `agora-rate-limited upload`，`AGORA_UPLOAD=inline` 的上傳被窗擋下則是 3。
 - `agora lease` 的指令不受窗擋住（租約要照時間續），但它們被限流時仍會記錄，其他呼叫因此退避。
 - 沒有被限流時，agora 的行為與沒有這個機制時一樣：不建檔、rclone 的參數不變。
 - `rate-state.json` 只是記錄，不是鎖：**刪掉這個檔就是重設**；它損壞、讀不到、屬於別的 OAuth client、或時間在遙遠的未來時，agora 不會擋你，也不會去修它。
 - 範圍：只管同一個 state 目錄。**共用同一個 OAuth client 時，Drive 的配額是所有使用者（所有機器、所有容器）共享的**，agora 只能在本機節制自己的呼叫，沒有辦法替其他機器分配額度；建議每個環境用自己專用的 OAuth client。
 - 環境變數（都是本機行程的設定；值不合法時當作沒設，並在 stderr 印一行）：`AGORA_BACKOFF_BASE_SECONDS`（起始窗長，預設 5）、`AGORA_BACKOFF_MAX_SECONDS`（上限，預設 300；超過 86400 會警告並用 86400）、`AGORA_RCLONE_RETRIES`（1～10）與 `AGORA_RCLONE_LOW_LEVEL_RETRIES`（1～20）——後兩個預設不設、不傳給 rclone；設了才會原樣加上 `--retries`／`--low-level-retries`，讓 rclone 在內部重試用光預算之前就放棄並回報限流。
-- 部分被限流時（同一個指令裡只有某幾次呼叫被限流），第一次限流之後的 Drive 呼叫會被擋，所以該指令可能比沒有退避時少做一些（`edit` 可能被拒、`delete` 的 Drive 那一半留在佇列）；不會遺失資料。
+- 部分被限流時（同一個指令裡只有某幾次呼叫被限流），第一次限流之後的 Drive 呼叫會被擋，所以該指令可能比沒有退避時少做一些：寫回前的同步被限流時，指令以本機索引繼續，但要再問 Drive 的那一步（例如 `fork`、`edit`、`merge`、`continue` 確認來源）若也被窗擋下，結束碼是 12 且沒有寫入（本機沒有來源 ID 時也是 12）；`delete` 的 Drive 那一半留在佇列等之後的指令（`AGORA_UPLOAD=inline` 時結束碼是 3 並帶一行 `agora-rate-limited upload`）；不會遺失資料。
 - 機器可讀的宣告在 `agora capabilities --json`：`backoff_state_file`、`backoff_scope`（`per-state-dir`）、`backoff_env`。
 
 ## 檔案放哪

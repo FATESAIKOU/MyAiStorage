@@ -915,3 +915,4 @@ def test_c72_a_delete_whose_inline_purge_was_limited_is_still_exit_3(world, env,
     assert code == cli.EXIT_IN_OUTBOX == 3, err
     assert store.queued_for_trash(paths) == {ulid} and not (paths.mirror / ulid).exists()
     assert "背景上傳啟動失敗" in err
+    one_marker(err, "upload")                                          # C-72: the machine line, exit code unchanged

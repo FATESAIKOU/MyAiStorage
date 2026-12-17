@@ -205,7 +205,7 @@ def _presync(paths: store.Paths, ids: list[str]) -> store.Index:
             raise
         remote_exit.emit(e, "presync")
         why = "被限流" if isinstance(e, store.RateLimited) else "超過期限"
-        print(f"[agora] 寫回前的同步{why}，沒有同步完；以本機索引繼續，寫回照常存入 outbox", file=sys.stderr)
+        print(f"[agora] 寫回前的同步{why}，沒有同步完；以本機索引繼續（只靠本機就能完成的寫回照常存入 outbox；還要問 Drive 的那一步若也被擋，指令會在那裡停下、不寫入）", file=sys.stderr)
         return index
 
 
@@ -3381,6 +3381,10 @@ def cmd_delete(args, paths: store.Paths) -> int:
         # as an upload that did not get through, and the next command starts it again.
         # Nothing queued means the uploader was only for the outbox (G4): say that.
         what = "移到 Drive 垃圾桶" if queued else "outbox 的上傳"
+        if state == background.RATE_LIMITED:
+            hold = store.rate_hold(paths)
+            if hold is not None:
+                remote_exit.emit(store.RateLimited(hold), "upload")    # C-72/C-73, as `_uploaded` does
         print(f"[agora] 背景上傳啟動失敗，{what}要等之後的指令", file=sys.stderr)
         return EXIT_IN_OUTBOX
     return EXIT_INPUT if (refused or skipped) else 0
