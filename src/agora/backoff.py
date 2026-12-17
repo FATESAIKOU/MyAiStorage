@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -128,6 +129,11 @@ def rclone_retry_flags() -> list[str]:
     return flags
 
 
+def utc_stamp(t: float) -> str:
+    """The second a window ends, rounded up, as `YYYY-MM-DDTHH:MM:SSZ`: the one formatter of every printed time (C-68)."""
+    return datetime.fromtimestamp(math.ceil(t), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @dataclass(frozen=True)
 class Hold:
     """The answer to「may we call now」when it is no."""
@@ -145,6 +151,7 @@ class StateView:
     consecutive: int
     last_at: float
     last_hint_seconds: float | None
+    cap: float | None = None           # the cap of the process that wrote it; None for a C0 record (C-63)
 
 
 def _is_number(value: object) -> bool:
@@ -177,8 +184,11 @@ def read_state(state_dir: Path) -> StateView | None:
         return None
     if hint is not None and not _is_number(hint):
         return None
+    cap = data.get("cap")
+    if "cap" in data and (not _is_number(cap) or not 0 < cap <= MAX_CAP):       # C-63: present but wrong voids it all
+        return None
     return StateView(scope=scope, next_retry_at=float(nxt), consecutive=count, last_at=float(last),
-                     last_hint_seconds=None if hint is None else float(hint))
+                     last_hint_seconds=None if hint is None else float(hint), cap=None if cap is None else float(cap))
 
 
 def scope_key(conf_path: Path) -> str:
@@ -188,18 +198,18 @@ def scope_key(conf_path: Path) -> str:
     and the id itself are never kept or printed.
     """
     try:
-        text = conf_path.read_text(encoding="utf-8", errors="replace")
+        with open(conf_path, encoding="utf-8", errors="replace") as conf:      # line by line, stopping at the id (C-68)
+            in_section = False
+            for line in conf:
+                stripped = line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    in_section = stripped == "[gdrive]"
+                elif in_section:
+                    key, sep, value = stripped.partition("=")
+                    if sep and key.strip() == "client_id" and value.strip():
+                        return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()[:8]
     except OSError:
-        return "default"
-    in_section = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            in_section = stripped == "[gdrive]"
-        elif in_section:
-            key, sep, value = stripped.partition("=")
-            if sep and key.strip() == "client_id" and value.strip():
-                return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()[:8]
+        pass
     return "default"
 
 
@@ -227,24 +237,26 @@ class Backoff:
                  | None = None, *, wall: Callable[[], float] = time.time,
                  rng: Callable[[], float] = random.random) -> None:
         self.state_dir = state_dir
-        self._scope = scope
-        self._config = config
+        # C-68: both are kept as callables of one fixed type and called the first time they are needed
+        self._scope_of: Callable[[], str] = scope if callable(scope) else (lambda: scope)
+        self._config_of: Callable[[], BackoffConfig] = (config_from_env if config is None else
+                                                        config if callable(config) else (lambda: config))
+        self._scope_value: str | None = None
+        self._config_value: BackoffConfig | None = None
         self.wall = wall
         self.rng = rng
 
     @property
     def scope(self) -> str:
-        if callable(self._scope):
-            self._scope = self._scope()
-        return self._scope
+        if self._scope_value is None:
+            self._scope_value = self._scope_of()
+        return self._scope_value
 
     @property
     def config(self) -> BackoffConfig:
-        if self._config is None:
-            self._config = config_from_env
-        if callable(self._config):
-            self._config = self._config()
-        return self._config
+        if self._config_value is None:
+            self._config_value = self._config_of()
+        return self._config_value
 
     def _valid(self, view: StateView | None, now: float) -> StateView | None:
         """The record if it may block now: right client, and not from the future (C-27).
@@ -277,7 +289,7 @@ class Backoff:
         hint = hint_seconds if hint_seconds is not None and math.isfinite(hint_seconds) and hint_seconds >= 0 else None
         with _locked(self.state_dir, create=True) as held:
             current = self._valid(read_state(self.state_dir), now)
-            if current is None or current.last_at < now - 2 * cfg.cap:
+            if current is None or current.last_at < now - 2 * (cfg.cap if current.cap is None else current.cap):
                 count = 1                                   # no record, or an old wave: start again
             elif current.last_at >= started_at:
                 count = current.consecutive                  # someone recorded it after we started: same wave
@@ -289,7 +301,7 @@ class Backoff:
             if current is not None:
                 nxt = max(nxt, current.next_retry_at)      # only ever later
             record = {"v": 1, "scope": self.scope, "next_retry_at": nxt, "consecutive": count,
-                      "last_at": now, "last_hint_seconds": hint}
+                      "last_at": now, "last_hint_seconds": hint, "cap": cfg.cap}
             if held:
                 _write(self.state_dir, record)
         return Hold(next_retry_at=nxt, retry_after=max(0, math.ceil(nxt - now)), consecutive=count, scope=self.scope)
