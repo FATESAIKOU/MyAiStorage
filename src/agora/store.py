@@ -81,7 +81,22 @@ class StoreError(RuntimeError):
         self.returncode = returncode
 
 
-class DeadlineExceeded(StoreError):
+class RemoteStop(StoreError):
+    """Remote work has to stop now, and nothing may be inferred from it (#744 C-24, C-25).
+
+    The one base of the stops, so a new kind needs no new `except` in front of every
+    `except StoreError`. `cli_op` / `cli_id` are what the command layer names the marker line by
+    (C-12); `tag` sets them and returns the error.
+    """
+    cli_op: str | None = None
+    cli_id: str | None = None
+
+    def tag(self, op: str, agora_id: str | None = None) -> "RemoteStop":
+        self.cli_op, self.cli_id = op, agora_id
+        return self
+
+
+class DeadlineExceeded(RemoteStop):
     """The command's single remote deadline ran out (#744 PR-B, C-5).
 
     A `StoreError`, so unaware callers still see "Drive failed" - which is exactly the
@@ -1095,7 +1110,7 @@ class Drive:
                 try:
                     _with_files_from(self, [f"{u}/session.md" for u in ulids], incoming,
                                      "copy", "gdrive:sessions", str(incoming), "--no-traverse")
-                except DeadlineExceeded:
+                except RemoteStop:
                     raise                # killed mid-transfer: nothing in here can be trusted
                 except StoreError as e:
                     failure = e          # rclone ended on its own: what it finished is whole
@@ -1983,7 +1998,7 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
         try:
             with drive.stage("列表"):
                 on_drive = drive.list_one(ulid)
-        except DeadlineExceeded:
+        except RemoteStop:
             raise
         except StoreError as e:
             if e.returncode == 3 or "directory not found" in str(e):
@@ -2203,7 +2218,7 @@ def _ids_of(drive: Drive, listing: "_Listing", ulids, say) -> dict[str, str]:
     if missing:
         try:
             extra = drive.folder_ids()
-        except DeadlineExceeded:
+        except RemoteStop:
             raise
         except StoreError as e:
             say(f"補查資料夾 ID 失敗：{e}")
@@ -2221,7 +2236,7 @@ def _listing_with_md5(drive: Drive):
     """
     try:
         return drive.list_sessions_with_ids()
-    except DeadlineExceeded:
+    except RemoteStop:
         raise                  # the budget is not "Drive cannot be listed": never hand it back as a value
     except StoreError as e:
         return e
@@ -2315,7 +2330,7 @@ def _look_at(drive: Drive, ulid: str, timeout: float | None) -> _Look:
     try:
         files = drive.list_one(ulid, timeout=timeout)
         return _Look(True, files, None, getattr(files, "mtimes", {}))
-    except DeadlineExceeded:
+    except RemoteStop:
         raise                       # #744 C-5: the command's budget is gone - not "failed", never "gone"
     except StoreError as e:
         # The fake says the same words with rc=1; a real rclone can answer either way.
@@ -2513,7 +2528,7 @@ def _confirm_missing(paths: Paths, drive: Drive, index: Index, pending: list[str
             asked += 1
             try:
                 is_gone = really_gone(drive, ulid, say)
-            except DeadlineExceeded:
+            except RemoteStop:
                 # #744 C-5: a look that ran out of budget is a failed look (`there` None), never
                 # "not there": unmarked, the cursor stays, the next round asks again.
                 say(f"存在檢查 {ulid}：期限用完，當成看不到，留到下一輪")
@@ -2661,7 +2676,7 @@ def _delete_batch(drive: Drive, paths: Paths, names: list[str]) -> None:
     """The segments this upload made obsolete, gone in one call (design B.5.5)."""
     try:
         _with_files_from(drive, names, paths.state, "delete", "gdrive:sessions")
-    except DeadlineExceeded:
+    except RemoteStop:
         raise
     except StoreError as e:
         warn(f"清掉舊的段失敗，下次再說：{e}")
@@ -3225,7 +3240,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         if staying:
             try:
                 found = drive.folder_ids()
-            except DeadlineExceeded:
+            except RemoteStop:
                 raise
             except StoreError as e:
                 say(f"讀資料夾 ID 失敗：{e}")
@@ -3324,7 +3339,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             say(f"{ulid} 上一輪送到一半時資料夾被別台刪掉又被我們重建，剛寫回去的資料夾已清掉")
             try:
                 drive._run("purge", f"gdrive:sessions/{ulid}")
-            except DeadlineExceeded:
+            except RemoteStop:
                 raise
             except StoreError as e:
                 # The old folder may still be there: rescuing now would leave X alive
@@ -3456,7 +3471,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 with drive.stage("copy raw"):
                     _copy_batch(drive, paths, segment_files, source=batch_dir)
                     drive.check_deadline()
-            except DeadlineExceeded:
+            except RemoteStop:
                 raise                  # #744 C-22: inline upload out of budget; entries stay in the outbox
             except StoreError as e:
                 say(f"段沒傳好，這一輪不傳 session.md：{e}")
@@ -3472,7 +3487,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 with drive.stage("copy session.md"):
                     _copy_batch(drive, paths, [f"{u}/session.md" for u in sessions],
                                 source=batch_dir)
-            except DeadlineExceeded:
+            except RemoteStop:
                 raise
             except StoreError as e:
                 say(f"session.md 沒傳好：{e}")
@@ -3575,7 +3590,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                     # `--stat` probe proved it is not there either). Read once per round.
                     try:
                         ids_after = drive.folder_ids()
-                    except DeadlineExceeded:
+                    except RemoteStop:
                         raise
                     except StoreError as e:
                         say(f"讀資料夾 ID 失敗：{e}")
@@ -3607,7 +3622,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 say(f"{ulid} copy 期間被別台刪掉，剛寫回去的資料夾已清掉")
                 try:
                     drive._run("purge", f"gdrive:sessions/{ulid}")
-                except DeadlineExceeded:
+                except RemoteStop:
                     raise
                 except StoreError as e:
                     # Same rule as the cross-round path: no purge, no rescue.
@@ -3638,7 +3653,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             continue
         try:
             now_md5, now_raw_name, now_raw = _entry_md5s(done, drive=drive)
-        except DeadlineExceeded:                     # #777 M-1: out of budget while comparing - it goes back as it was
+        except RemoteStop:                     # #777 M-1: out of budget while comparing - it goes back as it was
             _put_back(done, folder)
             raise
         except (OSError, h.HeaderError) as e:        # R1: one bad entry is not the round's end
@@ -4429,7 +4444,7 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
     guard = waiting_ulids(paths)
     try:
         remote = drive.list_sessions()
-    except DeadlineExceeded:
+    except RemoteStop:
         raise                          # #744 C-5 (1): not "offline", no fallback to the local index
     except StoreError as e:
         say(f"{OFFLINE_NOTE}，改查本機索引：{e}")
@@ -4485,7 +4500,7 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
             still_unfinished[u] = seen
             continue
         changed.append(u)
-    out_of_budget: DeadlineExceeded | None = None
+    out_of_budget: RemoteStop | None = None
     if len(changed) > 1:
         # One rclone run for all of them: each call costs seconds (docs/perf.md). The
         # threshold is on `need`, not `changed`: what the mirror already holds is not
@@ -4494,7 +4509,7 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
         try:
             drive.download_many(need, paths.mirror,
                                 {u: remote[u]["session.md"] for u in need})
-        except DeadlineExceeded as e:
+        except RemoteStop as e:
             # #744 C-5 (2): no per-file fallback after the budget is gone. What a bulk run's staging
             # copy already had right is in the mirror by now (C-6 (c)): the loop below indexes
             # exactly those - it fetches nothing - and the round raises once it has.
@@ -4512,7 +4527,7 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
             hdr, body = h.split_document(local.read_text(encoding="utf-8"))
             for warning in h.validate(hdr, strict_refs=False):
                 say(f"{ulid}：{warning}")
-        except DeadlineExceeded:
+        except RemoteStop:
             raise                      # #744 C-5 (3): not "unreadable, skip it"
         except (StoreError, h.HeaderError, UnicodeDecodeError) as e:
             say(f"{ulid} 讀不到，先跳過：{e}")
@@ -4655,12 +4670,12 @@ def delete_session(paths: Paths, drive: Drive, ulid: str, *, never_confirmed: bo
     # rclone purge on Drive honours drive.use_trash, which defaults to true.
     try:
         drive._run("purge", f"gdrive:sessions/{ulid}")
-    except DeadlineExceeded:
+    except RemoteStop:
         raise
     except StoreError as purge_error:
         try:
             remote = drive.list_sessions()
-        except DeadlineExceeded:
+        except RemoteStop:
             raise
         except StoreError as list_error:
             raise StoreError(f"{ulid}：purge 失敗（{purge_error}）；列表也失敗（{list_error}），"
@@ -4739,7 +4754,7 @@ def _ensure_segmented(paths: Paths, drive: Drive, ulid: str, raw: dict, *,
             try:
                 if missing:
                     drive.download_segments(ulid, missing, segdir)
-            except DeadlineExceeded:
+            except RemoteStop:
                 raise                   # #744 C-5: out of budget is not "the download failed, retry on a newer manifest"
             except StoreError as e:
                 failure = e
@@ -4778,7 +4793,7 @@ def _segments_gone(drive: Drive, ulid: str, names: list[str]) -> bool:
     """
     try:
         files = drive.list_one(ulid)
-    except DeadlineExceeded:
+    except RemoteStop:
         raise
     except StoreError:
         return False
@@ -4882,7 +4897,7 @@ def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> by
         segdir = Path(tmp)
         try:
             drive.download_segments(ulid, [name for name, _ in wanted], segdir)
-        except DeadlineExceeded:
+        except RemoteStop:
             raise
         except StoreError as e:
             if _segments_gone(drive, ulid, [name for name, _ in wanted]):

@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import fcntl
-import hashlib
 import importlib
 import inspect
 import io
@@ -36,6 +36,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -47,12 +48,16 @@ from agora import header as h
 from agora import lease
 from agora import orphan_guard
 from agora import private_tmp, publish, session_writeback
-from agora import store
+from agora import remote_exit, show_remote, store
 from agora import deadline as dl
 from agora.continue_shell import (CONTINUE_LOG, RoundChildDead, StartChildDead, _apply_diff,
                                   _reap_group, _round_child, _round_timeout, _start_child,
                                   _start_payload)
 from agora.errors import InputError
+from agora.exit_codes import (EXIT_AGENT_FAILED, EXIT_CAS_CONFLICT, EXIT_DEADLINE, EXIT_ERROR, EXIT_IN_OUTBOX,  # noqa: F401
+                              EXIT_INPUT, EXIT_LEASE_CONFLICT, EXIT_LEASE_UNVERIFIED, EXIT_LOCAL_ERROR,
+                              EXIT_LOCAL_MISS, EXIT_LOCKED, EXIT_RATE_LIMITED, EXIT_REMOTE_MISS,
+                              EXIT_REMOTE_OFFLINE)
 from agora.agents.codex import CODEX_CONTINUE_LATER, CODEX_MERGE_LATER
 from agora.agents.agy import AGY_CROSS_AGENT, AGY_HEADLESS_LATER, AGY_READ_ONLY
 from agora.agents.opencode import CONFIG_CONTENT_ENV, merge_config_content
@@ -61,20 +66,6 @@ from agora.agents.base import (NO_REPLY, Agent, AgentError, Exported, Launch, co
 
 AGENTS = ("opencode", "claude", "agy", "codex")
 TYPES = ("session",)
-EXIT_INPUT = 1       # cannot be done: unknown id, nothing to import, no ids (or a lone source that is already a merge), no --yes, has children
-EXIT_ERROR = 2       # header, Drive, agent or unexpected error (argparse usage errors are 2 too)
-EXIT_IN_OUTBOX = 3   # saved locally, not on Drive yet (N13)
-EXIT_LOCKED = 4      # this Session is being continued by another run (#54); not an input error
-EXIT_AGENT_FAILED = 5  # `continue`'s agent child died (#76); stderr has `agora-agent-failed rc=<code>`
-EXIT_CAS_CONFLICT = 6  # `edit --expect-*`: an expectation did not hold, nothing written (#684); stderr `agora-cas-conflict <id>`
-EXIT_LEASE_CONFLICT = 7  # #695 C-8: another machine holds the session, or the write was over a version that is gone; stderr `agora-lease-conflict <id>`
-EXIT_LEASE_UNVERIFIED = 8  # #695 C-8: the lease or the base could not be confirmed; nothing written; stderr `agora-lease-unverified <id>`
-EXIT_LOCAL_MISS = 9    # #744 C-4: `show --local-only`: no mirror document here (says nothing about the cloud); stderr `agora-local-miss <id>`
-EXIT_LOCAL_ERROR = 10  # #744 C-5: `show --local-only`: the local document is unreadable or inconsistent; stderr `agora-local-error <id>`
-EXIT_DEADLINE = 11     # #744 C-13: a remote read / write-back check ran out of its deadline (`agora-deadline …`)
-EXIT_RATE_LIMITED = 12  # reserved for PR-C (`agora-rate-limited`); not printed by this version
-EXIT_REMOTE_OFFLINE = 13  # #744 C-13: the remote cannot be reached (`agora-remote-offline`)
-EXIT_REMOTE_MISS = 14  # #744 C-13: the remote says there is no such session (`agora-remote-miss`)
 SEARCH_LEASE_LIMIT = 100  # #695 C-9: `search --strict` reads at most this many candidate leases
 #: `continue`'s agent child ended this way, but that is a goodbye, not a crash
 #: (#76): 130 is Ctrl-C and 143 is SIGTERM in the shell convention; -2 (SIGINT)
@@ -157,19 +148,9 @@ def _ulid_of(agora_id: str) -> str:
 # #744 PR-B: one deadline per command, one marker line when it runs out
 # ---------------------------------------------------------------------------
 
-def _deadline_marker(op: str, err, agora_id: str | None = None) -> None:
-    """`agora-deadline <op> [<id>] budget_seconds=<N> elapsed_seconds=<N>` (stderr, one line, no user text).
-
-    `op` is the command layer's own name for what ran out (C-12): show, show-remote, presync,
-    presync-strict, search-strict, lease or upload - never `DeadlineExceeded.op`, which is diagnostics."""
-    who = f"{agora_id} " if agora_id else ""
-    print(f"agora-deadline {op} {who}budget_seconds={int(err.budget)} elapsed_seconds={int(err.elapsed)}",
-          file=sys.stderr)
-
-
 def _remote_deadline() -> dl.Deadline:
     """A fresh read deadline (`AGORA_REMOTE_DEADLINE_SECONDS`, default 60), C-2."""
-    return dl.from_env(dl.REMOTE_ENV, dl.REMOTE_DEFAULT)
+    return dl.remote_from_env()
 
 
 def _writeback_deadline() -> dl.Deadline:
@@ -177,14 +158,27 @@ def _writeback_deadline() -> dl.Deadline:
     return dl.from_env(dl.WRITEBACK_SYNC_ENV, dl.WRITEBACK_SYNC_DEFAULT)
 
 
-#: Set by `_main` for the write-back commands of C-14 (A)/(B): only they give an inline upload a deadline (C-16).
-_UPLOAD_BUDGET = {"on": False}
+#: What an inline upload builds its deadline with (C-16): `args.upload_deadline`, which `_prepare_deadlines`
+#: sets for the write-back commands of C-14 (A)/(B) only. `_save` and `_uploaded` are called from a dozen
+#: places and tests pin their signatures, so `_main` carries it for the length of the dispatch (C-25 (b)).
+_UPLOAD_DEADLINE: contextvars.ContextVar[Callable[[], dl.Deadline] | None] = contextvars.ContextVar(
+    "agora_upload_deadline", default=None)
+
+
+@contextlib.contextmanager
+def _upload_deadline_of(args):
+    token = _UPLOAD_DEADLINE.set(getattr(args, "upload_deadline", None))
+    try:
+        yield
+    finally:
+        _UPLOAD_DEADLINE.reset(token)
 
 
 def _upload_deadline() -> dl.Deadline | None:
-    if not _UPLOAD_BUDGET["on"] or os.environ.get("AGORA_UPLOAD") != "inline":
+    build = _UPLOAD_DEADLINE.get()
+    if build is None or os.environ.get("AGORA_UPLOAD") != "inline":
         return None
-    return _writeback_deadline()
+    return build()
 
 
 def _kw(**kw) -> dict:
@@ -207,9 +201,9 @@ def _presync(paths: store.Paths, ids: list[str]) -> store.Index:
         index = store.Index(paths)
         absent = [i for i in ids if index.header(_ulid_of(i)) is None]
         if absent:
-            e.cli_op, e.cli_id = "presync", absent[0]
+            e.tag("presync", absent[0])
             raise
-        _deadline_marker("presync", e)
+        remote_exit.emit(e, "presync")
         print("[agora] 寫回前的同步超過期限，沒有同步完；以本機索引繼續，寫回照常存入 outbox", file=sys.stderr)
         return index
 
@@ -326,8 +320,8 @@ def _uploaded(paths: store.Paths, ulid: str, *, deadline: dl.Deadline | None = N
         if strict_deadline and budget is not None:
             raise store._deadline_error(budget, "復原")
         # The entry is still in the outbox, nothing was half-sent as done: exit 3, next command resends.
-        _deadline_marker("upload", store.DeadlineExceeded("", budget=budget.budget(), elapsed=budget.elapsed()),
-                         f"agora:{ulid}")
+        remote_exit.emit(store.DeadlineExceeded("", budget=budget.budget(), elapsed=budget.elapsed()),
+                         "upload", f"agora:{ulid}")
         store.say("[agora] 上傳超過期限，已存入 outbox，之後的指令會自動再送")
         return False
     if state in (background.STARTED, background.RATE_LIMITED):
@@ -450,7 +444,7 @@ def _lost_in_cloud(paths: store.Paths, agora_id: str, deadline: dl.Deadline | No
         return False
     try:
         remote = drive.list_sessions()
-    except store.DeadlineExceeded:
+    except store.RemoteStop:
         raise                      # #744 C-14 (iv): out of budget is not "it is not gone"
     except store.StoreError:
         return False
@@ -613,7 +607,7 @@ def cmd_search(args, paths: store.Paths) -> int:
     if drive is not None:
         try:
             listing = drive.list_sessions_with_ids()
-        except store.DeadlineExceeded:
+        except store.RemoteStop:
             raise                 # #744 C-17: out of budget is an exit 11, not "lock_authority null"
         except store.StoreError:
             listing = None
@@ -771,7 +765,7 @@ def _strict_lease(row: dict, ulid: str, drive: store.Drive, listing) -> None:
     if "lease.json" in (listing.get(ulid) or {}):
         try:
             holder = lease.read_holder(drive, ulid)
-        except store.DeadlineExceeded:
+        except store.RemoteStop:
             raise
         except (store.StoreError, OSError, ValueError, TypeError, RecursionError):
             row["lock_authority"] = None
@@ -865,7 +859,7 @@ def _report_refusal(paths: store.Paths, refusal: session_writeback.Refusal, agor
     explanation. Nothing was written. A locked refusal is the `LockedError` `main` already maps to 4."""
     ulid = _ulid_of(agora_id)
     if refusal.deadline is not None:
-        _deadline_marker("import-session", refusal.deadline, agora_id)
+        remote_exit.emit(refusal.deadline, "import-session", agora_id)
     if refusal.offline_rc is not None:
         print(f"agora-remote-offline {agora_id} rc={refusal.offline_rc}", file=sys.stderr)
     if refusal.kind == "locked":
@@ -1775,7 +1769,7 @@ def _write_target(paths: store.Paths, run: "_Run", *, check_drive: bool) -> tupl
             marked_gone = hdr is not None and not index.cloud_has(ulid)
             try:
                 store.sync(paths, kick=False, strict=True, **_kw(deadline=run.deadline))
-            except store.DeadlineExceeded:
+            except store.RemoteStop:
                 raise                                # #744 C-14 (i): out of budget never means "gone": write nothing
             except store.StoreError:
                 if marked_gone:
@@ -2621,7 +2615,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                 continue
             try:
                 saved, _, _ = _final_write(run, load_agent(record["agent"]))
-            except store.DeadlineExceeded as e:
+            except store.RemoteStop as e:
                 _restore_pending_name(run)
                 if strict_deadline:
                     e.op = "復原"
@@ -3203,7 +3197,7 @@ def _delete_sync(paths: store.Paths, ids: list[str]) -> store.Index:
     try:
         return store.sync(paths, kick=False, deadline=_remote_deadline())
     except store.DeadlineExceeded as e:
-        e.cli_op, e.cli_id = "presync-strict", ids[0]
+        e.tag("presync-strict", ids[0])
         raise
 
 
@@ -3406,7 +3400,7 @@ def cmd_edit(args, paths: store.Paths) -> int:
             index = store.sync(paths, throttle=False, kick=False, strict=True, strict_missing=True,
                                deadline=_remote_deadline())
         except store.DeadlineExceeded as e:
-            e.cli_op, e.cli_id = "presync-strict", agora_id   # C-14 (ii): not rewritten into a plain exit 2
+            e.tag("presync-strict", agora_id)   # C-14 (ii): not rewritten into a plain exit 2
             raise
         except store.StoreError as e:
             raise store.StoreError(f"CAS 預檢連不上 Drive，沒有寫入：{e}") from None
@@ -3505,7 +3499,7 @@ def cmd_show(args, paths: store.Paths) -> int:
         # without one this is exit 11 - never "not found", which needs a listing that came back whole.
         index = store.Index(paths)
         if index.header(_ulid_of(agora_id)) is None:
-            e.cli_op, e.cli_id = "show", agora_id
+            e.tag("show", agora_id)
             raise
         timed_out = e
     if index.header(_ulid_of(agora_id)) is None and index.offline_error is not None:
@@ -3523,7 +3517,7 @@ def cmd_show(args, paths: store.Paths) -> int:
 
     def done(code: int = 0) -> int:
         if timed_out is not None:
-            _deadline_marker("show", timed_out, agora_id)
+            remote_exit.emit(timed_out, "show", agora_id)
             print("[agora] 同步超過期限，顯示的是本機的版本", file=sys.stderr)
         return code
 
@@ -3546,119 +3540,8 @@ def cmd_show(args, paths: store.Paths) -> int:
 
 
 def cmd_show_remote(args) -> int:
-    """`agora show session <id> --remote` (#744 C-8..C-10): the remote's own session.md, nothing else.
-
-    Exactly two rclone calls - the folder's file list and one download - against the configured
-    root; no sync, no uploader, no recovery, no index or mirror write. A remote that cannot give a
-    sound answer is a coded exit, never a quiet fallback to the local copy."""
-    conflicts = [flag for flag, on in (("--local-only", args.local_only), ("--raw", args.raw),
-                                       ("--fingerprint", args.fingerprint), ("--json", args.json),
-                                       ("--strict", args.strict), ("--no-sync", args.no_sync)) if on]
-    if args.action != "show" or args.type != "session":
-        print("[agora] --remote 只和 show session 一起用", file=sys.stderr)
-        return EXIT_INPUT
-    if conflicts:
-        print(f"[agora] --remote 不能和 {'、'.join(conflicts)} 同用", file=sys.stderr)
-        return EXIT_INPUT
-    if len(args.ids) != 1:
-        print("[agora] show session --remote 要給恰好一個 session id", file=sys.stderr)
-        return EXIT_INPUT
-    raw_id = args.ids[0]
-    ulid = raw_id[len("agora:"):] if raw_id.startswith("agora:") else raw_id
-    if not store._ULID_NAME.fullmatch(ulid):
-        print("[agora] session id 格式不對（要 26 字元的 ULID，可加 agora: 前綴）", file=sys.stderr)
-        return EXIT_INPUT
-    agora_id = f"agora:{ulid}"
-    try:
-        d = _remote_deadline()
-    except InputError as e:
-        print(f"[agora] {e}", file=sys.stderr)
-        return EXIT_INPUT
-
-    def failed(code: int, marker: str, why: str) -> int:
-        print(marker, file=sys.stderr)
-        print(f"[agora] {why}", file=sys.stderr)
-        return code
-
-    def classified(e: store.StoreError) -> int:
-        kind = store.classify(e)
-        if kind == "deadline":
-            _deadline_marker("show-remote", e, agora_id)
-            print(f"[agora] 遠端取得超過期限：{e}", file=sys.stderr)
-            return EXIT_DEADLINE
-        if kind == "offline":
-            return failed(EXIT_REMOTE_OFFLINE,
-                          f"agora-remote-offline {agora_id} rc={e.returncode if e.returncode is not None else -1}",
-                          f"連不上 Drive：{e}")
-        if kind == "not-found":
-            return failed(EXIT_REMOTE_MISS, f"agora-remote-miss {agora_id}", "Drive 上沒有這個 session")
-        print(f"[agora] {e}", file=sys.stderr)
-        return EXIT_ERROR
-
-    try:
-        return _show_remote(args, agora_id, ulid, d, failed, classified)
-    except Exception as e:      # this mode maps its own errors: nothing falls through to `_main`'s catch-all
-        if os.environ.get("AGORA_DEBUG"):
-            raise
-        print(f"[agora] 非預期的錯誤：{type(e).__name__}: {e}（AGORA_DEBUG=1 看細節）", file=sys.stderr)
-        return EXIT_ERROR
-
-
-def _show_remote(args, agora_id: str, ulid: str, d: dl.Deadline, failed, classified) -> int:
-    paths = store.Paths.from_env()
-    drive = store.Drive(paths, deadline=d)
-    if drive.known_root() is None:
-        return failed(EXIT_ERROR, f"agora-remote-error {agora_id} reason=no-root",
-                      "這台機器還沒有 Drive 根目錄的設定（沒同步過）；--remote 不建立也不探索根目錄")
-
-    def unusable(reason: str, why: str) -> int:
-        return failed(EXIT_ERROR, f"agora-remote-error {agora_id} reason={reason}", why)
-
-    try:
-        files = drive.list_one(ulid)
-        if "session.md" not in files:
-            return unusable("unfinished", "遠端的資料夾裡沒有 session.md（還沒寫完或已不完整）")
-        with tempfile.TemporaryDirectory(prefix="agora-remote-") as tmp:    # mkdtemp: 0700, ours alone
-            local = Path(tmp) / "session.md"
-            drive.download(ulid, "session.md", local)
-            data = local.read_bytes()
-    except store.StoreError as e:
-        return classified(e)
-    except OSError as e:
-        print(f"[agora] 暫存檔錯誤：{e}", file=sys.stderr)
-        return EXIT_ERROR
-    remote_md5 = hashlib.md5(data).hexdigest()
-    if remote_md5 != files["session.md"]:
-        return unusable("md5-mismatch", "下載的 session.md 與遠端列表的 md5 不符")
-    try:
-        hdr, body = h.split_document(data.decode("utf-8"))
-        if hdr.get("id") != agora_id:
-            raise h.HeaderError("id mismatch")
-        h.validate(hdr, strict_refs=False)
-    except Exception:         # UnicodeDecodeError, HeaderError, a YAML error: all "unreadable"
-        return unusable("unreadable", "遠端的 session.md 讀不懂或 id 不符")
-    if store.raw_state(h.agora_of(hdr).get("raw"), files) is False:     # the very test `sync` uses (unfinished)
-        return unusable("unfinished", "遠端的 raw 不在或 md5 不符（還沒寫完）")
-    text = h.dump_document(hdr, body)
-    print(f"agora-remote-status {agora_id} remote_md5={remote_md5} in_outbox={_local_outbox_state(paths, ulid)}",
-          file=sys.stderr)
-    sys.stdout.write(text)
-    return 0
-
-
-def _local_outbox_state(paths: store.Paths, ulid: str) -> str:
-    """#744 C-7: yes|no|unknown for this ULID in the outbox. No rename, no lock."""
-    try:
-        # Read-only by construction (`outbox_folders` never renames or repairs): glob/iterdir/exists only.
-        if ulid in store.outbox_folders(paths):
-            return "yes"
-        # Conservative (C-7): any recognisable entry/staging/restore/send shape of this ULID counts.
-        if not paths.outbox.exists():
-            return "no"
-        names = {ulid, f".tmp-{ulid}", f".old-{ulid}", f".done-{ulid}"}
-        return "yes" if any(p.name in names for p in paths.outbox.iterdir()) else "no"
-    except OSError:
-        return "unknown"
+    """`agora show session <id> --remote` (#744 C-8..C-10); the body lives in `show_remote`."""
+    return show_remote.cmd_show_remote(args)
 
 
 def _local_status_line(paths: store.Paths, agora_id: str, ulid: str) -> str:
@@ -3669,7 +3552,7 @@ def _local_status_line(paths: store.Paths, agora_id: str, ulid: str) -> str:
         shown = "future"
     else:
         shown = str(int(age))
-    in_outbox = _local_outbox_state(paths, ulid)
+    in_outbox = show_remote.local_outbox_state(paths, ulid)
     if in_outbox in ("yes", "unknown"):
         print(f"[agora] 這個 session 可能有未上傳的本機版本（in_outbox={in_outbox}）", file=sys.stderr)
     return f"agora-local-status {agora_id} sync_age_seconds={shown} in_outbox={in_outbox}"
@@ -4133,7 +4016,7 @@ def _prepare_deadlines(args, cas: bool) -> None:
     fresh, where they are used: their budget starts at that step, not here.
     """
     args.deadline = None
-    _UPLOAD_BUDGET["on"] = args.action in _WRITEBACK_ACTIONS
+    args.upload_deadline = _writeback_deadline if args.action in _WRITEBACK_ACTIONS else None
     try:
         store.rclone_call_limit(None)       # #777 C-8: every command may call Drive; a bad per-call limit is an input error here
     except store.StoreError as e:
@@ -4150,7 +4033,7 @@ def _prepare_deadlines(args, cas: bool) -> None:
         _remote_deadline()                                       # validate only
     if args.action == "import" and args.session is not None:
         _remote_deadline()                                       # #826: the Drive checks of --session; validate only
-    if _UPLOAD_BUDGET["on"] and os.environ.get("AGORA_UPLOAD") == "inline":
+    if args.upload_deadline is not None and os.environ.get("AGORA_UPLOAD") == "inline":
         _writeback_deadline()                                    # the inline upload's own budget
 
 
@@ -4196,7 +4079,6 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     publish.REFUSED.clear()              # #695 C-8: what this command refused, not what an earlier one did
-    _UPLOAD_BUDGET["on"] = False         # #744 C-16: only `_prepare_deadlines` turns it on, per command
     if argv and argv[0] == "lease":
         from agora import lease_cli
         return lease_cli.main(argv[1:])
@@ -4230,7 +4112,7 @@ def _main(argv: list[str] | None = None) -> int:
         return cmd_show_local_only(args)
     if args.remote:
         # #744 PR-B C-8: the same early seam - it asks Drive for one session and touches nothing here.
-        return cmd_show_remote(args)
+        return show_remote.cmd_show_remote(args)
     if args.type != "session":
         print(f"[agora] {args.action} 的型態要寫 session，例如 agora {args.action} session", file=sys.stderr)
         return EXIT_INPUT
@@ -4306,7 +4188,7 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_INPUT
     try:
-        with _held_stderr(held, cas):
+        with _held_stderr(held, cas), _upload_deadline_of(args):
             # #608 C-19: a continue of exactly one Session names that record, so its refusal can
             # say why it is unsaved. Anything else passes no name (the same finish as before).
             report = _ulid_of(args.ids[0].rstrip(",")) if args.action in ("continue", "fork") and len(args.ids) == 1 else None
@@ -4349,8 +4231,7 @@ def _main(argv: list[str] | None = None) -> int:
         return EXIT_INPUT
     except store.DeadlineExceeded as e:
         # C-13: the command's remote budget ran out where nothing could carry on without it.
-        _deadline_marker(getattr(e, "cli_op", None) or _default_deadline_op(args), e,
-                         getattr(e, "cli_id", None) or _default_deadline_id(args))
+        code = remote_exit.emit(e, _default_deadline_op(args), _default_deadline_id(args))
         if args.action == "push":
             try:
                 count = str(len(store.outbox_folders(paths)))
@@ -4360,7 +4241,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(f"[agora] push 期限用完：階段 {e.op or '本機處理'}，outbox {count} 筆，已過 {int(e.elapsed)} 秒{holder}", file=sys.stderr)
         else:
             print(f"[agora] 遠端期限用完，沒有完成（{e}）", file=sys.stderr)
-        return EXIT_DEADLINE
+        return code
     except (h.HeaderError, store.StoreError, AgentError) as e:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_ERROR

@@ -19,14 +19,8 @@ from dataclasses import dataclass
 from agora import header as h
 from agora import lease, publish, store
 from agora.agents.base import Agent, AgentError, Exported, content_turn_count, turns_of
-
-# The exit codes of `cli` (EXIT_INPUT, EXIT_LOCKED, EXIT_LEASE_CONFLICT, EXIT_LEASE_UNVERIFIED,
-# EXIT_REMOTE_MISS); `cli` cannot be imported from here, a test pins that they agree.
-EXIT_INPUT = 1
-EXIT_LOCKED = 4
-EXIT_LEASE_CONFLICT = 7
-EXIT_LEASE_UNVERIFIED = 8
-EXIT_REMOTE_MISS = 14
+from agora.exit_codes import (EXIT_INPUT, EXIT_LEASE_CONFLICT, EXIT_LEASE_UNVERIFIED, EXIT_LOCKED,  # noqa: F401
+                              EXIT_REMOTE_MISS)
 
 #: The marker line of the refusals that are not a lease answer (the lease ones use `agora-lease-*`).
 REFUSED_MARKER = "agora-writeback-refused"
