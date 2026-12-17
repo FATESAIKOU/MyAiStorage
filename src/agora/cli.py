@@ -3526,7 +3526,7 @@ def _edit_in_editor(old: dict) -> dict:
 
 def cmd_show(args, paths: store.Paths) -> int:
     agora_id = _the_id(args)
-    d = getattr(args, "deadline", None)        # `_main` built it before the recovery (C-21)
+    d = getattr(args, "deadline", None)        # `_main` built it before the recovery (C-21); None for --no-sync
     timed_out: store.RemoteStop | None = None
     try:
         index = _sync_for(paths, [agora_id], deadline=d, kick=False if d is not None else True)
@@ -4072,7 +4072,7 @@ def _prepare_deadlines(args, cas: bool) -> None:
         _validate_backoff_env()             # C-38: the commands that never call Drive do not read these variables
     if args.action == "push":
         args.deadline = dl.from_env(dl.PUSH_ENV, dl.PUSH_DEFAULT)
-    elif args.action == "show":
+    elif args.action == "show" and not args.no_sync:
         args.deadline = _remote_deadline()
     elif args.action == "search" and args.strict and not args.no_sync:
         args.deadline = _remote_deadline()
