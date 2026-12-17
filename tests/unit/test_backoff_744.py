@@ -82,7 +82,7 @@ def test_c27_record_is_one_object_with_mode_0600(tmp_path):
     path = tmp_path / "state" / backoff.STATE_FILE
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert json.loads(path.read_text()) == {"v": 1, "scope": "default", "next_retry_at": NOW + 12.5,
-                                            "consecutive": 1, "last_at": NOW, "last_hint_seconds": 12.5}
+                                            "consecutive": 1, "last_at": NOW, "last_hint_seconds": 12.5, "cap": CAP}
     assert sorted(p.name for p in (tmp_path / "state").iterdir()) == sorted([backoff.LOCK_FILE, backoff.STATE_FILE])
 
 

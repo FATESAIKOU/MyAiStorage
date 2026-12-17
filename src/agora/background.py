@@ -12,13 +12,11 @@ Nothing it does reaches the terminal that started it: its output goes to
 
 from __future__ import annotations
 
-import math
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
 
-from agora import publish_results, store
+from agora import backoff, publish_results, store
 from agora.deadline import Deadline
 
 LOG_MAX = 1 << 20            # above this the log starts again when the next one starts
@@ -113,7 +111,7 @@ def _waiting(paths: store.Paths) -> set[tuple[str, str | None]]:
 
 
 def _until(hold) -> str:
-    return datetime.fromtimestamp(math.ceil(hold.next_retry_at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return backoff.utc_stamp(hold.next_retry_at)
 
 
 def _stop_if_limited(paths: store.Paths) -> bool:

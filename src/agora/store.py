@@ -36,7 +36,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from agora import backoff
+from agora import backoff, remote_words
 from agora import header as h
 from agora.deadline import Deadline
 
@@ -109,8 +109,7 @@ class RateLimited(StoreError):
     """
 
     def __init__(self, hold: "backoff.Hold"):
-        when = datetime.fromtimestamp(math.ceil(hold.next_retry_at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        super().__init__(f"遠端限流中，{when} 之後再試")
+        super().__init__(f"遠端限流中，{backoff.utc_stamp(hold.next_retry_at)} 之後再試")
         self.hold = hold
 
 
@@ -739,11 +738,9 @@ def _stop_group(proc: "subprocess.Popen[bytes]") -> None:
     proc.wait()
 
 
-#: C-11: stderr words that say the network itself is unreachable (U-4: unverified against a
-#: real rclone; a word not here classifies as "other" rather than being guessed). Rate-limit
-#: words are deliberately absent: they stay "other" until PR-C.
-OFFLINE_WORDS = ("no such host", "network is unreachable", "connection refused", "dial tcp",
-                 "i/o timeout", "tls handshake timeout")
+OFFLINE_WORDS = remote_words.OFFLINE_WORDS      # C-69: the tables live in `remote_words`; read here at call time
+RATE_WORDS = remote_words.RATE_WORDS
+NOT_RATE_WORDS = remote_words.NOT_RATE_WORDS
 
 
 def backoff_for(paths: Paths) -> "backoff.Backoff":
@@ -764,34 +761,14 @@ def classify(err: StoreError) -> str:
     text = str(err)
     if err.returncode == 3 or "directory not found" in text:
         return "not-found"
-    if err.returncode not in (None, 0):
-        low = text.lower()
-        if any(word in low for word in OFFLINE_WORDS):
-            return "offline"
+    if remote_words.offline(err.returncode, text, OFFLINE_WORDS):
+        return "offline"
     return "other"
 
 
-#: C-61: stderr words that say Drive is limiting the rate (unverified against a real rclone: the
-#: words come from the API's own error names). Not in `classify`, which keeps filing them under
-#: "other" until PR-C1; only `Drive._run` reads these, to decide whether to back off.
-RATE_WORDS = ("ratelimitexceeded", "rate_limit_exceeded", "rate limit exceeded", "too many requests",
-              "error 429", "http 429", "status code 429", "quota exceeded for quota metric")
-#: Quota words that mean waiting will not help: never a back-off.
-NOT_RATE_WORDS = ("storagequotaexceeded", "downloadquotaexceeded", "dailylimitexceeded")
-
-
 def _rate_limited(returncode: int, stderr_tail: str) -> bool:
-    """C-61: a failed rclone run that Drive answered with a rate limit, and with nothing else.
-
-    Not found (rc=3, "directory not found") wins; so do the offline words, so a message that says both
-    stays "offline" as `classify` has it; so do the quota words that waiting cannot fix.
-    """
-    if returncode == 0 or returncode == 3:
-        return False
-    low = stderr_tail.lower()
-    if "directory not found" in low or any(word in low for word in OFFLINE_WORDS + NOT_RATE_WORDS):
-        return False
-    return any(word in low for word in RATE_WORDS)
+    """C-61: Drive answered with a rate limit and nothing else (the rules are `remote_words.rate_limited`)."""
+    return remote_words.rate_limited(returncode, stderr_tail, offline_words=OFFLINE_WORDS)
 
 
 class _Files(dict):
@@ -815,7 +792,7 @@ class Drive:
         self.paths = paths
         self.deadline = deadline
         self.bypass_backoff = bypass_backoff     # `agora lease` still calls Drive in a back-off window (C-58)
-        self.created_at = now()
+        self.created_at = now() if bypass_backoff else None     # C-66: a plain `Drive` never reads the clock here
         self.rclone = os.environ.get("AGORA_RCLONE", "rclone")
         self.conf = paths.config / "rclone.conf"
         self.settings_file = paths.config / "config.json"
@@ -911,11 +888,11 @@ class Drive:
                 err = proc.stderr.decode("utf-8")   # a failed run must be readable too (#634 C-3)
             except UnicodeDecodeError:
                 raise StoreError(_UNREADABLE_REPLY) from None
-            failure = StoreError(f"rclone {args[0]} 失敗（rc={proc.returncode}）：{err.strip()[-300:]}",
-                                 returncode=proc.returncode)
-            if _rate_limited(proc.returncode, err.strip()[-300:]):
+            tail = err.strip()[-remote_words.TAIL_CHARS:]       # C-67: classify and hint read the same text
+            failure = StoreError(f"rclone {args[0]} 失敗（rc={proc.returncode}）：{tail}", returncode=proc.returncode)
+            if _rate_limited(proc.returncode, tail):
                 # C-30: remember it first, so the next call - ours or another process's - waits
-                hold = self.backoff.failed(started_at=started_at, hint_seconds=backoff.parse_hint(err))
+                hold = self.backoff.failed(started_at=started_at, hint_seconds=backoff.parse_hint(tail))
                 raise RateLimited(hold) from failure
             raise failure
         self.backoff.succeeded(started_at=started_at)
