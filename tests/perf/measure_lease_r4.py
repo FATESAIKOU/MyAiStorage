@@ -1027,6 +1027,9 @@ def _clear_rate_state(state: Path) -> None:
     A 403/429 stop writes ``rate-state.json`` there and `agora delete` is gated by it, which
     would leave the sessions this run created on Drive. The directory is this run's, empty at
     the start; deleting the file is the documented reset. One delete call follows, as before.
+
+    This deliberately bypasses the C-37 gate for that single cleanup call (the script owns the
+    sessions it created); if Drive still refuses, they stay on Drive and show up in ``residue``.
     """
     from agora import backoff
     (state / backoff.STATE_FILE).unlink(missing_ok=True)
