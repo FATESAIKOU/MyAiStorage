@@ -100,7 +100,9 @@ whose arguments contain <text> (or any of several, comma-separated) sleeps <n> s
 FAKE_RCLONE_FAIL). FAKE_RCLONE_DELAY_AFTER=<k> lets the first k matching calls through
 first (counted in $FAKE_REMOTE/../delay.count); FAKE_RCLONE_DELAY_COUNT=<n> delays only n calls. FAKE_RCLONE_SPAWN_CHILD=<path> starts a
 grandchild that sleeps for minutes and writes both pids to <path> (`<pid> <child pid>`);
-FAKE_RCLONE_IGNORE_TERM=1 makes the call ignore SIGTERM, so only KILL stops it.
+FAKE_RCLONE_DELAY_STDERR=<text> prints <text> on stderr (flushed) right before a matching call sleeps, so a
+timeout has something partial to read (#744 C1e, C-56). FAKE_RCLONE_DELAY_PID=<path> writes the delayed call's
+pid there before it sleeps. FAKE_RCLONE_IGNORE_TERM=1 makes the call ignore SIGTERM, so only KILL stops it.
 FAKE_RCLONE_PARTIAL_HANG=<text>: a `copyto`/`copy` whose arguments contain <text> writes half
 of the file to its destination and then hangs (what a killed transfer leaves behind).
 FAKE_RCLONE_BULK_PARTIAL_HANG=1 makes FAKE_RCLONE_BULK_PARTIAL hang instead of exiting 1.
@@ -170,10 +172,14 @@ def _pre_call_hooks(argv):
         first = int(os.environ.get("FAKE_RCLONE_DELAY_AFTER", "0"))
         count = int(os.environ.get("FAKE_RCLONE_DELAY_COUNT", "0"))      # 0: every matching call from `first` on
         if seen >= first and (not count or seen < first + count):
+            if os.environ.get("FAKE_RCLONE_DELAY_PID"):         # the delayed call's own pid, for a test to stop it
+                Path(os.environ["FAKE_RCLONE_DELAY_PID"]).write_text(str(os.getpid()))
             ready = os.environ.get("FAKE_RCLONE_READY_FIFO")
             if ready:
                 with open(ready, "w") as fifo:
                     fifo.write("ready\n")
+            if os.environ.get("FAKE_RCLONE_DELAY_STDERR"):      # say it first, then hang (#744 C-56)
+                print(os.environ["FAKE_RCLONE_DELAY_STDERR"], file=sys.stderr, flush=True)
             time.sleep(float(os.environ.get("FAKE_RCLONE_DELAY_SECONDS", "0")))
 
 if os.environ.get("FAKE_RCLONE_HOLD") and "lsjson" in sys.argv[1:] and "-R" in sys.argv[1:]:
