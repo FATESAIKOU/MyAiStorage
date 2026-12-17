@@ -3391,16 +3391,18 @@ def cmd_delete(args, paths: store.Paths) -> int:
         print(f"[agora] 跳過 {len(skipped)} 個正在接續的：{'、'.join(skipped)}；"
               f"等它{'們' if many else ''}結束再重跑同一個指令"
               f"（要連它{'們' if many else ''}一起刪就加上 --force --yes）", file=sys.stderr)
+    if state == background.RATE_LIMITED:
+        # C-72/C-73, as `_uploaded` does; no id: one delete names several. A detached run that a window
+        # stopped still answers 0 below (C-60 said it), but the machine line is there too (§8 Q-1).
+        hold = store.rate_hold(paths, "write")
+        if hold is not None:
+            remote_exit.emit(store.RateLimited(hold), "upload")
     if state == background.FAILED or (state == background.RATE_LIMITED and os.environ.get("AGORA_UPLOAD") == "inline"):
         # (An inline run that a window stopped is FAILED's old answer, C-72: exit 3 as before.)
         # The Drive half is queued and safe, but nobody is going to do it now. Same exit
         # as an upload that did not get through, and the next command starts it again.
         # Nothing queued means the uploader was only for the outbox (G4): say that.
         what = "移到 Drive 垃圾桶" if queued else "outbox 的上傳"
-        if state == background.RATE_LIMITED:
-            hold = store.rate_hold(paths, "write")
-            if hold is not None:
-                remote_exit.emit(store.RateLimited(hold), "upload")    # C-72/C-73, as `_uploaded` does
         print(f"[agora] 背景上傳啟動失敗，{what}要等之後的指令", file=sys.stderr)
         return EXIT_IN_OUTBOX
     return EXIT_INPUT if (refused or skipped) else 0

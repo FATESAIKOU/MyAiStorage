@@ -33,7 +33,7 @@ def marker(op: str, err: store.StoreError, agora_id: str | None = None) -> str:
     """The one marker line of `err` (stderr, no user text, no rclone words)."""
     who = f"{agora_id} " if agora_id else ""
     if isinstance(err, store.RateLimited):
-        return (f"agora-rate-limited {op} {who}next={backoff.utc_stamp(err.hold.next_retry_at)} "
+        return (f"agora-rate-limited {op} {who}next={backoff.utc_stamp(err.hold.until)} "
                 f"retry_after_seconds={err.hold.retry_after}")
     return f"agora-deadline {op} {who}budget_seconds={int(err.budget)} elapsed_seconds={int(err.elapsed)}"
 

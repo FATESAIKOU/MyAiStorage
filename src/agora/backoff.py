@@ -222,6 +222,16 @@ class Hold:
     consecutive: int
     scope: str
     write_not_before: float | None = None    # when a write may; None: the same moment as a read (C-71)
+    kind: Kind = "read"                      # C-75: the kind of the call that was stopped
+
+    def at(self, kind: Kind) -> float:
+        """The moment a call of `kind` may go again - the one rule for which timer to show (C-75)."""
+        return self.write_not_before if kind == "write" and self.write_not_before is not None else self.next_retry_at
+
+    @property
+    def until(self) -> float:
+        """What the caller that was stopped is waiting for: the timer of its own kind (C-75)."""
+        return self.at(self.kind)
 
 
 @dataclass(frozen=True)
@@ -374,7 +384,7 @@ class Backoff:
         if view is None or now >= timer:
             return None
         return Hold(next_retry_at=view.next_retry_at, retry_after=max(0, math.ceil(timer - now)),
-                    consecutive=view.consecutive, scope=view.scope, write_not_before=view.writes_at)
+                    consecutive=view.consecutive, scope=view.scope, write_not_before=view.writes_at, kind=kind)
 
     def failed(self, *, started_at: float, hint_seconds: float | None, kind: Kind = "read") -> Hold:
         """Record one rate limit and say when a call of `kind` may try again (by default a read: the window itself).
@@ -403,7 +413,7 @@ class Backoff:
                 _write(self.state_dir, record)
         timer = nxt if kind == "read" else writes
         return Hold(next_retry_at=nxt, retry_after=max(0, math.ceil(timer - now)), consecutive=count,
-                    scope=self.scope, write_not_before=writes)
+                    scope=self.scope, write_not_before=writes, kind=kind)
 
     def succeeded(self, *, started_at: float) -> None:
         """A call that started after both timers ended and worked: forget the record (C-28, C-71, C-62).

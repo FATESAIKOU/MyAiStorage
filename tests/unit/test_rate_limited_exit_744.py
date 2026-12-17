@@ -83,9 +83,11 @@ def rate_lines(err: str) -> list[str]:
     return [l for l in err.splitlines() if l.startswith("agora-rate-limited")]
 
 
-def one_marker(err: str, op: str, agora_id: str | None = None) -> str:
+def one_marker(err: str, op: str, agora_id: str | None = None, kind: str = "read") -> str:
     """C-32/C-73: exactly one `agora-rate-limited` line, in the C-32 shape, naming `op` (and the id), with the
-    window of the record and nothing of rclone; and it is the first machine line of the run."""
+    timer of the record that the blocked call's `kind` waits for (C-75: a read `next_retry_at`, a write
+    `write_not_before`, a C0 record without it: `next_retry_at`) and nothing of rclone; and it is the first
+    machine line of the run."""
     lines = rate_lines(err)
     assert len(lines) == 1, err
     line = lines[0]
@@ -93,7 +95,9 @@ def one_marker(err: str, op: str, agora_id: str | None = None) -> str:
     assert line.startswith(f"agora-rate-limited {op} " + (f"{agora_id} " if agora_id else "")), line
     assert "rclone" not in line.lower() and "429" not in line.split(" next=")[1]
     stamp = line.split(" next=")[1].split(" ")[0]
-    assert stamp == backoff.utc_stamp(record()["next_retry_at"])                  # rounded up, as the record says
+    rec = record()
+    timer = rec.get("write_not_before", rec["next_retry_at"]) if kind == "write" else rec["next_retry_at"]
+    assert stamp == backoff.utc_stamp(timer)                                      # rounded up, as the record says
     assert next(l for l in err.splitlines() if l.startswith("agora-")) == line     # the first machine line
     return line
 
@@ -915,4 +919,4 @@ def test_c72_a_delete_whose_inline_purge_was_limited_is_still_exit_3(world, env,
     assert code == cli.EXIT_IN_OUTBOX == 3, err
     assert store.queued_for_trash(paths) == {ulid} and not (paths.mirror / ulid).exists()
     assert "背景上傳啟動失敗" in err
-    one_marker(err, "upload")                                          # C-72: the machine line, exit code unchanged
+    one_marker(err, "upload", kind="write")                            # C-72: the machine line, exit code unchanged
