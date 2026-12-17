@@ -217,6 +217,9 @@ REVIEWED_BROAD = collections.Counter({
     ("lease_cli.py", "main"): 1,                              # the outer one: nothing is left to reach it (per-id catch above)
     ("orphan_guard.py", "arm"): 1, ("private_tmp.py", "sweep"): 1, ("private_tmp.py", "__init__"): 1,
     ("publish_results.py", "flush"): 1, ("round_child.py", "run_round"): 1,
+    ("publish_results.py", "_flush_errors"): 1,               # PR-D C-49: the side channel never breaks an upload (one warning)
+    ("outbox_status.py", "main"): 1,                          # PR-D C-50: any unexpected error is exit 2, no Drive call in the `try`
+    ("store.py", "upload_batch"): 1,                          # PR-D C-49: registers the kind (`rec.failed(e)`) and re-raises
     ("show_remote.py", "cmd_show_remote"): 1, ("show_remote.py", "_show_remote"): 2,   # mapped by `classified`
     ("start_child.py", "run"): 1, ("sync_child.py", "main"): 1,
     ("store.py", "_communicate"): 2, ("store.py", "_stop_group"): 1, ("store.py", "stage"): 1,

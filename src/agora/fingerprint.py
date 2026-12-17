@@ -8,6 +8,8 @@ from agora import backoff
 from agora import deadline
 from agora import header as h
 from agora import lease
+from agora import outbox_errors
+from agora import outbox_status
 from agora import publish_results
 from agora import store
 from agora.errors import InputError
@@ -17,7 +19,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 17,                      # #744 C1d backoff_env gains the upload yield (16: C1c rate_limited_exit_code; 15: PR-C0 backoff_*; 14: #826 import --session write-back; 13: #826 PR-H lease_host_env; 12: #792 push machine-readable stderr)
+        "version": 18,                      # #744 PR-D outbox status (17: C1d backoff_env gains the upload yield; 16: C1c rate_limited_exit_code; 15: PR-C0 backoff_*; 14: #826 import --session write-back; 13: #826 PR-H lease_host_env; 12: #792 push machine-readable stderr)
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -39,6 +41,8 @@ CAPABILITIES_PAYLOAD = {
         "backoff_state_file": backoff.STATE_FILE,                       # #744 PR-C0 C-39, relative to the state directory
         "backoff_scope": "per-state-dir",                               # no promise about other processes' or machines' requests
         "backoff_env": [backoff.BASE_ENV, backoff.CAP_ENV, backoff.YIELD_ENV, backoff.RETRIES_ENV, backoff.LOW_LEVEL_RETRIES_ENV],
+        "outbox_status_json_version": outbox_status.JSON_VERSION,       # #744 PR-D C-51: the `v` of `agora outbox status --json`
+        "outbox_errors_file": outbox_errors.FILE,                       # relative to the state directory
     },
     "cli": {
         "fork_command": True,
@@ -54,6 +58,7 @@ CAPABILITIES_PAYLOAD = {
         "rate_limited_exit_code": 12,       # #744 C1c: C-39, `exit_codes.EXIT_RATE_LIMITED`
         "remote_offline_exit_code": 13,
         "remote_miss_exit_code": 14,
+        "outbox_status_command": True,      # #744 PR-D C-51: `agora outbox status [--json]`
     },
 }
 

@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from agora import background, backoff, cli, lease, publish, store
+from agora import background, backoff, cli, lease, outbox_errors, publish, store
 from _deadline_744_world import calls, tree
 from test_background import _header, _lock_is_free, _purges, _queued, _staged, _wait_until, env  # noqa: F401
 from test_lease_owner_728 import A, B, _hold, _rec
@@ -69,11 +69,20 @@ def count(env) -> int:
     return len(calls(env))
 
 
+def failures(paths) -> dict | None:
+    """What `outbox-errors.json` says, as `{ULID: kind}` (`None`: no such file); the time is left out, it is the clock's."""
+    path = paths.state / outbox_errors.FILE
+    if not path.exists():
+        return None
+    return {u: e["kind"] for u, e in json.loads(path.read_text(encoding="utf-8"))["entries"].items()}
+
+
 def snapshot(paths, env) -> dict:
     """Everything this machine and the fake Drive hold, apart from the back-off files themselves, the
-    uploader's own log and lock, and the results file (a run that sent nothing still reports "waiting")."""
+    uploader's own log and lock, the results file (a run that sent nothing still reports "waiting") and
+    `outbox-errors.json` (C-49: a batch that stopped records its kind there; `failures` says what it holds)."""
     return {"outbox": tree(paths.outbox), "mirror": tree(paths.mirror), "trash": tree(paths.trash_queue),
-            "state": {k: v for k, v in tree(paths.state).items() if not k.startswith(("rate-state.", "upload.", "publish-results"))},
+            "state": {k: v for k, v in tree(paths.state).items() if not k.startswith(("rate-state.", "upload.", "publish-results", "outbox-errors"))},
             "drive": tree(env / "agora")}
 
 
@@ -93,6 +102,7 @@ def test_c54_a_limit_that_opens_mid_run_ends_the_run_and_says_so_once(env, monke
     err = capsys.readouterr().err
     assert len(said(err)) == 1 and "剩下 1 筆留在 outbox" in said(err)[0]
     assert snapshot(paths, env) == before and (paths.outbox / ulid).is_dir()
+    assert failures(paths) == {ulid: "rate-limited"}    # the one thing it changed, and it says why the entry waits
     assert has_record() and _lock_is_free(paths)        # the lock is let go with the owner line cleared
     assert (paths.state / "upload.lock").read_text() == ""
 
@@ -207,11 +217,13 @@ def test_c55_a_window_makes_no_call_and_changes_nothing_and_the_exit_code_is_the
     fail_with(monkeypatch, "--config", "injected failure")
     plain = _send(monkeypatch, capsys, pending)
     assert not has_record() and snapshot(paths, env) == before
+    assert failures(paths) == {p: "other" for p in pending}                 # a plain failure: the kind is `other`
     assert plain[0] == background.FAILED
     # (2) Drive limits every call: the first one is recorded, the answers are the same
     fail_with(monkeypatch, "--config")
     limited = _send(monkeypatch, capsys, pending)
     assert has_record() and snapshot(paths, env) == before
+    assert failures(paths) == {p: "rate-limited" for p in pending}
     # C1c (C-72, C-33 (D)): the inline upload that did not get through because of a window says so
     # (RATE_LIMITED, still exit-3 material for `_uploaded`), and `push` stops with 12 - C0 answered FAILED and 2
     assert limited[:2] == (background.RATE_LIMITED, cli.EXIT_RATE_LIMITED), (plain, limited)
@@ -220,13 +232,14 @@ def test_c55_a_window_makes_no_call_and_changes_nothing_and_the_exit_code_is_the
     clear_failures(monkeypatch)
     inside = _send(monkeypatch, capsys, pending)
     assert count(env) == n and snapshot(paths, env) == before
+    assert failures(paths) == {p: "rate-limited" for p in pending}          # inside the window it is still the same kind
     assert inside[:2] == limited[:2], (limited, inside)
     assert store.outbox_ulids(paths) == pending and store.queued_for_trash(paths) == {gone}      # no ULID was minted or lost
 
 
 def test_c55_upload_batch_alone_in_a_window_does_nothing(env, monkeypatch):
     paths = store.Paths.from_env()
-    _staged(paths)
+    ulid = _staged(paths)
     pin(monkeypatch)
     open_window()
     before = snapshot(paths, env)
@@ -234,6 +247,7 @@ def test_c55_upload_batch_alone_in_a_window_does_nothing(env, monkeypatch):
     with pytest.raises(store.RateLimited):         # C1c (C-35 (c)): the batch stops with the stop, it does not swallow it
         store.upload_batch(store.Drive(paths), paths)
     assert snapshot(paths, env) == before
+    assert failures(paths) == {ulid: "rate-limited"}
     assert (env.parent / "calls.log").exists() == calls_before
 
 

@@ -101,6 +101,7 @@ agora import session --external-session-id ses_a,ses_b --external-session-id ses
 agora import session --external-session-id 0f1e…-uuid --agent claude --as-new   # 搬遷：忽略同來源的舊格式 Session，重匯成新的
 agora import session --external-session-id 0f1e…-uuid --agent claude --session agora:<ULID>   # #826：把這段對話寫回既有的 Session（原地取代，不新建；結束碼見下）
 agora migrate inventory --json --must-keep ~/keep.txt   # 搬遷盤點（唯讀）：哪些舊格式 Session 可以丟；流程見 docs/migration.md
+agora outbox status [--json]   # outbox 狀態快照（唯讀、不連網、不取鎖）：每筆在等什麼、上傳器有沒有在跑、限流窗；見「Drive 限流時的退避」
 
 # 找：--filter KEY=VALUE 是全等，KEY~=TEXT 是包含；text 是全文
 agora search session --filter text~=表格
@@ -309,7 +310,7 @@ memrecall index --role <id> --dry-run                              # 只列範�
 Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時，agora 把這件事記在 state 目錄的 `rate-state.json`（旁邊的 `rate-state.lock` 只是寫檔時的鎖），並在退避窗內暫停對 Drive 的呼叫：
 
 - 窗長從 5 秒起、連續被限流就加倍、最長 300 秒，再加最多一半的隨機抖動；窗內碰 Drive 的指令不啟動 rclone，快速失敗：結束碼 **12**，並在 stderr 印一行 `agora-rate-limited <op> [<id>] next=<時刻>`（每個行程至多一行，取第一個）；已存的 Session 留在 outbox，窗過了之後的下一個指令會送；背景上傳器遇到窗就結束，剩下的留在 outbox。例外：`agora lease` 仍回 8（帶 `agora-lease-unverified`）、`import --session` 仍回 8（另多一行 `agora-rate-limited import-session`）；窗內的非 inline 存檔（例如 `import`）把 Session 存進 outbox 後結束碼是 0，並帶一行 `agora-rate-limited`（寫回的上傳被擋時是 `upload`；寫回前的同步先被擋時是 `presync`），`AGORA_UPLOAD=inline` 的上傳被窗擋下則是 3。
-- `next=<時刻>` 是被擋的那一類可以再試的時刻（寫入比讀取晚一個 `base`）；`base` 預設 5 秒：讀取被擋時等於窗的結束，`push`、`upload`、`import --session` 的寫入被擋時比窗的結束晚一個 `base`；`retry_after_seconds` 指同一個時刻，到了這個時刻，被擋的那一類呼叫必可放行。背景上傳器的「到 … 再試」一律用寫入的時刻。
+- `next=<時刻>` 是被擋的那一類可以再試的時刻（寫入至少比讀取晚一個 `base`）；`base` 預設 5 秒：讀取被擋時等於窗的結束，`push`、`upload`、`import --session` 的寫入被擋時至少比窗的結束晚一個 `base`；`retry_after_seconds` 指同一個時刻，到了這個時刻，被擋的那一類呼叫必可放行。背景上傳器的「到 … 再試」一律用寫入的時刻。
 - `agora lease` 的指令不受窗擋住（租約要照時間續），但它們被限流時仍會記錄，其他呼叫因此退避。
 - 沒有被限流時，agora 的行為與沒有這個機制時一樣：不建檔、rclone 的參數不變。
 - `rate-state.json` 只是記錄，不是鎖：**刪掉這個檔就是重設**；它損壞、讀不到、屬於別的 OAuth client、或時間在遙遠的未來時，agora 不會擋你，也不會去修它。
@@ -317,7 +318,12 @@ Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時�
 - 讀取先於寫入：窗結束後，讀取（`show`、`search`、列表與下載）可以先走，寫入（上傳、刪除）再晚一個起始窗長（預設 5 秒）；`show`（含 `show --no-sync`）、`show --remote`、`search --strict`、`agora lease inspect` 執行期間會在 state 目錄的 `read-intent.d/` 放一個空檔，結束就刪掉，背景上傳器在拿上傳鎖之前看到它就最多讓 `AGORA_UPLOAD_YIELD_SECONDS`（預設 5 秒）。這只是盡力而為：上傳器已經在跑的那一批不會被打斷，行程被殺留下的檔超過 120 秒就被忽略；`AGORA_UPLOAD_YIELD_SECONDS=0` 關掉讓出。
 - 環境變數（都是本機行程的設定）：`AGORA_BACKOFF_BASE_SECONDS`（起始窗長，大於 0、最多 3600，預設 5）、`AGORA_BACKOFF_MAX_SECONDS`（上限，大於 0、最多 86400 且不小於起始窗長，預設 300）、`AGORA_UPLOAD_YIELD_SECONDS`（上傳器讓給讀取的秒數，0～60，預設 5）、`AGORA_RCLONE_RETRIES`（1～10）與 `AGORA_RCLONE_LOW_LEVEL_RETRIES`（1～20）——後兩個預設不設、不傳給 rclone；設了才會原樣加上 `--retries`／`--low-level-retries`，讓 rclone 在內部重試用光預算之前就放棄並回報限流。值不合法時：會碰 Drive 的前景指令在做任何事之前就以結束碼 1 拒絕，並指名那個變數；不碰 Drive 的指令（`show --local-only`、`search --no-sync`、`capabilities`）不讀這些變數、不受影響（`show --no-sync` 仍會連 Drive 同步，所以視為 Drive 讀取：照樣先驗證、也放讀取意圖檔）；`agora lease` 不走退避的閘門，壞值只在 stderr 印一行並用預設；背景上傳器不能回報結束碼，改用預設值並在 `upload.log` 寫一行 `背景退避設定有誤，改用預設：<變數名>`。
 - 部分被限流時（同一個指令裡只有某幾次呼叫被限流），第一次限流之後的 Drive 呼叫會被擋，所以該指令可能比沒有退避時少做一些：寫回前的同步被限流時，指令以本機索引繼續，但要再問 Drive 的那一步（例如 `fork`、`edit`、`merge`、`continue` 確認來源）若也被窗擋下，結束碼是 12 且沒有寫入（本機沒有來源 ID 時也是 12）；`delete` 的 Drive 那一半留在佇列等之後的指令（`AGORA_UPLOAD=inline` 時結束碼是 3 並帶一行 `agora-rate-limited upload`）；不會遺失資料。
-- 機器可讀的宣告在 `agora capabilities --json`：`backoff_state_file`、`backoff_scope`（`per-state-dir`）、`backoff_env`。
+- 機器可讀的宣告在 `agora capabilities --json`：`backoff_state_file`、`backoff_scope`（`per-state-dir`）、`backoff_env`、`outbox_status_json_version`、`outbox_errors_file`、`cli.outbox_status_command`。
+- **`agora outbox status [--json]`（#744 PR-D）**：只讀的快照，**不連網、不取任何鎖、不寫任何檔、不起行程**（連 state 目錄不存在都不會建），所以在限流窗裡、上傳器正在跑時都能放心問。結束碼：能給出快照就是 0（包括 0 筆、某些來源讀不到）；用法錯 1；內部錯誤 2；不會是 11～14。stderr 恰一行 `agora-outbox-status <N> entries snapshot_at=<時刻>`，文字與 `--json` 都有。
+  - 文字：第一行 `outbox: <N> 筆（快照 <時刻>，可能已過期）`，第二行 `上傳器：alive|none|unknown[ owner=…]`，有限流記錄時一行：窗還沒到寫入時刻是 `限流：下次 <時刻> 連續 <n> 次`（時刻是寫入計時器，與 `retry-wait` 那筆的 `next_retry` 同一刻），到了或過了那一刻是 `限流：窗已過（<時刻>，連續 <n> 次），下次呼叫即可重試`，之後每筆一行 `agora:<ULID> stage=… kind=… last_attempt=… next_retry=… owner=…`（`-` 是 null）。
+  - `--json`：`v`（目前 1）、`snapshot_at`、`uploader`、`rate_limit`、`config`、`sources`、`entries`，鍵序固定；新欄位只加在物件末尾、不改 `v`，改名、刪除或改型別要升 `v`。**`unknown` 與 `null` 的意思是「這個命令不知道」，不是錯誤也不是沒事**：`sources` 會說是哪個來源缺（`missing`）、壞（`invalid`／`unreadable`）或探不到（`lock_probe: unavailable`）。
+  - `stage` 的依據（依序）：有人持有 `upload.lock` 且 owner 與本機不同＝`owner-mismatch`、有人持鎖＝`uploading`（只代表有上傳器在跑，不代表這一筆正在送）、最後一筆結果是租約拒絕＝`lease-refused`、沒人持鎖且限流窗還沒到寫入時刻＝`retry-wait`、沒人持鎖且是一般 outbox 資料夾＝`staged`；`.old-`／`.done-`（`form=set-aside`）與 `.tmp-`（`form=partial`）是上一個寫入者沒走完的殘骸，沒人持鎖又沒有更具體的判定時是 `unknown`（等下一個持鎖者修復）；探不到鎖（`/proc/locks` 讀不了）時，持鎖者是 `unknown`，不會冒充 `uploading` 或 `staged`；但若最後一筆結果是租約拒絕，`stage` 仍是 `lease-refused`（那是 `publish-results` 記下的事實，不靠鎖）。持鎖者是用 `/proc/locks` 看的，**容器與宿主之間看不看得到同一把鎖未驗**，所以 `none` 在隔離的環境下可能是假的。`staged_at` 是 outbox 資料夾自己的修改時間（推論：最後一次存入的時間）。
+  - `last_error.kind`：租約拒絕（`lease-conflict`／`lease-unverified`）來自 `publish-results.jsonl` 的最後一列；其餘（`deadline`／`rate-limited`／`offline`／`other`）來自上傳那一批記在 `outbox-errors.json` 的種類——那是**批次層級**的事實（同一批仍在等的 ID 都記同一種），不是該 ID 專屬，而且比最後一列舊就不採用。`outbox-errors.json` 只有上傳路徑（持有 `upload.lock` 時）會寫，只含仍在 outbox 的 ID；寫不進去只警告一次，不影響上傳；`publish-results.jsonl` 不加欄位。
 
 ## 檔案放哪
 
@@ -326,7 +332,7 @@ Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時�
 | Drive `agora/sessions/<ULID>/` | `session.md`（header＋閱讀版；header 的 `agora.raw.segments` 是 raw 的清單）、`seg-<世代>-<序>-<md5 前 12 碼>.part`（raw 的一段，接起來就是整份原始匯出；沒有整份 `raw-*.json`）。升級前上傳的舊格式 Session 還有 `raw-<md5>.json`：閱讀版可讀、raw 不可用、不要刪、沒有原地轉存，見 [docs/migration.md](docs/migration.md) |
 | `~/.config/agora/` | `rclone.conf`、`config.json` |
 | `~/.cache/agora/` | 鏡像與搜尋索引（含整份原始檔），刪掉也會重建 |
-| `~/.local/state/agora/` | `outbox/`（等著上傳的）、`trash-queue/`（等著移到 Drive 垃圾桶的）、`pending/`（接續中的）、`upload.log`（背景的記錄）、`rate-state.json`（被 Drive 限流的記錄，刪掉就是重設）、`*/.bad/`（讀不了的壞檔，每個指令都會提示）——**不要刪** |
+| `~/.local/state/agora/` | `outbox/`（等著上傳的）、`trash-queue/`（等著移到 Drive 垃圾桶的）、`pending/`（接續中的）、`upload.log`（背景的記錄）、`rate-state.json`（被 Drive 限流的記錄，刪掉就是重設）、`outbox-errors.json`（outbox 裡每一筆最後一次上傳失敗的種類，只給 `agora outbox status` 看）、`*/.bad/`（讀不了的壞檔，每個指令都會提示）——**不要刪** |
 
 ## 測試
 

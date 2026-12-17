@@ -322,26 +322,109 @@ def test_q1_the_machine_line_of_a_detached_delete_is_one_line_for_two_ids(world,
 
 # ---- C-75: nobody new prints a raw timer ---------------------------------------------------------
 
+#: D-h (1): the files and functions that may read a raw `.next_retry_at` / `.write_not_before` outside `backoff.py`.
+#: Empty: `outbox status --json` gets both timers through `StateView.at("read")` and `.writes_at`, never by name.
+RAW_TIMER_READERS: set[tuple[str, str]] = set()
+#: D-h (2): the `utc_stamp(` calls that format a moment which is no back-off timer (the snapshot's own clock).
+NOT_A_TIMER = {("outbox_status.py", "snapshot")}
+_RAW = ("next_retry_at", "write_not_before")
+
+
+def raw_timer_scan(source: str, name: str) -> tuple[list[str], list[str]]:
+    """(violations, the `utc_stamp(` calls seen) of one source text - D-h's three rules, as a function so it can be
+    tried on strings. (1) a raw timer attribute is read only by a listed function; (2) every `utc_stamp(` argument has no
+    raw name and goes through `.until`, `.at(` or `.writes_at` (or the call is in `NOT_A_TIMER`); (3) `utc_stamp` is
+    not imported under another name, not taken by reference and not looked up by string. Calls are found through the
+    module under any alias as well as through a renamed function."""
+    tree = ast.parse(source)
+    parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+    def function_of(node):
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return node.name
+        return ""
+
+    modules, funcs = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if (node.module or "").split(".")[-1] == "backoff" and a.name == "utc_stamp":
+                    funcs.add(a.asname or a.name)
+                    if a.asname:
+                        return [f"{name}: utc_stamp imported as {a.asname}"], []
+                if a.name == "backoff":
+                    modules.add(a.asname or a.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.split(".")[-1] == "backoff":
+                    modules.add(a.asname or a.name.split(".")[-1])
+    bad, seen, called = [], [], set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if (isinstance(fn, ast.Name) and fn.id in funcs) or (
+                    isinstance(fn, ast.Attribute) and fn.attr == "utc_stamp" and isinstance(fn.value, ast.Name)
+                    and fn.value.id in modules):
+                called.add(id(fn))
+                text = ast.unparse(node)
+                seen.append(text)
+                if any(r in text for r in _RAW):
+                    bad.append(f"{name}: utc_stamp of a raw timer: {text}")
+                elif not (".until" in text or ".at(" in text or ".writes_at" in text) and (name, function_of(node)) not in NOT_A_TIMER:
+                    bad.append(f"{name}: utc_stamp of something that is not a timer rule: {text}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in _RAW and (name, function_of(node)) not in RAW_TIMER_READERS:
+            bad.append(f"{name}: raw timer read in {function_of(node) or '<module>'}: {ast.unparse(node)}")
+        if isinstance(node, ast.Attribute) and node.attr == "utc_stamp" and id(node) not in called:
+            bad.append(f"{name}: utc_stamp by reference: {ast.unparse(node)}")
+        elif isinstance(node, ast.Name) and node.id == "utc_stamp" and id(node) not in called and node.id not in funcs:
+            bad.append(f"{name}: utc_stamp by reference")
+        elif isinstance(node, ast.Constant) and node.value == "utc_stamp":
+            bad.append(f"{name}: utc_stamp looked up by string")
+    return bad, seen
+
+
 def test_c75_no_source_file_but_backoff_formats_a_raw_timer():
-    """Every `utc_stamp(` argument outside `backoff.py` goes through `Hold.until` or `Hold.at(`."""
-    seen = []
+    """D-h: outside `backoff.py`, every `utc_stamp(` argument goes through `Hold.until`, `Hold.at(` or `StateView.writes_at`
+    (the one call that formats the snapshot's own clock is on the `NOT_A_TIMER` list), nobody reads a raw timer
+    attribute, and `utc_stamp` is never renamed or taken by reference."""
+    bad, seen = [], []
     for path in sorted(SRC.rglob("*.py")):
         if path.name == "backoff.py":
             continue
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Call):
-                fn = node.func
-                if (fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", None)) == "utc_stamp":
-                    text = ast.unparse(node)
-                    seen.append((path.name, text))
-                    assert "next_retry_at" not in text and "write_not_before" not in text, (path.name, text)
-                    assert ".until" in text or ".at(" in text, (path.name, text)
+        found, calls_ = raw_timer_scan(path.read_text(encoding="utf-8"), path.name)
+        bad += found
+        seen += [(path.name, c) for c in calls_]
+    assert bad == []
     assert {name for name, _ in seen} >= {"remote_exit.py", "store.py", "background.py"}, seen
     assert len(seen) >= 4, seen
+
+
+def test_c75_the_scan_itself_catches_what_it_is_for():
+    """D-h's改壞 rows, as strings fed to the scan (the real source is not touched)."""
+    def bad(source, name="x.py"):
+        return raw_timer_scan("from agora import backoff\n" + source, name)[0]
+    assert bad("def f(h):\n    return h.next_retry_at") and bad("def f(h):\n    return h.write_not_before")      # (1)
+    assert bad("def snapshot(h):\n    return h.next_retry_at", "outbox_status.py")                           # only a listed function; none is
+    assert bad("def f(h):\n    return backoff.utc_stamp(h.next_retry_at)")                                      # (2) raw name
+    assert bad("def f(h):\n    return backoff.utc_stamp(h.something)")                                        # (2) no rule
+    assert bad("def snapshot(h):\n    return backoff.utc_stamp(h.next_retry_at)", "outbox_status.py")        # the list does not widen it
+    assert bad("def f(h):\n    return backoff.utc_stamp(now)")                                               # not on the list
+    assert bad("from agora.backoff import utc_stamp as fmt\ndef f(h):\n    return fmt(h.until)")           # (3) renamed
+    assert bad("import agora.backoff as b\ndef f(h):\n    return b.utc_stamp(h.next_retry_at)")             # module alias
+    assert bad("from agora import backoff as bo\ndef f(h):\n    return bo.utc_stamp(h.write_not_before)")
+    assert bad("fmt = backoff.utc_stamp\ndef f(h):\n    return fmt(h.until)")                                # by reference
+    assert bad("def f():\n    return getattr(backoff, 'utc_stamp')")                                          # by string
+    assert not bad("def f(h):\n    return backoff.utc_stamp(h.until) + backoff.utc_stamp(h.at('write'))")
+    assert not bad("def f(v):\n    return backoff.utc_stamp(v.writes_at)")
+    assert not bad("def snapshot(now):\n    return backoff.utc_stamp(now)", "outbox_status.py")             # on the list, by name
+    assert not bad("\n\n\n\ndef snapshot(now):\n    return backoff.utc_stamp(now)", "outbox_status.py")       # a moved line is no change
 
 
 # ---- C-75: README ------------------------------------------------------------------------------
 
 def test_c75_the_readme_says_which_timer_next_is():
     assert "被擋的那一類可以再試的時刻" in README
-    assert "寫入比讀取晚一個 `base`" in README
+    assert "寫入至少比讀取晚一個 `base`" in README          # PR-D: README says "at least" (the write timer is a max; C-75)

@@ -249,46 +249,69 @@ class StateView:
     def writes_at(self) -> float:
         return self.next_retry_at if self.write_not_before is None else self.write_not_before
 
+    def at(self, kind: Kind) -> float:
+        """The moment a call of `kind` may go again - the same rule as `Hold.at` (C-75)."""
+        return self.next_retry_at if kind == "read" else self.writes_at
+
 
 def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def read_state(state_dir: Path) -> StateView | None:
-    """The record, read without a lock, or None for anything that is not a well-formed one.
+@dataclass(frozen=True)
+class Lookup:
+    """What `Backoff.view` found (C-76): `source` is `ok` (a record this client honours), `missing` (no file) or
+    `invalid` (a file nobody can use: broken, another version, another OAuth client's, from the future).
+    `record` is set exactly when `source` is `ok`."""
+    source: Literal["ok", "missing", "invalid"]
+    record: StateView | None = None
 
-    Never repairs, deletes or rewrites: a record that cannot be used is just no record (C-27).
-    """
+
+_MISSING, _INVALID = Lookup("missing"), Lookup("invalid")
+
+
+def _load(state_dir: Path) -> Lookup:
+    """The one place that reads and checks the shape of `rate-state.json`, without a lock (C-27, C-76).
+
+    Never repairs, deletes or rewrites. Looks at the file only: scope and the clock are `Backoff`'s."""
     try:
         with open(state_dir / STATE_FILE, "rb") as f:
             raw = f.read(STATE_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return _MISSING
     except OSError:
-        return None
+        return _INVALID
     if len(raw) > STATE_MAX_BYTES:
-        return None
+        return _INVALID
     try:
         data = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
-        return None
+        return _INVALID
     if not isinstance(data, dict) or data.get("v") != 1 or isinstance(data.get("v"), bool):
-        return None
+        return _INVALID
     scope, nxt, count, last = (data.get(k) for k in ("scope", "next_retry_at", "consecutive", "last_at"))
     hint = data.get("last_hint_seconds")
     if not isinstance(scope, str) or not _is_number(nxt) or not _is_number(last):
-        return None
+        return _INVALID
     if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= MAX_CONSECUTIVE:
-        return None
+        return _INVALID
     if hint is not None and not _is_number(hint):
-        return None
+        return _INVALID
     cap = data.get("cap")
     if "cap" in data and (not _is_number(cap) or not 0 < cap <= MAX_CAP):       # C-63: present but wrong voids it all
-        return None
+        return _INVALID
     wnb = data.get("write_not_before")
     if "write_not_before" in data and (not _is_number(wnb) or not nxt <= wnb <= nxt + MAX_BASE):   # C-71, as C-63
-        return None
-    return StateView(scope=scope, next_retry_at=float(nxt), consecutive=count, last_at=float(last),
-                     last_hint_seconds=None if hint is None else float(hint), cap=None if cap is None else float(cap),
-                     write_not_before=None if wnb is None else float(wnb))
+        return _INVALID
+    return Lookup("ok", StateView(scope=scope, next_retry_at=float(nxt), consecutive=count, last_at=float(last),
+                                  last_hint_seconds=None if hint is None else float(hint),
+                                  cap=None if cap is None else float(cap),
+                                  write_not_before=None if wnb is None else float(wnb)))
+
+
+def read_state(state_dir: Path) -> StateView | None:
+    """The record, read without a lock, or None for anything that is not a well-formed one (C-27)."""
+    return _load(state_dir).record
 
 
 def scope_key(conf_path: Path) -> str:
@@ -369,6 +392,18 @@ class Backoff:
         if view.next_retry_at > now + HARD_MAX_WINDOW_S or view.last_at > now + LAST_AT_SLACK:
             return None
         return view
+
+    def view(self, now: float | None = None) -> Lookup:
+        """The record this client honours, as it is - expired or not - and why there is none (C-76). A pure read.
+
+        `check` answers「may I call now」and says nothing once both timers are over; this is for a reader that
+        wants to show the record (`agora outbox status`). `now` defaults to this gate's clock, which is only read
+        when there is a well-formed record to judge. Wrong scope and a record from the future are `invalid`."""
+        found = _load(self.state_dir)
+        if found.record is None:
+            return found
+        record = self._valid(found.record, self.wall() if now is None else now)
+        return Lookup("ok", record) if record is not None else _INVALID
 
     def check(self, kind: Kind = "write") -> Hold | None:
         """None: go ahead. A `Hold`: a call of this kind made now would only be limited again. A pure read.
