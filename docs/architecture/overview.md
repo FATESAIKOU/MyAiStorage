@@ -380,9 +380,11 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **#833 索引範圍（已實作；D-833-1）**：`index` 只對範圍（角色樹與／或指定 ULID）`show`；範圍由列表的 `tags`／`parents` 算（`scope.members`，軟刪節點當橋），範圍外不進索引，退出範圍以 `store.descope` 刪（只保留子節點指向它的 E1；**仍存在的**索引檔位元組也不留：寫入連線 `secure_delete=ON` 蓋頁面；`descope`／`hard_delete` 在刪除的同一個交易寫待清旗標 `fts_scrub_pending`，同輪（`run_index` 結尾）或下次開檔以 FTS5 `optimize` 合併段落、與清旗標同一個交易，不用 FTS5 的 `secure-delete` 選項、不設 SQLite 版本下限；**不在保證內**：每次刪除的交易期間 rollback journal（`index.sqlite3-journal`）含被刪原文、commit 後只 unlink 不覆寫；換範圍重建以 `os.replace` 換掉的舊檔；已釋出的檔案系統區塊、快照、SSD；沒有 `secure_delete` 的舊版本寫過的檔（含 main 上 #738 的 `--all` 索引以 `--all` 續用））；`meta.index_scope`／`index_scope_rule` 記範圍，換範圍重建；J-2 的規則切換點是 `scope.ROLE_RULE`。見 `docs/design-notes/833-memrecall-index-scope.md`。
 - 範圍：以上尚未實作；模組行數待 PR-1 之後補。總圖正本三節（模組地圖、依賴方向、公開介面清單）已同步列入 memrecall；本節是摘要。
 
-## #744 遠端讀寫的期限與退避（設計已核准、未實作）
+## #744 遠端讀寫的期限與退避（PR-A／A2／B／C0 已實作；C1／D 設計）
 
 新增葉模組 `src/agora/deadline.py`（單一單調期限，只依賴標準庫）；PR-C 預計新增 `src/agora/backoff.py`（未實作）（限流退避狀態 `<state>/rate-state.json`，只依賴標準庫與 `errors`，不依賴 `store`）、`remote_exit.py`（標記行單一出口與 `RemoteStop`→退出碼）、`show_remote.py`（自 `cli.py` 抽出）。依賴方向：`deadline`、`backoff` ← `store` ← `remote_exit`、`lease`、`background`、`show_remote`、`cli`，無環。`DeadlineExceeded` 在 `store.py`。公開介面新增：`show session <id> --remote`（定向唯讀取得）、退出碼 11／12／13／14（12 為 PR-C 的限流）、標記行 `agora-deadline`／`agora-remote-*`，PR-D 預計新增 `agora outbox status [--json]`（純讀的 outbox 狀態快照，模組 `outbox_status.py`）。細節與契約見 `docs/design-notes/744-deadline-backoff.md`（PR-B）與 `docs/design-notes/744-backoff-status.md`（PR-C、PR-D）；尚未實作，行數待實作後補。12-16 重開複核：PR-C 拆成 PR-C0（先擋風暴：`store` 內部的限流判斷（不動 `classify`）、`rate-state.json` 單一計時器閘門在 `Drive._run`、窗內不新起上傳器且已在跑的上傳器結束、`lease_cli` 的 Drive 豁免閘門；沒有限流時逐位元相同、持續限流時結束碼不變，部分限流時同命令後半段被擋（已知差異））與 PR-C1（其餘，含 `classify` 新值、`_intent`、整庫列表嘗試戳），D-744-1。
+
+**12-17 現況（main fc68513e）**：`backoff.py`（367 行，葉，只依賴標準庫）已實作，`store.Drive._run` 的閘門與回報、`store.RateLimited(StoreError)`、`store.rate_hold`、`background.RATE_LIMITED` 已在；`remote_exit.py`、`show_remote.py`、`RemoteStop` 尚未。C1 再加一個葉模組 `remote_words.py`（rclone stderr 字樣表，自 `store.py` 搬出），依賴方向：`deadline`、`backoff`、`remote_words` ← `store` ← `remote_exit` ← `show_remote`、`cli`；`session_writeback` → `remote_exit`（只取 `EXIT_*` 常數）。C1 依 PM 裁定（12-17）的順序 C1a → C1e → C1b → C1c → C1d → PR-D；見設計文件「PR-C1／PR-D 重新核對」一節與 D-744-2。
 
 ### Angareion 首讀窗口（#775）
 
