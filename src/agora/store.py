@@ -36,7 +36,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from agora import backoff, remote_words
+from agora import backoff, inflight, remote_words
 from agora import header as h
 from agora.deadline import Deadline
 
@@ -871,9 +871,16 @@ class Drive:
             # fight the agent for the keyboard - or hang until the write-back's own
             # timeout, holding the session back (design「不弄亂 agent 的畫面」, P9/P15).
             proc = _communicate(cmd + list(args), limit)
-        except subprocess.TimeoutExpired:   # a look that took too long says nothing either way (#600)
+        except subprocess.TimeoutExpired as timed_out:   # a look that took too long says nothing either way (#600)
+            # C-56: what rclone said before it was stopped can still be a rate limit. Priority: the
+            # command's deadline first (the record is still written), then RateLimited, then the plain timeout.
+            tail = (timed_out.stderr or b"").decode("utf-8", "replace").strip()[-remote_words.TAIL_CHARS:]
+            hold = (self.backoff.failed(started_at=started_at, hint_seconds=backoff.parse_hint(tail))
+                    if _rate_limited(-signal.SIGKILL, tail) else None)     # no rc of its own: any non-0/3
             if deadline is not None and deadline_is_limit:
                 raise _deadline_error(deadline, self.stage_now or (args[0] if args else "rclone")) from None
+            if hold is not None:
+                raise RateLimited(hold) from None
             raise StoreError(f"rclone {args[0]} 超過 {limit:g} 秒沒有回應") from None
         except OSError as e:   # rclone missing or not executable: a Drive problem, not a bad file (R1)
             raise StoreError(f"叫不起 rclone（{self.rclone}）：{e}") from None
@@ -4389,13 +4396,27 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
     `strict=True` raises when the listing fails instead of falling back to the local
     index. `strict_missing=True` (search --strict, #441) also raises when Drive has no
     `sessions/` at all; a session whose own files cannot be read is never an error.
+
+    A throttled round that is due holds `inflight.hold(<state>)` for its whole length (#744
+    C-57): while another process on this machine is listing, this one answers from the local
+    index like a round that is not due. Nothing is written; the lock goes with the process.
     """
     say = warn      # the interactive mode passes its own sink, not the screen's (review K3)
     index = Index(paths)   # a bumped index is already back from the mirror
     index_pending(paths, index, say)    # local only: before the throttle and offline returns (#222)
-    stamp = paths.state / "last-sync"
     if throttle and not sync_due(paths):
         return index
+    with inflight.hold(paths.state) if throttle else contextlib.nullcontext("free") as got:
+        if got == "busy":
+            say("另一個 agora 正在列 Drive，這次用本機索引")
+            return index
+        return _sync_round(paths, drive, index, kick=kick, strict=strict,
+                           strict_missing=strict_missing, say=say, deadline=deadline)
+
+
+def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, strict: bool,
+                strict_missing: bool, say, deadline: Deadline | None) -> Index:
+    stamp = paths.state / "last-sync"
     drive = drive or Drive(paths)
     if deadline is not None and drive.deadline is None:
         drive.deadline = deadline
