@@ -6,7 +6,7 @@ import json
 import sys
 
 from agora import deadline as dl
-from agora import lease, store
+from agora import lease, remote_exit, store
 from agora.errors import InputError
 
 
@@ -70,11 +70,9 @@ def main(argv: list[str]) -> int:
         print(f"[agora] {e}", file=sys.stderr)
         return 1
     except store.DeadlineExceeded as e:
-        who = f"agora:{ids[0]} " if len(ids) == 1 else ""
-        print(f"agora-deadline lease {who}budget_seconds={int(e.budget)} elapsed_seconds={int(e.elapsed)}",
-              file=sys.stderr)
+        code = remote_exit.emit(e, "lease", f"agora:{ids[0]}" if len(ids) == 1 else None)
         print("[agora] 租約的遠端查看超過期限，沒有結果", file=sys.stderr)
-        return 11
+        return code
     except (ValueError, store.StoreError, OSError) as e:
         print(str(e), file=sys.stderr)
         return 2

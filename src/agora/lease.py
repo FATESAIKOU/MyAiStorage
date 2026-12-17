@@ -309,7 +309,7 @@ class Leases:
         if "lease.json" in look.files:
             try:
                 holder = _read_holder(self.drive, ulid, look)
-            except store.DeadlineExceeded:
+            except store.RemoteStop:
                 raise                           # #744 C-17: the caller maps it to exit 11, never "unknown row"
             except (store.StoreError, OSError, ValueError, TypeError,
                     OverflowError, RecursionError):

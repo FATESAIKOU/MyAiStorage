@@ -195,7 +195,7 @@ def pull(paths: store.Paths, ids: list[str], agents: dict, *,
                 else:
                     _drop_reading(paths, kind, bare)   # the agent really lost it (review M2)
             done, skipped = done + (not fresh), skipped + fresh
-        except store.DeadlineExceeded:
+        except store.RemoteStop:
             raise
         except Exception as e:      # one session must not stop the rest (review K5)
             failed += 1
@@ -453,7 +453,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                             try:
                                 _fresh_drive(drive, _revive_count(paths, wanted, agents))
                                 fresh = True
-                            except store.DeadlineExceeded:
+                            except store.RemoteStop:
                                 raise
                             except store.StoreError as e:
                                 fresh = e
@@ -463,7 +463,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                 else:
                     _push_mirrored(paths, drive, ulid, listed=listing.get(ulid))
             done += 1
-        except store.DeadlineExceeded:     # #777 C-2: the whole push ran out - not one item's failure
+        except store.RemoteStop:     # #777 C-2: the whole push ran out - not one item's failure
             raise
         except Exception as e:      # one session must not stop the rest (review K5)
             failed += 1
@@ -526,7 +526,7 @@ def _fresh_drive(drive: store.Drive, count: int) -> None:
         if not any(isinstance(e, dict) and e.get("ID") == root_id for e in mine):
             raise store.StoreError(f"設定的 root 資料夾 {root_id} 在 Drive 上找不到")
         children = json.loads(drive._run("lsjson", "gdrive:", "--dirs-only") or "[]")
-    except store.DeadlineExceeded:
+    except store.RemoteStop:
         raise
     except store.StoreError as e:
         raise store.StoreError(refuse.format(why=e)) from e

@@ -56,3 +56,8 @@ def from_env(name: str, default: float, *, clock: Callable[[], float] = time.mon
     if not math.isfinite(value) or value <= 0 or value > MAX_SECONDS:
         raise InputError(f"{name}={raw!r} 要是大於 0、不超過 {int(MAX_SECONDS)} 的有限數字")
     return Deadline(value, clock=clock)
+
+
+def remote_from_env(*, clock: Callable[[], float] = time.monotonic) -> Deadline:
+    """A fresh read deadline (`AGORA_REMOTE_DEADLINE_SECONDS`, default 60), C-2."""
+    return from_env(REMOTE_ENV, REMOTE_DEFAULT, clock=clock)
