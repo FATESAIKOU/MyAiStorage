@@ -1,0 +1,1122 @@
+import _guard
+
+"""#744 PR-D "不觸網的 outbox 狀態介面" (design `744-backoff-status.md`, C-42 ～ C-52 and the D-a ～ D-g corrections).
+
+`agora outbox status [--json]` reads the outbox directory names, `publish-results.jsonl`, `outbox-errors.json`, the
+back-off window and `/proc/locks`, and changes nothing. Every test name starts with the contract it holds.
+The clock is the injected `wall` / `AGORA_NOW`, `/proc/locks` is injected as text where a test wants a lock without
+a second process, and nothing sleeps. The tests that need a real lock holder start one process of their own and
+stop only that pid."""
+
+import ast
+import builtins
+import contextlib
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from agora import background, backoff, cli, deadline, fingerprint, lease, outbox_errors, outbox_status
+from agora import publish, publish_results, store
+from test_segment_write import _stage, data_of, env  # noqa: F401
+from _deadline_744_world import calls, run  # noqa: F401
+
+NOW = 1_800_000_000.0
+STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+LIMIT = "googleapi: Error 429: Rate Limit Exceeded, rateLimitExceeded"
+SRC = Path(store.__file__).parent
+README = (Path(cli.__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
+MACHINE = re.compile(r"^agora-outbox-status \d+ entries snapshot_at=" + STAMP + "$")
+ME = "me-owner"
+
+
+def u(n: int) -> str:
+    """A ULID-shaped folder name that sorts like `n`."""
+    return f"{n:026d}"
+
+
+@pytest.fixture(autouse=True)
+def pinned(monkeypatch):
+    monkeypatch.setattr(backoff, "_warned", set())
+    monkeypatch.setattr(publish_results, "_warned_errors", False)
+    for name in backoff.ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGORA_NOW", str(NOW))
+    monkeypatch.setenv("AGORA_LEASE_OWNER", ME)
+    monkeypatch.setenv("AGORA_LEASE_HOST", "host-1")
+    monkeypatch.delenv("AGORA_UPLOAD", raising=False)
+    publish.REFUSED.clear()
+
+
+@pytest.fixture
+def paths(env):
+    return store.Paths.from_env()
+
+
+# ---- helpers -------------------------------------------------------------------------------------
+
+def mk(paths, name: str, *, mtime: float | None = None, session: bool = True) -> Path:
+    folder = paths.outbox / name
+    folder.mkdir(parents=True, exist_ok=True)
+    if session:
+        (folder / "session.md").write_text("x", encoding="utf-8")
+    if mtime is not None:
+        os.utime(folder, (mtime, mtime))
+    return folder
+
+
+def row(ulid: str, **over) -> dict:
+    return {"v": 1, "ts": "2027-01-15T07:59:00Z", "batch": "ab12cd34", "id": f"agora:{ulid}", "result": "waiting",
+            "code": None, "g": 1, "owner": "someone", "mode": "background", **over}
+
+
+def put_results(paths, rows: list[dict]) -> None:
+    paths.state.mkdir(parents=True, exist_ok=True)
+    (paths.state / publish_results.RESULTS_FILE).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def put_errors(paths, entries: dict) -> None:
+    paths.state.mkdir(parents=True, exist_ok=True)
+    (paths.state / outbox_errors.FILE).write_text(json.dumps({"v": 1, "entries": entries}), encoding="utf-8")
+
+
+def window(paths, *, nxt: float = NOW + 60, wnb: float | None = None, count: int = 3, scope: str = "default") -> dict:
+    rec = {"v": 1, "scope": scope, "next_retry_at": nxt, "consecutive": count, "last_at": NOW - 1,
+           "last_hint_seconds": None}
+    if wnb is not None:
+        rec["write_not_before"] = wnb
+    paths.state.mkdir(parents=True, exist_ok=True)
+    (paths.state / backoff.STATE_FILE).write_text(json.dumps(rec), encoding="utf-8")
+    return rec
+
+
+def lock_file(paths, owner: str | None = None) -> Path:
+    paths.state.mkdir(parents=True, exist_ok=True)
+    f = paths.state / "upload.lock"
+    f.write_text("" if owner is None else f"{background.OWNER_PREFIX} {owner} host-9\n", encoding="utf-8")
+    return f
+
+
+def locks_line(path: Path, *, kind: str = "FLOCK", waiter: bool = False, bump: int = 0) -> str:
+    st = os.stat(path)
+    return (f"7: {'-> ' if waiter else ''}{kind}  ADVISORY  WRITE 4242 "
+            f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino + bump} 0 EOF\n")
+
+
+NO_LOCKS = "1: FLOCK  ADVISORY  WRITE 1 00:01:1 0 EOF\n"
+
+
+def snap(paths, *, locks: str | None = NO_LOCKS, now: float = NOW) -> dict:
+    return outbox_status.snapshot(paths, wall=lambda: now, proc_locks=lambda: locks)
+
+
+def entry(s: dict, ulid: str) -> dict:
+    return next(e for e in s["entries"] if e["id"] == f"agora:{ulid}")
+
+
+def tree_of(*roots: Path) -> dict:
+    """Path, type, size, mtime_ns and content hash of everything under `roots` (a root that is not there is `None`)."""
+    out = {}
+    for root in roots:
+        if not root.exists():
+            out[str(root)] = None
+            continue
+        for p in sorted([root, *root.rglob("*")]):
+            st = p.lstat()
+            digest = hashlib.sha1(p.read_bytes()).hexdigest() if p.is_file() and not p.is_symlink() else None
+            out[str(p)] = (st.st_mode, st.st_size, st.st_mtime_ns, digest)
+    return out
+
+
+def machine(paths) -> dict:
+    return tree_of(paths.state, paths.cache, paths.config)
+
+
+@contextlib.contextmanager
+def hands_off(monkeypatch):
+    """Anything that writes, locks, renames, deletes or starts a process fails the test at once (C-43)."""
+    real_open, real_os_open = builtins.open, os.open
+
+    def boom(name):
+        def fail(*a, **k):
+            raise AssertionError(f"{name}{a[:1]} must not be called by `outbox status`")
+        return fail
+
+    def guarded_open(file, mode="r", *a, **k):
+        assert not set(mode) & set("wax+"), f"open({file!r}, {mode!r}) writes"
+        return real_open(file, mode, *a, **k)
+
+    def guarded_os_open(path, flags, *a, **k):
+        assert not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND), f"os.open({path!r}) writes"
+        return real_os_open(path, flags, *a, **k)
+
+    with monkeypatch.context() as m:
+        for mod, names in ((fcntl, ("flock", "lockf")),
+                           (os, ("rename", "replace", "unlink", "remove", "rmdir", "mkdir", "makedirs", "truncate",
+                                 "ftruncate", "utime", "chmod", "symlink", "link", "fork", "system")),
+                           (subprocess, ("Popen", "run", "check_output")), (shutil, ("rmtree", "copy", "move"))):
+            for name in names:
+                m.setattr(mod, name, boom(f"{mod.__name__}.{name}"))
+        m.setattr(builtins, "open", guarded_open)
+        m.setattr(os, "open", guarded_os_open)
+        yield
+
+
+def run_cli(capsys, *argv):
+    code = cli.main(list(argv))
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+class Holder:
+    """A process that holds `upload.lock` the way an uploader does, until `stop()`."""
+
+    def __init__(self, paths, owner: str = ME):
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl,sys,os\n"
+             "f=open(sys.argv[1],'a+'); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB); f.truncate(0)\n"
+             "f.write(f'{sys.argv[2]} {sys.argv[3]} host-9\\n'); f.flush()\n"
+             "print('READY', flush=True); sys.stdin.read()", str(paths.state / "upload.lock"),
+             background.OWNER_PREFIX, owner], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        paths.state.mkdir(parents=True, exist_ok=True)
+        assert self.proc.stdout.readline().strip() == "READY"
+
+    def stop(self) -> None:
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=20)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc.stdout.close()
+
+
+@pytest.fixture
+def holder(paths):
+    made = []
+
+    def start(owner: str = ME):
+        h = Holder(paths, owner)
+        made.append(h)
+        return h
+    yield start
+    for h in made:
+        h.stop()
+
+
+# ---- C-42: the command and its early dispatch ----------------------------------------------------
+
+@pytest.mark.parametrize("argv", [["outbox"], ["outbox", "bogus"], ["outbox", "status", "extra"],
+                                  ["outbox", "status", "--bogus"], ["outbox", "--json", "status"],
+                                  ["outbox", "status", "--json", "--json"], ["outbox", "status", "--agent-arg=x"],
+                                  ["outbox", "status", "--add-tag", "t"], ["outbox", "status", "--json", "x"]])
+def test_c42_anything_but_status_and_json_is_exit_1_with_a_usage_line_and_no_stdout(capsys, paths, argv):
+    code, out, err = run_cli(capsys, *argv)
+    assert code == 1 and out == ""
+    assert err.startswith("[agora]") and "agora outbox status [--json]" in err
+    assert "agora-outbox-status" not in err
+
+
+def test_c42_it_is_dispatched_before_recover_pending_the_parser_and_env_validation(capsys, paths, monkeypatch):
+    (paths.state / "pending").mkdir(parents=True)
+    (paths.state / "pending" / "x.json").write_text("{}")
+    monkeypatch.setattr(cli, "recover_pending", lambda *a, **k: pytest.fail("recover_pending ran"))
+    monkeypatch.setattr(cli, "build_parser", lambda *a, **k: pytest.fail("the argparse grammar ran"))
+    monkeypatch.setenv("AGORA_BACKOFF_BASE_SECONDS", "not-a-number")          # a foreground command would exit 1 on this
+    monkeypatch.setenv("AGORA_REMOTE_DEADLINE_SECONDS", "-3")
+    code, out, err = run_cli(capsys, "outbox", "status", "--json")
+    assert code == 0 and json.loads(out)["v"] == 1
+    assert [l for l in err.splitlines() if l] == [l for l in err.splitlines() if MACHINE.match(l)] and len(err.splitlines()) == 1
+
+
+def test_c42_help_and_readme_have_one_line_for_it(capsys):
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["--help"])
+    assert stop.value.code == 0
+    assert "outbox status" in capsys.readouterr().out
+    assert re.search(r"^agora outbox status \[--json\]", README, re.M)
+
+
+# ---- C-43: read only, no lock, no network --------------------------------------------------------
+
+def rich_state(paths) -> None:
+    """Every shape the command may meet; nothing here is a clean state."""
+    mk(paths, u(1), mtime=NOW - 500)
+    mk(paths, f".old-{u(2)}", mtime=NOW - 400)                                  # a stage died after the first rename
+    mk(paths, f".done-{u(3)}", mtime=NOW - 300)                                 # set aside by an uploader
+    mk(paths, f".old-{u(4)}")                                                    # F1: .old- and a complete .tmp-
+    mk(paths, f".tmp-{u(4)}")
+    mk(paths, f".tmp-{u(5)}")                                                    # a .tmp- with no .old-: not listed
+    (paths.state / "pending").mkdir(parents=True)
+    (paths.state / "pending" / "p.json").write_text("{}")
+    (paths.state / "trash-queue").mkdir()
+    (paths.state / "trash-queue" / u(9)).write_text("")
+    put_results(paths, [row(u(1), result="refused", code="unverified"), row(u(3))])
+    put_errors(paths, {u(1): {"kind": "offline", "at": NOW - 10}})
+    (paths.state / backoff.STATE_FILE).write_text("{ this is not json")
+    lock_file(paths, ME)
+    paths.config.mkdir(parents=True, exist_ok=True)
+    (paths.config / "rclone.conf").write_text("[gdrive]\nclient_id = abc\nclient_secret = def\n")
+    paths.cache.mkdir(parents=True, exist_ok=True)
+    (paths.cache / "marker").write_text("m")
+
+
+def test_c43_the_whole_machine_is_bit_for_bit_the_same_and_no_guarded_call_is_made(capsys, paths, env, monkeypatch):
+    rich_state(paths)
+    stub = env.parent / "rclone-stub"
+    stub.write_text(f"#!/bin/sh\necho \"$@\" >> {env.parent}/calls.log\nexit 1\n")
+    stub.chmod(0o755)
+    monkeypatch.setenv("AGORA_RCLONE", str(stub))
+    for argv in (("outbox", "status"), ("outbox", "status", "--json")):
+        before = machine(paths)
+        with hands_off(monkeypatch):
+            code, out, err = run_cli(capsys, *argv)
+        assert code == 0 and out, err
+        assert machine(paths) == before
+        assert calls(env) == [] and not (env.parent / "calls.log").exists()
+        assert not (paths.state / backoff.INTENT_DIR).exists()                  # C-36's read-intent file is not made for this
+
+
+def test_c43_a_state_directory_that_is_not_there_is_not_made(capsys, paths):
+    assert not paths.state.exists()
+    code, out, err = run_cli(capsys, "outbox", "status", "--json")
+    data = json.loads(out)
+    assert code == 0 and data["entries"] == []
+    assert data["sources"] == {"outbox": "ok", "publish_results": "missing", "rate_state": "missing",
+                               "outbox_errors": "missing", "lock_probe": "ok"}
+    assert not paths.state.exists() and not paths.cache.exists()
+
+
+def test_c43_a_second_process_that_holds_the_lock_keeps_its_owner_line_and_its_hold(capsys, paths, holder):
+    h = holder()
+    lock = paths.state / "upload.lock"
+    before = (lock.read_bytes(), lock.stat().st_mtime_ns)
+    assert before[0].startswith(background.OWNER_PREFIX.encode())
+    code, out, err = run_cli(capsys, "outbox", "status", "--json")
+    assert code == 0
+    assert (lock.read_bytes(), lock.stat().st_mtime_ns) == before
+    f = open(lock, "a+")
+    try:
+        with pytest.raises(OSError):                                             # the holder still holds it
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        f.close()
+    assert h.proc.poll() is None
+
+
+def test_c43_the_command_starts_no_rclone_even_in_a_real_subprocess(paths, env, tmp_path):
+    mk(paths, u(1))
+    stub = tmp_path / "rclone-stub"
+    stub.write_text(f"#!/bin/sh\necho called >> {tmp_path}/stub-calls\nexit 1\n")
+    stub.chmod(0o755)
+    e = {**os.environ, "AGORA_RCLONE": str(stub)}
+    for extra in ([], ["--json"]):
+        done = subprocess.run([sys.executable, "-m", "agora.cli", "outbox", "status", *extra], env=e,
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert len(done.stderr.splitlines()) == 1 and MACHINE.match(done.stderr.strip())
+    assert not (tmp_path / "stub-calls").exists()
+
+
+def test_c43_the_module_does_not_reach_for_drive_sync_or_a_lock():
+    tree = ast.parse((SRC / "outbox_status.py").read_text(encoding="utf-8"))
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    names |= {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+    for banned in ("Drive", "sync", "kick_uploader", "hold_upload_lock", "uploader_is_running", "recover_pending",
+                   "flock", "lockf", "Popen", "rename", "replace", "unlink", "truncate", "restore_done", "outbox_ulids",
+                   "waiting_ulids"):
+        assert banned not in names, banned
+
+
+# ---- C-44: sources and priority ------------------------------------------------------------------
+
+def test_c44_the_listing_is_the_read_only_twin_of_waiting_ulids(paths, tmp_path):
+    for n in range(1, 5):
+        mk(paths, u(n))
+    mk(paths, f".old-{u(5)}")                      # waiting_ulids puts this one back (a rename: do it on a copy)
+    mk(paths, f".done-{u(6)}")
+    mk(paths, f".old-{u(7)}")
+    mk(paths, f".tmp-{u(7)}")
+    mk(paths, f".tmp-{u(8)}")
+    mk(paths, f".old-{u(1)}")                      # next to a live entry: not a candidate
+    got = {e["id"].removeprefix("agora:"): e["form"] for e in snap(paths)["entries"]}
+    assert got == {u(1): "outbox", u(2): "outbox", u(3): "outbox", u(4): "outbox", u(5): "set-aside",
+                   u(6): "set-aside", u(7): "partial"}
+    copy = tmp_path / "copy"
+    shutil.copytree(paths.state, copy / "state")
+    twin = store.Paths(config=paths.config, cache=copy / "cache", state=copy / "state")
+    assert set(got) == store.waiting_ulids(twin)                                 # the repairing version, on a copy
+
+
+def test_c44_staged_at_is_the_directorys_own_mtime_and_ids_are_sorted(paths):
+    mk(paths, u(2), mtime=NOW - 120)
+    mk(paths, u(1), mtime=NOW - 3600)
+    s = snap(paths)
+    assert [e["id"] for e in s["entries"]] == [f"agora:{u(1)}", f"agora:{u(2)}"]
+    assert entry(s, u(1))["staged_at"] == "2027-01-15T07:00:00Z" and entry(s, u(2))["staged_at"] == "2027-01-15T07:58:00Z"
+
+
+def test_c44_the_last_row_of_each_id_gives_the_attempt_and_the_owner(paths):
+    mk(paths, u(1))
+    mk(paths, u(2))
+    put_results(paths, [row(u(1), ts="2027-01-15T07:00:00Z", owner="first"), row(u(1), ts="2027-01-15T07:30:00Z", owner="second"),
+                        row(u(9))])                                           # an id that is not in the outbox is not listed
+    s = snap(paths)
+    assert (entry(s, u(1))["last_attempt_at"], entry(s, u(1))["owner"]) == ("2027-01-15T07:30:00Z", "second")
+    assert (entry(s, u(2))["last_attempt_at"], entry(s, u(2))["owner"]) == (None, None)
+    assert len(s["entries"]) == 2 and s["sources"]["publish_results"] == "ok"
+
+
+def test_c44_a_read_that_says_lost_is_unreadable_and_nothing_is_inferred_from_it(paths, monkeypatch):
+    mk(paths, u(1))
+    put_results(paths, [row(u(1), result="refused", code="occupied")])
+    monkeypatch.setattr(publish_results, "read_new", lambda state, cursor: ([row(u(1), result="refused", code="occupied")], None, True))
+    s = snap(paths)
+    e = entry(s, u(1))
+    assert s["sources"]["publish_results"] == "unreadable"
+    assert (e["last_attempt_at"], e["owner"], e["last_error"]) == (None, None, None) and e["stage"] == "staged"
+
+
+@pytest.mark.parametrize("write, status", [(None, "missing"), ("{ broken", "invalid"), ('{"v": 2, "entries": {}}', "invalid"),
+                                           ('{"v": 1, "entries": {"x": {"kind": "weird", "at": 1}}}', "invalid"),
+                                           ('{"v": 1, "entries": []}', "invalid"),
+                                           ('{"v": 1, "entries": {}}', "ok")])
+def test_c44_outbox_errors_is_ok_missing_or_invalid_and_invalid_counts_as_none(paths, write, status):
+    mk(paths, u(1))
+    if write is not None:
+        paths.state.mkdir(parents=True, exist_ok=True)
+        (paths.state / outbox_errors.FILE).write_text(write)
+    s = snap(paths)
+    assert s["sources"]["outbox_errors"] == status and entry(s, u(1))["last_error"] is None
+
+
+@pytest.mark.parametrize("write, status", [(None, "missing"), ("{ broken", "invalid"), ('{"v": 7}', "invalid")])
+def test_c44_rate_state_is_ok_missing_or_invalid_and_never_blocks_the_snapshot(paths, write, status):
+    mk(paths, u(1))
+    if write is not None:
+        paths.state.mkdir(parents=True, exist_ok=True)
+        (paths.state / backoff.STATE_FILE).write_text(write)
+    s = snap(paths)
+    assert s["sources"]["rate_state"] == status and s["rate_limit"] is None
+    window(paths)
+    assert snap(paths)["sources"]["rate_state"] == "ok"
+
+
+@pytest.mark.parametrize("code, kind", [("occupied", "lease-conflict"), ("lost", "lease-conflict"), ("stale-base", "lease-conflict"),
+                                        ("unverified", "lease-unverified")])
+def test_c44_a_refused_last_row_names_the_lease_kind_at_its_own_time(paths, code, kind):
+    mk(paths, u(1))
+    put_results(paths, [row(u(1), result="refused", code=code, ts="2027-01-15T07:55:00Z")])
+    put_errors(paths, {u(1): {"kind": "offline", "at": NOW - 5}})                 # newer, but the lease says it first
+    assert entry(snap(paths), u(1))["last_error"] == {"kind": kind, "at": "2027-01-15T07:55:00Z"}
+
+
+def test_c44_an_upload_error_older_than_the_last_row_is_ignored_and_one_not_older_is_used(paths):
+    mk(paths, u(1))
+    put_results(paths, [row(u(1), ts="2027-01-15T07:50:00Z")])                   # 1799999400
+    put_errors(paths, {u(1): {"kind": "offline", "at": 1_799_999_399}})
+    assert entry(snap(paths), u(1))["last_error"] is None
+    put_errors(paths, {u(1): {"kind": "rate-limited", "at": 1_799_999_400}})
+    assert entry(snap(paths), u(1))["last_error"] == {"kind": "rate-limited", "at": "2027-01-15T07:50:00Z"}
+
+
+def test_c44_a_retry_wait_entry_without_a_recorded_error_has_no_kind_it_is_not_guessed_from_the_window(paths):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    e = entry(snap(paths), u(1))
+    assert e["stage"] == "retry-wait" and e["last_error"] is None
+
+
+# ---- C-45: the stage table ------------------------------------------------------------------------
+
+def stage_of(paths, *, locks_for=None, locks=None, ulid=None, now=NOW):
+    ulid = ulid or u(1)
+    if locks_for is not None:
+        locks = locks_line(locks_for)
+    return entry(snap(paths, locks=NO_LOCKS if locks is None else locks, now=now), ulid)
+
+
+def test_c45_a_holder_with_another_owner_is_owner_mismatch(paths):
+    mk(paths, u(1))
+    lock = lock_file(paths, "somebody-else")
+    e = stage_of(paths, locks_for=lock)
+    assert e["stage"] == "owner-mismatch"
+
+
+def test_c45_a_holder_with_our_owner_is_uploading_even_with_a_window_or_a_refused_row(paths):
+    mk(paths, u(1))
+    lock = lock_file(paths, ME)
+    assert stage_of(paths, locks_for=lock)["stage"] == "uploading"
+    put_results(paths, [row(u(1), result="refused", code="occupied")])
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    assert stage_of(paths, locks_for=lock)["stage"] == "uploading"                # not lease-refused, not retry-wait
+    s = snap(paths, locks=locks_line(lock))
+    assert s["uploader"] == {"lock_holder": "alive", "owner": ME}
+
+
+def test_c45_a_holder_whose_owner_cannot_be_read_is_uploading_not_a_mismatch(paths):
+    mk(paths, u(1))
+    lock = lock_file(paths, None)                                                  # empty file: no owner recorded
+    s = snap(paths, locks=locks_line(lock))
+    assert s["uploader"] == {"lock_holder": "alive", "owner": None} and entry(s, u(1))["stage"] == "uploading"
+
+
+def test_c45_nobody_holds_and_the_last_row_is_refused_is_lease_refused(paths):
+    mk(paths, u(1))
+    put_results(paths, [row(u(1), result="refused", code="stale-base")])
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)                                      # (3) comes before (4)
+    assert stage_of(paths)["stage"] == "lease-refused"
+
+
+def test_c45_nobody_holds_and_the_write_window_is_open_is_retry_wait_with_that_time(paths):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30.2, wnb=NOW + 35.2)
+    e = stage_of(paths)
+    assert e["stage"] == "retry-wait" and e["next_retry_at"] == backoff.utc_stamp(NOW + 35.2)
+    assert e["next_retry_at"] == "2027-01-15T08:00:36Z"                            # rounded up, as every printed window is
+    others = [x for x in snap(paths)["entries"] if x["stage"] != "retry-wait"]
+    assert others == []
+
+
+def test_c45_a_window_that_has_ended_or_is_not_valid_is_not_retry_wait(paths):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    assert stage_of(paths, now=NOW + 35)["stage"] == "staged"                      # the write timer is over
+    window(paths, nxt=NOW + 30, wnb=NOW + 35, scope="deadbeef")                    # another OAuth client's record
+    assert stage_of(paths)["stage"] == "staged"
+    (paths.state / backoff.STATE_FILE).write_text("{ nope")
+    assert stage_of(paths)["stage"] == "staged"
+    window(paths, nxt=NOW + 10**7, wnb=NOW + 10**7 + 5)                             # from the far future
+    assert stage_of(paths)["stage"] == "staged"
+
+
+def test_c45_nobody_holds_and_nothing_else_applies_is_staged(paths):
+    mk(paths, u(1))
+    e = stage_of(paths)
+    assert e["stage"] == "staged" and e["next_retry_at"] is None
+    assert not (paths.state / "upload.lock").exists()                              # no lock file at all is also "nobody"
+
+
+def test_c45_when_the_lock_cannot_be_probed_no_entry_is_uploading_or_staged(paths):
+    mk(paths, u(1))
+    mk(paths, f".done-{u(2)}")
+    lock_file(paths, ME)
+    for locks in (None, "this is not a lock table\nat all\n"):
+        s = snap(paths, locks=locks)
+        assert s["uploader"] == {"lock_holder": "unknown", "owner": None} and s["sources"]["lock_probe"] == "unavailable"
+        assert {e["stage"] for e in s["entries"]} == {"unknown"}
+    put_results(paths, [row(u(1), result="refused", code="lost")])
+    assert snap(paths, locks=None)["entries"][0]["stage"] == "lease-refused"        # results do not need the lock
+
+
+def test_c45_an_open_window_is_not_retry_wait_when_the_lock_cannot_be_probed(paths):
+    mk(paths, u(1))
+    lock_file(paths, ME)                                                                  # there is a lock file, /proc/locks says nothing
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    s = snap(paths, locks=None)
+    assert s["rate_limit"] is not None and entry(s, u(1))["stage"] == "unknown"          # a window says nothing about the lock
+
+
+def test_c45_a_set_aside_or_partial_form_is_unknown_unless_something_more_specific_applies(paths):
+    mk(paths, f".done-{u(2)}")
+    mk(paths, f".old-{u(3)}")
+    mk(paths, f".tmp-{u(3)}")
+    s = snap(paths)
+    assert {e["id"]: (e["form"], e["stage"]) for e in s["entries"]} == {
+        f"agora:{u(2)}": ("set-aside", "unknown"), f"agora:{u(3)}": ("partial", "unknown")}
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    assert {e["stage"] for e in snap(paths)["entries"]} == {"retry-wait"}
+
+
+def test_c45_every_stage_the_table_can_give_is_one_of_the_declared_ones(paths):
+    assert outbox_status.STAGES == ("staged", "uploading", "retry-wait", "lease-refused", "owner-mismatch", "unknown")
+    assert outbox_status.KINDS == ("deadline", "rate-limited", "offline", "lease-conflict", "lease-unverified", "other")
+
+
+# ---- C-46: --json ---------------------------------------------------------------------------------
+
+def full_state(paths) -> None:
+    mk(paths, u(2), mtime=NOW - 120)
+    mk(paths, u(1), mtime=NOW - 3600)
+    put_results(paths, [row(u(1), owner="擁有者-é", result="refused", code="occupied", ts="2027-01-15T07:55:00Z")])
+    put_errors(paths, {u(2): {"kind": "deadline", "at": NOW - 100}})
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+
+
+def test_c46_the_object_has_the_documented_keys_in_the_documented_order_and_types(paths):
+    full_state(paths)
+    s = json.loads(outbox_status.render_json(snap(paths)))
+    assert list(s) == ["v", "snapshot_at", "uploader", "rate_limit", "config", "sources", "entries"]
+    assert s["v"] == 1 and re.fullmatch(STAMP, s["snapshot_at"]) and s["snapshot_at"] == "2027-01-15T08:00:00Z"
+    assert list(s["uploader"]) == ["lock_holder", "owner"] and s["uploader"]["lock_holder"] in ("alive", "none", "unknown")
+    assert list(s["rate_limit"]) == ["next_retry_at", "write_not_before", "consecutive", "scope"]
+    assert s["rate_limit"] == {"next_retry_at": "2027-01-15T08:00:30Z", "write_not_before": "2027-01-15T08:00:35Z",
+                               "consecutive": 3, "scope": "default"}
+    assert list(s["config"]) == ["remote_deadline_seconds", "writeback_sync_deadline_seconds", "backoff_max_seconds"]
+    assert s["config"] == {"remote_deadline_seconds": 60, "writeback_sync_deadline_seconds": 15, "backoff_max_seconds": 300}
+    assert list(s["sources"]) == ["outbox", "publish_results", "rate_state", "outbox_errors", "lock_probe"]
+    assert s["sources"] == {"outbox": "ok", "publish_results": "ok", "rate_state": "ok", "outbox_errors": "ok", "lock_probe": "ok"}
+    assert [e["id"] for e in s["entries"]] == [f"agora:{u(1)}", f"agora:{u(2)}"]
+    for e in s["entries"]:
+        assert list(e) == ["id", "form", "stage", "owner", "last_error", "last_attempt_at", "staged_at", "next_retry_at"]
+        assert e["form"] in ("outbox", "set-aside", "partial") and e["stage"] in outbox_status.STAGES
+        assert e["last_error"] is None or (list(e["last_error"]) == ["kind", "at"] and e["last_error"]["kind"] in outbox_status.KINDS)
+        for key in ("last_attempt_at", "staged_at", "next_retry_at"):
+            assert e[key] is None or re.fullmatch(STAMP, e[key])
+    assert entry(s, u(1))["last_error"] == {"kind": "lease-conflict", "at": "2027-01-15T07:55:00Z"}
+    assert entry(s, u(2))["last_error"] == {"kind": "deadline", "at": "2027-01-15T07:58:20Z"}
+
+
+def test_c46_a_past_moment_is_floored_and_a_window_still_to_come_is_rounded_up(paths):
+    mk(paths, u(1), mtime=NOW - 100 + 0.9)
+    put_results(paths, [row(u(1))])
+    window(paths, nxt=NOW + 30.2, wnb=NOW + 35.2)
+    s = snap(paths, now=NOW + 0.7)
+    assert s["snapshot_at"] == "2027-01-15T08:00:00Z" and entry(s, u(1))["staged_at"] == "2027-01-15T07:58:20Z"
+    assert s["rate_limit"] == {"next_retry_at": "2027-01-15T08:00:31Z", "write_not_before": "2027-01-15T08:00:36Z",
+                               "consecutive": 3, "scope": "default"}
+    assert entry(s, u(1))["next_retry_at"] == "2027-01-15T08:00:36Z"
+
+
+def test_c46_no_rate_limit_is_null_and_every_field_is_present_even_when_null(paths):
+    mk(paths, u(1))
+    s = json.loads(outbox_status.render_json(snap(paths)))
+    assert s["rate_limit"] is None
+    assert entry(s, u(1)) == {"id": f"agora:{u(1)}", "form": "outbox", "stage": "staged", "owner": None, "last_error": None,
+                              "last_attempt_at": None, "staged_at": entry(s, u(1))["staged_at"], "next_retry_at": None}
+
+
+def test_c46_the_text_is_utf8_one_line_with_one_newline_and_the_same_input_gives_the_same_bytes(paths, capsys):
+    full_state(paths)
+    a, b = outbox_status.render_json(snap(paths)), outbox_status.render_json(snap(paths))
+    assert a == b and a.endswith("}\n") and not a.endswith("\n\n") and a.count("\n") == 1
+    assert "擁有者-é" in a and "\\u" not in a                                         # UTF-8 as it is, not \\u escapes
+    outs = [run_cli(capsys, "outbox", "status", "--json") for _ in range(2)]
+    assert outs[0][1] == outs[1][1] and outs[0][0] == 0                               # pinned AGORA_NOW: even snapshot_at is the same
+    assert outs[0][1].encode("utf-8").decode("utf-8") == outs[0][1] and json.loads(outs[0][1])["v"] == 1
+
+
+def test_c46_stdout_is_only_the_object_and_the_version_is_declared_in_one_place(capsys, paths):
+    mk(paths, u(1))
+    code, out, err = run_cli(capsys, "outbox", "status", "--json")
+    assert code == 0 and json.loads(out) and out.count("\n") == 1 and "agora-outbox-status" not in out
+    assert outbox_status.JSON_VERSION == json.loads(out)["v"] == 1
+
+
+# ---- C-47: the text form and the machine line ---------------------------------------------------
+
+LINE = re.compile(r"^agora:\d{26} stage=(staged|uploading|retry-wait|lease-refused|owner-mismatch|unknown) "
+                  r"kind=(\S+) last_attempt=(\S+) next_retry=(\S+) owner=(\S+)$")
+
+
+def test_c47_every_line_has_its_fixed_shape_and_the_keys_can_be_recovered_by_splitting(paths, capsys):
+    full_state(paths)
+    code, out, err = run_cli(capsys, "outbox", "status")
+    lines = out.splitlines()
+    assert code == 0 and re.fullmatch(r"outbox: 2 筆（快照 " + STAMP + r"，可能已過期）", lines[0])
+    assert re.fullmatch(r"上傳器：(alive|none|unknown)( owner=\S+)?", lines[1]) and lines[1] == "上傳器：none"
+    assert re.fullmatch(r"限流：下次 " + STAMP + r" 連續 \d+ 次", lines[2])
+    assert len(lines) == 5 and all(LINE.match(l) for l in lines[3:])
+    first = dict(p.split("=", 1) for p in lines[3].split()[1:])
+    assert first == {"stage": "lease-refused", "kind": "lease-conflict", "last_attempt": "2027-01-15T07:55:00Z",
+                     "next_retry": "-", "owner": "擁有者-é"}                          # (3) comes before (4): the window does not show
+    assert lines[3].split()[0] == f"agora:{u(1)}"
+    second = dict(p.split("=", 1) for p in lines[4].split()[1:])
+    assert second == {"stage": "retry-wait", "kind": "deadline", "last_attempt": "-", "next_retry": "2027-01-15T08:00:35Z",
+                      "owner": "-"}
+
+
+def test_c47_the_stderr_is_exactly_one_machine_line_in_both_modes(paths, capsys):
+    mk(paths, u(1))
+    mk(paths, u(2))
+    for argv in (("outbox", "status"), ("outbox", "status", "--json")):
+        code, out, err = run_cli(capsys, *argv)
+        assert code == 0 and err.count("\n") == 1 and MACHINE.match(err.strip()), err
+        assert err.strip() == "agora-outbox-status 2 entries snapshot_at=2027-01-15T08:00:00Z"
+
+
+def test_c47_between_the_two_timers_the_limit_line_shows_the_write_timer_not_the_read_timer(paths, capsys, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW - 2.5 + 0.0, wnb=NOW + 2.5)                                # read timer over, write timer 2.5 s away
+    code, out, err = run_cli(capsys, "outbox", "status")
+    limit = next(l for l in out.splitlines() if l.startswith("限流："))
+    assert limit == f"限流：下次 {backoff.utc_stamp(NOW + 2.5)} 連續 3 次"
+    assert backoff.utc_stamp(NOW + 2.5) != backoff.utc_stamp(NOW - 2.5)
+    assert f"next_retry={backoff.utc_stamp(NOW + 2.5)}" in out                       # the entry says the same moment
+    j = json.loads(run_cli(capsys, "outbox", "status", "--json")[1])
+    assert j["rate_limit"]["next_retry_at"] == backoff.utc_stamp(NOW - 2.5) and j["rate_limit"]["write_not_before"] == backoff.utc_stamp(NOW + 2.5)
+
+
+def test_c47_a_value_with_a_space_cannot_split_a_line_and_an_empty_owner_is_a_dash(paths):
+    mk(paths, u(1))
+    put_results(paths, [row(u(1), owner="two words")])
+    text = outbox_status.render_text(snap(paths))
+    assert LINE.match(text.splitlines()[-1]) and "owner=two_words" in text
+    put_results(paths, [row(u(1), owner="")])
+    assert outbox_status.render_text(snap(paths)).splitlines()[-1].endswith("owner=-")
+
+
+def test_c47_no_limit_line_without_a_valid_window_and_zero_entries_still_print_the_header(paths, capsys):
+    code, out, err = run_cli(capsys, "outbox", "status")
+    assert code == 0 and out.splitlines()[0].startswith("outbox: 0 筆（快照 ") and len(out.splitlines()) == 2
+    assert not any(l.startswith("限流") for l in out.splitlines()) and err.strip().startswith("agora-outbox-status 0 entries")
+
+
+# ---- C-48: the lock probe -------------------------------------------------------------------------
+
+def test_c48_the_three_readings_of_proc_locks_and_a_missing_lock_file(paths):
+    lock = lock_file(paths, ME)
+    other = locks_line(lock, bump=1)
+    assert outbox_status._probe_lock(paths, lambda: locks_line(lock)) == ("alive", "ok")
+    assert outbox_status._probe_lock(paths, lambda: other + NO_LOCKS) == ("none", "ok")
+    assert outbox_status._probe_lock(paths, lambda: "") == ("none", "ok")                 # a table with no locks at all
+    assert outbox_status._probe_lock(paths, lambda: "garbage\nnonsense 1 2\n") == ("unknown", "unavailable")
+    assert outbox_status._probe_lock(paths, lambda: None) == ("unknown", "unavailable")
+    lock.unlink()
+    assert outbox_status._probe_lock(paths, lambda: pytest.fail("not read when there is no lock file")) == ("none", "ok")
+
+
+def test_c48_only_a_flock_holder_of_this_exact_inode_counts(paths):
+    lock = lock_file(paths, ME)
+    probe = lambda text: outbox_status._probe_lock(paths, lambda: text)[0]
+    assert probe(locks_line(lock, kind="POSIX")) == "none"                                # another kind of lock
+    assert probe(locks_line(lock, waiter=True)) == "none"                                 # a waiter is not the holder
+    assert probe(locks_line(lock, bump=1)) == "none"                                       # another inode
+    st = os.stat(lock)
+    wrong_dev = f"7: FLOCK  ADVISORY  WRITE 1 {os.major(st.st_dev) ^ 0x7f:02x}:{os.minor(st.st_dev):02x}:{st.st_ino} 0 EOF\n"
+    assert probe(wrong_dev) == "none"                                                      # another device
+    assert probe("junk\n" + locks_line(lock)) == "alive"                                   # one unreadable line does not hide it
+
+
+def test_c48_a_reader_that_raises_is_unknown_and_the_owner_is_only_read_when_alive(paths):
+    mk(paths, u(1))
+    lock = lock_file(paths, "the-owner")
+
+    def broken():
+        raise OSError("no /proc")
+    assert outbox_status._probe_lock(paths, broken) == ("unknown", "unavailable")
+    assert snap(paths, locks=NO_LOCKS)["uploader"] == {"lock_holder": "none", "owner": None}          # file has an owner, nobody holds
+    assert snap(paths, locks=locks_line(lock))["uploader"] == {"lock_holder": "alive", "owner": "the-owner"}
+
+
+def test_c48_a_real_flock_in_another_process_is_seen_and_its_lock_file_is_left_alone(paths, holder):
+    mk(paths, u(1))
+    h = holder("the-real-owner")
+    lock = paths.state / "upload.lock"
+    before = (lock.read_bytes(), lock.stat().st_mtime_ns, lock.stat().st_ino)
+    s = outbox_status.snapshot(paths, wall=lambda: NOW)                                    # the real /proc/locks
+    if s["uploader"]["lock_holder"] != "alive":
+        pytest.xfail(f"this environment does not show another process's flock in {outbox_status.PROC_LOCKS}: {s['uploader']}")
+    assert s["uploader"]["owner"] == "the-real-owner" and entry(s, u(1))["stage"] == "owner-mismatch"
+    assert (lock.read_bytes(), lock.stat().st_mtime_ns, lock.stat().st_ino) == before
+    h.stop()
+    assert outbox_status.snapshot(paths, wall=lambda: NOW)["uploader"]["lock_holder"] == "none"      # it let go: nobody holds
+
+
+def test_c48_the_reader_of_proc_locks_returns_text_or_none():
+    text = outbox_status.read_proc_locks()
+    assert text is None or isinstance(text, str)
+
+
+# ---- C-49: outbox-errors.json, written by the upload path -----------------------------------------
+
+def two_waiting(paths) -> tuple[str, str]:
+    a, _ = _stage(paths, data_of(1, tag=1), title="甲")
+    b, _ = _stage(paths, data_of(1, tag=2), title="乙")
+    return a, b
+
+
+def errors_file(paths) -> dict:
+    return json.loads((paths.state / outbox_errors.FILE).read_text(encoding="utf-8"))
+
+
+def upload(paths, **kw) -> object:
+    try:
+        return store.upload_batch(store.Drive(paths, **kw), paths)
+    except store.StoreError as e:
+        return e
+
+
+@pytest.mark.parametrize("needle, message, kind", [
+    ("copy", "dial tcp: lookup www.googleapis.com: no such host", "offline"),
+    ("copy", LIMIT, "rate-limited"),
+    ("copy", "injected failure", "other"),
+    ("lsjson", "injected failure", "other")])
+def test_c49_a_failed_round_records_the_kind_for_every_id_still_waiting(paths, env, monkeypatch, needle, message, kind):
+    a, b = two_waiting(paths)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", needle)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", message)
+    upload(paths)
+    assert (paths.outbox / a).is_dir() and (paths.outbox / b).is_dir()
+    assert errors_file(paths) == {"v": 1, "entries": {a: {"kind": kind, "at": int(NOW)}, b: {"kind": kind, "at": int(NOW)}}}
+    assert (paths.state / outbox_errors.FILE).stat().st_mode & 0o777 == 0o600
+    s = snap(paths)
+    assert entry(s, a)["last_error"] == {"kind": kind, "at": "2027-01-15T08:00:00Z"}            # what `outbox status` then says
+
+
+def test_c49_a_round_out_of_its_inline_budget_records_deadline(paths, env):
+    a, b = two_waiting(paths)
+    clock = [0.0]
+    out = deadline.Deadline(1, clock=lambda: clock[0])
+    clock[0] = 5.0
+    assert isinstance(upload(paths, deadline=out), store.DeadlineExceeded)
+    assert errors_file(paths)["entries"] == {a: {"kind": "deadline", "at": int(NOW)}, b: {"kind": "deadline", "at": int(NOW)}}
+
+
+def test_c49_a_round_that_sends_everything_leaves_no_id_in_the_file(paths, env, monkeypatch):
+    a, b = two_waiting(paths)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")
+    upload(paths)
+    assert set(errors_file(paths)["entries"]) == {a, b}
+    monkeypatch.delenv("FAKE_RCLONE_FAIL")
+    assert upload(paths) == []
+    assert errors_file(paths) == {"v": 1, "entries": {}}                                          # the file only holds who is still waiting
+    assert snap(paths)["entries"] == []
+
+
+def test_c49_a_clean_round_with_nothing_to_say_creates_no_file_and_a_failed_one_does_not_touch_other_files(paths, env, monkeypatch):
+    a, _ = _stage(paths, data_of(1))
+    assert upload(paths) == [] and not (paths.state / outbox_errors.FILE).exists()
+    keep = {n: (paths.state / n).read_bytes() for n in ("publish-results.jsonl",)}
+    _stage(paths, data_of(1, tag=3))
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")
+    upload(paths)
+    assert (paths.state / "publish-results.jsonl").read_bytes().startswith(keep["publish-results.jsonl"])
+
+
+def test_c49_publish_results_gets_no_new_field_and_no_lease_refusal_is_an_upload_error(paths, env, monkeypatch):
+    a, _ = _stage(paths, data_of(1))
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")
+    upload(paths)
+    rows = [json.loads(l) for l in (paths.state / "publish-results.jsonl").read_text().splitlines()]
+    assert rows and all(set(r) == {"v", "ts", "batch", "id", "result", "code", "g", "owner", "mode"} for r in rows)
+    rec = publish_results.ResultRecorder(paths, background=False)                                   # a lease refusal on its own
+    (paths.state / outbox_errors.FILE).unlink()
+    rec.begin([a])
+    publish.REFUSED[a] = "occupied"
+    rec.flush()
+    assert not (paths.state / outbox_errors.FILE).exists()
+    assert json.loads((paths.state / "publish-results.jsonl").read_text().splitlines()[-1])["result"] == "refused"
+
+
+def test_c49_the_recorder_keeps_an_old_record_when_the_batch_registers_nothing_and_drops_who_left(paths):
+    for n in (1, 2, 3, 4):
+        mk(paths, u(n))
+    put_errors(paths, {u(1): {"kind": "offline", "at": 5}, u(2): {"kind": "other", "at": 6}, u(3): {"kind": "deadline", "at": 7},
+                       u(9): {"kind": "other", "at": 8}})                              # u(9) is not in the outbox any more
+    rec = publish_results.ResultRecorder(paths, background=True)
+    rec.begin([u(1), u(2), u(3), u(4)])
+    rec.sent(u(2))                                                                      # confirmed on Drive
+    rec.quarantined(u(3))
+    rec.flush()                                                                         # no failure registered
+    assert errors_file(paths)["entries"] == {u(1): {"kind": "offline", "at": 5}}        # kept as it was; the others are gone
+
+
+def test_c49_a_failure_overwrites_the_old_kind_of_the_ids_of_that_batch_only(paths):
+    mk(paths, u(1))
+    mk(paths, u(2))
+    put_errors(paths, {u(1): {"kind": "offline", "at": 5}, u(2): {"kind": "offline", "at": 5}})
+    rec = publish_results.ResultRecorder(paths, background=False)
+    rec.begin([u(1)])
+    rec.failed(store.RateLimited(backoff.Hold(next_retry_at=NOW + 9, retry_after=9, consecutive=1, scope="default")))
+    rec.flush()
+    assert errors_file(paths)["entries"] == {u(1): {"kind": "rate-limited", "at": int(NOW)}, u(2): {"kind": "offline", "at": 5}}
+
+
+def test_c49_not_found_is_other_and_anything_that_is_not_a_store_error_is_ignored(paths):
+    mk(paths, u(1))
+    rec = publish_results.ResultRecorder(paths, background=False)
+    rec.begin([u(1)])
+    rec.failed(None)
+    rec.failed("a string")
+    rec.failed(OSError("not ours"))
+    rec.flush()
+    assert not (paths.state / outbox_errors.FILE).exists()
+    rec = publish_results.ResultRecorder(paths, background=False)
+    rec.begin([u(1)])
+    rec.failed(store.StoreError("rclone lsjson 失敗：directory not found", returncode=3))
+    rec.flush()
+    assert errors_file(paths)["entries"][u(1)]["kind"] == "other"
+
+
+def test_c49_a_file_that_cannot_be_written_warns_once_and_changes_nothing_else(paths, env, monkeypatch, capsys):
+    a, b = two_waiting(paths)
+    (paths.state / outbox_errors.FILE).mkdir()                                          # os.replace cannot put a file there
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")
+    first = upload(paths)
+    second = upload(paths)
+    err = capsys.readouterr().err
+    assert sorted(first) == sorted(second) == sorted([a, b]) and (paths.outbox / a).is_dir() and (paths.outbox / b).is_dir()
+    assert len([l for l in err.splitlines() if l.startswith("[agora] outbox 錯誤種類寫不進")]) == 1      # said once per process
+    assert len((paths.state / "publish-results.jsonl").read_text().splitlines()) == 4    # the #729 lines are still written
+    assert list(paths.state.glob(outbox_errors.FILE + ".*")) == []                       # no temp file is left behind
+
+
+def test_c49_the_file_is_read_back_the_way_it_was_written(paths):
+    entries = {u(1): {"kind": "rate-limited", "at": 12}, u(2): {"kind": "other", "at": 13.5}}
+    outbox_errors.write(paths.state, entries)
+    assert outbox_errors.read(paths.state) == ("ok", entries)
+    assert (paths.state / outbox_errors.FILE).stat().st_mode & 0o777 == 0o600
+    assert outbox_errors.KINDS == ("deadline", "rate-limited", "offline", "other")
+
+
+# ---- C-50: exit codes -----------------------------------------------------------------------------
+
+def test_c50_any_snapshot_is_exit_0_including_missing_broken_and_unknown(paths, capsys, monkeypatch):
+    for setup in (lambda: None,
+                  lambda: (mk(paths, u(1)), (paths.state / "upload.lock").write_text("x")),
+                  lambda: ((paths.state / backoff.STATE_FILE).write_text("{"), (paths.state / outbox_errors.FILE).write_text("{"),
+                           (paths.state / publish_results.RESULTS_FILE).write_text("garbage\n\xff\n")),
+                  lambda: monkeypatch.setattr(outbox_status, "read_proc_locks", lambda: None)):
+        setup()
+        for argv in (("outbox", "status"), ("outbox", "status", "--json")):
+            code, out, err = run_cli(capsys, *argv)
+            assert code == 0 and out and len(err.splitlines()) == 1, err
+
+
+def test_c50_an_internal_error_is_exit_2_with_an_agora_line_and_nothing_on_stdout(paths, capsys, monkeypatch):
+    def broken(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(outbox_status, "snapshot", broken)
+    for argv in (("outbox", "status"), ("outbox", "status", "--json")):
+        code, out, err = run_cli(capsys, *argv)
+        assert code == 2 and out == "" and err.startswith("[agora]") and "RuntimeError" in err and "agora-outbox-status" not in err
+    monkeypatch.undo()
+    monkeypatch.setattr(outbox_status, "render_json", broken)                             # a failure while rendering is the same
+    code, out, err = run_cli(capsys, "outbox", "status", "--json")
+    assert code == 2 and out == ""
+
+
+def test_c50_it_never_answers_11_to_14_whatever_the_remote_state_is(paths, capsys, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    monkeypatch.setenv("AGORA_REMOTE_DEADLINE_SECONDS", "0.000001")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "")
+    seen = set()
+    for argv in (("outbox", "status"), ("outbox", "status", "--json"), ("outbox", "bogus")):
+        seen.add(run_cli(capsys, *argv)[0])
+    assert seen == {0, 1} and not seen & {11, 12, 13, 14}
+
+
+# ---- C-51: capabilities ---------------------------------------------------------------------------
+
+def test_c51_capabilities_declare_the_command_the_json_version_and_the_errors_file(capsys):
+    caps = fingerprint.capabilities_payload()
+    assert caps["cli"]["outbox_status_command"] is True
+    assert caps["capabilities"]["outbox_status_json_version"] == 1 == outbox_status.JSON_VERSION
+    assert caps["capabilities"]["outbox_errors_file"] == "outbox-errors.json" == outbox_errors.FILE
+    assert caps["capabilities"]["version"] > 17
+    assert cli.main(["capabilities", "--json"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["cli"]["outbox_status_command"] is True and printed["capabilities"]["version"] > 17
+    assert printed["capabilities"]["outbox_errors_file"] == "outbox-errors.json"
+
+
+# ---- C-52 and D-a/D-b/D-c: one source of truth for the window, and a scan that holds --------------
+
+def test_d_a_a_record_of_another_oauth_client_does_not_block_and_the_readers_own_client_does(paths):
+    mk(paths, u(1))
+    paths.config.mkdir(parents=True, exist_ok=True)
+    (paths.config / "rclone.conf").write_text("[gdrive]\nclient_id = abc\n")
+    mine = backoff.scope_key(paths.config / "rclone.conf")
+    assert mine != "default"
+    window(paths, nxt=NOW + 30, wnb=NOW + 35, scope="default")
+    s = snap(paths)
+    assert s["rate_limit"] is None and entry(s, u(1))["stage"] == "staged" and s["sources"]["rate_state"] == "ok"
+    window(paths, nxt=NOW + 30, wnb=NOW + 35, scope=mine)
+    s = snap(paths)
+    assert s["rate_limit"]["scope"] == mine and entry(s, u(1))["stage"] == "retry-wait"
+
+
+def test_c52_the_window_comes_only_from_backoff_read_state(paths, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    assert snap(paths)["rate_limit"] is not None
+    monkeypatch.setattr(backoff, "read_state", lambda state_dir: None)                      # an unknown version of the file
+    s = snap(paths)
+    assert s["rate_limit"] is None and s["sources"]["rate_state"] == "invalid" and entry(s, u(1))["stage"] == "staged"
+    view = backoff.StateView(scope="default", next_retry_at=NOW + 40, consecutive=7, last_at=NOW - 1, last_hint_seconds=None,
+                             cap=300.0, write_not_before=NOW + 46)
+    monkeypatch.setattr(backoff, "read_state", lambda state_dir: view)
+    s = snap(paths)
+    assert s["rate_limit"] == {"next_retry_at": backoff.utc_stamp(NOW + 40), "write_not_before": backoff.utc_stamp(NOW + 46),
+                               "consecutive": 7, "scope": "default"}
+    assert entry(s, u(1))["next_retry_at"] == backoff.utc_stamp(NOW + 46)
+
+
+def test_d_b_the_write_timer_is_the_one_in_the_record_not_a_new_sum_of_this_readers_base(paths, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 37)                                            # a writer whose base was 7
+    monkeypatch.setenv("AGORA_BACKOFF_BASE_SECONDS", "1")
+    assert snap(paths)["rate_limit"]["write_not_before"] == backoff.utc_stamp(NOW + 37)
+    window(paths, nxt=NOW + 30)                                                           # a record without the field (C0): the same moment
+    s = snap(paths)
+    assert s["rate_limit"]["write_not_before"] == s["rate_limit"]["next_retry_at"] == backoff.utc_stamp(NOW + 30)
+
+
+def test_d_a_it_agrees_with_store_rate_hold_on_every_clock_reading(paths, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    for t in (NOW, NOW + 29, NOW + 30, NOW + 34, NOW + 35, NOW + 90):
+        monkeypatch.setenv("AGORA_NOW", str(t))
+        hold = store.rate_hold(paths, "write")
+        assert (snap(paths, now=t)["rate_limit"] is not None) == (hold is not None)
+
+
+def test_d_c_a_bad_variable_is_null_in_config_and_never_a_warning_or_a_failure(paths, capsys, monkeypatch):
+    mk(paths, u(1))
+    monkeypatch.setenv("AGORA_BACKOFF_MAX_SECONDS", "banana")
+    monkeypatch.setenv("AGORA_REMOTE_DEADLINE_SECONDS", "-4")
+    monkeypatch.setenv("AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS", "2.5")
+    code, out, err = run_cli(capsys, "outbox", "status", "--json")
+    assert code == 0 and len(err.splitlines()) == 1 and MACHINE.match(err.strip())           # no C-31 / C-38 line
+    assert json.loads(out)["config"] == {"remote_deadline_seconds": None, "writeback_sync_deadline_seconds": 2.5,
+                                         "backoff_max_seconds": None}
+    monkeypatch.setenv("AGORA_BACKOFF_MAX_SECONDS", "120")
+    monkeypatch.setenv("AGORA_BACKOFF_BASE_SECONDS", "zzz")                                  # a bad base does not hide a good cap
+    assert snap(paths)["config"]["backoff_max_seconds"] == 120
+    monkeypatch.setenv("AGORA_BACKOFF_BASE_SECONDS", "200")                                    # base above the cap: the pair is not legal
+    assert snap(paths)["config"]["backoff_max_seconds"] is None
+    assert backoff._warned == set()
+
+
+def scan_outbox_status(source: str) -> list[str]:
+    """C-52: what `outbox_status` may and may not do with the back-off record and files; returns the violations."""
+    allowed_agora = {"background", "backoff", "deadline", "lease", "outbox_errors", "publish_results", "store", "exit_codes"}
+    allowed_std = {"__future__", "calendar", "datetime", "json", "math", "os", "re", "sys", "time", "pathlib", "typing", "agora"}
+    allowed_store = {"outbox_folders", "Paths", "now"}
+    bad: list[str] = []
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if (a.asname and (a.name, a.asname) != ("datetime", "dt")) or a.name.split(".")[0] not in allowed_std:
+                    bad.append(f"import {a.name} as {a.asname}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level or mod.split(".")[0] not in allowed_std:
+                bad.append(f"from {mod} import ...")
+            for a in node.names:
+                if a.asname:
+                    bad.append(f"rename import {a.name} as {a.asname}")
+                if mod == "agora" and a.name not in allowed_agora:
+                    bad.append(f"agora module {a.name}")
+                if mod.startswith("agora.") and mod not in ("agora.exit_codes", "agora.errors"):
+                    bad.append(f"from {mod} import {a.name}")
+                if mod == "json" and a.name != "dumps":
+                    bad.append(f"from json import {a.name}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and ("rate-state" in node.value or "rate_state.json" in node.value):
+            bad.append(f"the file name literal {node.value!r}")
+        elif isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "json" and node.attr != "dumps":
+                bad.append(f"json.{node.attr}")
+            if isinstance(node.value, ast.Name) and node.value.id == "store" and node.attr not in allowed_store:
+                bad.append(f"store.{node.attr}")
+            if node.attr in ("load", "loads", "JSONDecoder", "read_text", "read_bytes", "write_text", "write_bytes"):
+                bad.append(f".{node.attr}")
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id in ("open", "eval", "exec", "__import__", "getattr", "compile"):
+                if not (fn.id == "open" and len(node.args) >= 2 and ast.unparse(node.args[0]) == "PROC_LOCKS"):
+                    bad.append(f"{fn.id}(...)")
+            if isinstance(fn, ast.Attribute) and fn.attr in ("import_module", "__import__"):
+                bad.append(fn.attr)
+    return bad
+
+
+def test_c52_the_source_never_names_or_parses_the_state_file_and_the_scan_catches_the_usual_dodges():
+    assert scan_outbox_status((SRC / "outbox_status.py").read_text(encoding="utf-8")) == []
+    dodges = {
+        "literal": "x = 'rate-state.json'",
+        "renamed import": "from agora.backoff import STATE_FILE as S",
+        "module alias": "import json as j\nj.loads('{}')",
+        "from json import": "from json import loads\nloads('{}')",
+        "open the file": "from pathlib import Path\nopen(Path('x') / 'y').read()",
+        "read_text parse": "import json\njson.loads(p.read_text())",
+        "getattr smuggling": "import os\ngetattr(os, 'rename')",
+        "another module": "from agora import migrate",
+        "store.Drive": "from agora import store\nstore.Drive",
+        "importlib": "import importlib\nimportlib.import_module('agora.backoff')",
+        "JSONDecoder": "import json\njson.JSONDecoder()",
+    }
+    for what, source in dodges.items():
+        assert scan_outbox_status(source), what
+
+
+def stamp_uses(source: str) -> list[tuple[str, str]]:
+    """Every way a file can reach `backoff.utc_stamp`: `(how, text)` - calls through the module or any alias, a bare reference,
+    a rename on import, and `getattr`/`__import__` with the name as a string."""
+    tree = ast.parse(source)
+    modules, funcs = set(), set()
+    found: list[tuple[str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if (node.module or "").endswith("backoff") and a.name == "utc_stamp":
+                    funcs.add(a.asname or a.name)
+                    found.append(("import", ast.unparse(node)))
+                if a.name == "backoff":
+                    modules.add(a.asname or a.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.endswith("backoff"):
+                    modules.add(a.asname or a.name.split(".")[-1])
+    calls_seen = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            via = (isinstance(fn, ast.Name) and fn.id in funcs) or (
+                isinstance(fn, ast.Attribute) and fn.attr == "utc_stamp" and isinstance(fn.value, ast.Name) and fn.value.id in modules)
+            if via:
+                calls_seen.add(id(fn))
+                found.append(("call", ast.unparse(node)))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "utc_stamp" and id(node) not in calls_seen:
+            found.append(("reference", ast.unparse(node)))
+        elif isinstance(node, ast.Name) and node.id == "utc_stamp" and id(node) not in calls_seen and node.id not in funcs:
+            found.append(("reference", node.id))
+        elif isinstance(node, ast.Constant) and node.value == "utc_stamp":
+            found.append(("string", "utc_stamp"))
+    return found
+
+
+#: The files that may format a time, and how many `utc_stamp(...)` calls each has - every one of them goes through
+#: `Hold.until` or `Hold.at(`; C-75's scan only sees the plain spelling, this one sees renames too.
+STAMP_ALLOWED = {"remote_exit.py": 1, "store.py": 2, "background.py": 1, "outbox_status.py": 3}
+
+
+def test_c52_every_way_to_reach_utc_stamp_outside_backoff_is_on_the_allow_list():
+    for path in sorted(SRC.rglob("*.py")):
+        if path.name == "backoff.py":
+            continue
+        uses = stamp_uses(path.read_text(encoding="utf-8"))
+        assert all(how == "call" for how, _ in uses), (path.name, uses)
+        assert len(uses) == STAMP_ALLOWED.get(path.name, 0), (path.name, uses)
+        for _, text in uses:
+            assert "next_retry_at" not in text and "write_not_before" not in text, (path.name, text)
+            assert ".until" in text or ".at(" in text, (path.name, text)
+
+
+def test_c52_the_stamp_scan_sees_renames_references_and_strings():
+    dodges = {
+        "alias": "from agora.backoff import utc_stamp as f\nf(h.next_retry_at)",
+        "module alias": "import agora.backoff as b\nb.utc_stamp(h.next_retry_at)",
+        "from agora import backoff as bo": "from agora import backoff as bo\nbo.utc_stamp(h.write_not_before)",
+        "reference": "from agora import backoff\nfmt = backoff.utc_stamp\nfmt(h.next_retry_at)",
+        "getattr": "from agora import backoff\ngetattr(backoff, 'utc_stamp')(h.next_retry_at)",
+    }
+    for what, source in dodges.items():
+        uses = stamp_uses(source)
+        assert uses and (any(how != "call" for how, _ in uses) or any("next_retry_at" in t or "write_not_before" in t for _, t in uses)), what
+    assert [how for how, _ in stamp_uses("from agora import backoff\nbackoff.utc_stamp(hold.until)")] == ["call"]

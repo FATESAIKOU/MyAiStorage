@@ -33,7 +33,7 @@ FAKE = REPO / "tests" / "fakes" / "fake_rclone.py"
 NOW = 1_800_000_000
 ME, OTHER = "golden-owner-w1-1", "golden-other-w2-1"
 NEW_FILE = "publish-results.jsonl"          # the one file the recorder adds; not compared
-SKIP_STATE = {NEW_FILE, NEW_FILE + ".1", "upload.lock"}
+SKIP_STATE = {NEW_FILE, NEW_FILE + ".1", "upload.lock", "outbox-errors.json"}      # #744 PR-D C-49: the second side channel
 _CLEAR = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR",
           "OPENCODE_CONFIG_CONTENT", "CODEX_HOME", "FAKE_RCLONE_FAIL", "ANGAREION_CONFIG",
           "ANGAREION_STATE_DIR", "ANGAREION_TOKEN_FILE")

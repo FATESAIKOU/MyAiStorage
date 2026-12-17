@@ -3389,6 +3389,9 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *
     rec = publish_results.ResultRecorder(paths, background=notices)
     try:
         return _upload_batch(drive, paths, warn, notices, rec, selected)
+    except StoreError as e:
+        rec.failed(e)          # #744 C-49: what stopped the round (a deadline or a rate limit comes out here)
+        raise
     finally:
         rec.flush()
 
@@ -3481,6 +3484,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             except RemoteStop:
                 raise                  # #744 C-22: inline upload out of budget; entries stay in the outbox
             except StoreError as e:
+                rec.failed(e)
                 say(f"段沒傳好，這一輪不傳 session.md：{e}")
                 return sorted(set(entries) | set(left))
             say(f"本輪送出的段：{', '.join(sorted({r.split('/', 1)[0] for r in segment_files}))}")
@@ -3497,6 +3501,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             except RemoteStop:
                 raise
             except StoreError as e:
+                rec.failed(e)
                 say(f"session.md 沒傳好：{e}")
                 return sorted(set(entries) | set(left))
             say(f"本輪送出的 session.md：{', '.join(sorted(sessions))}")
@@ -3558,6 +3563,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             # A failed look says nothing either way: nothing leaves the outbox on a guess
             # (V6, #633 C-14: an unreadable answer is not "Drive has no sessions/").
             left.append(ulid)
+            rec.failed(unconfirmed[ulid])
             say(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試：{unconfirmed[ulid]}")
             continue
         if ulid in looked and looked[ulid].there is False:
@@ -3573,6 +3579,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 # A >K round that could not read its one listing: main's two sentences, so a
                 # failure and「Drive 上根本沒有 sessions/」are not said the same way (C-14).
                 if listing_error is not None:
+                    rec.failed(listing_error)
                     say(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試：{listing_error}")
                 else:
                     say(f"Drive 上沒有 sessions/ 可以確認，{ulid} 留在 outbox")

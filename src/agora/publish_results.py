@@ -7,6 +7,9 @@ and changes nothing in it. Nothing here judges a lease.
 
 The file is append-only and the reader never locks anything: `read_new` is the executable
 definition of the contract (design docs/design-notes/729-publish-results-jsonl.md, C-6).
+
+The same `finally` also keeps `<state>/outbox-errors.json` (#744 PR-D, C-49; `outbox_errors`): the kind of
+the failure that stopped this batch, for each ID still waiting. `publish-results.jsonl` gets no new field.
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ import os
 import secrets
 from pathlib import Path
 
+from agora import outbox_errors
+
 RESULTS_FILE = "publish-results.jsonl"       # relative to the state directory (capabilities names it too)
 ROLLED_FILE = RESULTS_FILE + ".1"
 MAX_BYTES = 1 << 20                          # above this the background uploader rolls the file over
@@ -24,6 +29,7 @@ OWNER_MAX_BYTES = 256                        # a longer owner is recorded as nul
 VERSION = 1
 
 _warned = False                              # one write-failure warning per process (C-4)
+_warned_errors = False                       # the same for `outbox-errors.json` (#744 C-49)
 
 
 def _warn_once(why: object) -> None:
@@ -115,6 +121,7 @@ class ResultRecorder:
         self.batch = secrets.token_hex(4)
         self._ids: list[str] = []
         self._events: dict[str, tuple[str, str | None]] = {}      # ulid -> (result, rescued_as)
+        self._failure: str | None = None                          # #744 C-49: kind of the last failure of this batch
 
     def begin(self, ulids) -> None:
         """The IDs in the outbox when the batch started: the lines this batch owes."""
@@ -129,6 +136,15 @@ class ResultRecorder:
 
     def sent(self, ulid: str) -> None:
         self._events[ulid] = ("sent", None)           # sent wins over anything else registered
+
+    def failed(self, err: object) -> None:
+        """#744 C-49: the batch was stopped or held back by `err`; anything but a `StoreError` (or None) is ignored.
+
+        A batch-level fact: it is recorded for every ID of the batch that is still waiting. `not-found` is `other`."""
+        from agora import store
+        if isinstance(err, store.StoreError):
+            kind = store.classify(err)
+            self._failure = "other" if kind == "not-found" else kind
 
     def rows(self, g: int, refused: dict) -> list[dict]:
         owner = _owner()
@@ -160,7 +176,29 @@ class ResultRecorder:
         except Exception as e:                                        # noqa: BLE001 - a side channel must not break a publish
             _warn_once(e)
         finally:
+            self._flush_errors()
             self._ids = []
+
+    def _flush_errors(self) -> None:
+        """#744 C-49: `outbox-errors.json` holds only IDs still waiting. Never raises: a failure is one warning."""
+        global _warned_errors
+        try:
+            from agora import store
+            state, outbox = self.paths.state, self.paths.outbox
+            status, old = outbox_errors.read(state)
+            left = {u for u, (result, _) in self._events.items() if result in ("sent", "quarantined", "rescued")}
+            keep = {u: e for u, e in old.items() if u not in left and (outbox / u).is_dir()}
+            if self._failure:
+                at = int(store.now())
+                keep.update({u: {"kind": self._failure, "at": at}
+                             for u in self._ids if u not in left and (outbox / u).is_dir()})
+            if keep != old or status == "invalid":          # a broken file is replaced, a missing one stays missing
+                outbox_errors.write(state, keep)
+        except Exception as e:                                        # noqa: BLE001 - a side channel must not break a publish
+            if not _warned_errors:
+                _warned_errors = True
+                from agora import store
+                store.warn(f"outbox 錯誤種類寫不進 {outbox_errors.FILE}（不影響上傳）：{e}")
 
 
 # --- reader (reference implementation of the contract; never locks, renames or stats a path) ---

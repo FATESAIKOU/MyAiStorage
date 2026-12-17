@@ -73,7 +73,7 @@ def snapshot(paths, env) -> dict:
     """Everything this machine and the fake Drive hold, apart from the back-off files themselves, the
     uploader's own log and lock, and the results file (a run that sent nothing still reports "waiting")."""
     return {"outbox": tree(paths.outbox), "mirror": tree(paths.mirror), "trash": tree(paths.trash_queue),
-            "state": {k: v for k, v in tree(paths.state).items() if not k.startswith(("rate-state.", "upload.", "publish-results"))},
+            "state": {k: v for k, v in tree(paths.state).items() if not k.startswith(("rate-state.", "upload.", "publish-results", "outbox-errors"))},
             "drive": tree(env / "agora")}
 
 

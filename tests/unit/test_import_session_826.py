@@ -1179,12 +1179,14 @@ CAPS = {"lease_v1": "best_effort", "pre_write_check": True, "min_ttl": 600, "max
         "push_machine_readable_failures": True,
         "backoff_state_file": "rate-state.json", "backoff_scope": "per-state-dir",    # #744 PR-C0 C-39
         "backoff_env": ["AGORA_BACKOFF_BASE_SECONDS", "AGORA_BACKOFF_MAX_SECONDS", "AGORA_UPLOAD_YIELD_SECONDS",
-                        "AGORA_RCLONE_RETRIES", "AGORA_RCLONE_LOW_LEVEL_RETRIES"]}
+                        "AGORA_RCLONE_RETRIES", "AGORA_RCLONE_LOW_LEVEL_RETRIES"],
+        "outbox_status_json_version": 1, "outbox_errors_file": "outbox-errors.json"}      # #744 PR-D C-51
 CLI_CAPS = {"fork_command": True, "show_fingerprint_flag": True, "search_fingerprint_flag": True,
             "edit_expect_flags": True, "cas_conflict_exit_code": 6, "show_local_only_flag": True,
             "show_fingerprint_local_only_flag": True, "show_remote_flag": True, "deadline_exit_code": 11,
             "rate_limited_exit_code": 12,       # #744 C1c, C-39
-            "remote_offline_exit_code": 13, "remote_miss_exit_code": 14}
+            "remote_offline_exit_code": 13, "remote_miss_exit_code": 14,
+            "outbox_status_command": True}      # #744 PR-D C-51
 
 
 def test_c13_capabilities_say_import_session_and_nothing_else_changed(capsys):

@@ -3880,7 +3880,8 @@ def _refuse_agent_args(agent: str, agent_args: list[str]) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agora", description="找、合、接 coding agent 的 Session")
+    p = argparse.ArgumentParser(prog="agora", description="找、合、接 coding agent 的 Session",
+                                epilog="另有（不在 <動作> <型態> 的格式裡）：agora outbox status [--json]：outbox 狀態快照，唯讀、不連網、不取鎖")
     p.add_argument("action", choices=list(ACTIONS))
     p.add_argument("type", nargs="?", choices=TYPES, help="session")
     p.add_argument("ids", nargs="*",
@@ -4134,6 +4135,9 @@ def _main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "lease":
         from agora import lease_cli
         return lease_cli.main(argv[1:])
+    if argv and argv[0] == "outbox":         # #744 PR-D C-42: same seam, before anything recovers, syncs or locks
+        from agora import outbox_status
+        return outbox_status.main(argv[1:])
     if argv and argv[0] == "migrate":
         return cmd_migrate(argv[1:])
     if argv and argv[0] == "capabilities":
