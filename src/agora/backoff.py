@@ -40,6 +40,7 @@ DEFAULT_BASE = 5.0
 DEFAULT_CAP = 300.0
 MAX_BASE = 3600.0
 MAX_CAP = 86400.0
+HARD_MAX_WINDOW_S = 1.5 * MAX_CAP   # the longest window any legal cap can write; the reader's own cap plays no part (C-27)
 MAX_RETRIES = 10
 MAX_LOW_LEVEL_RETRIES = 20
 
@@ -81,10 +82,23 @@ def _number(name: str, low_open: float, high: float) -> float | None:
     return value
 
 
+def _cap_from_env() -> float:
+    """The cap variable; a value above `MAX_CAP` is said once and held at `MAX_CAP`, not thrown away."""
+    raw = os.environ.get(CAP_ENV)
+    try:
+        value = float(raw) if raw else math.nan
+    except ValueError:
+        value = math.nan
+    if math.isfinite(value) and value > MAX_CAP:
+        _warn_once(CAP_ENV, f"超過上限 {int(MAX_CAP)}，改用上限")
+        return MAX_CAP
+    return _number(CAP_ENV, 0.0, MAX_CAP) or DEFAULT_CAP
+
+
 def config_from_env() -> BackoffConfig:
     """C0 is lenient everywhere: a bad value means the default, plus one line per process."""
     base = _number(BASE_ENV, 0.0, MAX_BASE) or DEFAULT_BASE
-    cap = _number(CAP_ENV, 0.0, MAX_CAP) or DEFAULT_CAP
+    cap = _cap_from_env()
     if cap < base:
         _warn_once(CAP_ENV, "改用預設")
         base, cap = DEFAULT_BASE, DEFAULT_CAP
@@ -233,10 +247,14 @@ class Backoff:
         return self._config
 
     def _valid(self, view: StateView | None, now: float) -> StateView | None:
-        """The record if it may block now: right client, and not from the future (C-27)."""
+        """The record if it may block now: right client, and not from the future (C-27).
+
+        "The future" is a fixed bound, not this process's cap: a writer with a bigger cap than ours
+        still blocks us.
+        """
         if view is None or view.scope != self.scope:
             return None
-        if view.next_retry_at > now + 1.5 * self.config.cap or view.last_at > now + LAST_AT_SLACK:
+        if view.next_retry_at > now + HARD_MAX_WINDOW_S or view.last_at > now + LAST_AT_SLACK:
             return None
         return view
 

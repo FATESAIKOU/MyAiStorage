@@ -313,7 +313,7 @@ Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時�
 - 沒有被限流時，agora 的行為與沒有這個機制時一樣：不建檔、rclone 的參數不變。
 - `rate-state.json` 只是記錄，不是鎖：**刪掉這個檔就是重設**；它損壞、讀不到、屬於別的 OAuth client、或時間在遙遠的未來時，agora 不會擋你，也不會去修它。
 - 範圍：只管同一個 state 目錄。**共用同一個 OAuth client 時，Drive 的配額是所有使用者（所有機器、所有容器）共享的**，agora 只能在本機節制自己的呼叫，沒有辦法替其他機器分配額度；建議每個環境用自己專用的 OAuth client。
-- 環境變數（都是本機行程的設定；值不合法時當作沒設，並在 stderr 印一行）：`AGORA_BACKOFF_BASE_SECONDS`（起始窗長，預設 5）、`AGORA_BACKOFF_MAX_SECONDS`（上限，預設 300）、`AGORA_RCLONE_RETRIES`（1～10）與 `AGORA_RCLONE_LOW_LEVEL_RETRIES`（1～20）——後兩個預設不設、不傳給 rclone；設了才會原樣加上 `--retries`／`--low-level-retries`，讓 rclone 在內部重試用光預算之前就放棄並回報限流。
+- 環境變數（都是本機行程的設定；值不合法時當作沒設，並在 stderr 印一行）：`AGORA_BACKOFF_BASE_SECONDS`（起始窗長，預設 5）、`AGORA_BACKOFF_MAX_SECONDS`（上限，預設 300；超過 86400 會警告並用 86400）、`AGORA_RCLONE_RETRIES`（1～10）與 `AGORA_RCLONE_LOW_LEVEL_RETRIES`（1～20）——後兩個預設不設、不傳給 rclone；設了才會原樣加上 `--retries`／`--low-level-retries`，讓 rclone 在內部重試用光預算之前就放棄並回報限流。
 - 部分被限流時（同一個指令裡只有某幾次呼叫被限流），第一次限流之後的 Drive 呼叫會被擋，所以該指令可能比沒有退避時少做一些（`edit` 可能被拒、`delete` 的 Drive 那一半留在佇列）；不會遺失資料。
 - 機器可讀的宣告在 `agora capabilities --json`：`backoff_state_file`、`backoff_scope`（`per-state-dir`）、`backoff_env`。
 

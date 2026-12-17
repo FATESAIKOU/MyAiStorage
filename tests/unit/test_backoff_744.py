@@ -93,7 +93,7 @@ BAD = {
     "v2": lambda s: write(s, v=2),
     "v is true": lambda s: write(s, v=True),
     "other client": lambda s: write(s, scope="deadbeef"),
-    "next_retry_at too far": lambda s: write(s, next_retry_at=NOW + 1.5 * CAP + 1),
+    "next_retry_at too far": lambda s: write(s, next_retry_at=NOW + backoff.HARD_MAX_WINDOW_S + 1),
     "last_at in the future": lambda s: write(s, last_at=NOW + 61),
     "next_retry_at a string": lambda s: write(s, next_retry_at="soon"),
     "consecutive too big": lambda s: write(s, consecutive=10001),
@@ -118,6 +118,37 @@ def test_c27_an_unusable_record_blocks_nothing_and_is_left_alone(tmp_path, name)
     assert bo.check() is None
     if before is not None:
         assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+# ---- C-27 (W1): the window does not depend on the reader's cap ---------------------------
+
+@pytest.mark.parametrize("writer_cap,reader_cap", [(1200.0, 300.0), (300.0, 1200.0), (1200.0, 1200.0)])
+def test_c27_a_window_blocks_whatever_cap_the_reader_has(tmp_path, writer_cap, reader_cap):
+    writer, clock = make(tmp_path, rng=0.0, base=1000.0, cap=writer_cap)
+    hold = writer.failed(started_at=NOW, hint_seconds=1000.0)       # 1000 s: past 1.5 x 300 only
+    assert hold.retry_after == 1000 if writer_cap == 1200.0 else hold.retry_after == 300
+    reader, _ = make(tmp_path, clock, base=5.0, cap=reader_cap)
+    clock.t = NOW + 10
+    got = reader.check()
+    assert got is not None and got.next_retry_at == hold.next_retry_at
+
+
+def test_c27_a_window_beyond_the_fixed_limit_is_not_blocking_for_any_cap(tmp_path):
+    for cap in (300.0, backoff.MAX_CAP):
+        write(tmp_path, next_retry_at=NOW + backoff.HARD_MAX_WINDOW_S + 1)
+        bo, _ = make(tmp_path, cap=cap)
+        assert bo.check() is None
+    write(tmp_path, next_retry_at=NOW + backoff.HARD_MAX_WINDOW_S - 1)
+    bo, _ = make(tmp_path, cap=300.0)
+    assert bo.check() is not None
+
+
+def test_c27_the_largest_legal_cap_never_writes_a_window_the_limit_rejects(tmp_path):
+    bo, _ = make(tmp_path, rng=0.999999, base=3600.0, cap=backoff.MAX_CAP)
+    hold = bo.failed(started_at=NOW, hint_seconds=10 ** 9)
+    assert hold.next_retry_at - NOW <= backoff.HARD_MAX_WINDOW_S
+    reader, _ = make(tmp_path)
+    assert reader.check() is not None
 
 
 def test_c27_nan_next_retry_at_is_no_record(tmp_path):
@@ -370,7 +401,7 @@ def test_c31_a_bad_value_is_unset_and_said_once(monkeypatch, capsys, name, value
 
 @pytest.mark.parametrize("name,value", [
     (backoff.BASE_ENV, "0"), (backoff.BASE_ENV, "nan"), (backoff.BASE_ENV, "inf"), (backoff.BASE_ENV, "-3"),
-    (backoff.BASE_ENV, "3601"), (backoff.BASE_ENV, "soon"), (backoff.CAP_ENV, "0"), (backoff.CAP_ENV, "86401"),
+    (backoff.BASE_ENV, "3601"), (backoff.BASE_ENV, "soon"), (backoff.CAP_ENV, "0"),
 ])
 def test_c38_c0_bad_backoff_numbers_mean_the_default(monkeypatch, capsys, name, value):
     monkeypatch.setenv(name, value)
@@ -378,6 +409,20 @@ def test_c38_c0_bad_backoff_numbers_mean_the_default(monkeypatch, capsys, name, 
     assert (cfg.base, cfg.cap) == (5.0, 300.0)
     backoff.config_from_env()
     assert capsys.readouterr().err == f"[agora] {name} 的值不合法，改用預設\n"
+
+
+@pytest.mark.parametrize("value", ["86401", "1e9"])
+def test_c38_c0_a_cap_above_the_limit_is_held_at_the_limit_and_said_once(monkeypatch, capsys, value):
+    monkeypatch.setenv(backoff.CAP_ENV, value)
+    assert backoff.config_from_env().cap == backoff.MAX_CAP
+    backoff.config_from_env()
+    assert capsys.readouterr().err == f"[agora] {backoff.CAP_ENV} 的值不合法，超過上限 86400，改用上限\n"
+
+
+def test_c38_c0_a_cap_that_is_not_a_number_is_still_the_default(monkeypatch, capsys):
+    monkeypatch.setenv(backoff.CAP_ENV, "inf")
+    assert backoff.config_from_env().cap == 300.0
+    assert capsys.readouterr().err == f"[agora] {backoff.CAP_ENV} 的值不合法，改用預設\n"
 
 
 def test_c38_c0_good_values_and_a_cap_below_the_base(monkeypatch, capsys):
