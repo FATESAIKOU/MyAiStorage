@@ -177,7 +177,7 @@ def _upload_deadline_of(args):
 @contextlib.contextmanager
 def _read_intent_of(args, paths: store.Paths):
     """C-36: a command that reads Drive for a person says so, so the detached uploader gives way."""
-    reading = args.action in ("show", "search") and (args.action == "show" or args.strict) and not args.no_sync
+    reading = args.action == "show" or (args.action == "search" and args.strict and not args.no_sync)
     with store.backoff_for(paths).read_intent() if reading else contextlib.nullcontext():
         yield
 
@@ -3526,7 +3526,7 @@ def _edit_in_editor(old: dict) -> dict:
 
 def cmd_show(args, paths: store.Paths) -> int:
     agora_id = _the_id(args)
-    d = getattr(args, "deadline", None)        # `_main` built it before the recovery (C-21); None for --no-sync
+    d = getattr(args, "deadline", None)        # `_main` built it before the recovery (C-21)
     timed_out: store.RemoteStop | None = None
     try:
         index = _sync_for(paths, [agora_id], deadline=d, kick=False if d is not None else True)
@@ -4068,11 +4068,11 @@ def _prepare_deadlines(args, cas: bool) -> None:
         store.rclone_call_limit(None)       # #777 C-8: every command may call Drive; a bad per-call limit is an input error here
     except store.StoreError as e:
         raise InputError(str(e)) from None
-    if not getattr(args, "no_sync", False):
+    if args.action == "show" or not args.no_sync:   # `show --no-sync` still syncs (it only skips the index recovery)
         _validate_backoff_env()             # C-38: the commands that never call Drive do not read these variables
     if args.action == "push":
         args.deadline = dl.from_env(dl.PUSH_ENV, dl.PUSH_DEFAULT)
-    elif args.action == "show" and not args.no_sync:
+    elif args.action == "show":
         args.deadline = _remote_deadline()
     elif args.action == "search" and args.strict and not args.no_sync:
         args.deadline = _remote_deadline()

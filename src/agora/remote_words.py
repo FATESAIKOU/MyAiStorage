@@ -78,4 +78,4 @@ def intent(args: Sequence[str]) -> Literal["read", "write"]:
             skip = True
         elif not word.startswith("-"):
             paths.append(word)
-    return "read" if len(paths) >= 2 and not paths[1].startswith("gdrive:") else "write"
+    return "read" if len(paths) == 2 and not paths[1].startswith("gdrive:") else "write"

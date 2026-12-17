@@ -1,8 +1,10 @@
 """#744 PR-C1d: reads go first and the settings are checked (C-71, C-29 `intent`, C-36, C-38, C-31, C-39, C-41).
 
-Nothing here depends on the wall clock: the back-off clock is `AGORA_NOW` or an injected `wall`, the
-uploader's sleep is a recorder, and "another process" is a real child process that holds its read-intent
-file until the test lets it go.
+The back-off clock is `AGORA_NOW` or an injected `wall`, the uploader's sleep is a recorder, and
+"another process" is a real child process that holds its read-intent file until the test lets it go.
+The tests that pin a clock (`make`) cannot show a file going stale by waiting: a file just written is
+"fresh" because the pinned clock never moves past its mtime, so only the stale side (a file back-dated
+with `os.utime`) is really tested; the 120 s edge is checked with exactly those back-dated files.
 """
 
 from __future__ import annotations
@@ -202,6 +204,8 @@ LOCAL = "/tmp/x/staging"
     (("deletefile", "gdrive:sessions/A/x"), "write"),
     (("move", "gdrive:a", "gdrive:b"), "write"),
     (("moveto", "gdrive:a", "gdrive:b"), "write"),
+    (("copy", "--drive-chunk-size", "64M", "/local/dir", "gdrive:sessions"), "write"),   # an unknown flag's value looks like a path
+    (("copyto", "--bwlimit", "1M", "/local/f", "gdrive:sessions/x"), "write"),
     (("someday-new", "gdrive:sessions"), "write"),                                  # unknown: the longer wait
     (("copy",), "write"),
     ((), "write"),
@@ -405,6 +409,15 @@ def test_c36_search_strict_holds_one_file(world, watch, run):
     assert intent_files(paths.state) == []
 
 
+def test_c36_show_no_sync_still_reads_drive_and_holds_one_file(world, watch, run):
+    """`show --no-sync` only skips the index recovery: `cmd_show` still syncs, so it is a Drive read."""
+    ulid, paths = _known(world)
+    watch.reset()
+    code, out, err = run("show", "session", f"agora:{ulid}", "--no-sync")
+    assert code == 0 and watch() and set(watch()) == {1}
+    assert intent_files(paths.state) == []
+
+
 def test_c36_lease_inspect_holds_one_file(world, watch, run):
     ulid, paths = _known(world)
     watch.reset()
@@ -427,8 +440,7 @@ def test_c36_other_commands_make_no_file(world, watch, run, argv):
 def test_c36_no_file_for_the_modes_that_do_not_call_drive(world, run):
     ulid, paths = _known(world)
     (paths.state / backoff.INTENT_DIR).mkdir(parents=True, exist_ok=True)
-    for argv in (("show", "session", f"agora:{ulid}", "--local-only"), ("show", "session", f"agora:{ulid}", "--no-sync"),
-                 ("search", "session", "--no-sync")):
+    for argv in (("show", "session", f"agora:{ulid}", "--local-only"), ("search", "session", "--no-sync")):
         run(*argv)
         assert intent_files(paths.state) == [], argv
 
@@ -669,6 +681,14 @@ def test_c38_every_command_that_calls_drive_refuses(world, run, env, monkeypatch
     refused_before_io(run, env, paths, argv, backoff.CAP_ENV)
 
 
+def test_c38_show_no_sync_is_a_drive_read_and_refuses_a_bad_value(world, run, env, monkeypatch):
+    ulid, paths = _known(world)
+    monkeypatch.setenv(backoff.BASE_ENV, "abc")
+    code, out, err = run("show", "session", f"agora:{ulid}", "--no-sync")
+    assert code == 1 and out == "" and "不合法" in err and backoff.BASE_ENV in err, (code, err)
+    assert calls(env) == []
+
+
 def test_c38_a_cap_below_the_base_is_exit_1_for_a_command(world, run, env, monkeypatch):
     _, paths = _known(world)
     monkeypatch.setenv(backoff.BASE_ENV, "50")
@@ -692,7 +712,7 @@ def test_c38_the_commands_that_never_call_drive_ignore_the_variables(world, run,
         code, out, err = run(*argv)
         assert code == 0 and out and "不合法" not in err, (argv, code, err)
     assert calls(env) == []                                            # not one rclone call, so nothing to refuse
-    for argv in (("show", "session", f"agora:{ulid}", "--no-sync"), ("search", "session", "--no-sync")):
+    for argv in (("search", "session", "--no-sync"),):
         code, out, err = run(*argv)                                    # may still fetch a raw: lenient there, never exit 1
         assert code == 0 and out and "背景退避" not in err, (argv, code, err)
 
