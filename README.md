@@ -304,6 +304,19 @@ memrecall index --role <id> --dry-run                              # 只列範�
 - 列表要帶 `parents`（較新的 agora）；舊的 agora 搭 `--role` 會 exit 3。
 - 索引檔用到 SQLite 的 FTS5（trigram）；SQLite 的記憶體安全修補由平台提供（uv 的 Python 或系統的 SQLite），memrecall 不檢查版本。
 
+## Drive 限流時的退避（#744）
+
+Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時，agora 把這件事記在 state 目錄的 `rate-state.json`（旁邊的 `rate-state.lock` 只是寫檔時的鎖），並在退避窗內暫停對 Drive 的呼叫：
+
+- 窗長從 5 秒起、連續被限流就加倍、最長 300 秒，再加最多一半的隨機抖動；窗內碰 Drive 的指令不啟動 rclone，快速失敗（結束碼與沒有這個機制時相同，沒有新的 exit code 與標記行），已存的 Session 留在 outbox，窗過了之後的下一個指令會送；背景上傳器遇到窗就結束，剩下的留在 outbox。
+- `agora lease` 的指令不受窗擋住（租約要照時間續），但它們被限流時仍會記錄，其他呼叫因此退避。
+- 沒有被限流時，agora 的行為與沒有這個機制時一樣：不建檔、rclone 的參數不變。
+- `rate-state.json` 只是記錄，不是鎖：**刪掉這個檔就是重設**；它損壞、讀不到、屬於別的 OAuth client、或時間在遙遠的未來時，agora 不會擋你，也不會去修它。
+- 範圍：只管同一個 state 目錄。**共用同一個 OAuth client 時，Drive 的配額是所有使用者（所有機器、所有容器）共享的**，agora 只能在本機節制自己的呼叫，沒有辦法替其他機器分配額度；建議每個環境用自己專用的 OAuth client。
+- 環境變數（都是本機行程的設定；值不合法時當作沒設，並在 stderr 印一行）：`AGORA_BACKOFF_BASE_SECONDS`（起始窗長，預設 5）、`AGORA_BACKOFF_MAX_SECONDS`（上限，預設 300；超過 86400 會警告並用 86400）、`AGORA_RCLONE_RETRIES`（1～10）與 `AGORA_RCLONE_LOW_LEVEL_RETRIES`（1～20）——後兩個預設不設、不傳給 rclone；設了才會原樣加上 `--retries`／`--low-level-retries`，讓 rclone 在內部重試用光預算之前就放棄並回報限流。
+- 部分被限流時（同一個指令裡只有某幾次呼叫被限流），第一次限流之後的 Drive 呼叫會被擋，所以該指令可能比沒有退避時少做一些（`edit` 可能被拒、`delete` 的 Drive 那一半留在佇列）；不會遺失資料。
+- 機器可讀的宣告在 `agora capabilities --json`：`backoff_state_file`、`backoff_scope`（`per-state-dir`）、`backoff_env`。
+
 ## 檔案放哪
 
 | 位置 | 內容 |
@@ -311,7 +324,7 @@ memrecall index --role <id> --dry-run                              # 只列範�
 | Drive `agora/sessions/<ULID>/` | `session.md`（header＋閱讀版；header 的 `agora.raw.segments` 是 raw 的清單）、`seg-<世代>-<序>-<md5 前 12 碼>.part`（raw 的一段，接起來就是整份原始匯出；沒有整份 `raw-*.json`）。升級前上傳的舊格式 Session 還有 `raw-<md5>.json`：閱讀版可讀、raw 不可用、不要刪、沒有原地轉存，見 [docs/migration.md](docs/migration.md) |
 | `~/.config/agora/` | `rclone.conf`、`config.json` |
 | `~/.cache/agora/` | 鏡像與搜尋索引（含整份原始檔），刪掉也會重建 |
-| `~/.local/state/agora/` | `outbox/`（等著上傳的）、`trash-queue/`（等著移到 Drive 垃圾桶的）、`pending/`（接續中的）、`upload.log`（背景的記錄）、`*/.bad/`（讀不了的壞檔，每個指令都會提示）——**不要刪** |
+| `~/.local/state/agora/` | `outbox/`（等著上傳的）、`trash-queue/`（等著移到 Drive 垃圾桶的）、`pending/`（接續中的）、`upload.log`（背景的記錄）、`rate-state.json`（被 Drive 限流的記錄，刪掉就是重設）、`*/.bad/`（讀不了的壞檔，每個指令都會提示）——**不要刪** |
 
 ## 測試
 

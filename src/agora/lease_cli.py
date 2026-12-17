@@ -37,7 +37,7 @@ def main(argv: list[str]) -> int:
         paths = store.Paths.from_env()
         # #744 C-17: only the read-only look is bounded; the lease changes keep their own protocol timing.
         budget = dl.from_env(dl.REMOTE_ENV, dl.REMOTE_DEFAULT) if args.action == "inspect" else None
-        service = lease.Leases(store.Drive(paths, deadline=budget))
+        service = lease.Leases(store.Drive(paths, deadline=budget, bypass_backoff=True))   # #744 C-58: leases outlive a window
         rows = []
         code = 0
         for ulid in ids:

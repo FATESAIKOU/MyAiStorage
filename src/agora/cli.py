@@ -330,7 +330,9 @@ def _uploaded(paths: store.Paths, ulid: str, *, deadline: dl.Deadline | None = N
                          f"agora:{ulid}")
         store.say("[agora] 上傳超過期限，已存入 outbox，之後的指令會自動再送")
         return False
-    if state == background.STARTED:
+    if state in (background.STARTED, background.RATE_LIMITED):
+        # RATE_LIMITED (#744 C-60): the entry waits in the outbox and `start` said so; the answer
+        # is the one a detached uploader that has not failed yet always gave
         return True
     if state == background.OWNER_MISMATCH:
         # #728 C-5: not a failed upload - the entry waits in the outbox for an uploader of

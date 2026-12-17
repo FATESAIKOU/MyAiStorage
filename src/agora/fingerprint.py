@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
+from agora import backoff
 from agora import deadline
 from agora import header as h
 from agora import lease
@@ -16,7 +17,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 14,                      # #826 import --session write-back (13: #826 PR-H lease_host_env; 12: #792 push machine-readable stderr)
+        "version": 15,                      # #744 PR-C0 backoff_* (14: #826 import --session write-back; 13: #826 PR-H lease_host_env; 12: #792 push machine-readable stderr)
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -35,6 +36,9 @@ CAPABILITIES_PAYLOAD = {
         "remote_deadline_env": deadline.REMOTE_ENV,                       # #744 PR-B C-18
         "writeback_sync_deadline_env": deadline.WRITEBACK_SYNC_ENV,
         "push_machine_readable_failures": True,                         # #792
+        "backoff_state_file": backoff.STATE_FILE,                       # #744 PR-C0 C-39, relative to the state directory
+        "backoff_scope": "per-state-dir",                               # no promise about other processes' or machines' requests
+        "backoff_env": [backoff.BASE_ENV, backoff.CAP_ENV, backoff.RETRIES_ENV, backoff.LOW_LEVEL_RETRIES_ENV],
     },
     "cli": {
         "fork_command": True,
@@ -57,7 +61,8 @@ def capabilities_payload() -> dict:
     """Return a fresh copy of the declarative capabilities descriptor."""
     return {
         "schema_version": CAPABILITIES_PAYLOAD["schema_version"],
-        "capabilities": dict(CAPABILITIES_PAYLOAD["capabilities"]),
+        "capabilities": {k: list(v) if isinstance(v, list) else v
+                         for k, v in CAPABILITIES_PAYLOAD["capabilities"].items()},
         "cli": dict(CAPABILITIES_PAYLOAD["cli"]),
     }
 

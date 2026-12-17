@@ -313,6 +313,9 @@ while i < len(args):
     if args[i].startswith("--ask-password="):     # a global flag the real rclone takes; not a command
         i += 1
         continue
+    if args[i] in ("--retries", "--low-level-retries"):      # global flags with a value (#744 PR-C0 C-31); logged, not acted on
+        i += 2
+        continue
     rest.append(args[i])
     i += 1
 
