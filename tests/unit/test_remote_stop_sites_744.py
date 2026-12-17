@@ -844,7 +844,7 @@ def _(c, stop):
 @row("store._run#1 (folder_id) (①)")
 def _(c, stop):
     c.mp.setattr(store.Drive, "folder_id", boom(stop))
-    c.mp.setattr(store.Drive, "backoff", property(lambda self: SimpleNamespace(check=lambda: None)))
+    c.mp.setattr(store.Drive, "backoff", property(lambda self: SimpleNamespace(check=lambda kind="write": None, touch_intent=lambda: None)))
     drive = store.Drive(c.paths)
     drive.stage_now = "確認列表"
     with raises_that_very_stop(stop) as caught:

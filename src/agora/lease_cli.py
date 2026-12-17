@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 
@@ -31,6 +32,7 @@ def main(argv: list[str]) -> int:
     remote_exit.reset()                          # C-73: one command per call, whatever ran before it in this process
     values = [args.session] if args.session else args.sessions
     ttl = getattr(args, "ttl", lease.TTL_MIN)
+    reading = contextlib.ExitStack()           # C-36: an inspect is a read, and says so for as long as it runs
     try:
         ids = list(dict.fromkeys(lease.session_id(value) for value in values))
         if not lease.TTL_MIN <= ttl <= lease.TTL_MAX:
@@ -39,6 +41,8 @@ def main(argv: list[str]) -> int:
         # #744 C-17: only the read-only look is bounded; the lease changes keep their own protocol timing.
         budget = dl.from_env(dl.REMOTE_ENV, dl.REMOTE_DEFAULT) if args.action == "inspect" else None
         service = lease.Leases(store.Drive(paths, deadline=budget, bypass_backoff=True))   # #744 C-58: leases outlive a window
+        if args.action == "inspect":
+            reading.enter_context(store.backoff_for(paths).read_intent())
         rows = []
         code = 0
         for ulid in ids:
@@ -82,3 +86,5 @@ def main(argv: list[str]) -> int:
     except (ValueError, store.StoreError, OSError) as e:
         print(str(e), file=sys.stderr)
         return 2
+    finally:
+        reading.close()

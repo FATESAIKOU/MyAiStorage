@@ -128,7 +128,7 @@ def test_c54_after_the_window_the_next_start_uploads_everything(env, monkeypatch
     fail_with(monkeypatch, "copy")
     assert background.run(paths) == 0 and store.waiting_ulids(paths)
     clear_failures(monkeypatch)
-    pin(monkeypatch, record()["next_retry_at"] + 1)
+    pin(monkeypatch, record()["write_not_before"] + 1)                  # C-71: a write waits one base longer
     assert background.start(paths) == background.STARTED
     _wait_until(lambda p: not store.waiting_ulids(p) and _lock_is_free(p), paths)
     assert not has_record()                              # the call that started after the window and worked cleared it

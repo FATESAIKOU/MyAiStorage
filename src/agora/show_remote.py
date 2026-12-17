@@ -13,6 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from agora import backoff
 from agora import deadline as dl
 from agora import header as h
 from agora import remote_exit, store
@@ -46,7 +47,8 @@ def cmd_show_remote(args) -> int:
     agora_id = f"agora:{ulid}"
     try:
         d = dl.remote_from_env()
-    except InputError as e:
+        backoff.validate_env()                 # C-38: before the first call, like the deadline setting
+    except (InputError, ValueError) as e:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_INPUT
 
@@ -75,7 +77,8 @@ def cmd_show_remote(args) -> int:
         return EXIT_ERROR
 
     try:
-        return _show_remote(args, agora_id, ulid, d, failed, classified)
+        with store.backoff_for(store.Paths.from_env()).read_intent():      # C-36: the uploader gives way while this reads
+            return _show_remote(args, agora_id, ulid, d, failed, classified)
     except Exception as e:      # this mode maps its own errors: nothing falls through to `_main`'s catch-all
         if os.environ.get("AGORA_DEBUG"):
             raise

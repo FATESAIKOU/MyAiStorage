@@ -198,7 +198,7 @@ def test_c30_the_second_limit_in_a_row_doubles_the_wait(env, monkeypatch):
     for _ in range(2):
         with pytest.raises(store.RateLimited):
             store.Drive(store.Paths.from_env())._run("lsjson", "gdrive:sessions")
-        advance(monkeypatch, record()["next_retry_at"] - NOW + 1)
+        advance(monkeypatch, record()["write_not_before"] - NOW + 1)      # C-71: past both timers
     assert record()["consecutive"] == 2 and calls(env) and count(env) == 2
 
 

@@ -8,7 +8,7 @@ call, so a test that replaces `store.OFFLINE_WORDS` still changes what "offline"
 
 from __future__ import annotations
 
-from typing import Iterable
+from typing import Iterable, Literal, Sequence
 
 #: How much of rclone's stderr is read for a failed run: the end of it, where the last error is.
 TAIL_CHARS = 300
@@ -46,3 +46,36 @@ def rate_limited(returncode: int, tail: str, *, offline_words: Iterable[str]) ->
     if "directory not found" in low or any(word in low for word in (*offline_words, *NOT_RATE_WORDS)):
         return False
     return any(word in low for word in RATE_WORDS)
+
+
+#: rclone flags whose value is the next word (C-29): `intent` must not mistake that value for a path.
+_VALUE_FLAGS = frozenset({"--files-from", "--include", "--exclude", "--filter", "--include-from", "--exclude-from",
+                          "--filter-from", "--transfers", "--checkers", "--config", "--drive-root-folder-id",
+                          "--max-age", "--min-age", "--max-depth", "--max-size", "--min-size", "--retries",
+                          "--low-level-retries", "--timeout", "--contimeout", "--tpslimit"})
+_READS = frozenset({"lsjson", "size", "cat", "md5sum"})
+
+
+def intent(args: Sequence[str]) -> Literal["read", "write"]:
+    """C-29: does this rclone call only read from Drive, or may it change something there?
+
+    `copy`/`copyto` look at the destination - the second path - so a download is a read and an upload
+    (or a remote-to-remote copy) a write. Listing and reading commands are reads; everything else,
+    including a word nobody has met, is a write, the side that waits longer (C-71).
+    """
+    if not args:
+        return "write"
+    if args[0] in _READS:
+        return "read"
+    if args[0] not in ("copy", "copyto"):
+        return "write"
+    paths: list[str] = []
+    skip = False
+    for word in args[1:]:
+        if skip:
+            skip = False
+        elif word in _VALUE_FLAGS:
+            skip = True
+        elif not word.startswith("-"):
+            paths.append(word)
+    return "read" if len(paths) >= 2 and not paths[1].startswith("gdrive:") else "write"

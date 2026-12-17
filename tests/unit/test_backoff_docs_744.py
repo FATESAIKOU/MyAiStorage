@@ -17,10 +17,11 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 def test_c39_capabilities_declare_the_back_off(capsys):
     assert cli.main(["capabilities", "--json"]) == 0
     caps = json.loads(capsys.readouterr().out)["capabilities"]
-    assert caps["version"] > 14                                   # one more than before; never pinned to a number
+    assert caps["version"] > 16                                   # one more than before; never pinned to a number
     assert caps["backoff_state_file"] == "rate-state.json" == backoff.STATE_FILE
     assert caps["backoff_scope"] == "per-state-dir"
     assert caps["backoff_env"] == ["AGORA_BACKOFF_BASE_SECONDS", "AGORA_BACKOFF_MAX_SECONDS",
+                                   "AGORA_UPLOAD_YIELD_SECONDS",     # C1d, C-39: the uploader's give-way to reads
                                    "AGORA_RCLONE_RETRIES", "AGORA_RCLONE_LOW_LEVEL_RETRIES"]
 
 

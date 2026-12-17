@@ -66,12 +66,12 @@ def test_c26_rate_limited_has_no_returncode_and_no_rclone_words():
 def test_c26_hold_from_the_gate_and_from_a_fresh_failure_have_the_same_fields(tmp_path):
     bo, clock = make(tmp_path)
     fresh = bo.failed(started_at=NOW, hint_seconds=None)
-    gate = bo.check()
+    gate = bo.check("read")                       # C-71: `check()` means a write now; the read timer is this test's
     assert isinstance(fresh.next_retry_at, float) and fresh.consecutive == 1 and fresh.scope == "default"
     assert (fresh.next_retry_at, fresh.consecutive, fresh.scope) == (gate.next_retry_at, gate.consecutive, gate.scope)
     assert fresh.retry_after == gate.retry_after == 5            # max(0, ceil(next - now))
     clock.t = NOW + 4.5
-    assert bo.check().retry_after == 1
+    assert bo.check("read").retry_after == 1
 
 
 # ---- C-27 --------------------------------------------------------------------------------
@@ -82,7 +82,8 @@ def test_c27_record_is_one_object_with_mode_0600(tmp_path):
     path = tmp_path / "state" / backoff.STATE_FILE
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert json.loads(path.read_text()) == {"v": 1, "scope": "default", "next_retry_at": NOW + 12.5,
-                                            "consecutive": 1, "last_at": NOW, "last_hint_seconds": 12.5, "cap": CAP}
+                                            "consecutive": 1, "last_at": NOW, "last_hint_seconds": 12.5, "cap": CAP,
+                                            "write_not_before": NOW + 12.5 + 5.0}      # C-71: one base after
     assert sorted(p.name for p in (tmp_path / "state").iterdir()) == sorted([backoff.LOCK_FILE, backoff.STATE_FILE])
 
 
@@ -275,7 +276,9 @@ def test_c28_success_clears_only_for_a_call_that_started_after_the_window(tmp_pa
     assert path.exists()
     bo.succeeded(started_at=hold.next_retry_at - 0.1)
     assert path.exists()
-    bo.succeeded(started_at=hold.next_retry_at)           # started when the window had ended
+    bo.succeeded(started_at=hold.next_retry_at)           # a read could start now, but a write may not yet: C-71 keeps it
+    assert path.exists()
+    bo.succeeded(started_at=hold.write_not_before)        # started when both timers had ended
     assert not path.exists()
 
 
