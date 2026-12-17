@@ -1,6 +1,8 @@
 # #744 第三、四步：限流退避（PR-C）與不觸網的 outbox 狀態介面（PR-D）（**全部已實作**：PR-C0、C1a～C1e、C1d-2、PR-D；#744 的實作面完成）
 
-**12-17 PR-D 實作後補記（設計補記 4，架構師，對 main 914e1cff）**：PR-D 已合（#849），#744 的實作面全部合併（C0 #838、C1a #840、C1e #841、C1b #842、C1c #843、C1d #844、C1d-2 #847、PR-D #849）。依 PR-D 的兩輪結構審查（`ARCH-744-prd-review.md` §9 十項、`ARCH-744-prd-review2.md` 低-A／低-B）與兩輪審查（`REVIEW-744-prd.md`、`REVIEW-744-prd-2.md` 的低項與交架構師項），把設計改成已合程式的樣子：新葉模組 `outbox_errors.py` 與寫入點 `publish_results.ResultRecorder`（不是 `store`）、`StateView.at(kind)`、`Snapshot`／`window_over`、`.done-`＝`set-aside`、stage 的 `unknown` 與「探不到鎖仍可 `lease-refused`」、`outbox-errors.json` 的時刻範圍與「仍在 outbox」的定義、`store.py` 吞掉的查看失敗不登記、D-h 的實作形、§5 漏列的四個檔。詳細在新的 **§9**；契約各處只加短註指過去。未驗清單與建議的後續 d 單也在 §9。**本段優先於下面所有段落的「狀態」字樣。**
+**12-17 PR-D 實作後補記（設計補記 4，架構師，對 main 914e1cff）**：PR-D 已合（#849），#744 的實作面全部合併（C0 #838、C1a #840、C1e #841、C1b #842、C1c #843、C1d #844、C1d-2 #847、PR-D #849）。依 PR-D 的兩輪結構審查（`ARCH-744-prd-review.md` §9 十項、`ARCH-744-prd-review2.md` 低-A／低-B）與兩輪審查（`REVIEW-744-prd.md`、`REVIEW-744-prd-2.md` 的低項與交架構師項），把設計改成已合程式的樣子：新葉模組 `outbox_errors.py` 與寫入點 `publish_results.ResultRecorder`（不是 `store`）、`StateView.at(kind)`、`Snapshot`／`window_over`、`.done-`＝`set-aside`、stage 的 `unknown` 與「探不到鎖仍可 `lease-refused`」、`outbox-errors.json` 的時刻範圍與「仍在 outbox」的定義、`store.py` 吞掉的查看失敗不登記、D-h 的實作形、§5 漏列的四個檔。詳細在新的 **§9**；契約各處只加短註指過去。未驗清單與建議的後續 d 單也在 §9。**本段優先於下面所有段落的「狀態」字樣。**同日依 `REVIEW-744-design4.md` 修正：`rec.failed` 五個登記點的位置與 §9-5 (d) 的「不登記」清單改照程式（原寫「`on_drive` 四處」是錯的）、`window_over` 的註解、§9-5 (a) 的「只」、§9-11／§9-12 的部署細節去識別化、§9-12 補 d-3。
+
+**讀法**：#744 已全部實作，**現況以本段、§9 與已合程式為準**；下面其餘補記段、契約表與「PR-C1／PR-D 重新核對」一節是設計歷史（各自標了被誰取代）。之後不再往本檔開頭疊補記：#744 的後續 d 單（§9-12）各自另開 `docs/design-notes/<單號>-<短名>.md`，本檔只在 §9 加一行指過去。
 
 **12-17 C1 實作後補記（架構師，對 main 0e6a146b）**：C1a～C1d 已合（#840～#844）。新契約 **C-75**（C1d-2：對外顯示的限流時刻用被擋那一類的計時器 `Hold.until`；C1d 結構審查 M-1），排在 PR-D 之前；C-25 (b)、C-26、C-29、C-31、C-32、C-33、C-34 v2、C-38、C-68、C-70 ⑱、C-71、C-72、C-73、§2 的介面、§4（C1d-2 列）、§5、PR-D 的 D-b／D-g 依實作補記；索引與待決在文末 §8。**12-17 設計審查修正（design2 審查）**：C-75 的選時刻規則收進 `Hold.at(kind)`，上傳器的兩行改用寫入計時器（`at("write")`，不看被擋呼叫的 `kind`）；C-47 的文字行時刻、C-26 欄位、P-C1-5 的順序一併對齊（§8 L-o）。本段優先於下面的「狀態」字樣。
 
@@ -205,7 +207,7 @@ RATE_LIMITED = "rate-limited"               # start()：閘門未開，沒有起
 - **新增 `src/agora/outbox_status.py`**（`cli` 之下，依賴 `backoff`（`Backoff.view`／`Lookup`、`utc_stamp`、`parse_config`；設計補記 3 審查中-3 改，原為 `backoff.read_state`）、`background.uploader_owner`、`publish_results.read_new`／`latest`、`lease.owner_id`、`store` 的**唯讀**目錄列舉與 `store.backoff_for`；**不 import `store.Drive`，不呼叫 `sync`、`kick_uploader`、`hold_upload_lock`、`uploader_is_running`、`recover_pending`**）：蒐集資料、判定 stage、組輸出。職責：把幾個既有狀態來源合成一份快照。**不做**：不寫任何檔（唯一的寫入者是 C-49 的 `outbox-errors.json`，它在上傳路徑，不在本模組）、不判租約、不連網、不修復。**已實作（#849）的依賴**：`backoff`、`background`、`deadline`（`config` 的兩個期限欄，`deadline.from_env`）、`lease`、`outbox_errors`、`publish_results`、`store`（只用 `outbox_folders`、`Paths`、`now`、`backoff_for`，測試以允許清單守）、`exit_codes`、`errors`（§9-1）。
 - **新增 `src/agora/outbox_errors.py`**（**葉，只依賴標準庫**；設計原本沒有，PR-D 結構審查判可接受，§9-1、D-744-5）：`outbox-errors.json` 格式的**唯一定義**——`FILE`、`VERSION`、`KINDS`、`MAX_BYTES`、`MAX_AT`、`read(state_dir) -> (status, entries)`、`write(state_dir, entries)`。寫入端（`publish_results.ResultRecorder`）與讀取端（`outbox_status`）都經它，與 C-52 對 `rate-state.json` 的「格式只在一處」同一個做法。
 - **`cli.py`**：`_main` 早分派 `outbox`（與 `lease`／`migrate`／`capabilities` 同一個 seam，在 `recover_pending` 之前）；`fingerprint.py`：capabilities。
-- **`publish_results.py` 與 `store.py`（C-49）**（**12-17 補記，§9-1**：原寫「`store.py` 的 `ResultRecorder` 旁」是設計錯——`ResultRecorder` 本來就在 `publish_results.py`）：寫入在 `publish_results.ResultRecorder.flush` 的同一個 `finally`（`_flush_errors`）；登記錯誤種類的是 `ResultRecorder.failed(err)`（內部呼叫 `store.classify`，`publish_results → store` 是既有的延遲 import 邊）。`store.py` 只放五個 `rec.failed(...)` 登記點（`upload_batch` 的 `except StoreError`、`_upload_batch` 內 `on_drive` 的四處），淨 +7 行（D-744-2 (9)，結構審查同意）。此處與 PR-C 改同一批 `except`，所以 **PR-D 合併在 PR-C 之後**（已如此：#849 在 C1d-2 #847 之後）。
+- **`publish_results.py` 與 `store.py`（C-49）**（**12-17 補記，§9-1**：原寫「`store.py` 的 `ResultRecorder` 旁」是設計錯——`ResultRecorder` 本來就在 `publish_results.py`）：寫入在 `publish_results.ResultRecorder.flush` 的同一個 `finally`（`_flush_errors`）；登記錯誤種類的是 `ResultRecorder.failed(err)`（內部呼叫 `store.classify`，`publish_results → store` 是既有的延遲 import 邊）。`store.py` 只放五個 `rec.failed(...)` 登記點（`upload_batch` 的 `except StoreError`；`_upload_batch` 內兩個 copy 的 `except StoreError`（段、session.md）與確認迴圈的兩處（逐 ID 確認查看失敗 `unconfirmed[ulid]`、>K 整庫列表失敗 `listing_error`）；設計補記 4 審查中-2 改正，原寫「`on_drive` 的四處」是錯的，清單見 §9-5 (d)），淨 +7 行（D-744-2 (9)，結構審查同意）。此處與 PR-C 改同一批 `except`，所以 **PR-D 合併在 PR-C 之後**（已如此：#849 在 C1d-2 #847 之後）。
 
 ### 介面
 
@@ -219,7 +221,7 @@ STAGES = ("staged", "uploading", "retry-wait", "lease-refused", "owner-mismatch"
 KINDS  = ("deadline", "rate-limited", "offline", "lease-conflict", "lease-unverified", "other")
 JSON_VERSION = 1                               # C-46 的 v；capabilities 直接引用這個常數（C-51）
 class Snapshot(dict):                          # 12-17 補記（§9-7）：--json 印的就是 dict 內容；window_over 是實例屬性、不進 JSON
-    window_over: bool                          # 記錄有效且 now ≥ writes_at（C-47「窗已過」；兩個上取整的戳記分不出，所以另帶）
+    window_over: bool                          # not (記錄有效且 now < writes_at)；沒有記錄時也是 True，只在 rate_limit 非 null 時有意義（C-47「窗已過」；兩個上取整的戳記分不出，所以另帶）
 def snapshot(paths, *, wall: Callable[[], float] = time.time, proc_locks: Callable[[], str | None] = read_proc_locks) -> Snapshot: ...
 def render_text(snap: Snapshot) -> str: ...    # 只看 snap.window_over 判窗內／窗已過（不在渲染層重算；PR-D 結構審查中-1）
 def render_json(snap: dict) -> str: ...        # 穩定鍵序、UTF-8、結尾換行
@@ -292,7 +294,7 @@ JSON（`v` 為格式版本；新增欄位只能加在末尾且不改 `v`，改�
 | C-46 | **`--json` 輸出**（**12-17 補記**：`v` 的單一來源是 `outbox_status.JSON_VERSION`，capabilities 直接引用它；該常數旁的註解只寫「改名或刪除升 `v`」，以本條的「改名／刪除／改型別」為準，§9-10）：一個 JSON 物件，鍵序固定（如上節範例）、`ensure_ascii=False`、結尾單一換行；時間欄位一律 `YYYY-MM-DDTHH:MM:SSZ`（UTC，秒精度）或 `null`；`entries` 依 ID 字典序；欄位**全部出現**（不省略 `null`）。`v:1`；新增欄位只能加在物件末尾且不改 `v`，改名／刪除／改型別必須升 `v`（PR 說明與測試固定這條）。stdout 只有這個物件；機器行見 C-47。 | 以 `jsonschema` 風格的手寫斷言（欄位集合、型別、列舉值屬於 `STAGES`／`KINDS`）；同一份輸入跑兩次，輸出逐位元相同（除 `snapshot_at`，測試以 `AGORA_NOW` 釘住則整個相同）。 |
 | C-47 | **文字輸出與機器行**：文字（預設）每行一個固定形狀：第一行 `outbox: <N> 筆（快照 <snapshot_at>，可能已過期）`；第二行 `上傳器：<alive\|none\|unknown>[ owner=<…>]`；若 `rate_limit` 有效再一行 `限流：下次 <until> 連續 <n> 次`（**12-17 依 C-75／D-g，取代原字面 `<next_retry_at>`**：`<until>`＝寫入計時器 `write_not_before`（與 `Hold.at("write")` 同一規則；不經 `Hold`，C-76）；`--json` 的 `rate_limit.next_retry_at` 仍是讀取計時器，兩者刻意不同；**記錄有效但兩個計時器都已過**（還沒有成功呼叫清檔）時照樣印一行，但改用另一個字面 `限流：窗已過（<until>，連續 <n> 次），下次呼叫即可重試`（PM 12-17：時刻照實印、字面不誤導）；`<until>` 一律是 `utc_stamp(view(now).record.writes_at)`（與 `Hold.at("write")` 同一規則），`now < writes_at` 用「下次」字面、`now ≥ writes_at` 用「窗已過」字面，`now` 是 `snapshot_at` 那一次讀到的時刻，見 C-76、D-g；`--json` 不變；**12-17 補記，§9-7**：「窗已過」只由 `snapshot` 算好的 `Snapshot.window_over`（同一個 `now` 比未取整的 `writes_at`）決定，`render_text(snap: Snapshot)` 不比兩個戳記字串）；之後每筆一行：`agora:<ULID> stage=<…> kind=<…\|-> last_attempt=<…\|-> next_retry=<…\|-> owner=<…\|->`（`-` 代表 null，值不含空白）。**stderr** 恰一行機器行（文字與 `--json` 兩種模式都有）：`agora-outbox-status <N> entries snapshot_at=<RFC3339Z>`，正規式 `^agora-outbox-status \d+ entries snapshot_at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$`。 | 正規式全行比對每種行；`--json` 與文字兩模式 stderr 都恰一行；文字中以空白切欄可還原各鍵值；`AGORA_NOW` 在兩個計時器之間（`rng=0`、base 5）時 `限流：下次` 的時刻＝`utc_stamp(write_not_before)`（改成讀 `next_retry_at` → 該格紅）；`AGORA_NOW` 在 `write_not_before` 之後與恰等於 `write_not_before`、記錄仍有效 → 這一行是「窗已過」字面（全行正規式 `^限流：窗已過（\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ，連續 \d+ 次），下次呼叫即可重試$`）、時刻＝`utc_stamp(write_not_before)`、`--json` 的 `rate_limit` 與窗內同形（省略這一行、丟例外、仍用「下次」字面、或邊界用 `<=` → 該格紅）；`AGORA_NOW = write_not_before − 1` → 「下次」字面。 |
 | C-48 | **鎖探測（不取鎖）**：`lock_holder` 的判定只用：`os.stat(<state>/upload.lock)` 取 inode 與 device，讀 `/proc/locks` 全文（可注入 `proc_locks`），在其中找 `FLOCK` 類、鎖定該 `major:minor:inode` 的列：有→`alive`；`/proc/locks` 可讀但沒有→`none`；`upload.lock` 不存在→`none`；`/proc/locks` 讀不了或格式讀不懂→`unknown`（`sources.lock_probe=unavailable`）。**不得**用 `hold_upload_lock`／`uploader_is_running`／任何 `flock` 嘗試（C-43 守門）。`uploader.owner` 只在 `alive` 時用 `background.uploader_owner` 讀（它只 `read_bytes`，已確認不寫）；`none`／`unknown` 時為 `null`。主機環境（容器 pid namespace）下的可見性**未驗**（U-D2）。 | 注入 `proc_locks` 的三種內容（含目標 inode／不含／亂碼）與 `upload.lock` 不存在，斷言 `alive`／`none`／`unknown`；真實鎖：另一行程持 `upload.lock`（`flock`），斷言本機 `/proc/locks` 可見時為 `alive`（若環境看不到則該格標 xfail 並在 PR 說明記錄，不算通過也不算失敗）；斷言探測前後 `upload.lock` 的內容（owner 行）逐位元不變。 |
-| C-49 | **`outbox-errors.json` 寫入（唯一的寫入者，在上傳路徑）**：位置 `<state>/outbox-errors.json`，格式 `{"v":1,"entries":{"<ULID>":{"kind":"deadline\|rate-limited\|offline\|other","at":<epoch 秒>}}}`，`tempfile.mkstemp` 同目錄暫存檔（0600）加 `os.replace`，**只在持有 `upload.lock` 時寫**（所有送出者都持有它，`store.hold_upload_lock` 說明），因此不需自己的鎖；讀者無鎖（原子替換）。寫入點：`store.ResultRecorder.flush` 的同一個 `finally` 出口（單一出口，與 #729 同層）——該批結束時，對**仍在 outbox** 的每個 ID：本批若有失敗（`upload_batch` 逐筆或批次層級的 `except StoreError`／`RemoteStop` 登記的 `classify(e)`；`classify` 為 `not-found` 的登記為 `other`）→ 寫該種類與 `at`＝現在；本批沒有失敗登記→保留原記錄不動；已離開 outbox（`sent`）或 `quarantined` 的 ID → 刪除其記錄；因此檔案只含仍在等的 ID。租約拒絕**不**寫入此檔（由 publish-results 的 `refused` 表達，C-44 (5)）。**12-17 補記（已合 #849，§9-1、§9-5）**：寫入點是 `publish_results.ResultRecorder`（`flush` 的 `finally` → `_flush_errors`），格式在葉 `outbox_errors`；「仍在 outbox」＝`outbox/<ULID>` 是資料夾（寫入端只認一般資料夾；讀取端的 `outbox_folders` 另含 `.old-`／`.done-`／`.tmp-`，差異見 §9-5）；「本批有失敗」記的是該批**最後一個**登記的種類，給該批所有仍在等、且不在 `publish.REFUSED` 的 ID；租約拒絕的 ID **不新寫**，但它先前的記錄照「本批沒有失敗登記→保留」留著（讀取端 (5) 先看 `refused` 列，不會說錯）；`store._prepare_updates` 自己吞掉的查看失敗（`look.error` 只說一行、留到下一輪）**不登記**。寫入失敗只警告一次、不影響上傳結果（同 #729 的旁路規則）。`deadline`：只有 inline 前景路徑才有；`rate-limited`：C-35 的上傳器路徑。**不新增、不修改 `publish-results.jsonl`**。 | 假 rclone 分別讓上傳以 `offline` 字樣、限流、逾時（inline 小預算）、`other` 失敗：各一格斷言檔案內容（ID 集合與 kind）、權限 0600；成功後該 ID 記錄被刪；租約拒絕不寫；寫入失敗（目錄唯讀）不影響 exit 與 outbox；對 `publish-results.jsonl` 前後逐位元比對不變（對 #729 的契約守門）；`outbox status` 讀到後 `last_error.kind` 與之一致（C-44 (5)）。 |
+| C-49 | **`outbox-errors.json` 寫入（唯一的寫入者，在上傳路徑）**：位置 `<state>/outbox-errors.json`，格式 `{"v":1,"entries":{"<ULID>":{"kind":"deadline\|rate-limited\|offline\|other","at":<epoch 秒>}}}`，`tempfile.mkstemp` 同目錄暫存檔（0600）加 `os.replace`，**只在持有 `upload.lock` 時寫**（所有送出者都持有它，`store.hold_upload_lock` 說明），因此不需自己的鎖；讀者無鎖（原子替換）。寫入點：`store.ResultRecorder.flush` 的同一個 `finally` 出口（單一出口，與 #729 同層）——該批結束時，對**仍在 outbox** 的每個 ID：本批若有失敗（`upload_batch` 逐筆或批次層級的 `except StoreError`／`RemoteStop` 登記的 `classify(e)`；`classify` 為 `not-found` 的登記為 `other`）→ 寫該種類與 `at`＝現在；本批沒有失敗登記→保留原記錄不動；已離開 outbox（`sent`）或 `quarantined` 的 ID → 刪除其記錄；因此檔案只含仍在等的 ID。租約拒絕**不**寫入此檔（由 publish-results 的 `refused` 表達，C-44 (5)）。**12-17 補記（已合 #849，§9-1、§9-5）**：寫入點是 `publish_results.ResultRecorder`（`flush` 的 `finally` → `_flush_errors`），格式在葉 `outbox_errors`；「仍在 outbox」＝`outbox/<ULID>` 是資料夾（寫入端只認一般資料夾；讀取端的 `outbox_folders` 另含 `.old-`／`.done-`／`.tmp-`，差異見 §9-5）；「本批有失敗」記的是該批**最後一個**登記的種類，給該批所有仍在等、且不在 `publish.REFUSED` 的 ID；租約拒絕的 ID **不新寫**，但它先前的記錄照「本批沒有失敗登記→保留」留著（讀取端 (5) 先看 `refused` 列，不會說錯）；`store._prepare_updates` 自己吞掉的查看失敗（`look.error` 只說一行、留到下一輪）**不登記**（設計補記 4 審查中-2：完整的登記／不登記清單以 §9-5 (d) 為準——期限與限流一定登記，`offline`／`other` 只在五個登記點登記，`_prepare_updates` 與確認階段另有幾處不登記）。寫入失敗只警告一次、不影響上傳結果（同 #729 的旁路規則）。`deadline`：只有 inline 前景路徑才有；`rate-limited`：C-35 的上傳器路徑。**不新增、不修改 `publish-results.jsonl`**。 | 假 rclone 分別讓上傳以 `offline` 字樣、限流、逾時（inline 小預算）、`other` 失敗：各一格斷言檔案內容（ID 集合與 kind）、權限 0600；成功後該 ID 記錄被刪；租約拒絕不寫；寫入失敗（目錄唯讀）不影響 exit 與 outbox；對 `publish-results.jsonl` 前後逐位元比對不變（對 #729 的契約守門）；`outbox status` 讀到後 `last_error.kind` 與之一致（C-44 (5)）。 |
 | C-50 | **退出碼**：產出快照（含 `entries: []`、各來源缺失、各欄 `unknown`）→ **exit 0**；用法錯誤→1（C-42）；未預期的內部錯誤→2、`[agora]` 說明、stdout 空。**不輸出 11／12／13／14**（不碰遠端）。呼叫端須處理 `unknown` 與 `null`：它們代表「這個命令不知道」，不是錯誤也不是「沒事」。 | 各情境斷言 exit 0；注入內部例外→2；斷言任何情境都沒有 11～14。 |
 | C-51 | **capabilities**：`cli.outbox_status_command: true`、`capabilities.outbox_status_json_version: 1`（對應 C-46 的 `v`）、`capabilities.outbox_errors_file: "outbox-errors.json"`；遞增 `capabilities.version`（只比較大於舊值）。 | 逐欄斷言；版本「新值＞舊值」。 |
 | C-52 | **與 PR-C 的關係（單一事實來源）**：`rate-state.json` 的格式、無效規則只由 `backoff` 的讀檔一處定義（私有 `_load`，`read_state` 就是它的 `.record`；C-27、C-76）；`outbox_status` **不自己解析、不 `stat`、不開該檔**，`sources.rate_state` 與 `rate_limit` 都取自同一次 `Backoff.view(now)` 的 `Lookup`（C-76；12-17 設計補記 3 審查中-3 改寫，原為「經 `read_state`」）。若 C-27 的 `v` 升級，`_load` 對不認得的版本回 `invalid`，`outbox status` 顯示 `rate_limit: null` 與 `sources.rate_state: invalid`，不報錯。（原「PR-C 之前降級實作」一句作廢：PR-C0、C1 已合。） | monkeypatch `backoff.Backoff.view` 回 `Lookup("missing", None)`／`Lookup("invalid", None)`／`Lookup("ok", v)` 三種，斷言 `sources.rate_state` 與 `rate_limit`（null／null／有值）、不報錯；真檔各一格見 C-76 命令層；原始碼掃描：`outbox_status.py` 不含 `rate-state.json` 字面、`STATE_FILE`、`read_state`（只經 `Backoff.view`）。 |
@@ -652,9 +654,9 @@ PR-D 已合（#849）。依據：PR-D 結構審查 `ARCH-744-prd-review.md`（§
 - `outbox_errors.py` 只依賴標準庫，是 `outbox-errors.json` 格式的唯一定義（`FILE`、`VERSION`、`KINDS`、`MAX_BYTES`、`MAX_AT`、`read`、`write`）。寫入端 `publish_results.ResultRecorder` 與讀取端 `outbox_status` 共用它。
 - 判可接受，不併回、不搬：併進 `outbox_status` 會讓上傳路徑依賴一個 CLI 命令模組（方向倒置）；併進 `publish_results` 會讓它兼管兩個檔的格式，而且 `outbox_status` 要從寫入者模組取讀取函式。
 - 原設計寫「`store.py` 的 `ResultRecorder` 旁」是設計錯：`ResultRecorder` 本來就在 `publish_results.py`。實作的寫入在 `ResultRecorder.flush` 的 `finally`（`_flush_errors`），符合 C-49「同一個 `finally` 出口」的本意。登記用 `ResultRecorder.failed(err)`，內部呼叫 `store.classify`；`publish_results → store` 是 main 上既有的延遲 import 邊，沒有新方向。
-- `store.py` 只放五個 `rec.failed(...)` 登記點（`upload_batch` 一處、`_upload_batch` 內 `on_drive` 四處），淨 +7（§9-6）。
+- `store.py` 只放五個 `rec.failed(...)` 登記點，淨 +7（§9-6）：`upload_batch` 的 `except StoreError` 一處；`_upload_batch` 內段與 session.md 兩個 copy 的 `except StoreError`；確認迴圈的 `rec.failed(unconfirmed[ulid])`（逐 ID 確認查看失敗）與 `rec.failed(listing_error)`（>K 整庫列表失敗）。（設計補記 4 審查中-2 改正：原寫「`_upload_batch` 內 `on_drive` 四處」是錯的——`on_drive` 是五行的區域函式，沒有登記。）沒登記的失敗見 §9-5 (d)。
 
-**§9-2 依賴邊**（ARCH §9-2；REVIEW 交架構師-3；總圖已同步）
+**§9-2 依賴邊**（ARCH §9-2；REVIEW 交架構師-3；總圖的 #744 節已同步；總圖「依賴方向」的 fc5fe98 區塊沒有 #744 的模組，該處加了指標，併入列在 §9-12 d-1）
 - 新邊：`publish_results → outbox_errors`、`outbox_status → outbox_errors`、`outbox_status → deadline`（`config` 的兩個期限欄）、`fingerprint → outbox_status`／`outbox_errors`（只取 `JSON_VERSION`、`FILE` 兩個常數）。
 - `fingerprint` 只被 `cli` 延遲 import，方向都由上往下。`background`、`lease`、`publish_results`、`store`、`deadline`、`backoff`、`outbox_errors`、`exit_codes` 都不 import `fingerprint`／`cli`／`outbox_status`（結構審查逐檔 grep），無環。
 - `outbox_status` 用到的 `store.` 名字只有 `outbox_folders`、`Paths`、`now`、`backoff_for`，由 `test_outbox_status_744.py` 的 `scan_outbox_status` 以允許清單守（同時禁 `getattr`／`eval`／`import_module`、禁 `rate-state` 字面、`open()` 只准 `/proc/locks`）。
@@ -682,21 +684,26 @@ PR-D 已合（#849）。依據：PR-D 結構審查 `ARCH-744-prd-review.md`（§
 
 **§9-5 `outbox-errors.json` 的邊界（照已合程式寫明，不改程式）**（ARCH 低-1、§9-5、低-A、低-B；REVIEW 交架構師-1、低-1；REVIEW-2 L-2～L-4）
 - (a) **「仍在 outbox」的定義**：寫入端是「`outbox/<ULID>` 是資料夾」（`_flush_errors` 的 `(outbox / u).is_dir()`）；讀取端列舉用 `store.outbox_folders`（含 `.old-`／`.done-`／`.tmp-`）。
-  - 差異只在上傳器 rename 成 `.done-` 之後、`_put_back` 之前被殺：下一次 `_flush_errors` 會刪掉該 ID 的記錄，`outbox status` 仍列出它（`set-aside`），但 `last_error` 是 null。
-  - `RemoteStop` 路徑有 `_put_back`，所以只剩被殺這一種。結果是資訊變少，不會說錯。
+  - 凡是 `outbox/<ULID>` 不是資料夾、卻還有 `.done-`／`.old-`／`.tmp-` 形的時候，兩端就分歧：下一次 `_flush_errors` 會刪掉該 ID 的記錄，`outbox status` 仍列出它（`set-aside`／`partial`），但 `last_error` 是 null。
+  - 例如上傳器 rename 成 `.done-` 之後、`_put_back` 之前被殺（`RemoteStop` 路徑有 `_put_back`，不會留下）。`.old-`／`.tmp-`（F1）是 `stage` 被殺留下的殘骸，上傳批次開頭會不會先把它修回資料夾、使分歧消失，**未驗**（設計補記 4 審查低-5；原寫「只剩被殺這一種」說得太滿）。
+  - 不論哪一種，結果都是資訊變少，不會說錯。
   - 兩端改成同一個定義（寫入端也用 `outbox_folders`）列在後續 d-1。
 - (b) **批次層級、記最後一個**：`ResultRecorder.failed` 只認 `StoreError`（其他型別忽略），`not-found` 記成 `other`；同一批多次登記時記**最後一個**種類，給該批所有仍在等的 ID（U-D1）。
 - (c) **租約拒絕**：被拒的 ID（`publish.REFUSED`）**不新寫**。它先前的記錄照「本批沒有失敗登記→保留」留著，等它送出或隔離時才刪。
   - 讀取端 C-44 (5) 先看 `refused` 列，所以輸出不受影響；只是「檔裡沒有被拒的 ID」不是嚴格成立。
   - 改成連舊記錄也排除，列在後續 d-1。
-- (d) **登記點沒涵蓋的失敗**：`store._prepare_updates` 自己處理的查看失敗**不登記**。這些是存在檢查 `folder_is_gone` 與第二輪檢查裡「直接查失敗」「直接查 sessions/ 也失敗」，只說一行 `look.error`、留到下一輪（#152 的「看不到＝下一輪」）。
+- (d) **哪些失敗會登記、哪些不會**（設計補記 4 審查中-2 依程式重寫；行號是 main 914e1cff 的 `store.py`，會漂）：
+  - **期限與限流一定登記**：`RemoteStop`（`DeadlineExceeded`、`RateLimited`）在上傳路徑的每個 `except StoreError` 之前都先 `except RemoteStop: raise`（`_listing_with_md5`、`_look_at`、`_ids_of` 同樣讓它穿出），最後由 `upload_batch` 的 `except StoreError` 登記。C-49 要回答的「為什麼停」就是這兩種，這一點沒有缺口。
+  - **`offline`／`other`（非 `RemoteStop` 的 `StoreError`）只在這五個登記點登記**，其中被就地接住的是四處：`_upload_batch` 段與 session.md 兩個 copy 的 `except StoreError`（:3486、:3503）；確認迴圈的 `rec.failed(unconfirmed[ulid])`（:3566，directed 確認的逐 ID 查看失敗）與 `rec.failed(listing_error)`（:3582，>K 確認的整庫列表失敗）。後兩者是「查看失敗」，不是 `except`；`upload_batch` 的那一處另接住任何沒被吞掉、往外丟的 `StoreError`。
+  - **其餘被吞掉、ID 留到下一輪的 `StoreError` 都不登記**（逐處讀碼；`_recreated_by_us`、`_sessions_verdict` 這類輔助函式內部沒有逐一追）：
+    - `_prepare_updates`：存在檢查與第二輪檢查的四處 `look.error`（:3036、:3061、:3199、:3215，「直接查失敗」「直接查 sessions/ 也失敗」）；>K 更新回合的整庫列表失敗（:3115，「列不出 Drive 的檔案，N 筆更新留在 outbox 等下一次」，審查中-2 指出原清單漏了它）；第二次整庫列表失敗（:3275，「上傳前再列一次 Drive 失敗」）；讀資料夾 ID 失敗（:3253）；跨輪救回前清資料夾失敗（:3355）。
+    - `_upload_batch` 確認階段：讀資料夾 ID 失敗（:3610，以及 `_ids_of` 的補查 :2230）；copy 期間被刪後清資料夾失敗（:3643）。
   - 這些 ID 的 `last_error` 可能是 null 或舊值；同批另有登記時，照 (b) 也會拿到那個種類。
-  - `RemoteStop` 不在其內：它從 `_look_at` 穿出，會被 `upload_batch` 登記。
-  - **決定：接受並寫明，不擴大登記點**。理由：
-    - C-49 的字面本來就只列「`upload_batch` 逐筆或批次層級的 `except StoreError`／`RemoteStop`」。
-    - 擴大要在 `store.py` 再加四個登記點，而這些是逐 ID 的普通查看失敗，不是本工單要回答的「為什麼停」（期限、限流）。
-    - `last_error` 的意思是「上傳路徑登記的最後一個批次層級失敗」，不是完整的失敗史。README 的「批次層級的事實」已涵蓋這個讀法。
-  - 若之後要擴，另開 d（§9-12 的 d-1 備註）。
+  - **決定（架構師，審查交架構師-1）：維持五個登記點，`:3115` 這次也不登記，不擴大**。理由：
+    - 期限與限流已全部涵蓋（上面第一點），C-49 的目的達到。
+    - 沒登記的都是 `offline`／`other`，而且散在十處左右、性質各異（整庫列表、資料夾 ID、清資料夾、逐 ID 查看）。只補 `:3115` 會在「整庫列表失敗」裡再切一條沒有原則的線（`:3275` 同性質仍不登記）；要補就該整組一起補，`store.py` 約 +10，要經結構審查（D-744-2 (9)），屬另一張單，不在文件 PR 裡定。
+    - 「登記與否」**不是**「批次層級／逐 ID」的二分（原文的說法錯：已登記的 `:3566` 是逐 ID，沒登記的 `:3115` 是批次層級）；正確的讀法是「C-49 實作時選的五個位置」。`last_error` 的意思是「上傳路徑在這五處登記的最後一個失敗」，不是完整的失敗史；README 的「批次層級的事實」涵蓋「給整批」這一半，沒有說「哪些失敗會登記」（列在 §9-12 d-1 的 README 補句）。
+  - 若之後要讓 `offline`／`other` 也完整，另開一張（§9-12 的 d-3）。
 - (e) **時刻的有效範圍**：
   - `outbox_errors.read` 要求 `0 ≤ at ≤ MAX_AT`（9999-12-31T23:59:59Z，由四位年份的時刻格式推得），否則整檔 `invalid`，所以 `sources.outbox_errors` 會照實說。
   - `outbox_status._past` 另外把印不出的時刻變 null，守的是不經 `outbox_errors` 的 `staged_at`（資料夾 mtime）。兩層職責不同；時刻格式若改，兩處一起看（ARCH-2 低-A）。
@@ -732,24 +739,25 @@ PR-D 已合（#849）。依據：PR-D 結構審查 `ARCH-744-prd-review.md`（§
 
 **§9-11 未驗（#744 全部合併後的總清單）**
 - **真 Drive 的限流字樣與提示**（C-23 的字樣表、C-30／C-67 的 hint 格式與哪一種可信、C-31 重試旗標與真實限流的互動、`mkdir`／`copyto` 是否同字樣）：
-  - 2301 試點（C0）沒有限流樣本。
+  - C0 的試點機沒有限流樣本。
   - 12-16 的事故有 `RATE_LIMIT_EXCEEDED` 的 upload.log 紀錄（PM 回報次數），但沒有拿原文去核對 `remote_words.RATE_WORDS` 與 `parse_hint`。
   - 現況靠「沒命中就歸 `other`、不猜」與 `Deadline` 保證有界。
 - **`/proc/locks` 跨 pid namespace**（U-D2）：測試與審查副本都在同一個 namespace 內實測到真鎖。
-  - 推論：部署上 state 目錄在各容器自己的家目錄（worker 環境說明：`/home/worker` 在 overlay 根上，沒有共享 volume），上傳器與 `outbox status` 在同一個容器、同一個 namespace，所以跨 namespace 的情境今天不存在。
+  - 推論：部署上 state 目錄在各容器自己的家目錄（部署環境的說明：容器內的家目錄在容器自己的可寫層上，沒有跨容器共享的 volume），上傳器與 `outbox status` 在同一個容器、同一個 namespace，所以跨 namespace 的情境今天不存在。
   - 若之後出現跨容器共用 state 目錄的部署，`lock_holder: none` 可能是假陰性（README 已寫）。
 - **sidecar／MLP 的使用**（推論：今天沒有讀者）：
   - C1c 起多個命令的限流從 exit 2 變 12，`import --session` 仍 8 但多一行機器行；C-72 是 exit 0 帶 `agora-rate-limited upload` 的新組合。sidecar 若以 exit 2 精確判斷要改認 12，**未驗**。
   - `agora outbox status --json` 還沒有任何外部呼叫者（換版前檢查是本工單重開的理由之一）。
-- **部署**（依 PM 交接檔 12-17 的紀錄，之後沒核對）：C0（capabilities 15）只在 2301 試點；其餘台等 MLP 端的 stage5 換版與 A（w5 開單、sidecar 白名單）。C1 與 PR-D（capabilities 18）還沒部署到任何一台。
+- **部署**（依 12-17 的部署紀錄，之後沒核對）：C0（capabilities 15）只在一台試點機；其餘機器等部署端（MyLinuxPool）的換版。C1 與 PR-D（capabilities 18）還沒部署到任何一台。
 - `staged_at`＝資料夾 mtime 的語意（推論）；`flock` 對目錄 fd 在 macOS 與其他檔案系統的行為（C-57 v3，本 worker 的 overlayfs 實測成立）。
 
 **§9-12 建議的後續 d 單（列出，不開；由 PM 決定）**
 - **d-1（建議開，低優先，一個 PR）PR-D 低項收尾**：
-  - 內容：§9-10 全部；§9-5 (a) 寫入端改用 `store.outbox_folders` 判「仍在等」（`publish_results → store` 邊已在）；§9-5 (c) `keep` 也排除 `publish.REFUSED`；README 補 §9-5 (f) 那一句。
+  - 內容：§9-10 全部；§9-5 (a) 寫入端改用 `store.outbox_folders` 判「仍在等」（`publish_results → store` 邊已在）；§9-5 (c) `keep` 也排除 `publish.REFUSED`；README 補 §9-5 (f) 那一句，並補一句「`last_error` 一定涵蓋期限與限流；`offline`／`other` 只在部分失敗點登記」（§9-5 (d)）；總圖「依賴方向」的 fc5fe98 區塊併入 #744 的模組與邊、`store →` 那行補齊（設計補記 4 審查低-4／交架構師-2；這次只加指標）。
   - 對外：只有兩個行為改變——`ts` 的秒 ≥ 60 改成 null；`outbox-errors.json` 的內容更貼 C-49（讀取端輸出不變）。其餘不改結束碼、不改 `--json` 形狀、不升 `v`。
   - 可順手併入 §8「沒補記的」三項：`remote_exit` 參數型別收窄、`cmd_delete`／`_uploaded` 重複的三行、其他 `background.start` 呼叫點不看 `RATE_LIMITED`。後者要先逐處核對，可能另拆。
-  - **不**含擴大 `_prepare_updates` 的登記點（§9-5 (d) 的決定）；PM 若要逐 ID 完整的失敗史，另開一張（`store.py` 約 +4，要經結構審查）。
+  - **不**含擴大 `rec.failed` 的登記點（§9-5 (d) 的決定）。
+- **d-3（不建議現在開；有人要再開）`offline`／`other` 的登記補齊**：§9-5 (d) 列的十處左右沒登記的失敗整組登記（不只 `:3115`），`store.py` 約 +10，要經結構審查（D-744-2 (9)）；也可以先評估改成在 `_listing_with_md5`／`_look_at`／`folder_ids` 的共用處登記以減少點數。只在有人要從 `outbox status` 回答「為什麼這筆一直不走」而 `last_error` 為 null 時才值得做。
 - **d-2（建議開，要 PMO／本人提供樣本）真限流樣本核對**：
   - 用 12-16 事故留下的 upload.log 片段（若還在），或下一次真的 429，取 rclone stderr 尾段原文，核對 `remote_words.RATE_WORDS`／`NOT_RATE_WORDS`／`OFFLINE_WORDS` 與 `backoff.parse_hint`。
   - 結果：更新字樣表並加測試，或把「未驗」改「已驗」。
@@ -759,7 +767,7 @@ PR-D 已合（#849）。依據：PR-D 結構審查 `ARCH-744-prd-review.md`（§
   - tui／`sync_child` 的限流畫面文字（範圍外一節既有說明，沒有使用者回報）。
 - **不在本 repo（交 PMO 決定）**：
   - MyLinuxPool 端：sidecar 認 exit 12 與 C-72 的新組合、換版前改用 `agora outbox status --json` 判斷 outbox 是否清空。
-  - C1＋PR-D（capabilities 18）的部署：建議 PM 比照 `DEPLOY-744-C0-WORKER.md` 寫一份部署說明交 PMO，並在那時取 U-D2 與限流樣本的實測。
+  - C1＋PR-D（capabilities 18）的部署：建議 PM 比照 C0 的部署說明另寫一份交 PMO，並在那時取 U-D2 與限流樣本的實測。
 
 ## 範圍外與不確定處
 

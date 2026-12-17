@@ -47,6 +47,8 @@
 
 `A → B` 表示 A import B。「lazy」是函式內的 import。下面是 fc5fe98 **逐檔 grep 的完整結果**，頂層 import 和縮排的 lazy import 都算在內。標 `[#341]` 的是 #341 新增的部分，已經實作。
 
+**這個區塊停在 fc5fe98**：之後 #744 新增的九個模組（`deadline`、`backoff`、`remote_words`、`exit_codes`、`inflight`、`remote_exit`、`show_remote`、`outbox_status`、`outbox_errors`）與改動的邊（例如今天的 `store → header, backoff, deadline, inflight, remote_words；lazy: background, publish, publish_results`、`publish_results → outbox_errors`、`fingerprint → outbox_status, outbox_errors`）不在下面，見「#744 遠端讀寫的期限與退避」一節；併進本區塊列在設計 `744-backoff-status.md` §9-12 d-1。
+
 ```
 header          → （無）
 errors          → （無）                                               [#341]
@@ -392,7 +394,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 ## #744 遠端讀寫的期限與退避（PR-A／A2／B／C0、C1a～C1e、C1d-2、PR-D 全部已實作）
 
-葉模組 `src/agora/deadline.py`（單一單調期限，只依賴標準庫；PR-B 已實作）與 `src/agora/backoff.py`（限流退避狀態 `<state>/rate-state.json`，只依賴標準庫，不依賴 `store`；PR-C0 已實作）。`DeadlineExceeded`、`RateLimited` 在 `store.py`。公開介面：`show session <id> --remote`（定向唯讀取得）、退出碼 11／13／14（已實作）與 12（限流，C1c 起已輸出）、標記行 `agora-deadline`／`agora-remote-*`（已實作）與 `agora-rate-limited`（C1c 起已輸出；C1d-2 起 `next=` 是被擋那一類的計時器，C-75，已實作）；`agora outbox status [--json]`（純讀的 outbox 狀態快照，模組 `outbox_status.py`；PR-D #849 已實作）。細節與契約見 `docs/design-notes/744-deadline-backoff.md`（PR-B）與 `docs/design-notes/744-backoff-status.md`（PR-C0、C1、PR-D）。12-16 重開複核：PR-C 拆成 PR-C0（先擋風暴：`store` 內部的限流判斷（不動 `classify`）、`rate-state.json` 單一計時器閘門在 `Drive._run`、窗內不新起上傳器且已在跑的上傳器結束、`lease_cli` 的 Drive 豁免閘門；沒有限流時逐位元相同、持續限流時結束碼不變，部分限流時同命令後半段被擋（已知差異））與 PR-C1（其餘，含 `classify` 新值、`_intent`、整庫列表嘗試戳），D-744-1。
+葉模組 `src/agora/deadline.py`（單一單調期限，只依賴標準庫與 `errors`；PR-B 已實作）與 `src/agora/backoff.py`（限流退避狀態 `<state>/rate-state.json`，只依賴標準庫，不依賴 `store`；PR-C0 已實作）。`DeadlineExceeded`、`RateLimited` 在 `store.py`。公開介面：`show session <id> --remote`（定向唯讀取得）、退出碼 11／13／14（已實作）與 12（限流，C1c 起已輸出）、標記行 `agora-deadline`／`agora-remote-*`（已實作）與 `agora-rate-limited`（C1c 起已輸出；C1d-2 起 `next=` 是被擋那一類的計時器，C-75，已實作）；`agora outbox status [--json]`（純讀的 outbox 狀態快照，模組 `outbox_status.py`；PR-D #849 已實作）。細節與契約見 `docs/design-notes/744-deadline-backoff.md`（PR-B）與 `docs/design-notes/744-backoff-status.md`（PR-C0、C1、PR-D）。12-16 重開複核：PR-C 拆成 PR-C0（先擋風暴：`store` 內部的限流判斷（不動 `classify`）、`rate-state.json` 單一計時器閘門在 `Drive._run`、窗內不新起上傳器且已在跑的上傳器結束、`lease_cli` 的 Drive 豁免閘門；沒有限流時逐位元相同、持續限流時結束碼不變，部分限流時同命令後半段被擋（已知差異））與 PR-C1（其餘，含 `classify` 新值、`_intent`、整庫列表嘗試戳），D-744-1。
 
 **12-17 現況與 C1 定案**（原記 main fc68513e；下列已更新到 main 80ff4eab）：已實作 `backoff.py`、`store.Drive._run` 的閘門與回報、`store.RateLimited(RemoteStop)`（C1c 起掛 `RemoteStop`；`RemoteStop` 仍是 `StoreError` 的子類）、`store.rate_hold`、`background.RATE_LIMITED`、`lease_cli` 的閘門豁免。C1 新增五個模組（**已實作**：C1a `remote_words`、C1e `inflight`、C1b `exit_codes`／`remote_exit`／`show_remote`）：葉 `remote_words.py`（rclone 呼叫的純分類，字樣表自 `store.py` 搬出）、`exit_codes.py`（全部 `EXIT_*`）、`inflight.py`（state 目錄的在途鎖）；`remote_exit.py`（`RemoteStop` 的標記行與結束碼）、`show_remote.py`（自 `cli.py` 抽出，含 `local_outbox_state`）。依賴方向：葉 `deadline`、`backoff`、`remote_words`、`exit_codes`、`inflight` ← `store` ← `remote_exit` ← `show_remote`、`lease_cli`、`cli`；`cli` → `show_remote`；`session_writeback` → `exit_codes`；`remote_exit`（`utc_stamp`）、`cli` 與 `show_remote`（C1d 的 `validate_env`）也直接依賴葉 `backoff`；`show_remote`、`remote_exit` 不 import `cli`。`store.sync` 拆成薄包裝＋`_sync_round`。`agora lease` 的對外結果在 C1 不變。C1 依 PM 裁定（12-17）的順序 C1a → C1e → C1b → C1c → C1d → PR-D（12-17 PM 指示在 C1d 與 PR-D 之間加 C1d-2）；見設計文件「PR-C1／PR-D 重新核對」一節與 D-744-2。**12-17 C1 進度（main 80ff4eab）**：C1a～C1d 已合（#840～#844），**C1d-2 已合**（#847：`backoff.Hold` 加 `kind`、`at(kind)` 與 `until`：命令的機器行與人看行用被擋那一類的計時器，上傳器的兩行用寫入計時器；非 inline 的 `delete` 被寫入窗擋下也印 `agora-rate-limited upload`；沒有新依賴邊；C-75、D-744-3）；#744 剩 **PR-D**（**已合 #849，見下段**；最後一個；在葉 `backoff` 加公開的純讀入口 `Backoff.view(now) -> Lookup`〔`Lookup(source, record)`：`source` 是 `ok`／`missing`／`invalid`（即 `sources.rate_state`），`record` 是經 `_valid` 的有效記錄；一次讀檔、不看過期、不取鎖；`read_state` 改為私有 `_load` 的 `.record`，對外不變〕，`outbox_status` 經 `store.backoff_for(paths).view(now)` 取限流記錄與 `sources.rate_state`，不自己開該檔，沒有新依賴邊；C-76、D-744-4）。C1d 起的公開介面：前景的壞 `AGORA_BACKOFF_*`／`AGORA_RCLONE_*` 為 exit 1（`agora lease` 除外）、`capabilities.backoff_env`、讀取命令在 state 目錄建刪 `read-intent.d/<pid>-…`（讀取意圖，背景上傳器據此讓出）。
 
@@ -406,7 +408,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
   outbox_status   → background, backoff, deadline, lease, outbox_errors, publish_results, store, exit_codes, errors
                     （store 只用 outbox_folders／Paths／now／backoff_for；不碰 Drive）
   outbox_errors   → （標準函式庫）
-  publish_results → outbox_errors；lazy: store, lease, publish（後兩者既有）
+  publish_results → outbox_errors；lazy: store, lease, publish（三者都既有）
   fingerprint     → outbox_status, outbox_errors（只取 JSON_VERSION、FILE）；fingerprint 只被 cli lazy import
   cli             → lazy: outbox_status
   ```
