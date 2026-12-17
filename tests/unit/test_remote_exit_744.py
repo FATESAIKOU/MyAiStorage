@@ -77,13 +77,13 @@ def test_c25a_cli_does_not_set_the_two_names_as_ad_hoc_attributes():
     assert assigned == [], f"cli.py still assigns e.cli_op / e.cli_id by hand at {assigned}: use RemoteStop.tag"
 
 
-def test_c25a_deadline_is_a_remote_stop_and_rate_limited_is_not_yet():
-    """C1b: `DeadlineExceeded` hangs under `RemoteStop`; `RateLimited` stays a direct `StoreError` child
-    (C1c is the PR that re-hangs it - it flips the second half of this test on purpose)."""
+def test_c25a_deadline_and_rate_limited_are_both_remote_stops():
+    """C1c re-hangs `RateLimited` under `RemoteStop` (C1b left it a direct `StoreError` child: this is the second
+    half of the test that said so on purpose)."""
     assert issubclass(store.RemoteStop, store.StoreError)
     assert issubclass(store.DeadlineExceeded, store.RemoteStop)
-    assert store.RateLimited.__bases__ == (store.StoreError,)
-    assert not issubclass(store.RateLimited, store.RemoteStop)
+    assert store.RateLimited.__bases__ == (store.RemoteStop,)
+    assert not issubclass(store.RateLimited, store.DeadlineExceeded)
 
 
 # ---- C-25 (b): no global upload flag; the factory rides on args ------------------------------------
@@ -360,7 +360,7 @@ def test_d_inline_upload_out_of_budget_emits_once(monkeypatch, capsys, emits):
 
 
 def test_d_import_session_refusal_emits_once(monkeypatch, capsys, emits):
-    refusal = session_writeback.Refusal(cli.EXIT_LEASE_UNVERIFIED, "lease", "unverified", "m", deadline=_expired())
+    refusal = session_writeback.Refusal(cli.EXIT_LEASE_UNVERIFIED, "lease", "unverified", "m", stop=_expired())
     try:
         assert cli._report_refusal(store.Paths.from_env(), refusal, ID) == cli.EXIT_LEASE_UNVERIFIED
     finally:

@@ -61,6 +61,10 @@ def cmd_show_remote(args) -> int:
             code = remote_exit.emit(e, "show-remote", agora_id)
             print(f"[agora] 遠端取得超過期限：{e}", file=sys.stderr)
             return code
+        if kind == "rate-limited":          # C-33 (R): 12, and not the local copy: this mode never falls back
+            code = remote_exit.emit(e, "show-remote", agora_id)
+            print(f"[agora] {e}", file=sys.stderr)
+            return code
         if kind == "offline":
             return failed(EXIT_REMOTE_OFFLINE,
                           f"agora-remote-offline {agora_id} rc={e.returncode if e.returncode is not None else -1}",

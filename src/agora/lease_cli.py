@@ -28,6 +28,7 @@ def main(argv: list[str]) -> int:
             sub.add_argument("--ttl", type=int, default=lease.TTL_MIN)
         sub.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    remote_exit.reset()                          # C-73: one command per call, whatever ran before it in this process
     values = [args.session] if args.session else args.sessions
     ttl = getattr(args, "ttl", lease.TTL_MIN)
     try:
@@ -42,7 +43,10 @@ def main(argv: list[str]) -> int:
         code = 0
         for ulid in ids:
             if args.action == "inspect":
-                row = service.inspect(ulid)
+                try:
+                    row = service.inspect(ulid)
+                except store.RateLimited:                # C-74: `agora lease` still says 8, never 12
+                    row = lease.unknown_row(ulid, store.now())
                 failure = "unverified" if row["state"] == "unknown" else None
             else:
                 try:
@@ -52,6 +56,8 @@ def main(argv: list[str]) -> int:
                     failure = None
                 except lease.LeaseError as e:
                     row, failure = _row(ulid, e.code), e.code
+                except store.RateLimited:                # C-74: `change`'s first `inspect` is outside its own try
+                    row, failure = _row(ulid, "unverified"), "unverified"
                 except OSError:                          # the mark would not persist: 8 (C-7)
                     row, failure = _row(ulid, "unverified"), "unverified"
             if failure:

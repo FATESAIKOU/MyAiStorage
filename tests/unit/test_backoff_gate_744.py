@@ -328,9 +328,10 @@ def test_c53_a_directed_look_is_failed_not_gone(world, env, limited):
     (ulid,) = world(1, local=True)
     limited()
     drive = store.Drive(store.Paths.from_env())
-    look = store._directed_look(drive, ulid)
-    assert look.there is None and store._folder_state(look) == "failed"
-    assert store.really_gone(drive, ulid, lambda m: None) is False
+    with pytest.raises(store.RateLimited):                  # C1c (C-70): a stop leaves the look; it is no `there=None` value
+        store._directed_look(drive, ulid)
+    with pytest.raises(store.RateLimited):                  # ... and `really_gone` lets it through: still never "gone"
+        store.really_gone(drive, ulid, lambda m: None)
 
 
 def test_c53_a_ulid_that_is_not_on_drive_is_still_not_called_gone_while_limited(world, env, limited):
@@ -338,7 +339,8 @@ def test_c53_a_ulid_that_is_not_on_drive_is_still_not_called_gone_while_limited(
     limited()
     drive = store.Drive(store.Paths.from_env())
     stranger = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-    assert store.really_gone(drive, stranger, lambda m: None) is False
+    with pytest.raises(store.RateLimited):                  # C1c: through, not False; the caller says "unknown", not "gone"
+        store.really_gone(drive, stranger, lambda m: None)
 
 
 def test_c53_delete_session_keeps_the_local_copy_and_the_outbox(world, env, limited):
@@ -358,7 +360,8 @@ def test_c53_segments_are_not_called_gone(world, env, limited):
     (ulid,) = world(1, local=True)
     limited()
     drive = store.Drive(store.Paths.from_env())
-    assert store._segments_gone(drive, ulid, ["raw-gone.json"]) is False
+    with pytest.raises(store.RateLimited):                  # C1c: a stop through, never True (and no longer False)
+        store._segments_gone(drive, ulid, ["raw-gone.json"])
 
 
 def test_c53_a_sync_marks_nothing_cloud_missing(world, env, monkeypatch, limited):
@@ -417,16 +420,17 @@ def test_c62_a_clean_state_directory_is_not_even_created_by_a_good_run(env):
 
 # ---- C-55 (4): a partial limit gates the rest of the same command ----------------------------------
 
-PARTIAL = {"edit": (["--add-tag", "limit-test"], 3, 2), "delete": (["--yes"], 0, 3)}
+PARTIAL = {"edit": (["--add-tag", "limit-test"], 3, 12), "delete": (["--yes"], 0, 12)}
 
 
 @pytest.mark.parametrize("action", sorted(PARTIAL))
 @pytest.mark.parametrize("message", ["injected failure", LIMIT], ids=["plain", "limit"])
 def test_c55_4_a_partial_limit_blocks_the_rest_of_the_same_command(world, env, monkeypatch, run, action, message):
-    """The known difference (N1, PM accepted). Only `lsjson` fails. With plain words the codes are today's:
-    `edit` 3 (saved to the outbox), `delete` 0. With the rate-limit words the first limited `lsjson` closes
-    the gate and the calls after it are refused: `edit` 2 (it needs the raw from Drive; nothing is saved,
-    stdout empty), `delete` 3 (gone here, the Drive half stays queued). Nothing is lost: it does less, later."""
+    """The known difference (N1, PM accepted), as C1c answers it (C-33 (A)(B)). Only `lsjson` fails. With plain
+    words the codes are today's: `edit` 3 (saved to the outbox), `delete` 0. With the rate-limit words the first
+    limited `lsjson` closes the gate and the calls after it are refused, and the command stops with exit 12
+    (it was `edit` 2, `delete` 3 in C0): `edit` saves nothing, `delete` removes nothing - the local copy stays
+    and nothing is queued for the Drive trash. Nothing is lost: it does less, later."""
     (ulid,) = world(1, local=True)
     paths = store.Paths.from_env()
     extra, plain_code, limited_code = PARTIAL[action]
@@ -439,9 +443,9 @@ def test_c55_4_a_partial_limit_blocks_the_rest_of_the_same_command(world, env, m
         return
     lsjson = [c for c in calls(env) if "lsjson" in c]
     assert len(lsjson) == 1 and calls(env)[-1] == lsjson[0], calls(env)       # nothing went to Drive after it
-    assert state_file().exists()
+    assert state_file().exists() and out == ""
+    assert len([l for l in err.splitlines() if l.startswith("agora-rate-limited ")]) == 1     # C-73: one machine line
     if action == "edit":
-        assert out == "" and store.outbox_ulids(paths) == set()
+        assert store.outbox_ulids(paths) == set()
     else:
-        assert out.strip() == f"agora:{ulid}" and store.queued_for_trash(paths) == {ulid}
-        assert not (paths.mirror / ulid).exists()
+        assert store.queued_for_trash(paths) == set() and (paths.mirror / ulid).exists()

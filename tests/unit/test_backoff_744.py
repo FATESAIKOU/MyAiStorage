@@ -57,10 +57,10 @@ def test_c26_rate_limited_has_no_returncode_and_no_rclone_words():
     gate = backoff.Hold(next_retry_at=NOW + 12.2, retry_after=13, consecutive=2, scope="ab12cd34")
     err = store.RateLimited(gate)
     assert err.returncode is None and err.hold is gate
-    assert isinstance(err, store.StoreError) and not isinstance(err, store.DeadlineExceeded)
+    assert isinstance(err, store.RemoteStop) and not isinstance(err, store.DeadlineExceeded)
     text = str(err)
     assert "\n" not in text and "rclone" not in text.lower() and "directory not found" not in text
-    assert store.classify(err) == "other"          # C0 leaves `classify` alone (C-61)
+    assert store.classify(err) == "rate-limited"   # C-23 v2: by type (C0 left `classify` alone, C-61)
 
 
 def test_c26_hold_from_the_gate_and_from_a_fresh_failure_have_the_same_fields(tmp_path):

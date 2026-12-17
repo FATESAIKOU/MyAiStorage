@@ -155,6 +155,8 @@ def read_consistent_snapshot(
         try:
             raw_bytes = _read_matching_raw(paths, drive_obj, ulid, hdr, raw_meta)
             return hdr, body, raw_bytes, raw_meta.get("md5")
+        except store.RemoteStop:
+            raise                  # C-70: no retry, no re-wrap: the stop is the answer
         except (FileNotFoundError, store.StoreError) as e:
             if continuing and attempt + 1 < attempts:
                 continue

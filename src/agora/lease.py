@@ -189,6 +189,12 @@ def read_holder(drive: store.Drive, ulid: str) -> dict | None:
         return validate(json.loads(path.read_text(encoding="utf-8")), ulid)
 
 
+def unknown_row(ulid: str, checked_at: float) -> dict:
+    """The row `inspect` answers when it could not see the session (C-74: `lease_cli` answers it for a rate limit)."""
+    return {"session_id": "agora:" + ulid, "state": "unknown",
+            "checked_at": timestamp(checked_at), "strict": True, "holder": None}
+
+
 def _read_holder(drive: store.Drive, ulid: str, look: "store._Look") -> dict | None:
     """The validated lease of one directed look: one download when the look listed `lease.json`,
     None when it did not. Raises what `read_holder` raises (shared by `inspect` and `Leases.held`)."""
@@ -297,8 +303,7 @@ class Leases:
         """One directed look only (C-2); no global sync, lease read only when listed."""
         ulid = session_id(value)
         checked = store.now()
-        row = {"session_id": "agora:" + ulid, "state": "unknown",
-               "checked_at": timestamp(checked), "strict": True, "holder": None}
+        row = unknown_row(ulid, checked)
         look = store._directed_look(self.drive, ulid)
         if look.there is not True:
             # rc=3/"directory not found" is a definite「不在」; anything else is a
@@ -338,15 +343,15 @@ class Leases:
         lease      none / mine / mine-expired / other / unreadable (no identity is unreadable too)
         holder     the validated lease.json, or None
         error      the StoreError of a failed look or download (`returncode` set for rclone)
-        deadline   the DeadlineExceeded when the command's budget ran out, else None
+        stop       the RemoteStop (a deadline, or a rate limit) that ended the check, else None
         """
         ulid = session_id(value)
         out: dict = {"folder": "failed", "remote_md5": None, "lease": "none", "holder": None,
-                     "error": None, "deadline": None}
+                     "error": None, "stop": None}
         try:
             look = store._directed_look(self.drive, ulid)
-        except store.DeadlineExceeded as e:
-            out["deadline"] = e
+        except store.RemoteStop as e:
+            out["stop"] = e
             return out
         out["folder"] = store.folder_state(look)
         if out["folder"] == "failed":
@@ -359,8 +364,8 @@ class Leases:
         try:
             mark_seen(self.drive.paths, ulid)
             holder = _read_holder(self.drive, ulid, look)
-        except store.DeadlineExceeded as e:
-            out["deadline"] = e
+        except store.RemoteStop as e:
+            out["stop"] = e
             return out
         except store.StoreError as e:
             out["error"] = e
@@ -502,6 +507,8 @@ class Leases:
         for ulid, data in writes.items():
             try:
                 self._write(ulid, data)
+            except store.RateLimited:
+                raise                                # C-40: the batch stops, the entries wait (never `unverified`)
             # #744 C-17: out of budget -> unverified (write-path lease gate; never answers free)
             except (store.StoreError, OSError):
                 result[ulid] = "unverified"
@@ -513,6 +520,8 @@ class Leases:
                 continue
             try:
                 check = self.inspect(ulid)
+            except store.RateLimited:
+                raise                                # C-40
             # #744 C-17: out of budget -> unverified (write-path lease gate; never answers free)
             except (store.StoreError, OSError):
                 result[ulid] = "unverified"

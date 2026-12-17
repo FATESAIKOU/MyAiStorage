@@ -31,10 +31,11 @@ def test_c39_the_payload_is_a_fresh_copy_each_time():
     assert "X" not in fingerprint.capabilities_payload()["capabilities"]["backoff_env"]
 
 
-def test_c39_c0_does_not_announce_an_exit_code_it_does_not_print(capsys):
+def test_c39_c1c_announces_the_exit_code_it_now_prints(capsys):
+    """C0 left the tripwire `rate_limited_exit_code not in cli`; C1c prints 12, so it is announced (C-39)."""
     assert cli.main(["capabilities", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert "rate_limited_exit_code" not in data["cli"]          # exit 12 is C1
+    assert data["cli"]["rate_limited_exit_code"] == 12 == cli.EXIT_RATE_LIMITED
 
 
 def _section() -> str:

@@ -1,29 +1,30 @@
 import _guard
 
-"""#744 PR-C1b, C-70 "逐點表" (the frame of C-24): every place that lets a remote stop through.
+"""#744 PR-C1b/C1c, C-70 "逐點表" (the frame of C-24): every place that lets a remote stop through.
 
-Design `744-backoff-status.md` (重新核對) C-70, C1b half: 29 pure `except …: raise` sites become
-`except RemoteStop: raise`, and four sites with their own handling (②③④⑬) change the caught type
-and keep their handling. `RateLimited` is *not yet* a `RemoteStop`, so this PR cannot show the new
-behaviour with it; what proves a site really catches the base is a stop that is a `RemoteStop` but
-not a `DeadlineExceeded`. `ThirdStop` below is that: the kind C1c hangs `RateLimited` as.
+Design `744-backoff-status.md` (重新核對) C-70. C1b: 29 pure `except …: raise` sites became `except RemoteStop: raise`
+and four sites with their own handling (②③④⑬) changed the caught type. C1c: `RateLimited` hangs under
+`RemoteStop`, so the same table now has a `rate-limited` column; the sites that kept `DeadlineExceeded` (① ⑤ ⑥ ⑭
+⑰) are the ones that must *not* treat a rate limit like a deadline, and the six new ones (C-70 "新增穿出") are rows too.
+`ThirdStop` stays as the proof that a site catches the *base*: a `RemoteStop` that is neither kind.
 
 Two parts:
-- a scan of the source (all 47 `except DeadlineExceeded` sites of the PR-B/C0 code: which ones are
-  now `RemoteStop`, which ones stay), so a new site that is not in the table is red;
-- a row per site (33): inject `DeadlineExceeded` and `ThirdStop` one call below the site and check
-  the stop leaves it (the four own-handling sites: their own documented handling), with nothing
-  more asked of Drive and nothing written. C1c adds the `RateLimited` column to this same table."""
+- a scan of the source (every handler that names `DeadlineExceeded` or `RemoteStop`: which ones are the base, which
+  ones stay), so a new site that is not in the table is red;
+- a row per site: inject each stop one call below the site and check the stop leaves it (the own-handling sites: their
+  own documented handling per kind), with nothing more asked of Drive and nothing written."""
 
 import ast
 import collections
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agora import background, cache, cli, lease, publish, store
+from agora import background, backoff, cache, cli, fork_ops, lease, migrate, publish, remote_exit, session_writeback
+from agora import show_remote, store
 from _deadline_744_world import world, env, run  # noqa: F401
 from test_segment_write import _stage as _seg_stage, data_of
 from test_upload_batch import _purge_after_raws, _update_with_old_raw
@@ -34,19 +35,21 @@ ID = f"agora:{ULID}"
 
 
 class ThirdStop(store.RemoteStop):
-    """A remote stop that is neither a deadline nor (yet) a rate limit: the shape C1c gives `RateLimited`."""
+    """A remote stop that is neither a deadline nor a rate limit: what a site that catches the base must also let out."""
 
 
 def _deadline():
     return store.DeadlineExceeded("expired", op="x", budget=3, elapsed=3)
 
 
-STOPS = {"deadline": _deadline, "third-stop": lambda: ThirdStop("stopped")}
+def _limited():
+    return store.RateLimited(backoff.Hold(next_retry_at=1_000_000_030.0, retry_after=30, consecutive=1, scope="default"))
 
 
-@pytest.fixture(params=list(STOPS))
-def stop(request):
-    return STOPS[request.param]()
+STOPS = {"deadline": _deadline, "third-stop": lambda: ThirdStop("stopped"), "rate-limited": _limited}
+#: The command layer maps only the two kinds that have an exit code; a site that does mapping (not letting out) is
+#: shown the same two kinds. (`remote_exit.exit_code` of anything else is a `TypeError` by design.)
+MAPPED = ("deadline", "rate-limited")
 
 
 def boom(stop, calls=None):
@@ -65,9 +68,10 @@ def raises_that_very_stop(stop):
 # part 1: the scan
 # ================================================================================================
 
-#: (module, function) -> how many `except` clauses of that function are named, after C1b.
-#: `remote` = `RemoteStop`, `deadline` = still `DeadlineExceeded` (own handling that C1c decides).
+#: (module, function) -> how many `except` clauses of that function are named, after C1c.
+#: `remote` = `RemoteStop`, `deadline` = still `DeadlineExceeded`.
 REMOTE_SITES = collections.Counter({
+    # C1b: the 29 pure re-raises and ② ③ ④ ⑬
     ("store.py", "download_many"): 1, ("store.py", "_push_chunked"): 1, ("store.py", "_ids_of"): 1,
     ("store.py", "_listing_with_md5"): 1, ("store.py", "_look_at"): 1, ("store.py", "_confirm_missing"): 1,
     ("store.py", "_delete_batch"): 1, ("store.py", "_prepare_updates"): 2, ("store.py", "_upload_batch"): 5,
@@ -77,20 +81,27 @@ REMOTE_SITES = collections.Counter({
     ("cli.py", "_lost_in_cloud"): 1, ("cli.py", "cmd_search"): 1, ("cli.py", "_strict_lease"): 1,
     ("cli.py", "_resolve"): 1, ("cli.py", "recover_pending"): 1,
     ("lease.py", "inspect"): 1, ("background.py", "process_trash_queue"): 1,
-})
-#: The 14 that stay `DeadlineExceeded`: C-70 ① ⑤ ⑥ ⑦-⑫ ⑭-⑱ (C1c, or "not changed").
-DEADLINE_SITES = collections.Counter({
-    ("store.py", "_run"): 1,                                                   # ①
-    ("background.py", "start"): 1,                                             # ⑤
-    ("cache.py", "push"): 1,                                                   # ⑥ (lock wait: only a deadline has a holder)
+    # C1c: ⑦-⑫ and ⑮⑯⑱ become the base (they print or map the kind they got), and the new ones
     ("cli.py", "_presync"): 1, ("cli.py", "_import_into_session"): 1,          # ⑦ ⑧
     ("cli.py", "_delete_sync"): 1, ("cli.py", "cmd_edit"): 1,                  # ⑨ ⑩
     ("cli.py", "cmd_show"): 1, ("cli.py", "_main"): 1,                         # ⑪ ⑫
-    ("lease.py", "_look"): 1,                                                  # ⑭ (never: C-40)
     ("lease.py", "held"): 2,                                                   # ⑮ ⑯
-    ("lease_cli.py", "main"): 1,                                               # ⑰
     ("session_writeback.py", "check_lineage"): 1,                              # ⑱
+    ("cli.py", "_import_one"): 1, ("cli.py", "cmd_import"): 1,                 # new: C-59
+    ("cli.py", "cmd_migrate"): 1, ("migrate.py", "_listing"): 1,               # new: C-33 (D)
+    ("fork_ops.py", "read_consistent_snapshot"): 1,                            # new
 })
+#: The 5 that stay `DeadlineExceeded` on purpose: they hold something only a deadline has, or C-40.
+DEADLINE_SITES = collections.Counter({
+    ("store.py", "_run"): 1,                                                   # ① (names the phase on the deadline's `op`)
+    ("background.py", "start"): 1,                                             # ⑤ (inline run: a deadline is DEADLINE; a limit never gets here)
+    ("cache.py", "push"): 1,                                                   # ⑥ (lock wait: only a deadline has a holder)
+    ("lease.py", "_look"): 1,                                                  # ⑭ (C-40: a deadline is `unverified`, a limit goes on)
+    ("lease_cli.py", "main"): 1,                                               # ⑰ (a deadline is 11; a limit is answered per id, C-74)
+})
+#: Handlers that name the stop *types* but are not an `except` of a function that calls Drive: none today.
+#: `lease.acquire_all` names `RateLimited` (two clauses) and `lease_cli.main` too; the scan below pins those by name.
+RATE_LIMITED_ONLY = {("lease.py", "acquire_all"): 2, ("lease_cli.py", "main"): 2}
 
 
 def _handlers() -> list[tuple[str, str, str, bool]]:
@@ -120,9 +131,9 @@ def _handlers() -> list[tuple[str, str, str, bool]]:
     return found
 
 
-def test_c70_the_table_covers_all_47_sites_and_none_is_missing():
+def test_c70_the_table_covers_every_handler_and_none_is_missing():
     handlers = _handlers()
-    assert len(handlers) == 47 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())
+    assert len(handlers) == 52 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())
 
 
 def test_c70_every_converted_site_catches_the_base_and_every_other_site_is_unchanged():
@@ -133,17 +144,87 @@ def test_c70_every_converted_site_catches_the_base_and_every_other_site_is_uncha
     assert deadline == DEADLINE_SITES
 
 
-def test_c70_the_counts_are_the_designs_29_plus_4_and_14():
+def test_c70_the_counts_are_29_plus_the_new_pure_ones_and_the_own_handling_ones():
     handlers = _handlers()
     pure = [h for h in handlers if h[2] == "RemoteStop" and h[3]]
     own = [h for h in handlers if h[2] == "RemoteStop" and not h[3]]
-    assert len(pure) == 29, pure
+    assert len(pure) == 31, pure                          # the 29 of C1b, `fork_ops` and `migrate._listing`
     by_module = collections.Counter(m for m, *_ in pure)
-    assert by_module == {"store.py": 19, "cache.py": 4, "cli.py": 4, "lease.py": 1, "background.py": 1}
-    assert sorted((m, f) for m, f, *_ in own) == [("cli.py", "recover_pending"), ("store.py", "_confirm_missing"),
-                                                  ("store.py", "_sync_round"), ("store.py", "_upload_batch")]
-    assert sum(DEADLINE_SITES.values()) == 14
+    assert by_module == {"store.py": 19, "cache.py": 4, "cli.py": 4, "lease.py": 1, "background.py": 1,
+                         "fork_ops.py": 1, "migrate.py": 1}
+    assert sorted((m, f) for m, f, *_ in own) == sorted([
+        ("cli.py", "recover_pending"), ("store.py", "_confirm_missing"), ("store.py", "_sync_round"),
+        ("store.py", "_upload_batch"), ("cli.py", "_presync"), ("cli.py", "cmd_import"), ("cli.py", "_import_into_session"),
+        ("cli.py", "_import_one"), ("cli.py", "_delete_sync"), ("cli.py", "cmd_edit"), ("cli.py", "cmd_show"),
+        ("cli.py", "cmd_migrate"), ("cli.py", "_main"), ("lease.py", "held"), ("lease.py", "held"),
+        ("session_writeback.py", "check_lineage")])
+    assert sum(DEADLINE_SITES.values()) == 5
     assert not any(h[2] == "DeadlineExceeded" and h[3] for h in handlers)       # no pure re-raise is left on the old type
+
+
+def test_c70_the_two_places_that_name_only_the_rate_limit_are_pinned_too():
+    """`acquire_all` lets a limit out in front of its `(StoreError, OSError)` -> unverified (C-40); `lease_cli`
+    answers one per id (C-74). Neither is an `except RemoteStop`, so the scan above cannot see them."""
+    found = collections.Counter()
+    for name, function in (("lease.py", "acquire_all"), ("lease_cli.py", "main")):
+        tree = ast.parse((SRC / name).read_text(encoding="utf-8"))
+        node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == function)
+        for h in (h for t in ast.walk(node) if isinstance(t, ast.Try) for h in t.handlers if h.type is not None):
+            if ast.unparse(h.type).split(".")[-1] == "RateLimited":
+                found[(name, function)] += 1
+    assert found == {("lease.py", "acquire_all"): 2, ("lease_cli.py", "main"): 2}
+
+
+def test_c70_no_broad_handler_that_reaches_drive_is_left_without_a_stop_in_front_of_it():
+    """The "新增的寬攔截沒有列進表就紅" half: every `except StoreError/Exception` in a function that is not on the
+    reviewed list has a `RemoteStop` (or `RateLimited`) handler in front of it in the same `try`."""
+    broad = {"StoreError", "Exception", "BaseException", "RuntimeError"}
+    unguarded = collections.Counter()
+    for path in sorted(SRC.glob("*.py")):
+        if path.name in ("tui.py", "tui_sync.py") or path.parent.name == "agents":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+        def function_of(node):
+            while node in parents:
+                node = parents[node]
+                if isinstance(node, ast.FunctionDef):
+                    return node.name
+            return ""
+
+        for t in (n for n in ast.walk(tree) if isinstance(n, ast.Try)):
+            guarded = False
+            for h in t.handlers:
+                names = {ast.unparse(e).split(".")[-1] for e in (h.type.elts if isinstance(h.type, ast.Tuple) else [h.type])
+                         if e is not None}
+                if names & {"RemoteStop", "RateLimited"}:
+                    guarded = True
+                if (names & broad or h.type is None) and not guarded:
+                    unguarded[(path.name, function_of(t))] += 1
+    assert unguarded == REVIEWED_BROAD, sorted((unguarded - REVIEWED_BROAD).items())
+
+
+#: The broad handlers without a stop in front, reviewed one by one (12-17, C1c): the local-only ones (no Drive call
+#: in the `try`), the process boundaries (§2 刻意保留), and the ones that re-raise or are answered by the command.
+REVIEWED_BROAD = collections.Counter({
+    ("cli.py", "_refuse_unreadable_raw"): 1, ("cli.py", "_last_raw"): 1, ("cli.py", "_collect_new"): 1,
+    ("cli.py", "_periodic_write"): 2, ("cli.py", "cmd_show_local_only"): 2, ("cli.py", "_prepare_deadlines"): 1,
+    ("cli.py", "_load_for_launch"): 1, ("cli.py", "cmd_continue"): 2, ("cli.py", "take_down"): 1,
+    ("continue_shell.py", "_start_child"): 1, ("fingerprint.py", "row_fingerprint"): 1,
+    ("fork_ops.py", "read_consistent_snapshot"): 1,           # `require_usable_raw`: the local header check
+    ("lease.py", "change"): 2,                                # C-74: `change` turns a limit after its write into `unverified`
+    ("lease_cli.py", "main"): 1,                              # the outer one: nothing is left to reach it (per-id catch above)
+    ("orphan_guard.py", "arm"): 1, ("private_tmp.py", "sweep"): 1, ("private_tmp.py", "__init__"): 1,
+    ("publish_results.py", "flush"): 1, ("round_child.py", "run_round"): 1,
+    ("show_remote.py", "cmd_show_remote"): 1, ("show_remote.py", "_show_remote"): 2,   # mapped by `classified`
+    ("start_child.py", "run"): 1, ("sync_child.py", "main"): 1,
+    ("store.py", "_communicate"): 2, ("store.py", "_stop_group"): 1, ("store.py", "stage"): 1,
+    ("store.py", "acquire_upload_lock_nb"): 1, ("store.py", "_entry_header"): 1, ("store.py", "_build_batch"): 1,
+    ("store.py", "_clean_segments"): 1, ("store.py", "_rescue_deleted"): 1, ("store.py", "_named_raw"): 1,
+    ("store.py", "_join_segments"): 1, ("store.py", "list_sessions"): 1, ("store.py", "list_sessions_with_ids"): 1,
+    ("store.py", "_stage_raw"): 1, ("store.py", "_tx"): 1, ("store.py", "download_many"): 2,
+})
 
 
 def test_c70_lease_look_keeps_catching_the_deadline_only():
@@ -160,19 +241,23 @@ def test_c70_lease_look_keeps_catching_the_deadline_only():
 # ================================================================================================
 
 ROWS = {}
+ONLY = {}                  # row name -> the stop kinds the row is about (a row that maps or tells kinds apart)
 
 
-def row(name):
+def row(name, only=None):
     def register(fn):
         ROWS[name] = fn
+        if only is not None:
+            ONLY[name] = only
         return fn
     return register
 
 
 @pytest.fixture
-def ctx(monkeypatch, env, world, tmp_path):
+def ctx(monkeypatch, env, world, tmp_path, capsys):
     publish.REFUSED.clear()
-    yield SimpleNamespace(mp=monkeypatch, env=env, world=world, tmp=tmp_path, paths=store.Paths.from_env())
+    remote_exit.reset()
+    yield SimpleNamespace(mp=monkeypatch, env=env, world=world, tmp=tmp_path, paths=store.Paths.from_env(), capsys=capsys)
     publish.REFUSED.clear()
 
 
@@ -239,7 +324,8 @@ def _(c, stop):
     said = []
     c.mp.setattr(store, "really_gone", boom(stop))
     store._confirm_missing(paths, drive, store.Index(paths), ["A" * 26], said.append)    # does not raise
-    assert any("期限用完，當成看不到，留到下一輪" in line for line in said), said
+    word = "遠端限流中" if isinstance(stop, store.RateLimited) else "期限用完"
+    assert any(f"{word}，當成看不到，留到下一輪" in line for line in said), said
     assert not (paths.state / store.MISSING_CURSOR).exists()         # the cursor stays: the next round asks again
     assert not store.Index(paths).missing_in_cloud()                          # and nothing is marked gone
 
@@ -385,7 +471,7 @@ def _(c, stop):
     drive = store.Drive(c.paths)
     c.mp.setattr(drive, "list_sessions", boom(stop))
     with raises_that_very_stop(stop) as caught:
-        store.sync(c.paths, drive, kick=False)
+        store.sync(c.paths, drive, kick=False, strict=True)       # strict: the C-34 retreat is the plain call's
     assert caught.value is stop
     assert not (c.paths.state / "last-sync").exists()                # no fall back to the local index, nothing moved
 
@@ -398,7 +484,7 @@ def _(c, stop):
     c.mp.setattr(drive, "download_many", boom(stop))
     c.mp.setattr(drive, "download", boom(stop, singles))
     with raises_that_very_stop(stop) as caught:
-        store.sync(c.paths, drive, kick=False)
+        store.sync(c.paths, drive, kick=False, strict=True)       # strict: the C-34 retreat is the plain call's
     assert caught.value is stop
     assert singles == []                                             # no per-file fallback after the stop
     assert not (c.paths.state / "last-sync").exists()
@@ -410,7 +496,7 @@ def _(c, stop):
     drive = store.Drive(c.paths)
     c.mp.setattr(drive, "download", boom(stop))
     with raises_that_very_stop(stop) as caught:
-        store.sync(c.paths, drive, kick=False)
+        store.sync(c.paths, drive, kick=False, strict=True)       # strict: the C-34 retreat is the plain call's
     assert caught.value is stop
     assert not (c.paths.state / "last-sync").exists()                # not "unreadable, skip it"
 
@@ -585,24 +671,304 @@ def _(c, stop):
     assert (c.paths.trash_queue / ULID).exists()                     # still queued
 
 
-def test_c70_there_is_a_row_for_every_converted_site():
-    assert sum(REMOTE_SITES.values()) == 33 == len(ROWS)
-    labelled = collections.Counter()
-    for name in ROWS:
-        module, _, rest = name.partition(".")
-        function = rest.split("#")[0].split(" ")[0]
-        labelled[(module, function)] += 1
-    for (module, function), count in REMOTE_SITES.items():
-        stem = module.removesuffix(".py")
-        key = (stem, function.lstrip("_")) if (stem, function.lstrip("_")) in labelled else None
-        if key is None:
-            key = next((k for k in labelled if k[0] == stem and k[1] in (function, function.lstrip("_"))
-                        or (k[0] == stem and function.startswith(k[1].replace("_resolve", "_write_target")))), None)
-        assert key is not None, f"no row for {module}:{function}"
-    assert labelled[("store", "_upload_batch")] == 5 and labelled[("store", "_sync_round")] == 3
-    assert labelled[("cache", "push")] == 2 and labelled[("store", "_prepare_updates")] == 2
+# ---- C1c: the sites that map a stop (both kinds that have a code; `third-stop` has none by design) -----------------
+
+def _marker_and_code(c, code):
+    lines = [l for l in c.capsys.readouterr().err.splitlines() if l.startswith(("agora-deadline", "agora-rate-limited"))]
+    return lines, code
 
 
-@pytest.mark.parametrize("name", list(ROWS))
-def test_c70_a_remote_stop_passes_the_site(name, ctx, stop):
-    ROWS[name](ctx, stop)
+def _args(*argv):
+    args = cli.build_parser().parse_args(list(argv))
+    args.deadline = None
+    return args
+
+
+@row("cli._presync (⑦)", only=MAPPED)
+def _(c, stop):
+    c.world(1, local=True)
+    known = next(iter(store.Index(c.paths).known()))
+    c.mp.setattr(cli, "_sync_for", boom(stop))
+    index = cli._presync(c.paths, [f"agora:{known}"])                  # the id is here: the command goes on with the local index
+    assert known in index.known()
+    lines, _ = _marker_and_code(c, 0)
+    assert len(lines) == 1 and lines[0].startswith("agora-rate-limited presync " if isinstance(stop, store.RateLimited)
+                                                    else "agora-deadline presync ")
+    with raises_that_very_stop(stop) as caught:
+        cli._presync(c.paths, [f"agora:{ULID}"])                       # an id this machine lacks: the stop itself, labelled
+    assert caught.value is stop and (stop.cli_op, stop.cli_id) == ("presync", f"agora:{ULID}")
+
+
+@row("cli._import_into_session (⑧)", only=MAPPED)
+def _(c, stop):
+    c.mp.setattr(session_writeback, "check_target", boom(stop))
+    args = SimpleNamespace(session=ULID, as_new=False)
+    code = cli._import_into_session(args, c.paths, SimpleNamespace(name="codex"), ["ext"], {}, [])
+    assert code == cli.EXIT_LEASE_UNVERIFIED == 8                        # a limit is 8 here, as a deadline is (C-33 (W))
+    lines, _ = _marker_and_code(c, code)
+    assert len(lines) == 1 and lines[0].startswith(f"agora-{'rate-limited' if isinstance(stop, store.RateLimited) else 'deadline'}"
+                                                   f" import-session agora:{ULID} ")
+    publish.REFUSED.clear()
+
+
+@row("cli._delete_sync (⑨)", only=MAPPED)
+def _(c, stop):
+    c.mp.setattr(store, "sync", boom(stop))
+    with raises_that_very_stop(stop) as caught:
+        cli._delete_sync(c.paths, [ID])
+    assert caught.value is stop and (stop.cli_op, stop.cli_id) == ("presync-strict", ID)
+
+
+@row("cli.cmd_edit (⑩)", only=MAPPED)
+def _(c, stop):
+    c.mp.setattr(store, "sync", boom(stop))
+    c.mp.setattr(cli, "_save", lambda *a, **k: pytest.fail("a write was attempted"))
+    args = _args("edit", "session", ID, "--add-tag", "t", "--expect-tags", "[]")
+    with raises_that_very_stop(stop) as caught:
+        cli.cmd_edit(args, c.paths)
+    assert caught.value is stop and (stop.cli_op, stop.cli_id) == ("presync-strict", ID)
+
+
+@row("cli.cmd_show (⑪)", only=MAPPED)
+def _(c, stop):
+    (ulid,) = c.world(1, local=True)
+    c.mp.setattr(cli, "_sync_for", boom(stop))
+    assert cli.cmd_show(_args("show", "session", f"agora:{ulid}"), c.paths) == 0       # the local copy is the answer
+    lines, _ = _marker_and_code(c, 0)
+    assert len(lines) == 1 and f" show agora:{ulid} " in lines[0]
+    with raises_that_very_stop(stop) as caught:
+        cli.cmd_show(_args("show", "session", ID), c.paths)                           # no copy: the stop, never "not found"
+    assert caught.value is stop and (stop.cli_op, stop.cli_id) == ("show", ID)
+
+
+@row("cli._main (⑫)", only=MAPPED)
+def _(c, stop):
+    c.mp.setitem(cli.ACTIONS, "show", boom(stop))
+    code = cli.main(["show", "session", ID])
+    assert code == remote_exit.exit_code(stop)
+    lines, _ = _marker_and_code(c, code)
+    assert len(lines) == 1 and f" show {ID} " in lines[0]
+
+
+@row("cli.cmd_import (new: C-59)", only=MAPPED)
+def _(c, stop):
+    from test_cli import FakeAgent
+    agent = FakeAgent()
+    c.mp.setattr(cli, "load_agent", lambda name: agent)
+    assert cli.main(["import", "session", "--agent", "opencode", "--external-session-id", "ses_a"]) == 0
+    ulid = c.capsys.readouterr().out.strip().split(":")[1]
+    agent.sessions["ses_a"] = [*agent.sessions["ses_a"], "再一個", "好"]
+    for f in list((c.paths.mirror / ulid).iterdir()):
+        if f.name != "session.md":
+            f.unlink()                                                  # the old raw has to be fetched
+    (c.paths.state / "last-sync").write_text(str(time.time()))
+    c.mp.setattr(store, "fetch_raw", boom(stop))
+    code = cli.main(["import", "session", "--agent", "opencode", "--external-session-id", "ses_a"])
+    assert code == remote_exit.exit_code(stop)                          # and not "沒做變少不覆蓋比對就更新"
+    err = c.capsys.readouterr().err
+    assert "沒做「變少不覆蓋」比對" not in err and "ses_a 匯入失敗" in err
+    assert len([l for l in err.splitlines() if l.startswith(("agora-deadline", "agora-rate-limited"))]) == 1
+
+
+@row("cli._import_one (new: C-59)", only=MAPPED)
+def _(c, stop):
+    from test_cli import FakeAgent
+    agent = FakeAgent()
+    c.mp.setattr(cli, "load_agent", lambda name: agent)
+    assert cli.main(["import", "session", "--agent", "opencode", "--external-session-id", "ses_a"]) == 0
+    ulid = c.capsys.readouterr().out.strip().split(":")[1]
+    agent.sessions["ses_a"] = [*agent.sessions["ses_a"], "再一個", "好"]
+    c.mp.setattr(store, "fetch_raw", boom(stop))
+    with raises_that_very_stop(stop) as caught:
+        cli._import_one(agent, "ses_a", {}, c.paths, store.Index(c.paths))
+    assert caught.value is stop and (stop.cli_op, stop.cli_id) == ("presync", f"agora:{ulid}")
+
+
+@row("cli.cmd_migrate (new)", only=MAPPED)
+def _(c, stop):
+    c.mp.setattr(migrate, "inventory", boom(stop))
+    code = cli.cmd_migrate(["inventory"])
+    assert code == remote_exit.exit_code(stop)
+    lines, _ = _marker_and_code(c, code)
+    assert len(lines) == 1 and " sync" in lines[0]
+
+
+@row("migrate._listing (new)", only=MAPPED)
+def _(c, stop):
+    c.paths.config.mkdir(parents=True, exist_ok=True)
+    (c.paths.config / "config.json").write_text(json.dumps({"folders": {"agora": "agora"}}), encoding="utf-8")
+    c.mp.setattr(store.Drive, "list_sessions", boom(stop))
+    with raises_that_very_stop(stop) as caught:
+        migrate._listing(c.paths)
+    assert caught.value is stop                                          # not a `MigrateError`
+
+
+@row("fork_ops.read_consistent_snapshot (new)")
+def _(c, stop):
+    (ulid,) = c.world(1, local=True)
+    seen = []
+    c.mp.setattr(fork_ops, "_read_matching_raw", boom(stop, seen))
+    with raises_that_very_stop(stop) as caught:
+        fork_ops.read_consistent_snapshot(c.paths, ulid, continuing=True)
+    assert caught.value is stop and len(seen) == 1                       # not retried, not re-wrapped
+
+
+@row("lease.held#1 (directed look) (⑮)")
+def _(c, stop):
+    c.mp.setattr(store, "_directed_look", boom(stop))
+    out = lease.Leases(store.Drive(c.paths)).held(ULID)
+    assert out["stop"] is stop and out["error"] is None and out["folder"] == "failed"
+
+
+@row("lease.held#2 (lease.json download) (⑯)")
+def _(c, stop):
+    c.mp.setattr(store, "_directed_look", lambda drive, ulid: store._Look(True, {"lease.json": "x", "session.md": "y"}))
+    c.mp.setattr(lease, "_read_holder", boom(stop))
+    out = lease.Leases(store.Drive(c.paths)).held(ULID)
+    assert out["stop"] is stop and out["lease"] == "unreadable" and out["error"] is None
+
+
+@row("session_writeback.check_lineage (⑱)", only=MAPPED)
+def _(c, stop):
+    agent = SimpleNamespace(name="codex", turns=lambda raw: [])
+    exported = SimpleNamespace(session_id="s", raw_digest=lambda: "new-md5")
+    target = SimpleNamespace(ulid=ULID, header={"agora": {"raw": {"md5": "old-md5"}}})
+    index = SimpleNamespace(by_source=lambda name, sid: [])
+    c.mp.setattr(session_writeback, "turns_of", lambda a, e: [])
+    c.mp.setattr(session_writeback, "content_turn_count", lambda turns: 3)
+    c.mp.setattr(store, "read_raw_readonly", boom(stop))
+    refusal = session_writeback.check_lineage(c.paths, index, target, agent, exported, store.Drive(c.paths))
+    assert refusal.stop is stop and refusal.exit == 8 and refusal.code == "unverified"
+
+
+@row("store._run#1 (folder_id) (①)")
+def _(c, stop):
+    c.mp.setattr(store.Drive, "folder_id", boom(stop))
+    c.mp.setattr(store.Drive, "backoff", property(lambda self: SimpleNamespace(check=lambda: None)))
+    drive = store.Drive(c.paths)
+    drive.stage_now = "確認列表"
+    with raises_that_very_stop(stop) as caught:
+        drive._run("lsjson", "gdrive:sessions")
+    assert caught.value is stop
+    if isinstance(stop, store.DeadlineExceeded):
+        assert stop.op == "確認列表"                                        # the one thing this clause is for
+    else:
+        assert not hasattr(stop, "op")                                    # a limit carries no phase name
+
+
+@row("lease._look (⑭)", only=MAPPED)
+def _(c, stop):
+    c.mp.setattr(store, "_directed_look", boom(stop))
+    drive = store.Drive(c.paths)
+    if isinstance(stop, store.DeadlineExceeded):
+        with pytest.raises(lease.LeaseError) as caught:
+            lease._look(drive, c.paths, ULID, {"lease.json": "x"})
+        assert caught.value.code == "unverified"                           # C-17: a deadline is "unverified" (8)
+    else:
+        with raises_that_very_stop(stop) as caught:
+            lease._look(drive, c.paths, ULID, {"lease.json": "x"})
+        assert caught.value is stop                                        # C-40: a limit is never `unverified`
+
+
+@row("lease.acquire_all (new: C-40)", only=MAPPED)
+def _(c, stop):
+    c.mp.setenv("ANGAREION_IDENTITY", "alice")
+    service = lease.Leases(store.Drive(c.paths), waiter=lambda s: None)
+    c.mp.setattr(lease.Leases, "_plan_acquire", lambda self, ulid: {"ttl": 600})
+    c.mp.setattr(lease.Leases, "_write", boom(stop))
+    if isinstance(stop, store.DeadlineExceeded):
+        assert service.acquire_all([ULID]) == {ULID: "unverified"}
+    else:
+        with raises_that_very_stop(stop):
+            service.acquire_all([ULID])
+    c.mp.setattr(lease.Leases, "_write", lambda self, ulid, data: None)
+    c.mp.setattr(lease.Leases, "inspect", boom(stop))
+    if isinstance(stop, store.DeadlineExceeded):
+        assert service.acquire_all([ULID]) == {ULID: "unverified"}
+    else:
+        with raises_that_very_stop(stop):
+            service.acquire_all([ULID])                                     # the read-back, the second clause
+
+
+@row("lease_cli.main (⑰)", only=MAPPED)
+def _(c, stop):
+    c.paths.config.mkdir(parents=True, exist_ok=True)
+    c.mp.setattr(lease.Leases, "inspect", boom(stop))
+    code = cli.main(["lease", "inspect", "--session", ID])
+    err = c.capsys.readouterr().err
+    if isinstance(stop, store.DeadlineExceeded):
+        assert code == 11 and err.startswith(f"agora-deadline lease {ID} ")
+    else:
+        assert code == 8 and f"agora-lease-unverified {ID}" in err and "agora-rate-limited" not in err    # C-74
+
+
+@row("show_remote._show_remote (new)", only=MAPPED)
+def _(c, stop):
+    c.paths.config.mkdir(parents=True, exist_ok=True)
+    (c.paths.config / "config.json").write_text(json.dumps({"folders": {"agora": "agora"}}), encoding="utf-8")
+    c.mp.setattr(store.Drive, "list_one", boom(stop))
+    code = show_remote.cmd_show_remote(_args("show", "session", ID, "--remote"))
+    assert code == remote_exit.exit_code(stop)
+    lines, _ = _marker_and_code(c, code)
+    assert len(lines) == 1 and f" show-remote {ID} " in lines[0]
+
+
+@row("background.start (⑤, through run)", only=MAPPED)
+def _(c, stop):
+    ulid, _ = _seg_stage(c.paths, data_of(1))
+    c.mp.setattr(store, "push_outbox", boom(stop))
+    if isinstance(stop, store.DeadlineExceeded):
+        with raises_that_very_stop(stop):
+            background.run(c.paths)                                          # the inline caller turns it into DEADLINE
+        c.mp.setenv("AGORA_UPLOAD", "inline")
+        assert background.start(c.paths) == background.DEADLINE
+    else:
+        assert background.run(c.paths) == 0                                  # ends cleanly with one line, no traceback
+        err = c.capsys.readouterr().err
+        assert err.count("遠端限流中，到") == 1 and "Traceback" not in err
+    lock = store.hold_upload_lock(c.paths)
+    assert lock is not None                                                  # the upload lock was let go
+    lock.close()
+    assert ulid in store.outbox_ulids(c.paths)
+
+
+@row("kept: cache.push#0 (lock wait) (⑥)", only=("deadline",))
+def _(c, stop):
+    c.paths.state.mkdir(parents=True, exist_ok=True)
+    held = store.hold_upload_lock(c.paths)
+    try:
+        clock = [0.0]
+        from agora import deadline as dl
+        budget = dl.Deadline(1, clock=lambda: clock[0])
+        c.mp.setattr(cache.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + 2))
+        with pytest.raises(store.DeadlineExceeded) as caught:
+            cache.push(c.paths, [ULID], {}, deadline=budget)
+        assert caught.value.holder is not None                              # only a deadline has a lock holder to name
+    finally:
+        held.close()
+
+
+def _site_of(name: str) -> tuple[str, str]:
+    module, _, rest = name.removeprefix("kept: ").partition(".")
+    function = rest.split("#")[0].split(" ")[0]
+    return f"{module}.py", function
+
+
+def test_c70_there_is_a_row_for_every_converted_site_and_every_kept_one():
+    per_site = collections.Counter(_site_of(n) for n in ROWS if not n.startswith("kept:"))
+    for site, clauses in REMOTE_SITES.items():
+        assert per_site[site] >= 1, f"no row for {site}"
+    for site, rows in {("store.py", "_upload_batch"): 5, ("store.py", "_sync_round"): 3, ("store.py", "_prepare_updates"): 2,
+                       ("store.py", "delete_session"): 2, ("lease.py", "held"): 2, ("cache.py", "push"): 2}.items():
+        assert per_site[site] == rows, site
+    every = {_site_of(n) for n in ROWS}
+    for site in DEADLINE_SITES:
+        assert site in every, f"no row for the kept {site}"
+
+
+CASES = [(name, kind) for name in ROWS for kind in STOPS if kind in ONLY.get(name, tuple(STOPS))]
+
+
+@pytest.mark.parametrize("name,kind", CASES, ids=[f"{n}|{k}" for n, k in CASES])
+def test_c70_a_remote_stop_passes_the_site(name, kind, ctx):
+    ROWS[name](ctx, STOPS[kind]())

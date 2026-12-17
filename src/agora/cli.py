@@ -192,19 +192,20 @@ def _presync(paths: store.Paths, ids: list[str]) -> store.Index:
 
     Running out of the budget keeps what the sync had finished (C-6), says so on one marker line
     and goes on with the local index: the write is staged and handed to the uploader as always.
-    A command that needs a given session which the local index lacks cannot go on: that one is
-    `DeadlineExceeded` (exit 11, `presync <id>`), not "not found".
+    A command that needs a given session which the local index lacks cannot go on: that one is the stop
+    itself (exit 11 for a deadline, 12 for a rate limit; `presync <id>`), not "not found".
     """
     try:
         return _sync_for(paths, ids, deadline=_writeback_deadline())
-    except store.DeadlineExceeded as e:
+    except store.RemoteStop as e:
         index = store.Index(paths)
         absent = [i for i in ids if index.header(_ulid_of(i)) is None]
         if absent:
             e.tag("presync", absent[0])
             raise
         remote_exit.emit(e, "presync")
-        print("[agora] 寫回前的同步超過期限，沒有同步完；以本機索引繼續，寫回照常存入 outbox", file=sys.stderr)
+        why = "被限流" if isinstance(e, store.RateLimited) else "超過期限"
+        print(f"[agora] 寫回前的同步{why}，沒有同步完；以本機索引繼續，寫回照常存入 outbox", file=sys.stderr)
         return index
 
 
@@ -324,9 +325,18 @@ def _uploaded(paths: store.Paths, ulid: str, *, deadline: dl.Deadline | None = N
                          "upload", f"agora:{ulid}")
         store.say("[agora] 上傳超過期限，已存入 outbox，之後的指令會自動再送")
         return False
-    if state in (background.STARTED, background.RATE_LIMITED):
-        # RATE_LIMITED (#744 C-60): the entry waits in the outbox and `start` said so; the answer
-        # is the one a detached uploader that has not failed yet always gave
+    if state == background.RATE_LIMITED:
+        # C-60/C-72: the entry waits in the outbox and `start` said so. The machine line names it too;
+        # a detached uploader that has not failed yet always answered 0 (data saved, just not sent),
+        # an inline run that did not get through answers 3 like any other upload that did not.
+        hold = store.rate_hold(paths)
+        if hold is not None:
+            remote_exit.emit(store.RateLimited(hold), "upload", f"agora:{ulid}")
+        if os.environ.get("AGORA_UPLOAD") == "inline":
+            store.say("[agora] 上傳失敗，已存入 outbox，之後的指令會自動再送")
+            return False
+        return True
+    if state == background.STARTED:
         return True
     if state == background.OWNER_MISMATCH:
         # #728 C-5: not a failed upload - the entry waits in the outbox for an uploader of
@@ -845,6 +855,9 @@ def cmd_import(args, paths: store.Paths) -> int:
         except InputError as e:      # a single id used to end here: exit 1 (S1-2)
             print(f"[agora] {external_id} 匯入失敗：{e}", file=sys.stderr)
             code = EXIT_INPUT
+        except store.RemoteStop as e:   # C-59: the old raw could not be read; the rest of the batch goes on
+            code = remote_exit.emit(e, "presync")
+            print(f"[agora] {external_id} 匯入失敗：{e}", file=sys.stderr)
         except Exception as e:   # one bad id must not stop the batch (R2; review K5)
             print(f"[agora] {external_id} 匯入失敗：{e}", file=sys.stderr)
             code = EXIT_ERROR
@@ -858,8 +871,8 @@ def _report_refusal(paths: store.Paths, refusal: session_writeback.Refusal, agor
     The deadline and offline lines come first, then the marker and its JSON line, then the
     explanation. Nothing was written. A locked refusal is the `LockedError` `main` already maps to 4."""
     ulid = _ulid_of(agora_id)
-    if refusal.deadline is not None:
-        remote_exit.emit(refusal.deadline, "import-session", agora_id)
+    if refusal.stop is not None:
+        remote_exit.emit(refusal.stop, "import-session", agora_id)
     if refusal.offline_rc is not None:
         print(f"agora-remote-offline {agora_id} rc={refusal.offline_rc}", file=sys.stderr)
     if refusal.kind == "locked":
@@ -911,9 +924,8 @@ def _import_into_session(args, paths: store.Paths, agent: Agent, ids: list[str],
         refusal = session_writeback.check_lineage(paths, index, target, agent, exported, drive)
         if refusal is not None:
             return _report_refusal(paths, refusal, agora_id)
-    except store.DeadlineExceeded as e:
-        return _report_refusal(paths, session_writeback.Refusal(
-            EXIT_LEASE_UNVERIFIED, "lease", "unverified", "遠端期限用完，沒有寫入", deadline=e), agora_id)
+    except store.RemoteStop as e:
+        return _report_refusal(paths, session_writeback.from_stop(e), agora_id)
     if session_writeback.is_noop(target.header, exported, updates, add_tags):
         if ulid not in store.outbox_folders(paths):
             store.say_out(agora_id)
@@ -1011,6 +1023,8 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                 try:
                     old_raw = store.fetch_raw(paths, store.Drive(paths), existing[0], old)
                     old_content = content_turn_count(agent.turns(old_raw))
+                except store.RemoteStop as e:
+                    raise e.tag("presync", f"agora:{existing[0]}")     # C-59: not "unreadable, update anyway"
                 except (store.StoreError, AgentError):
                     print(f"[agora] 舊 raw 讀不到，沒做「變少不覆蓋」比對就更新：{existing[0]}",
                           file=sys.stderr)
@@ -2621,9 +2635,10 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                     e.op = "復原"
                     raise
                 # unsaved, and nothing about it was decided: it stays
-                print(f"[agora] 補存延後：{path.stem}（期限用完，下次再試）", file=sys.stderr)
+                why = "遠端限流中" if isinstance(e, store.RateLimited) else "期限用完"
+                print(f"[agora] 補存延後：{path.stem}（{why}，下次再試）", file=sys.stderr)
                 if path.stem == report:
-                    reason = "期限用完"
+                    reason = why
                 continue
             except Exception as e:   # a bug or outage while finishing: keep the record and retry (R4)
                 _restore_pending_name(run)   # #608 C-21: unsaved - back under its own name
@@ -3196,7 +3211,7 @@ def _delete_sync(paths: store.Paths, ids: list[str]) -> store.Index:
     out of budget, nothing is deleted, queued or removed from the outbox (exit 11)."""
     try:
         return store.sync(paths, kick=False, deadline=_remote_deadline())
-    except store.DeadlineExceeded as e:
+    except store.RemoteStop as e:
         e.tag("presync-strict", ids[0])
         raise
 
@@ -3360,7 +3375,8 @@ def cmd_delete(args, paths: store.Paths) -> int:
         print(f"[agora] 跳過 {len(skipped)} 個正在接續的：{'、'.join(skipped)}；"
               f"等它{'們' if many else ''}結束再重跑同一個指令"
               f"（要連它{'們' if many else ''}一起刪就加上 --force --yes）", file=sys.stderr)
-    if state == background.FAILED:
+    if state == background.FAILED or (state == background.RATE_LIMITED and os.environ.get("AGORA_UPLOAD") == "inline"):
+        # (An inline run that a window stopped is FAILED's old answer, C-72: exit 3 as before.)
         # The Drive half is queued and safe, but nobody is going to do it now. Same exit
         # as an upload that did not get through, and the next command starts it again.
         # Nothing queued means the uploader was only for the outbox (G4): say that.
@@ -3399,7 +3415,7 @@ def cmd_edit(args, paths: store.Paths) -> int:
         try:
             index = store.sync(paths, throttle=False, kick=False, strict=True, strict_missing=True,
                                deadline=_remote_deadline())
-        except store.DeadlineExceeded as e:
+        except store.RemoteStop as e:
             e.tag("presync-strict", agora_id)   # C-14 (ii): not rewritten into a plain exit 2
             raise
         except store.StoreError as e:
@@ -3491,12 +3507,13 @@ def _edit_in_editor(old: dict) -> dict:
 def cmd_show(args, paths: store.Paths) -> int:
     agora_id = _the_id(args)
     d = getattr(args, "deadline", None)        # `_main` built it before the recovery (C-21); None for --no-sync
-    timed_out: store.DeadlineExceeded | None = None
+    timed_out: store.RemoteStop | None = None
     try:
         index = _sync_for(paths, [agora_id], deadline=d, kick=False if d is not None else True)
-    except store.DeadlineExceeded as e:
-        # C-7: the budget is gone. The local copy, if there is one, is the answer (and says so);
-        # without one this is exit 11 - never "not found", which needs a listing that came back whole.
+    except store.RemoteStop as e:
+        # C-7: the budget is gone (or Drive is rate limited). The local copy, if there is one, is the
+        # answer (and says so); without one this is exit 11 or 12 - never "not found", which needs a
+        # listing that came back whole.
         index = store.Index(paths)
         if index.header(_ulid_of(agora_id)) is None:
             e.tag("show", agora_id)
@@ -3505,6 +3522,10 @@ def cmd_show(args, paths: store.Paths) -> int:
     if index.header(_ulid_of(agora_id)) is None and index.offline_error is not None:
         # The sync fell back to the local index: that is not a listing, so not "找不到" (exit 1).
         err = index.offline_error
+        if store.classify(err) == "rate-limited":       # C-34 v2: not 13, not 1
+            code = remote_exit.emit(err, "show", agora_id)
+            print(f"[agora] 遠端限流中，本機也沒有 {agora_id}", file=sys.stderr)
+            return code
         if store.classify(err) == "offline":
             print(f"agora-remote-offline {agora_id} rc={err.returncode if err.returncode is not None else -1}",
                   file=sys.stderr)
@@ -3518,7 +3539,8 @@ def cmd_show(args, paths: store.Paths) -> int:
     def done(code: int = 0) -> int:
         if timed_out is not None:
             remote_exit.emit(timed_out, "show", agora_id)
-            print("[agora] 同步超過期限，顯示的是本機的版本", file=sys.stderr)
+            why = "遠端限流中" if isinstance(timed_out, store.RateLimited) else "同步超過期限"
+            print(f"[agora] {why}，顯示的是本機的版本", file=sys.stderr)
         return code
 
     if args.fingerprint:
@@ -3928,6 +3950,10 @@ def cmd_migrate(argv: list[str]) -> int:
     except migrate.MigrateError as e:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_INPUT
+    except store.RemoteStop as e:           # C-33 (D): the listing was stopped; not a MigrateError, not exit 2
+        code = remote_exit.emit(e, "sync")
+        print(f"[agora] {e}", file=sys.stderr)
+        return code
     except store.StoreError as e:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_ERROR
@@ -4038,8 +4064,8 @@ def _prepare_deadlines(args, cas: bool) -> None:
 
 
 def _default_deadline_op(args) -> str:
-    return {"push": "push", "show": "show", "search": "search-strict", "edit": "presync-strict", "delete": "presync-strict",
-            "continue": "presync-strict"}.get(args.action, "presync")
+    return {"push": "push", "pull": "sync", "show": "show", "search": "search-strict", "edit": "presync-strict",
+            "delete": "presync-strict", "continue": "presync-strict"}.get(args.action, "presync")
 
 
 def _default_deadline_id(args) -> str | None:
@@ -4079,6 +4105,7 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     publish.REFUSED.clear()              # #695 C-8: what this command refused, not what an earlier one did
+    remote_exit.reset()                  # #744 C-73: this command's first rate limit prints its line
     if argv and argv[0] == "lease":
         from agora import lease_cli
         return lease_cli.main(argv[1:])
@@ -4229,10 +4256,13 @@ def _main(argv: list[str] | None = None) -> int:
     except InputError as e:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_INPUT
-    except store.DeadlineExceeded as e:
-        # C-13: the command's remote budget ran out where nothing could carry on without it.
+    except store.RemoteStop as e:
+        # C-13 / C-33: the command's remote budget ran out, or Drive is rate limited, where nothing could
+        # carry on without it: the first stderr line is the marker, the exit code is `remote_exit`'s
         code = remote_exit.emit(e, _default_deadline_op(args), _default_deadline_id(args))
-        if args.action == "push":
+        if isinstance(e, store.RateLimited):
+            print(f"[agora] 遠端限流中，沒有完成（{e}）", file=sys.stderr)
+        elif args.action == "push":
             try:
                 count = str(len(store.outbox_folders(paths)))
             except OSError:

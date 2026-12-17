@@ -32,14 +32,15 @@ class Refusal:
 
     kind: "writeback" (`agora-writeback-refused`), "lease" (`agora-lease-conflict|unverified` by
     exit), "remote-miss" (`agora-remote-miss`), "locked" (`agora-locked`, the caller words it).
-    `offline_rc` set means `agora-remote-offline` goes first; `deadline` set, `agora-deadline`.
+    `offline_rc` set means `agora-remote-offline` goes first; `stop` set (a deadline or a rate limit),
+    its marker line (`agora-deadline` / `agora-rate-limited`, `remote_exit`'s).
     """
     exit: int
     kind: str
     code: str | None
     message: str
     offline_rc: int | None = None
-    deadline: store.DeadlineExceeded | None = None
+    stop: store.RemoteStop | None = None
 
 
 @dataclass(frozen=True)
@@ -72,8 +73,10 @@ def _offline(err: BaseException | None) -> int:
     return returncode if returncode is not None else -1
 
 
-def _from_deadline(e: store.DeadlineExceeded, what: str) -> Refusal:
-    return _unverified(f"遠端期限用完（{what}），沒有寫入", deadline=e)
+def from_stop(e: store.RemoteStop, what: str | None = None) -> Refusal:
+    """The refusal of a check that a deadline or a rate limit ended: unverified (8), nothing written (C-33 (W))."""
+    word = "遠端限流中" if isinstance(e, store.RateLimited) else "遠端期限用完"
+    return _unverified(f"{word}（{what}），沒有寫入" if what else f"{word}，沒有寫入", stop=e)
 
 
 def check_target(paths: store.Paths, index: store.Index, ulid: str, drive: store.Drive) -> Target | Refusal:
@@ -96,8 +99,8 @@ def check_target(paths: store.Paths, index: store.Index, ulid: str, drive: store
     base_md5, outbox_md5 = snapshot
     # 4. Drive: one directed look, one lease download
     held = lease.Leases(drive).held(ulid)
-    if held["deadline"] is not None:
-        return _from_deadline(held["deadline"], "查 Drive")
+    if held["stop"] is not None:
+        return from_stop(held["stop"], "查 Drive")
     folder, mine = held["folder"], held["lease"]
     if folder == "failed":
         return _unverified("查不到 Drive 上的 session，沒有寫入", offline_rc=_offline(held["error"]))
@@ -160,8 +163,8 @@ def check_lineage(paths: store.Paths, index: store.Index, target: Target, agent:
     new_content = content_turn_count(turns_of(agent, exported))
     try:
         old_content = content_turn_count(agent.turns(store.read_raw_readonly(paths, drive, ulid, target.header)))
-    except store.DeadlineExceeded as e:
-        return _from_deadline(e, "讀舊 raw")
+    except store.RemoteStop as e:
+        return from_stop(e, "讀舊 raw")
     except AgentError as e:
         return _refused("old-format", f"agora:{ulid} 的舊 raw 解析失敗：{e}")
     except store.StoreError as e:
