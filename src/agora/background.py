@@ -112,7 +112,8 @@ def _waiting(paths: store.Paths) -> set[tuple[str, str | None]]:
 
 
 def _until(hold) -> str:
-    return backoff.utc_stamp(hold.next_retry_at)
+    # What the uploader waits for next is a write, whatever kind of call the batch was stopped on (C-75).
+    return backoff.utc_stamp(hold.at("write"))
 
 
 def _stop_if_limited(paths: store.Paths, hold=None) -> bool:

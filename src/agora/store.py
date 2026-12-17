@@ -124,7 +124,7 @@ class RateLimited(RemoteStop):
     """
 
     def __init__(self, hold: "backoff.Hold"):
-        super().__init__(f"遠端限流中，{backoff.utc_stamp(hold.next_retry_at)} 之後再試")
+        super().__init__(f"遠端限流中，{backoff.utc_stamp(hold.until)} 之後再試")
         self.hold = hold
 
 
@@ -4438,7 +4438,7 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         except RateLimited as e:
             if strict or strict_missing or deadline is not None or (drive is not None and drive.deadline is not None):
                 raise                    # C-34 v2: the one place a rate limit becomes "use the local index"
-            say(f"遠端限流中，改查本機索引（{backoff.utc_stamp(e.hold.next_retry_at)} 之後再試）")
+            say(f"遠端限流中，改查本機索引（{backoff.utc_stamp(e.hold.until)} 之後再試）")
             index = Index(paths)         # what the round indexed before it was stopped is in
             index.offline_error = e
             return index
