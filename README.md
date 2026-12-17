@@ -310,7 +310,7 @@ memrecall index --role <id> --dry-run                              # 只列範�
 Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時，agora 把這件事記在 state 目錄的 `rate-state.json`（旁邊的 `rate-state.lock` 只是寫檔時的鎖），並在退避窗內暫停對 Drive 的呼叫：
 
 - 窗長從 5 秒起、連續被限流就加倍、最長 300 秒，再加最多一半的隨機抖動；窗內碰 Drive 的指令不啟動 rclone，快速失敗：結束碼 **12**，並在 stderr 印一行 `agora-rate-limited <op> [<id>] next=<時刻>`（每個行程至多一行，取第一個）；已存的 Session 留在 outbox，窗過了之後的下一個指令會送；背景上傳器遇到窗就結束，剩下的留在 outbox。例外：`agora lease` 仍回 8（帶 `agora-lease-unverified`）、`import --session` 仍回 8（另多一行 `agora-rate-limited import-session`）；窗內的非 inline 存檔（例如 `import`）把 Session 存進 outbox 後結束碼是 0，並帶一行 `agora-rate-limited`（寫回的上傳被擋時是 `upload`；寫回前的同步先被擋時是 `presync`），`AGORA_UPLOAD=inline` 的上傳被窗擋下則是 3。
-- `next=<時刻>` 是被擋的那一類可以再試的時刻（寫入比讀取晚一個 `base`）；`base` 預設 5 秒：讀取被擋時等於窗的結束，`push`、`upload`、`import --session` 的寫入被擋時比窗的結束晚一個 `base`；`retry_after_seconds` 指同一個時刻，到了這個時刻，被擋的那一類呼叫必可放行。背景上傳器的「到 … 再試」一律用寫入的時刻。
+- `next=<時刻>` 是被擋的那一類可以再試的時刻（寫入至少比讀取晚一個 `base`）；`base` 預設 5 秒：讀取被擋時等於窗的結束，`push`、`upload`、`import --session` 的寫入被擋時至少比窗的結束晚一個 `base`；`retry_after_seconds` 指同一個時刻，到了這個時刻，被擋的那一類呼叫必可放行。背景上傳器的「到 … 再試」一律用寫入的時刻。
 - `agora lease` 的指令不受窗擋住（租約要照時間續），但它們被限流時仍會記錄，其他呼叫因此退避。
 - 沒有被限流時，agora 的行為與沒有這個機制時一樣：不建檔、rclone 的參數不變。
 - `rate-state.json` 只是記錄，不是鎖：**刪掉這個檔就是重設**；它損壞、讀不到、屬於別的 OAuth client、或時間在遙遠的未來時，agora 不會擋你，也不會去修它。

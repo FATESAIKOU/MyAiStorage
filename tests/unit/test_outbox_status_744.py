@@ -28,7 +28,11 @@ import pytest
 from agora import background, backoff, cli, deadline, fingerprint, lease, outbox_errors, outbox_status
 from agora import publish, publish_results, store
 from test_segment_write import _stage, data_of, env  # noqa: F401
-from _deadline_744_world import calls, run  # noqa: F401
+from _deadline_744_world import calls, run, world  # noqa: F401
+from test_hold_until_744 import _detached, lasts_sync, raw_timer_scan
+from test_rate_limited_exit_744 import RATE_RE, rate_lines
+from test_segment_write import _header
+from agora import header as h, remote_exit
 
 NOW = 1_800_000_000.0
 STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
@@ -54,7 +58,9 @@ def pinned(monkeypatch):
     monkeypatch.setenv("AGORA_LEASE_OWNER", ME)
     monkeypatch.setenv("AGORA_LEASE_HOST", "host-1")
     monkeypatch.delenv("AGORA_UPLOAD", raising=False)
+    monkeypatch.setattr(background, "_said_limited", False)
     publish.REFUSED.clear()
+    remote_exit.reset()
 
 
 @pytest.fixture
@@ -493,6 +499,7 @@ def test_c45_a_window_that_has_ended_or_is_not_valid_is_not_retry_wait(paths):
     mk(paths, u(1))
     window(paths, nxt=NOW + 30, wnb=NOW + 35)
     assert stage_of(paths, now=NOW + 35)["stage"] == "staged"                      # the write timer is over
+    assert snap(paths, now=NOW + 35)["rate_limit"] is not None                     # but the record is still there to show (C-76)
     window(paths, nxt=NOW + 30, wnb=NOW + 35, scope="deadbeef")                    # another OAuth client's record
     assert stage_of(paths)["stage"] == "staged"
     (paths.state / backoff.STATE_FILE).write_text("{ nope")
@@ -578,12 +585,12 @@ def test_c46_the_object_has_the_documented_keys_in_the_documented_order_and_type
     assert entry(s, u(2))["last_error"] == {"kind": "deadline", "at": "2027-01-15T07:58:20Z"}
 
 
-def test_c46_a_past_moment_is_floored_and_a_window_still_to_come_is_rounded_up(paths):
+def test_c46_a_past_moment_is_floored_and_the_snapshot_and_a_window_are_rounded_up(paths):
     mk(paths, u(1), mtime=NOW - 100 + 0.9)
     put_results(paths, [row(u(1))])
     window(paths, nxt=NOW + 30.2, wnb=NOW + 35.2)
     s = snap(paths, now=NOW + 0.7)
-    assert s["snapshot_at"] == "2027-01-15T08:00:00Z" and entry(s, u(1))["staged_at"] == "2027-01-15T07:58:20Z"
+    assert s["snapshot_at"] == "2027-01-15T08:00:01Z" and entry(s, u(1))["staged_at"] == "2027-01-15T07:58:20Z"   # C-76: utc_stamp(now)
     assert s["rate_limit"] == {"next_retry_at": "2027-01-15T08:00:31Z", "write_not_before": "2027-01-15T08:00:36Z",
                                "consecutive": 3, "scope": "default"}
     assert entry(s, u(1))["next_retry_at"] == "2027-01-15T08:00:36Z"
@@ -923,6 +930,234 @@ def test_c51_capabilities_declare_the_command_the_json_version_and_the_errors_fi
     assert printed["capabilities"]["outbox_errors_file"] == "outbox-errors.json"
 
 
+# ---- C-76: `Backoff.view`, the pure read of the record -------------------------------------------
+
+def boom_scope():
+    raise AssertionError("the scope must not be read")
+
+
+def boom_wall() -> float:
+    raise AssertionError("the clock must not be read")
+
+
+def view_bo(state, *, scope="default", wall=lambda: NOW, config=None):
+    return backoff.Backoff(state, scope, config or backoff.BackoffConfig(base=5.0, cap=300.0), wall=wall, rng=lambda: 0.0)
+
+
+def test_c76_a_missing_file_or_directory_is_missing_and_a_broken_one_is_invalid_and_neither_reads_clock_or_scope(tmp_path):
+    state = tmp_path / "state"
+    bo = backoff.Backoff(state, boom_scope, backoff.BackoffConfig(base=5.0, cap=300.0), wall=boom_wall)
+    assert bo.view() == backoff.Lookup("missing", None)                                  # no state directory at all
+    state.mkdir()
+    assert bo.view(NOW) == backoff.Lookup("missing", None)                               # a state directory without the file
+    good = {"v": 1, "scope": "default", "next_retry_at": NOW + 30, "consecutive": 1, "last_at": NOW, "last_hint_seconds": None}
+    broken = {"empty": b"", "not json": b"{ nope", "not utf-8": b"\xff\xfe", "version 2": b'{"v": 2}',
+              "a list": b"[]", "missing field": json.dumps({k: v for k, v in good.items() if k != "consecutive"}).encode(),
+              "bool v": json.dumps({**good, "v": True}).encode(), "bad count": json.dumps({**good, "consecutive": 0}).encode(),
+              "bad cap": json.dumps({**good, "cap": -1}).encode(),
+              "write timer out of range": json.dumps({**good, "write_not_before": good["next_retry_at"] - 1}).encode(),
+              "too big": b" " * (backoff.STATE_MAX_BYTES + 1)}
+    for what, raw in broken.items():
+        (state / backoff.STATE_FILE).write_bytes(raw)
+        assert bo.view(NOW) == backoff.Lookup("invalid", None), what
+        assert backoff.read_state(state) is None, what
+    (state / backoff.STATE_FILE).unlink()
+    (state / backoff.STATE_FILE).mkdir()                                                  # the path is a directory
+    assert bo.view(NOW) == backoff.Lookup("invalid", None)
+
+
+def test_c76_the_record_a_client_honours_is_ok_and_the_one_it_does_not_is_invalid(tmp_path):
+    state = tmp_path / "state"
+    view_bo(state).failed(started_at=NOW, hint_seconds=None, kind="write")                # base 5, rng 0: read NOW+5, write NOW+10
+    got = view_bo(state).view(NOW)
+    assert got.source == "ok" and got.record == backoff.read_state(state)
+    assert (got.record.next_retry_at, got.record.writes_at) == (NOW + 5, NOW + 10)
+    assert view_bo(state, scope="someone-else").view(NOW) == backoff.Lookup("invalid", None)     # another OAuth client's
+    assert view_bo(state).view(NOW - 10**7) == backoff.Lookup("invalid", None)           # from the future: `next_retry_at` too far ahead
+    rec = json.loads((state / backoff.STATE_FILE).read_text())
+    (state / backoff.STATE_FILE).write_text(json.dumps({**rec, "last_at": NOW + 10_000}))   # a clock we cannot trust
+    assert view_bo(state).view(NOW) == backoff.Lookup("invalid", None)
+    assert backoff.Lookup("ok", got.record).record is not None and backoff.Lookup("missing").record is None
+
+
+def test_c76_it_does_not_look_at_expiry_and_agrees_with_check_at_every_moment(tmp_path):
+    state = tmp_path / "state"
+    view_bo(state).failed(started_at=NOW, hint_seconds=None, kind="write")                # read timer NOW+5, write timer NOW+10
+    for t in (NOW + 1, NOW + 5, NOW + 7, NOW + 10 - 0.001, NOW + 10, NOW + 100):
+        bo = view_bo(state, wall=lambda t=t: t)
+        got = bo.view()
+        assert got.source == "ok" and got.record is not None, t                           # over or not, it is shown
+        for kind, timer in (("read", got.record.next_retry_at), ("write", got.record.writes_at)):
+            hold = bo.check(kind)
+            assert (hold is not None) == (t < timer), (kind, t)
+            if hold is not None:
+                assert (hold.next_retry_at, hold.write_not_before) == (got.record.next_retry_at, got.record.writes_at)
+
+
+def test_c76_a_c0_record_has_one_timer_and_the_clock_is_read_once_or_not_at_all(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / backoff.STATE_FILE).write_text(json.dumps({"v": 1, "scope": "default", "next_retry_at": NOW + 30, "consecutive": 2,
+                                                         "last_at": NOW, "last_hint_seconds": None}))
+    record = view_bo(state).view(NOW).record
+    assert record.writes_at == record.next_retry_at and record.at("read") == record.at("write") == NOW + 30
+    seen = []
+    bo = view_bo(state, wall=lambda: seen.append(1) or NOW)
+    bo.view()
+    assert len(seen) == 1
+    bo.view(NOW)
+    assert len(seen) == 1                                                                 # given a time, it reads none
+
+
+def test_c76_the_state_file_stays_exactly_as_it_was_and_no_lock_or_setting_is_touched(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    view_bo(state).failed(started_at=NOW, hint_seconds=None, kind="write")
+    def no_config():
+        raise AssertionError("the settings must not be read")
+    bo = backoff.Backoff(state, "default", no_config, wall=lambda: NOW)
+    before = tree_of(state)
+    with hands_off(monkeypatch):
+        assert bo.view().source == "ok"
+        assert bo.view(NOW + 1000).source == "ok"
+    assert tree_of(state) == before                                                       # including the lock file `failed` left
+
+
+def test_c76_state_view_at_is_the_same_rule_as_hold_at(tmp_path):
+    state = tmp_path / "state"
+    record = view_bo(state).failed(started_at=NOW, hint_seconds=None, kind="write")
+    view = view_bo(state).view(NOW).record
+    for kind in ("read", "write"):
+        assert view.at(kind) == record.at(kind)
+
+
+# ---- C-47 (the window is over), C-45 (4), C-44 (4): one reading of the clock ----------------------
+
+WINDOW_OVER = re.compile(r"^限流：窗已過（" + STAMP + r"，連續 \d+ 次），下次呼叫即可重試$")
+
+
+def limit_line(out: str) -> str:
+    return next(l for l in out.splitlines() if l.startswith("限流："))
+
+
+def test_c47_at_and_after_the_write_timer_the_line_says_the_window_is_over_with_the_time_as_it_was(paths, capsys, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    until = backoff.utc_stamp(NOW + 35)
+    for t in (NOW + 35, NOW + 36, NOW + 3600):                                             # exactly at it, just after, long after
+        monkeypatch.setenv("AGORA_NOW", str(t))
+        code, out, err = run_cli(capsys, "outbox", "status")
+        assert code == 0 and WINDOW_OVER.match(limit_line(out)), out
+        assert limit_line(out) == f"限流：窗已過（{until}，連續 3 次），下次呼叫即可重試"
+        assert "stage=staged" in out and "retry-wait" not in out                           # nothing is waiting for the window now
+        j = json.loads(run_cli(capsys, "outbox", "status", "--json")[1])
+        assert j["rate_limit"] == {"next_retry_at": backoff.utc_stamp(NOW + 30), "write_not_before": until,
+                                   "consecutive": 3, "scope": "default"}            # same shape as inside the window
+        assert j["sources"]["rate_state"] == "ok"
+
+
+def test_c47_one_second_before_the_write_timer_it_is_still_the_next_line_and_retry_wait(paths, capsys, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    monkeypatch.setenv("AGORA_NOW", str(NOW + 34))
+    code, out, err = run_cli(capsys, "outbox", "status")
+    assert limit_line(out) == f"限流：下次 {backoff.utc_stamp(NOW + 35)} 連續 3 次" and "stage=retry-wait" in out
+
+
+def test_c47_a_fraction_of_a_second_past_the_timer_is_over_and_the_time_is_not_later_than_the_snapshot(paths, capsys, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35.4)
+    monkeypatch.setenv("AGORA_NOW", str(NOW + 35.5))                                       # both stamps are :36 after rounding up
+    code, out, err = run_cli(capsys, "outbox", "status")
+    assert WINDOW_OVER.match(limit_line(out)), out
+    until = re.search(STAMP, limit_line(out)).group(0)
+    snapshot_at = json.loads(run_cli(capsys, "outbox", "status", "--json")[1])["snapshot_at"]
+    assert until <= snapshot_at and snapshot_at == backoff.utc_stamp(NOW + 35.5)
+    monkeypatch.setenv("AGORA_NOW", str(NOW + 35.3))                                       # just before: still waiting, stamps equal
+    code, out, err = run_cli(capsys, "outbox", "status")
+    assert limit_line(out).startswith("限流：下次 ")
+    assert re.search(STAMP, limit_line(out)).group(0) == json.loads(run_cli(capsys, "outbox", "status", "--json")[1])["snapshot_at"]
+
+
+def test_c76_the_clock_is_read_once_per_snapshot_and_the_record_is_read_once(paths, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    ticks, reads = [], []
+    real = backoff._load
+    monkeypatch.setattr(backoff, "_load", lambda state: reads.append(1) or real(state))
+    s = outbox_status.snapshot(paths, wall=lambda: ticks.append(1) or NOW + 35 - 0.001, proc_locks=lambda: NO_LOCKS)
+    assert len(ticks) == 1 and len(reads) == 1
+    assert s.window_over is False and entry(s, u(1))["stage"] == "retry-wait"
+
+
+def test_c76_command_level_sources_for_a_missing_broken_foreign_and_good_record(paths, capsys):
+    mk(paths, u(1))
+    seen = {}
+    code, out, err = run_cli(capsys, "outbox", "status", "--json")
+    seen["none"] = json.loads(out)
+    paths.state.mkdir(parents=True, exist_ok=True)
+    (paths.state / backoff.STATE_FILE).write_text('{"v": 2}')
+    seen["v2"] = json.loads(run_cli(capsys, "outbox", "status", "--json")[1])
+    window(paths, scope="not-this-client")
+    seen["foreign"] = json.loads(run_cli(capsys, "outbox", "status", "--json")[1])
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    seen["good"] = json.loads(run_cli(capsys, "outbox", "status", "--json")[1])
+    assert [(k, v["sources"]["rate_state"], v["rate_limit"] is None) for k, v in seen.items()] == [
+        ("none", "missing", True), ("v2", "invalid", True), ("foreign", "invalid", True), ("good", "ok", False)]
+
+
+# ---- C-72: a `delete` that a refusal and a window both touch --------------------------------------
+
+def stage_child(paths, parent: str) -> str:
+    hdr = _header("child")
+    hdr["agora"]["parents"] = [{"id": f"agora:{parent}", "title": "p"}]
+    folder = store.stage(paths, hdr, "## user\nchild\n", b'{"v": 1}')
+    store.remember(paths, folder)
+    return folder.name
+
+
+
+
+def test_c72_a_detached_delete_with_a_refused_id_in_a_window_is_exit_1_with_the_upload_marker_and_no_failure_line(
+        world, env, monkeypatch, run):
+    a, b = world(2, local=True)
+    paths = store.Paths.from_env()
+    stage_child(paths, a)
+    started = _detached(monkeypatch)
+    lasts_sync()
+    rec = window(paths, nxt=NOW - 1.6, wnb=NOW + 3.4)
+    code, out, err = run("delete", "session", f"agora:{a}", f"agora:{b}", "--yes")
+    assert started == []                                                                    # a window: no uploader was started
+    assert code == 1, err                                                                   # refused → EXIT_INPUT, not 2
+    assert out.split() == [f"agora:{b}"] and f"agora:{a} 有子 Session" in err
+    assert len(rate_lines(err)) == 1 and RATE_RE.match(rate_lines(err)[0]) and " upload next=" in rate_lines(err)[0]
+    assert rate_lines(err)[0].split(" next=")[1].startswith(backoff.utc_stamp(rec["write_not_before"]))
+    assert "背景上傳啟動失敗" not in err and store.queued_for_trash(paths) == {b}
+
+
+def test_c72_an_inline_delete_with_a_refused_id_in_a_window_is_exit_3_with_the_marker_and_the_failure_line(
+        world, env, monkeypatch, run):
+    a, b = world(2, local=True)
+    paths = store.Paths.from_env()
+    stage_child(paths, a)
+    lasts_sync()                                                                            # the `world` fixture is inline
+    window(paths, nxt=NOW - 1.6, wnb=NOW + 3.4)
+    code, out, err = run("delete", "session", f"agora:{a}", f"agora:{b}", "--yes")
+    assert code == 3, err                                                                   # the 3 of "not sent" comes before the refusal's 1
+    assert out.split() == [f"agora:{b}"] and f"agora:{a} 有子 Session" in err
+    assert len(rate_lines(err)) == 1 and RATE_RE.match(rate_lines(err)[0])
+    assert "背景上傳啟動失敗，移到 Drive 垃圾桶要等之後的指令" in err
+
+
+def test_c72_a_detached_delete_without_a_refusal_in_a_window_is_still_exit_0_with_the_marker(world, env, monkeypatch, run):
+    (b,) = world(1, local=True)
+    paths = store.Paths.from_env()
+    _detached(monkeypatch)
+    lasts_sync()
+    window(paths, nxt=NOW - 1.6, wnb=NOW + 3.4)
+    code, out, err = run("delete", "session", f"agora:{b}", "--yes")
+    assert code == 0 and len(rate_lines(err)) == 1 and "背景上傳啟動失敗" not in err
+
+
 # ---- C-52 and D-a/D-b/D-c: one source of truth for the window, and a scan that holds --------------
 
 def test_d_a_a_record_of_another_oauth_client_does_not_block_and_the_readers_own_client_does(paths):
@@ -933,26 +1168,40 @@ def test_d_a_a_record_of_another_oauth_client_does_not_block_and_the_readers_own
     assert mine != "default"
     window(paths, nxt=NOW + 30, wnb=NOW + 35, scope="default")
     s = snap(paths)
-    assert s["rate_limit"] is None and entry(s, u(1))["stage"] == "staged" and s["sources"]["rate_state"] == "ok"
+    assert s["rate_limit"] is None and entry(s, u(1))["stage"] == "staged" and s["sources"]["rate_state"] == "invalid"
     window(paths, nxt=NOW + 30, wnb=NOW + 35, scope=mine)
     s = snap(paths)
     assert s["rate_limit"]["scope"] == mine and entry(s, u(1))["stage"] == "retry-wait"
 
 
-def test_c52_the_window_comes_only_from_backoff_read_state(paths, monkeypatch):
+def test_c52_the_window_comes_only_from_backoff_view(paths, monkeypatch):
     mk(paths, u(1))
     window(paths, nxt=NOW + 30, wnb=NOW + 35)
     assert snap(paths)["rate_limit"] is not None
-    monkeypatch.setattr(backoff, "read_state", lambda state_dir: None)                      # an unknown version of the file
+    for lookup, source in ((backoff.Lookup("missing"), "missing"), (backoff.Lookup("invalid"), "invalid")):
+        monkeypatch.setattr(backoff.Backoff, "view", lambda self, now=None, lookup=lookup: lookup)
+        s = snap(paths)
+        assert s["rate_limit"] is None and s["sources"]["rate_state"] == source and entry(s, u(1))["stage"] == "staged"
+    record = backoff.StateView(scope="default", next_retry_at=NOW + 40, consecutive=7, last_at=NOW - 1, last_hint_seconds=None,
+                               cap=300.0, write_not_before=NOW + 46)
+    monkeypatch.setattr(backoff.Backoff, "view", lambda self, now=None: backoff.Lookup("ok", record))
     s = snap(paths)
-    assert s["rate_limit"] is None and s["sources"]["rate_state"] == "invalid" and entry(s, u(1))["stage"] == "staged"
-    view = backoff.StateView(scope="default", next_retry_at=NOW + 40, consecutive=7, last_at=NOW - 1, last_hint_seconds=None,
-                             cap=300.0, write_not_before=NOW + 46)
-    monkeypatch.setattr(backoff, "read_state", lambda state_dir: view)
-    s = snap(paths)
+    assert s["sources"]["rate_state"] == "ok"
     assert s["rate_limit"] == {"next_retry_at": backoff.utc_stamp(NOW + 40), "write_not_before": backoff.utc_stamp(NOW + 46),
                                "consecutive": 7, "scope": "default"}
     assert entry(s, u(1))["next_retry_at"] == backoff.utc_stamp(NOW + 46)
+
+
+def test_c76_the_command_never_calls_check_rate_hold_or_read_state(paths, capsys, monkeypatch):
+    mk(paths, u(1))
+    window(paths, nxt=NOW + 30, wnb=NOW + 35)
+    def boom(*a, **k):
+        raise AssertionError("not through the gate or the plain reader")
+    monkeypatch.setattr(backoff.Backoff, "check", boom)
+    monkeypatch.setattr(store, "rate_hold", boom)
+    monkeypatch.setattr(backoff, "read_state", boom)
+    code, out, err = run_cli(capsys, "outbox", "status", "--json")
+    assert code == 0 and json.loads(out)["rate_limit"]["consecutive"] == 3 and json.loads(out)["sources"]["rate_state"] == "ok"
 
 
 def test_d_b_the_write_timer_is_the_one_in_the_record_not_a_new_sum_of_this_readers_base(paths, monkeypatch):
@@ -965,13 +1214,15 @@ def test_d_b_the_write_timer_is_the_one_in_the_record_not_a_new_sum_of_this_read
     assert s["rate_limit"]["write_not_before"] == s["rate_limit"]["next_retry_at"] == backoff.utc_stamp(NOW + 30)
 
 
-def test_d_a_it_agrees_with_store_rate_hold_on_every_clock_reading(paths, monkeypatch):
+def test_d_a_a_retry_wait_entry_is_exactly_when_the_gate_would_hold_a_write(paths, monkeypatch):
     mk(paths, u(1))
     window(paths, nxt=NOW + 30, wnb=NOW + 35)
-    for t in (NOW, NOW + 29, NOW + 30, NOW + 34, NOW + 35, NOW + 90):
+    for t in (NOW, NOW + 29, NOW + 30, NOW + 34, NOW + 34.5, NOW + 35, NOW + 90):
         monkeypatch.setenv("AGORA_NOW", str(t))
         hold = store.rate_hold(paths, "write")
-        assert (snap(paths, now=t)["rate_limit"] is not None) == (hold is not None)
+        s = snap(paths, now=t)
+        assert (entry(s, u(1))["stage"] == "retry-wait") == (hold is not None), t
+        assert s["rate_limit"] is not None                                                 # shown in the window and after it
 
 
 def test_d_c_a_bad_variable_is_null_in_config_and_never_a_warning_or_a_failure(paths, capsys, monkeypatch):
@@ -995,7 +1246,7 @@ def scan_outbox_status(source: str) -> list[str]:
     """C-52: what `outbox_status` may and may not do with the back-off record and files; returns the violations."""
     allowed_agora = {"background", "backoff", "deadline", "lease", "outbox_errors", "publish_results", "store", "exit_codes"}
     allowed_std = {"__future__", "calendar", "datetime", "json", "math", "os", "re", "sys", "time", "pathlib", "typing", "agora"}
-    allowed_store = {"outbox_folders", "Paths", "now"}
+    allowed_store = {"outbox_folders", "Paths", "now", "backoff_for"}
     bad: list[str] = []
     tree = ast.parse(source)
     for node in ast.walk(tree):
@@ -1025,6 +1276,8 @@ def scan_outbox_status(source: str) -> list[str]:
                 bad.append(f"store.{node.attr}")
             if node.attr in ("load", "loads", "JSONDecoder", "read_text", "read_bytes", "write_text", "write_bytes"):
                 bad.append(f".{node.attr}")
+            if node.attr in ("STATE_FILE", "read_state", "_load", "rate_hold", "check"):          # C-52, C-76: only `Backoff.view`
+                bad.append(f".{node.attr}")
         elif isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id in ("open", "eval", "exec", "__import__", "getattr", "compile"):
@@ -1049,74 +1302,24 @@ def test_c52_the_source_never_names_or_parses_the_state_file_and_the_scan_catche
         "store.Drive": "from agora import store\nstore.Drive",
         "importlib": "import importlib\nimportlib.import_module('agora.backoff')",
         "JSONDecoder": "import json\njson.JSONDecoder()",
+        "STATE_FILE": "from agora import backoff\nbackoff.STATE_FILE",
+        "read_state": "from agora import backoff\nbackoff.read_state(d)",
+        "the gate": "from agora import store\nstore.rate_hold(p)",
+        "check": "from agora import backoff\nb.check('write')",
     }
     for what, source in dodges.items():
         assert scan_outbox_status(source), what
 
 
-def stamp_uses(source: str) -> list[tuple[str, str]]:
-    """Every way a file can reach `backoff.utc_stamp`: `(how, text)` - calls through the module or any alias, a bare reference,
-    a rename on import, and `getattr`/`__import__` with the name as a string."""
-    tree = ast.parse(source)
-    modules, funcs = set(), set()
-    found: list[tuple[str, str]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            for a in node.names:
-                if (node.module or "").endswith("backoff") and a.name == "utc_stamp":
-                    funcs.add(a.asname or a.name)
-                    found.append(("import", ast.unparse(node)))
-                if a.name == "backoff":
-                    modules.add(a.asname or a.name)
-        elif isinstance(node, ast.Import):
-            for a in node.names:
-                if a.name.endswith("backoff"):
-                    modules.add(a.asname or a.name.split(".")[-1])
-    calls_seen = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            fn = node.func
-            via = (isinstance(fn, ast.Name) and fn.id in funcs) or (
-                isinstance(fn, ast.Attribute) and fn.attr == "utc_stamp" and isinstance(fn.value, ast.Name) and fn.value.id in modules)
-            if via:
-                calls_seen.add(id(fn))
-                found.append(("call", ast.unparse(node)))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == "utc_stamp" and id(node) not in calls_seen:
-            found.append(("reference", ast.unparse(node)))
-        elif isinstance(node, ast.Name) and node.id == "utc_stamp" and id(node) not in calls_seen and node.id not in funcs:
-            found.append(("reference", node.id))
-        elif isinstance(node, ast.Constant) and node.value == "utc_stamp":
-            found.append(("string", "utc_stamp"))
-    return found
-
-
-#: The files that may format a time, and how many `utc_stamp(...)` calls each has - every one of them goes through
-#: `Hold.until` or `Hold.at(`; C-75's scan only sees the plain spelling, this one sees renames too.
-STAMP_ALLOWED = {"remote_exit.py": 1, "store.py": 2, "background.py": 1, "outbox_status.py": 3}
-
-
 def test_c52_every_way_to_reach_utc_stamp_outside_backoff_is_on_the_allow_list():
+    """D-h's scan (`test_hold_until_744.raw_timer_scan`) over every source file, and what `outbox_status` formats."""
+    seen_here = []
     for path in sorted(SRC.rglob("*.py")):
         if path.name == "backoff.py":
             continue
-        uses = stamp_uses(path.read_text(encoding="utf-8"))
-        assert all(how == "call" for how, _ in uses), (path.name, uses)
-        assert len(uses) == STAMP_ALLOWED.get(path.name, 0), (path.name, uses)
-        for _, text in uses:
-            assert "next_retry_at" not in text and "write_not_before" not in text, (path.name, text)
-            assert ".until" in text or ".at(" in text, (path.name, text)
-
-
-def test_c52_the_stamp_scan_sees_renames_references_and_strings():
-    dodges = {
-        "alias": "from agora.backoff import utc_stamp as f\nf(h.next_retry_at)",
-        "module alias": "import agora.backoff as b\nb.utc_stamp(h.next_retry_at)",
-        "from agora import backoff as bo": "from agora import backoff as bo\nbo.utc_stamp(h.write_not_before)",
-        "reference": "from agora import backoff\nfmt = backoff.utc_stamp\nfmt(h.next_retry_at)",
-        "getattr": "from agora import backoff\ngetattr(backoff, 'utc_stamp')(h.next_retry_at)",
-    }
-    for what, source in dodges.items():
-        uses = stamp_uses(source)
-        assert uses and (any(how != "call" for how, _ in uses) or any("next_retry_at" in t or "write_not_before" in t for _, t in uses)), what
-    assert [how for how, _ in stamp_uses("from agora import backoff\nbackoff.utc_stamp(hold.until)")] == ["call"]
+        bad, seen = raw_timer_scan(path.read_text(encoding="utf-8"), path.name)
+        assert bad == [], bad
+        if path.name == "outbox_status.py":
+            seen_here = seen
+    assert sorted(seen_here) == sorted(["backoff.utc_stamp(now)", "backoff.utc_stamp(record.writes_at)",
+                                        "backoff.utc_stamp(record.at('read'))", "backoff.utc_stamp(record.writes_at)"])

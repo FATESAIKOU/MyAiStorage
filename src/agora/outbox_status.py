@@ -144,6 +144,15 @@ def _config() -> dict:
             "backoff_max_seconds": None if backoff.CAP_ENV in bad else _number(cfg.cap)}
 
 
+class Snapshot(dict):
+    """The snapshot, as the plain dict `--json` prints; `window_over` is what the text needs and the JSON does not say:
+    the record is valid but `now` is at or past its write timer (the two stamps round up, so they cannot tell)."""
+
+    def __init__(self, data: dict, *, window_over: bool = False):
+        super().__init__(data)
+        self.window_over = window_over
+
+
 def snapshot(paths, *, wall: Callable[[], float] = time.time,
              proc_locks: Callable[[], str | None] = read_proc_locks) -> dict:
     """The whole picture (C-44, C-45), read now; the clock and `/proc/locks` are injected."""
@@ -161,11 +170,11 @@ def snapshot(paths, *, wall: Callable[[], float] = time.time,
         mine = lease.owner_id()
     except ValueError:
         mine = None
-    # the window comes from its own module, read now (D-a): one `Backoff` with the injected clock, like `store.rate_hold`
-    hold = backoff.Backoff(paths.state, lambda: backoff.scope_key(paths.config / "rclone.conf"),
-                           wall=wall).check("write")
-    sources["rate_state"] = ("ok" if backoff.read_state(paths.state) is not None
-                             else "missing" if not os.path.lexists(paths.state / backoff.STATE_FILE) else "invalid")
+    # the back-off record, once, as it is (C-76): one read of the file and one reading of the clock for everything below
+    looked = store.backoff_for(paths).view(now)
+    record = looked.record
+    sources["rate_state"] = looked.source
+    window_open = record is not None and now < record.writes_at          # a write may not go yet (C-45 (4), C-47)
     sources["outbox_errors"], errors = outbox_errors.read(paths.state)
     entries = []
     for ulid in sorted(folders):
@@ -177,7 +186,7 @@ def snapshot(paths, *, wall: Callable[[], float] = time.time,
             stage = "owner-mismatch" if owner and mine and owner != mine else "uploading"
         elif refused:
             stage = "lease-refused"
-        elif holder == "none" and hold is not None:
+        elif holder == "none" and window_open:
             stage = "retry-wait"
         else:
             stage = "staged" if holder == "none" and form == "outbox" else "unknown"
@@ -192,14 +201,15 @@ def snapshot(paths, *, wall: Callable[[], float] = time.time,
             "last_error": _last_error(ulid, row, errors),
             "last_attempt_at": row["ts"] if row and _is_stamp(row.get("ts")) else None,
             "staged_at": staged_at,
-            "next_retry_at": backoff.utc_stamp(hold.at("write")) if stage == "retry-wait" else None})
+            "next_retry_at": backoff.utc_stamp(record.writes_at) if stage == "retry-wait" else None})
     order = ("outbox", "publish_results", "rate_state", "outbox_errors", "lock_probe")
-    return {"v": JSON_VERSION, "snapshot_at": _past(now),
-            "uploader": {"lock_holder": holder, "owner": owner},
-            "rate_limit": None if hold is None else {
-                "next_retry_at": backoff.utc_stamp(hold.at("read")), "write_not_before": backoff.utc_stamp(hold.at("write")),
-                "consecutive": hold.consecutive, "scope": hold.scope},
-            "config": _config(), "sources": {k: sources[k] for k in order}, "entries": entries}
+    return Snapshot({
+        "v": JSON_VERSION, "snapshot_at": backoff.utc_stamp(now),
+        "uploader": {"lock_holder": holder, "owner": owner},
+        "rate_limit": None if record is None else {
+            "next_retry_at": backoff.utc_stamp(record.at("read")), "write_not_before": backoff.utc_stamp(record.writes_at),
+            "consecutive": record.consecutive, "scope": record.scope},
+        "config": _config(), "sources": {k: sources[k] for k in order}, "entries": entries}, window_over=not window_open)
 
 
 def _word(value: object) -> str:
@@ -215,7 +225,12 @@ def render_text(snap: dict) -> str:
     limit = snap["rate_limit"]
     if limit is not None:
         # the time the next write may go (D-g): the write timer, the same moment as a `retry-wait` entry's `next_retry`
-        lines.append(f"限流：下次 {limit['write_not_before']} 連續 {limit['consecutive']} 次")
+        until, count = limit["write_not_before"], limit["consecutive"]
+        over = snap.window_over if isinstance(snap, Snapshot) else snap["snapshot_at"] >= until     # a plain dict: the stamps are all it has
+        if over:
+            lines.append(f"限流：窗已過（{until}，連續 {count} 次），下次呼叫即可重試")
+        else:
+            lines.append(f"限流：下次 {until} 連續 {count} 次")
     for e in snap["entries"]:
         error = e["last_error"]
         lines.append(f"{e['id']} stage={e['stage']} kind={_word(error and error['kind'])} "
