@@ -90,7 +90,13 @@
     },
     "team-llmgateway-w1": {
       "backend": "aicompany-channel",
-      "issue": 26
+      "issue": 68,
+      "retired": [
+        {
+          "issue": 26,
+          "until": "2026-12-19T09:02:03Z"
+        }
+      ]
     },
     "team-myaientry-m3": {
       "backend": "aicompany-channel",
