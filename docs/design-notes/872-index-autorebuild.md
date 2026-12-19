@@ -1,6 +1,6 @@
 # 872：索引檔確定損壞時自動重建
 
-狀態：設計 v1.2，作者模式（架構師親寫），待非作者審查與 PM 裁定。基於 main 228f917b 的程式與 `REVIEW-872.md`（對 v1 c89d59f1）的實跑對照表；探針皆為暫存目錄裡的合成資料（Python 3.12.3、sqlite 3.45.1），未碰真目錄、未連 Drive。
+狀態：設計 v1.2，作者模式（架構師親寫），非作者審查三輪「可以」，PM 已接受（12-19），已實作。基於 main 228f917b 的程式與 `REVIEW-872.md`（對 v1 c89d59f1）的實跑對照表；探針皆為暫存目錄裡的合成資料（Python 3.12.3、sqlite 3.45.1），未碰真目錄、未連 Drive。
 範圍（PMO）：**只在「確認檔案壞」時重建；schema 讀不懂、資料庫不可用一律不動、原樣報錯。** 小而可退。
 
 ## 0. 變更紀錄
@@ -98,7 +98,7 @@ with lock:
 
 ### 2.5 與 G4（#835）、#871 的銜接
 
-G4 搬來壞索引：第一個 agora 指令（含 warm）在開啟時自癒，從搬來的 mirror 重建，不連 Drive；MLP 不需判斷索引好壞。**限制同 2.4**：搬到的是 2.4 列的靜默損壞時不保證。#871 的夾具是單元測試（`tests/unit/test_cache_movable_871.py`，`520204bc`）：CLI 層測試放在本單新檔 `tests/unit/test_index_corrupt_872.py`，import 同一批夾具（`from test_bulk_download import drive, …`，如 871 檔做法），不新增整合測試檔（L-5）。mirror 大時重建慢（數十分鐘級，G4 §2），仍比冷同步（約 56 分）快；stderr 那一行說明。
+G4 搬來壞索引：第一個 agora 指令（含 warm）在開啟時自癒，從搬來的 mirror 重建，不連 Drive；MLP 不需判斷索引好壞。**限制同 2.4**：搬到的是 2.4 列的靜默損壞時不保證。#871 的夾具是單元測試（`tests/unit/test_cache_movable_871.py`，`520204bc`）：CLI 層測試放在本單新檔 `tests/unit/test_index_autorebuild_872.py`，import 同一批夾具（`from test_bulk_download import drive, …`，如 871 檔做法），不新增整合測試檔（L-5）。mirror 大時重建慢（數十分鐘級，G4 §2），仍比冷同步（約 56 分）快；stderr 那一行說明。
 
 ### 2.6 `cloud_missing`（M-3）
 
@@ -159,12 +159,12 @@ G4 搬來壞索引：第一個 agora 指令（含 warm）在開啟時自癒，�
 
 ## 8. 測試策略與 PR 切分
 
-- 層級：單元，新檔 `tests/unit/test_index_corrupt_872.py`（第一行 `import _guard`，並行測試比照 `test_index_concurrency.py`；CLI 與 sync 計次用 871／`test_bulk_download` 的 `drive` 夾具）。替身：失敗型假 rclone、monkeypatch。驗收門檻由 PM 定。
+- 層級：單元，新檔 `tests/unit/test_index_autorebuild_872.py`（第一行 `import _guard`，並行測試比照 `test_index_concurrency.py`；CLI 與 sync 計次用 871／`test_bulk_download` 的 `drive` 夾具）。替身：失敗型假 rclone、monkeypatch。驗收門檻由 PM 定。
 - **一個 PR**：`store.py` 約 +25–30 行、測試約 190 行、README「檔案放哪」節（`README.md:361`）加 3 行（壞索引會自動重建與其限制）；`docs/architecture/decisions.md` 的 D-872-1 與本設計同一個 PR；總圖不變。無依賴，#871 已 merge。
 
 ## 9. 作者提議，請 PM 逐條決定
 
 1. 靜默頁級損壞不涵蓋，限制寫進 README（§2.4）。
-2. 垃圾 `-wal` 的未 checkpoint 列遺失：Drive 上有的 session 由 sync 補回；「他機刪除、本機保留」的 session 不會補回、從搜尋消失直到下次重建（§2.4，已實跑）。**請 PM 重新判斷接受，或改採 §2.4 的最小偵測（WAL 檔頭魔數，+6 行）。**
+2. 垃圾 `-wal` 的未 checkpoint 列遺失：Drive 上有的 session 由 sync 補回；「他機刪除、本機保留」的 session 不會補回、從搜尋消失直到下次重建（§2.4，已實跑）。**PM 已接受（12-19）；不採 §2.4 的最小偵測（WAL 檔頭魔數，+6 行）。**
 3. 不保留壞檔；偵測碼只收 11、26。
 4. 未驗：2.2 GB 真索引、hot journal、擴充碼真實案例。

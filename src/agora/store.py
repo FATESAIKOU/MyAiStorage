@@ -3994,6 +3994,12 @@ _ULID_NAME = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
 _INDEX_TABLES = {"sessions", "fts", "cloud_missing"}
 
 
+def _is_corrupt(e: sqlite3.DatabaseError) -> bool:
+    """A damaged database file (CORRUPT, NOTADB) - and only that: busy, locked, read-only,
+    I/O, full and schema errors are about the situation, not the file, so nothing is deleted (#872)."""
+    return getattr(e, "sqlite_errorcode", None) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
 class Index:
     #: set by `sync` when the listing failed and it fell back to this local index (#744 C-7)
     offline_error: StoreError | None = None
@@ -4002,39 +4008,69 @@ class Index:
         paths.cache.mkdir(parents=True, exist_ok=True)
         path = paths.cache / "index.sqlite"
         if path.exists():
-            self._connect(path)
-            if self._ready():       # the common case writes nothing: no DDL, no lock
-                return
+            try:
+                self._connect(path)
+                if self._ready():       # the common case writes nothing: no DDL, no lock
+                    return
+            except sqlite3.DatabaseError as e:
+                if not _is_corrupt(e):
+                    raise
+                # only a reason to look under the lock; the file is judged (and deleted) there (#872)
+                if hasattr(self, "db"):
+                    self.db.close()
+                    del self.db
         # Setting up - and filling a new index from the mirror - is one step under the lock, and
         # `user_version` is written last: a second process either waits here or sees an index
         # that is not ready yet, never a half-filled one that looks done.
         with open(paths.cache / "index.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if not path.exists():
-                # A deleted index (the way to rebuild it) can leave its -wal / -shm behind, and a
-                # new database must not inherit them.
-                for stale in ("-wal", "-shm"):
-                    path.with_name(path.name + stale).unlink(missing_ok=True)
-            if not hasattr(self, "db"):
-                self._connect(path)
-            self._to_wal()      # only here: switching needs the database to itself
-            if self._ready():       # another process finished while we waited
+            existed = path.exists()
+            try:
+                bumped = self._setup(path)
+            except sqlite3.DatabaseError as e:
+                # A confirmed-corrupt file (CORRUPT / NOTADB, nothing else) is a cache: delete it
+                # and take the version-bump road. Re-probed under the lock, so a process that lost
+                # the race finds the good index the winner built. One retry: a new file that
+                # fails again is raised as it is (#872).
+                if not (existed and _is_corrupt(e)):
+                    raise
+                if hasattr(self, "db"):
+                    self.db.close()
+                    del self.db
+                path.unlink()
+                warn(f"索引檔損壞（{e.sqlite_errorname}），已刪除並從 mirror 重建")
+                bumped = self._setup(path)
+            if bumped is None:      # another process finished while we waited
                 return
-            bumped = self.db.execute("PRAGMA user_version").fetchone()[0] != INDEX_VERSION
-            with self._tx():
-                if bumped:
-                    for table in sorted(_INDEX_TABLES):    # not executescript: it would COMMIT first
-                        self.db.execute(f"DROP TABLE IF EXISTS {table}")
-                self.db.execute("""CREATE TABLE IF NOT EXISTS sessions (
-                    ulid TEXT PRIMARY KEY, md5 TEXT, header TEXT, body TEXT,
-                    agent TEXT, source_id TEXT, created TEXT)""")
-                self.db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
-                    ulid UNINDEXED, text, tokenize='trigram')""")
-                self.db.execute("CREATE TABLE IF NOT EXISTS cloud_missing (ulid TEXT PRIMARY KEY)")
             if bumped:
                 self.rebuild_from_mirror(paths)
             with self._tx():
                 self.db.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+
+    def _setup(self, path: Path) -> bool | None:
+        """Everything under the lock before the rebuild; None: the index is ready, nothing to do."""
+        if not path.exists():
+            # A deleted index (the way to rebuild it) can leave its -wal / -shm behind, and a
+            # new database must not inherit them.
+            for stale in ("-wal", "-shm"):
+                path.with_name(path.name + stale).unlink(missing_ok=True)
+        if not hasattr(self, "db"):
+            self._connect(path)
+        self._to_wal()      # only here: switching needs the database to itself
+        if self._ready():
+            return None
+        bumped = self.db.execute("PRAGMA user_version").fetchone()[0] != INDEX_VERSION
+        with self._tx():
+            if bumped:
+                for table in sorted(_INDEX_TABLES):    # not executescript: it would COMMIT first
+                    self.db.execute(f"DROP TABLE IF EXISTS {table}")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS sessions (
+                ulid TEXT PRIMARY KEY, md5 TEXT, header TEXT, body TEXT,
+                agent TEXT, source_id TEXT, created TEXT)""")
+            self.db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
+                ulid UNINDEXED, text, tokenize='trigram')""")
+            self.db.execute("CREATE TABLE IF NOT EXISTS cloud_missing (ulid TEXT PRIMARY KEY)")
+        return bumped
 
     def _connect(self, path: Path) -> None:
         # Autocommit: a transaction is only what `_tx` opens, so no statement holds a lock by accident.

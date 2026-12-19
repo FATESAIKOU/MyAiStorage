@@ -372,6 +372,9 @@ Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時�
 - **state 不必也不該一起搬**：`~/.local/state/agora/`（outbox、租約記號、`last-sync` 等）綁著舊環境的 agent 檔、行程與租約身分；新環境用空的 state。
 - **以後不得往 cache 的檔案內容（含索引）存絕對路徑或主機綁定的東西**（路徑、主機名、容器名、uid）；路徑綁定由 `tests/unit/test_cache_movable_871.py` 固定；主機名、容器名、uid 的綁定目前沒有測試守住。
 
+**索引檔壞了會自己重建（#872）**：開啟索引時 SQLite 回報檔案損壞（`SQLITE_CORRUPT`、`SQLITE_NOTADB`：亂碼、被截斷、檔頭壞，舊版索引升版時讀到壞頁也算）就刪掉 `index.sqlite`（與 `-wal`／`-shm`）、從鏡像重建，不連 Drive，stderr 印一行 `索引檔損壞…已刪除並從 mirror 重建`；`database is locked`、唯讀、磁碟滿、I/O 錯誤等不是檔案壞，原樣報錯、不刪任何檔。重建後 Drive 標記的「他機已刪除」會清空，下一次同步重新標。
+- **限制（不涵蓋）**：開啟時讀得過的頁級靜默損壞（例如某個資料頁被清零）與查詢中途才出現的損壞不偵測，查詢報 `database disk image is malformed` 時手動刪 `index.sqlite*`；垃圾 `-wal` 會被 SQLite 忽略、不報錯，WAL 裡尚未寫回主檔的列因此消失——Drive 上有的 session 由下次同步補回，但**他機刪除、本機保留**（`cloud_missing` 標記）的 session 會從搜尋消失，直到下一次重建索引（刪 `index.sqlite*`）；鏡像裡的檔案仍在，不是資料遺失。
+
 ## 測試
 
 ```bash
