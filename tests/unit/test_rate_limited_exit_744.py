@@ -374,9 +374,10 @@ def test_c33_a_import_saves_to_the_outbox_and_exits_0_when_the_pre_sync_is_limit
     assert code == 0 and out.strip().startswith("agora:"), err
     ulid = out.strip().split(":")[1]
     assert (paths.outbox / ulid).is_dir() and started == []
-    one_marker(err, "presync" if stale else "upload", None if stale else out.strip())      # the first one only (C-73)
-    if stale:
-        assert "寫回前的同步被限流" in err
+    # #824: an import has no id to refresh, so its pre-write step never asks Drive, stale sync or not: the
+    # window is met first by the upload (C-73: the first marker only)
+    one_marker(err, "upload", out.strip())
+    assert "寫回前的同步被限流" not in err
 
 
 def test_c33_a_the_pre_sync_marker_is_the_one_even_when_an_import_has_two_ids(drive_dirs, agent, capsys, monkeypatch):
@@ -387,7 +388,7 @@ def test_c33_a_the_pre_sync_marker_is_the_one_even_when_an_import_has_two_ids(dr
     code = cli.main(_import_argv("ses_a", "ses_b"))
     out, err = capsys.readouterr()
     assert code == 0 and len(out.split()) == 2
-    one_marker(err, "presync")
+    one_marker(err, "upload", out.split()[0])               # #824: no pre-sync marker for an import; the upload's, once
 
 
 @pytest.mark.parametrize("argv", [
@@ -593,28 +594,17 @@ def test_c72_a_deadline_line_before_it_does_not_hide_the_limit_line(drive_dirs, 
     assert [l for l in err.splitlines() if l.startswith("agora-deadline")] == []
 
 
-def test_c73_a_deadline_marker_and_a_limit_marker_can_both_stand_in_one_command(drive_dirs, agent, capsys, monkeypatch):
-    """The pre-sync runs out of its small budget (a deadline line), then the old raw is limited: two lines, one each."""
+def test_c73_a_deadline_marker_and_a_limit_marker_can_both_stand_in_one_command(world, env, monkeypatch, capsys, run):
+    """The pre-write refresh runs out of its small budget (a deadline line), then the upload is limited: two lines, one each.
+    (#824: an import no longer asks Drive before it writes, so the pair is shown with a fork.)"""
     from _deadline_744_world import budget, slow
-    code = cli.main(_import_argv("ses_a"))
-    out, err = capsys.readouterr()
-    assert code == 0, err
-    ulid = out.strip().split(":")[1]
-    p = store.Paths.from_env()
-    agent.sessions["ses_a"] = [*agent.sessions["ses_a"], "再一個", "好"]
-    for f in list((p.mirror / ulid).iterdir()):
-        if f.name != "session.md":
-            f.unlink()
-    (p.state / "last-sync").unlink(missing_ok=True)
-    slow(monkeypatch, "--fast-list", 8, count=1)                          # the pre-sync's listing hangs
+    (ulid,) = world(1, local=True)
+    slow(monkeypatch, f"sessions/{ulid}", 8, count=1)                       # the pre-write look hangs
     budget(monkeypatch, 1, "AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS")
-    limit(monkeypatch, "--files-from")                                    # and the old raw's download is limited
-    code = cli.main(_import_argv("ses_a"))
-    out, err = capsys.readouterr()
-    assert code == 12, err
+    limit(monkeypatch, "--ignore-times")                                    # and the upload is limited
+    code, out, err = run("fork", "session", _id(ulid))
     machine = [l for l in err.splitlines() if l.startswith(("agora-deadline", "agora-rate-limited"))]
-    assert [l.split(" ")[0] + " " + l.split(" ")[1] for l in machine] == ["agora-deadline presync", "agora-rate-limited presync"], machine
-    assert machine[1].split(" ")[2] == _id(ulid)
+    assert [l.split(" ")[0] + " " + l.split(" ")[1] for l in machine] == ["agora-deadline presync", "agora-rate-limited upload"], (machine, err)
 
 
 def test_c73_a_limited_pre_sync_hides_the_upload_marker_and_the_old_raw_marker(drive_dirs, agent, capsys, monkeypatch):

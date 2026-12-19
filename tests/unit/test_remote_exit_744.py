@@ -332,7 +332,7 @@ def test_d_show_without_a_local_copy_emits_once_through_main(monkeypatch, run, e
 
 def test_d_presync_that_goes_on_with_the_local_index_emits_once(world, monkeypatch, capsys, emits):
     (ulid,) = world(1, local=True)
-    monkeypatch.setattr(cli, "_sync_for", lambda *a, **kw: (_ for _ in ()).throw(_expired()))
+    monkeypatch.setattr(store, "refresh_one", lambda *a, **kw: (_ for _ in ()).throw(_expired()))   # #824
     index = cli._presync(store.Paths.from_env(), [f"agora:{ulid}"])
     assert index.header(ulid) is not None
     err = capsys.readouterr().err
@@ -341,7 +341,7 @@ def test_d_presync_that_goes_on_with_the_local_index_emits_once(world, monkeypat
 
 
 def test_d_presync_without_the_local_session_hands_the_stop_to_main_tagged(monkeypatch, emits):
-    monkeypatch.setattr(cli, "_sync_for", lambda *a, **kw: (_ for _ in ()).throw(_expired()))
+    monkeypatch.setattr(store, "refresh_one", lambda *a, **kw: (_ for _ in ()).throw(_expired()))   # #824
     with pytest.raises(store.DeadlineExceeded) as caught:
         cli._presync(store.Paths.from_env(), [ID])
     assert (caught.value.cli_op, caught.value.cli_id) == ("presync", ID)

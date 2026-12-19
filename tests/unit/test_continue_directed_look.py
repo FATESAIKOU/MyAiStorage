@@ -376,9 +376,9 @@ def test_c3_cross_agent_order_and_verified_header(ready, capsys, monkeypatch, ca
     def seen(*args):
         events.append('seen')
         return None if case == 'none' else header
-    def sync(*args, **kw):    # #744: _presync passes deadline=
+    def sync(*args, **kw):    # #824: _presync refreshes the target with `store.refresh_one`, passing deadline=
         events.append('sync')
-        return index
+        return 'current'
     def gone(*args): events.append('gone')
     def start(paths_, state):
         events.append(('start', state['parent']))
@@ -386,7 +386,7 @@ def test_c3_cross_agent_order_and_verified_header(ready, capsys, monkeypatch, ca
     monkeypatch.setattr(cli, '_refuse_cross_agent_source', source)
     monkeypatch.setattr(cli, '_refuse_cross_agent_header', direct)
     monkeypatch.setattr(store, 'seen_current', seen)
-    monkeypatch.setattr(cli, '_sync_for', sync)
+    monkeypatch.setattr(store, 'refresh_one', sync)
     monkeypatch.setattr(cli, '_refuse_if_gone', gone)
     monkeypatch.setattr(cli, '_start_child', start)
     code, _, _ = cli_continue(capsys, ulid)
@@ -414,7 +414,9 @@ def test_c4_changed_drive_uses_sync_header(ready, capsys, monkeypatch):
     monkeypatch.setattr(cli, '_start_child', stop)
     code, _, err = cli_continue(capsys, ulid)
     assert code == 130 and '內容與本機不同' in err
-    assert any('lsjson' in c and '-R' in c for c in observed[0][0])
+    # #824: the pre-write refresh is one directed look and one download of that session.md, no whole listing
+    assert not any('lsjson' in c and '-R' in c for c in observed[0][0])
+    assert any('copyto' in c and f'gdrive:sessions/{ulid}/session.md' in c for c in observed[0][0])
     assert observed[0][1]['title'] == 'new on Drive'
 
 
@@ -519,11 +521,13 @@ def test_c14_other_commands_baseline(claude_lab, capsys, monkeypatch, tmp_path, 
 
 
 # edit's sequence changed on purpose in #608 PR-2 (C-3): the existence check is one directed look instead of a whole listing; the other commands are unchanged
+# #824: the pre-write refresh of edit and merge is one directed look at the target (it was one whole listing);
+# edit's second look is `_refuse_if_gone`'s, unchanged.
 # merge's last call changed on purpose in #787 PR-2 (C-2): the confirmation of the round that saves
 # the merged session is one directed look at that folder when the round has <=16 entries (it is one),
 # so the pre-change whole listing `lsjson gdrive:sessions -R --fast-list --hash` is gone; the id is a
 # new session, hence <NEWID>. >16 entries still confirms with that one whole listing (C-11).
-C14_BASELINE = {'show': [['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions', '-R', '--fast-list', '--hash', '--files-only']], 'edit': [['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions', '-R', '--fast-list', '--hash', '--files-only'], ['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions/<TARGET>', '--hash', '--files-only']], 'merge': [['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions', '-R', '--fast-list', '--hash', '--files-only'], ['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'copy', '<TMP>/state/batch-<N>', 'gdrive:sessions', '--no-traverse', '--ignore-times', '--files-from', '<TMP>/state/.files-from-<N>.txt'], ['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'copy', '<TMP>/state/batch-<N>', 'gdrive:sessions', '--no-traverse', '--ignore-times', '--files-from', '<TMP>/state/.files-from-<N>.txt'], ['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions/<NEWID>', '--hash', '--files-only']], 'search': [['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions', '-R', '--fast-list', '--hash', '--files-only']]}
+C14_BASELINE = {'show': [['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions', '-R', '--fast-list', '--hash', '--files-only']], 'edit': [['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions/<TARGET>', '--hash', '--files-only'], ['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions/<TARGET>', '--hash', '--files-only']], 'merge': [['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions/<TARGET>', '--hash', '--files-only'], ['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'copy', '<TMP>/state/batch-<N>', 'gdrive:sessions', '--no-traverse', '--ignore-times', '--files-from', '<TMP>/state/.files-from-<N>.txt'], ['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'copy', '<TMP>/state/batch-<N>', 'gdrive:sessions', '--no-traverse', '--ignore-times', '--files-from', '<TMP>/state/.files-from-<N>.txt'], ['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions/<NEWID>', '--hash', '--files-only']], 'search': [['--config', '<TMP>/config/rclone.conf', '--ask-password=false', '--drive-root-folder-id', 'agora', 'lsjson', 'gdrive:sessions', '-R', '--fast-list', '--hash', '--files-only']]}
 
 
 def config_snapshot(p):

@@ -204,17 +204,27 @@ def _kw(**kw) -> dict:
 
 
 def _presync(paths: store.Paths, ids: list[str]) -> store.Index:
-    """C-14 (A): the pre-sync of a write-back command, bounded by its own 15 s (never a failure).
+    """C-14 (A): the pre-write refresh of a write-back command, bounded by its own 15 s (never a failure).
 
-    Running out of the budget keeps what the sync had finished (C-6), says so on one marker line
-    and goes on with the local index: the write is staged and handed to the uploader as always.
-    A command that needs a given session which the local index lacks cannot go on: that one is the stop
-    itself (exit 11 for a deadline, 12 for a rate limit; `presync <id>`), not "not found".
+    One directed look per target id (`store.refresh_one`), no whole listing (#824). The 15 s is shared
+    by all of them. Running out of it goes on with the local index: the write is staged and handed to
+    the uploader as always. A command that needs a given session which the local index lacks cannot go
+    on: that one is the stop itself (exit 11 for a deadline, 12 for a rate limit; `presync <id>`), not
+    "not found". A look that gave no answer (failed, empty) is no marker: only a say-so line.
     """
+    deadline = _writeback_deadline()
+    index = store.Index(paths)
+    store.index_pending(paths, index, store.warn)        # the two local steps `store.sync` did first (#222)
     try:
-        return _sync_for(paths, ids, deadline=_writeback_deadline())
+        for ulid in dict.fromkeys(_ulid_of(i) for i in ids):
+            state = store.refresh_one(paths, index, ulid, deadline=deadline)
+            if state == "unfinished":
+                store.warn(f"{ulid} 還沒寫完（raw 不在或 md5 不符），下次再試")
+            elif state in ("failed", "empty"):
+                why = "查詢失敗或逾時" if state == "failed" else "資料夾是空的"
+                kept = "；以本機版本繼續" if index.header(ulid) is not None else ""
+                store.warn(f"看不到 {ulid} 在雲端的狀態（{why}）{kept}")
     except store.RemoteStop as e:
-        index = store.Index(paths)
         absent = [i for i in ids if index.header(_ulid_of(i)) is None]
         if absent:
             e.tag("presync", absent[0])
@@ -222,7 +232,7 @@ def _presync(paths: store.Paths, ids: list[str]) -> store.Index:
         remote_exit.emit(e, "presync")
         why = "被限流" if isinstance(e, store.RateLimited) else "超過期限"
         print(f"[agora] 寫回前的同步{why}，沒有同步完；以本機索引繼續（只靠本機就能完成的寫回照常存入 outbox；還要問 Drive 的那一步若也被擋，指令會在那裡停下、不寫入）", file=sys.stderr)
-        return index
+    return index
 
 
 # ---------------------------------------------------------------------------
