@@ -1186,7 +1186,8 @@ CLI_CAPS = {"fork_command": True, "show_fingerprint_flag": True, "search_fingerp
             "show_fingerprint_local_only_flag": True, "show_remote_flag": True, "deadline_exit_code": 11,
             "rate_limited_exit_code": 12,       # #744 C1c, C-39
             "remote_offline_exit_code": 13, "remote_miss_exit_code": 14,
-            "outbox_status_command": True}      # #744 PR-D C-51
+            "outbox_status_command": True,      # #744 PR-D C-51
+            "push_all_flag": True}              # #874: `push session --all`
 
 
 def test_c13_capabilities_say_import_session_and_nothing_else_changed(capsys):

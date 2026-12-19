@@ -320,6 +320,29 @@ def _can_skip_listing(paths: store.Paths, selected: set[str], staged: set[str],
     return True
 
 
+def wait_upload_lock(paths: store.Paths, drive: store.Drive, deadline=None):
+    """The upload lock, waited for inside `deadline` (#874: `push` and `push --all` share this).
+
+    push is the one command whose contract is "it is on Drive when this returns" (N2). The shared
+    deadline bounds the wait; every 10 seconds it says why it is still waiting. The lock is taken
+    without blocking, or that saying could never happen (review R7). Running out of time raises
+    `DeadlineExceeded` carrying who held the lock (#777 C-9)."""
+    held, said_at = None, time.monotonic()
+    while held is None:
+        try:
+            drive.check_deadline("等鎖")
+        except store.DeadlineExceeded as e:
+            e.holder = store.upload_holder_snapshot(paths)
+            raise
+        held = store.acquire_upload_lock_nb(paths)     # SIGTERM held back until `held` is ours (C-5)
+        if held is None:
+            if time.monotonic() - said_at >= WAIT_SAY_EVERY:
+                _line("背景上傳中，還在等…")
+                said_at = time.monotonic()
+            time.sleep(min(0.2, deadline.remaining()) if deadline is not None else 0.2)
+    return held
+
+
 def push(paths: store.Paths, ids: list[str], agents: dict, *,
          not_exist_upload: bool = False, deadline=None) -> tuple[int, int]:
     """`agora push session <agora id>…`: send the given sessions to Drive; (pushed, failed).
@@ -349,24 +372,9 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                 selected.add(ulid)
         except ValueError:
             pass
-    # The lock, and wait for it: push is the one command whose contract is "it is on
-    # Drive when this returns" (N2). The shared deadline bounds the wait and work;
-    # every 10 seconds it says why it is still waiting.
-    # The lock is taken without blocking, or that saying could never happen (review R7).
-    held, said_at = None, time.monotonic()
+    held = None
     try:
-        while held is None:
-            try:
-                drive.check_deadline("等鎖")
-            except store.DeadlineExceeded as e:
-                e.holder = store.upload_holder_snapshot(paths)
-                raise
-            held = store.acquire_upload_lock_nb(paths)     # SIGTERM held back until `held` is ours (C-5)
-            if held is None:
-                if time.monotonic() - said_at >= WAIT_SAY_EVERY:
-                    _line("背景上傳中，還在等…")
-                    said_at = time.monotonic()
-                time.sleep(min(0.2, deadline.remaining()) if deadline is not None else 0.2)
+        held = wait_upload_lock(paths, drive, deadline)
         drive.check_deadline("等鎖")
         store.restore_done(paths, selected)
         staged = store.outbox_ulids(paths, selected)
