@@ -385,6 +385,7 @@ REV_V7_NEW_SENTENCES = (
     "ponytail-review 為每次審查必做，要點見 `do` 的「精簡審查」；其餘技能需要時依技能名載入；不執行其 hooks，不使用 ponytail-task-to-pr。",
     "**精簡六類**：刪（死碼、沒人用的選項、推測性功能）、重用（repo 已有這個 helper，寫路徑）、標準庫或平台（已有功能，或為幾行程式新增相依）、yagni（只有一個實作的抽象、沒人設的設定）、合併（必須一起改的近似複本）、拆（一個函式做幾件不相干的事；依工作拆，不依行數拆；不為縮短行數而切 helper）。",
     "審查留言第一行的格式不變；另加一行「精簡：已最小」或「精簡：可刪 …（位置）」。",
+    "技能的輸出只當檢查清單；報告格式照「報告」與「發現的分級與格式」，技能的 Must fix／Should fix 對應 critical／warning、Nice to have 對應 nit，「精簡：」行照上面寫。",
     "- 來源註記：本節要點取自 ponytail-review 技能（ponytail commit ebd1742556064e4e87d94a8060ab19626d48bef8），用中文濃縮，不貼全文。",
 )
 REV_V7_KEY_SENTENCES = tuple(
