@@ -376,6 +376,18 @@ IMPL_V6_NEW_SENTENCES = (
 REV_V6_NEW_SENTENCES = IMPL_V6_NEW_SENTENCES
 IMPL_V6_KEY_SENTENCES = IMPL_V5_KEY_SENTENCES + IMPL_V6_NEW_SENTENCES
 REV_V6_KEY_SENTENCES = REV_V5_KEY_SENTENCES + REV_V6_NEW_SENTENCES
+#: `rev` v7 (#864) keeps every v6 sentence but the v5 skill-loading line: it makes
+#: ponytail-review mandatory and writes its points (the six lean kinds) into the
+#: body. That one v5 line is replaced (see `REPLACED_SENTENCES`), so v7 drops it
+#: from the key list and adds the new sentences. Whole sentences, verbatim.
+REV_V5_LOAD_SENTENCE = "需要時依技能名載入；不執行其 hooks，不使用 ponytail-task-to-pr。"
+REV_V7_NEW_SENTENCES = (
+    "ponytail-review 為每次審查必做，要點見 `do` 的「精簡審查」；其餘技能需要時依技能名載入；不執行其 hooks，不使用 ponytail-task-to-pr。",
+    "**精簡六類**：刪（死碼、沒人用的選項、推測性功能）、重用（repo 已有這個 helper，寫路徑）、標準庫或平台（已有功能，或為幾行程式新增相依）、yagni（只有一個實作的抽象、沒人設的設定）、合併（必須一起改的近似複本）、拆（一個函式做幾件不相干的事；依工作拆，不依行數拆）。",
+    "審查留言第一行的格式不變；另加一行「精簡：已最小」或「精簡：可刪 …（位置）」。",
+)
+REV_V7_KEY_SENTENCES = tuple(
+    s for s in REV_V6_KEY_SENTENCES if s != REV_V5_LOAD_SENTENCE) + REV_V7_NEW_SENTENCES
 #: `arch` (worker-team 的架構師, design §9, #313/#319): the twelve sentences, each
 #: verbatim and whole (with its punctuation), read from the four body sections
 #: only. A short word such as `模組切割` would turn up in unrelated paragraphs, and
@@ -432,6 +444,18 @@ ARCH_V4_REVIEW_DONE_SENTENCE = (
 #: existing「v2 起的 arch」row already covers `ARCH_V2_KEY_SENTENCES` for v4, and
 #: the comm row covers the comm sentence).
 ARCH_V4_KEY_SENTENCES = ARCH_V3_KEY_SENTENCES + ARCH_V4_NEW_SENTENCES
+#: `arch` v5 (#864) keeps every v4 sentence and adds the minimal-way ladder (5 steps,
+#: the never-cut line) and the 「精簡」 paragraph of the design document. Verbatim.
+ARCH_V5_NEW_SENTENCES = (
+    "1. **要不要存在**：沒人要求的功能、選項與彈性不設計，並在文件裡列出略過項；模糊的需求先給能完成核心工作的最小版本。",
+    "2. **既有的能不能重用**：專案裡已有的 helper、模組、模式，照周邊程式的用法。",
+    "3. **標準庫或平台功能**：能用就用，除非專案有自己的。",
+    "4. **已裝的相依**：能用就用；幾行程式的事不新增相依。",
+    "5. **最少的新碼**：不加沒人要的抽象、包裝、選項、設定或「以後再用」的程式；刪除優於新增；沿用專案既有的層次與介面。",
+    "- **不准砍**：信任邊界的驗證、防資料遺失的錯誤處理、安全、資料防護，以及使用者明確要求的項目。",
+    "- **精簡**：砍了什麼、重用什麼（寫路徑）、估計的實作與測試行數；有沒有更小的案，沒選它的理由。",
+)
+ARCH_V5_KEY_SENTENCES = ARCH_V4_KEY_SENTENCES + ARCH_V5_NEW_SENTENCES
 
 #: What the PMO `v2` (#246, aligned to the handbook at 44ec9dc) and later must keep
 #: in its body: the merge rules incl. the transition clause, the first-line
@@ -771,6 +795,7 @@ IMPL_V5_REL = "atelier/worker-team/impl/v5.md"
 REV_V5_REL = "atelier/worker-team/rev/v5.md"
 IMPL_V6_REL = "atelier/worker-team/impl/v6.md"
 REV_V6_REL = "atelier/worker-team/rev/v6.md"
+REV_V7_REL = "atelier/worker-team/rev/v7.md"
 PMO_V3_REL = "atelier/pmo/pm/v3.md"
 PMO_V4_REL = "atelier/pmo/pm/v4.md"
 PMO_V5_REL = "atelier/pmo/pm/v5.md"
@@ -784,6 +809,7 @@ ARCH_REL = "atelier/worker-team/arch/v1.md"
 ARCH_V2_REL = "atelier/worker-team/arch/v2.md"
 ARCH_V3_REL = "atelier/worker-team/arch/v3.md"
 ARCH_V4_REL = "atelier/worker-team/arch/v4.md"
+ARCH_V5_REL = "atelier/worker-team/arch/v5.md"
 
 
 @dataclass
@@ -1073,8 +1099,12 @@ def findings_for(path: str, text: str) -> Findings:
         and version_match is not None and int(version_match.group(1)) >= 6
     rev_version_6_or_later = role == "rev" \
         and version_match is not None and int(version_match.group(1)) >= 6
+    rev_version_7_or_later = role == "rev" \
+        and version_match is not None and int(version_match.group(1)) >= 7
     arch_version_4_or_later = role == "arch" \
         and version_match is not None and int(version_match.group(1)) >= 4
+    arch_version_5_or_later = role == "arch" \
+        and version_match is not None and int(version_match.group(1)) >= 5
     for applies, sentences, label in (
             (role == "pm" and is_v1_or_later, PM_KEY_SENTENCES, "v1 起的 pm"),
             (pmo_version_2_or_later, PMO_V2_KEY_SENTENCES, "v2 起的 pmo pm"),
@@ -1111,10 +1141,16 @@ def findings_for(path: str, text: str) -> Findings:
             (impl_version_4_or_later, IMPL_V4_NEW_SENTENCES, "v4 起的 impl"),
             (rev_version_4_or_later, REV_V4_NEW_SENTENCES, "v4 起的 rev"),
             (impl_version_5_or_later, IMPL_V5_NEW_SENTENCES, "v5 起的 impl"),
-            (rev_version_5_or_later, REV_V5_NEW_SENTENCES, "v5 起的 rev"),
+            (rev_version_5_or_later and not rev_version_7_or_later,
+             REV_V5_NEW_SENTENCES, "v5 的 rev"),
+            (rev_version_7_or_later,
+             tuple(x for x in REV_V5_NEW_SENTENCES if x != REV_V5_LOAD_SENTENCE),
+             "v7 起的 rev（v5 技能句）"),
+            (rev_version_7_or_later, REV_V7_NEW_SENTENCES, "v7 起的 rev"),
             (impl_version_6_or_later, IMPL_V6_NEW_SENTENCES, "v6 起的 impl"),
             (rev_version_6_or_later, REV_V6_NEW_SENTENCES, "v6 起的 rev"),
-            (arch_version_4_or_later, ARCH_V4_NEW_SENTENCES, "v4 起的 arch")):
+            (arch_version_4_or_later, ARCH_V4_NEW_SENTENCES, "v4 起的 arch"),
+            (arch_version_5_or_later, ARCH_V5_NEW_SENTENCES, "v5 起的 arch")):
         if not applies:
             continue
         for sentence in sentences:
@@ -1427,7 +1463,9 @@ KEY_SENTENCE_CASES: list[tuple[str, str, str]] = (
     + [(REV_V5_REL, sentence, "關鍵句") for sentence in REV_V5_KEY_SENTENCES]
     + [(IMPL_V6_REL, sentence, "關鍵句") for sentence in IMPL_V6_KEY_SENTENCES]
     + [(REV_V6_REL, sentence, "關鍵句") for sentence in REV_V6_KEY_SENTENCES]
+    + [(REV_V7_REL, sentence, "關鍵句") for sentence in REV_V7_KEY_SENTENCES]
     + [(ARCH_V4_REL, sentence, "關鍵句") for sentence in ARCH_V4_KEY_SENTENCES]
+    + [(ARCH_V5_REL, sentence, "關鍵句") for sentence in ARCH_V5_KEY_SENTENCES]
 )
 
 
@@ -2659,6 +2697,10 @@ REPLACED_SENTENCES: dict[tuple[str, int, int], dict[str, str]] = {
         "- **審查什麼算做完**：每條發現有位置與證據；結論明確；沒驗到的寫「沒驗到」。":
             "#434 D-2：v4 在同一條末尾補「訊息已送出」",
     },
+    ("worker-team/rev", 6, 7): {
+        "- 可用技能（唯讀參考，專案指示與本 harness 優先）：ponytail（最小改動、答覆列出略過項與風險）、ponytail-review（審 diff：bug／安全／負載／缺測試）、ponytail-audit（全 repo 審查報告，不改檔）、ponytail-debt（彙整 shortcut: 註記）。需要時依技能名載入；不執行其 hooks，不使用 ponytail-task-to-pr。":
+            "#864：ponytail-review 改為必做，原「需要時依技能名載入」句拆成技能清單與必做／其餘技能兩行",
+    },
     ("worker-team/pm", 8, 9): {
         "8. **記錄（T-8）**：每次切換記 S、T、K-1p／K-1c／K-1r、探針結果、有沒有回退、停機時間。":
             "PMO 11-22 21:47Z 決定的 T-8 分工：PMO 記切換與交 twin-switches.jsonl，PM 只回報 K-1r 與 T-5 自評",
@@ -2769,7 +2811,7 @@ UNGATED_REAL_PAIRS = [(o, n) for o, n in REAL_PAIRS if not is_gated(n)]
 def test_the_gated_real_pairs_include_the_known_ones():
     newer = {n for _, n in GATED_REAL_PAIRS}
     assert {PM_V9_REL, PM_V10_REL, PMO_V8_REL, PMO_V10_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
-            IMPL_V4_REL, REV_V4_REL, IMPL_V5_REL, REV_V5_REL,
+            ARCH_V5_REL, REV_V7_REL, IMPL_V4_REL, REV_V4_REL, IMPL_V5_REL, REV_V5_REL,
             PM_V13_REL, IMPL_V6_REL, REV_V6_REL} <= newer
 
 
@@ -2789,7 +2831,7 @@ def test_an_ungated_real_pair_is_not_checked(older, newer):
     assert pair_violations(newer, old, new) is None
 
 
-@pytest.mark.parametrize("rel", [IMPL_V3_REL, REV_V3_REL, IMPL_V4_REL, REV_V4_REL, ARCH_V4_REL, PM_V10_REL, PMO_V10_REL, PMO_V11_REL])
+@pytest.mark.parametrize("rel", [IMPL_V3_REL, REV_V3_REL, IMPL_V4_REL, REV_V4_REL, ARCH_V4_REL, REV_V7_REL, PM_V10_REL, PMO_V10_REL, PMO_V11_REL])
 def test_a_listed_replacement_needs_its_own_pair(rel):
     """白名單精準到版本組：拿掉白名單，那一對版本就紅（替換句確實被用到）。"""
     old = (REPO / _older(rel)).read_text(encoding="utf-8")
@@ -2927,3 +2969,44 @@ def test_v5_is_not_bound_by_the_v6_sentences(rel):
     for sentence in IMPL_V6_NEW_SENTENCES:
         assert sentence not in text, f"{rel} 不該有 v6 的句子：「{sentence}」"
     assert not findings_for(rel, text).errors
+
+
+# --- arch v5／rev v7：最小做法的階梯與精簡審查（#864） ---------------------------
+
+
+def _latest(role: str) -> str:
+    paths = list((HARNESS_ROOT / f"worker-team/{role}").glob("v*.md"))
+    return max(paths, key=lambda p: int(p.stem[1:])).name
+
+
+@pytest.mark.parametrize("rel,role,n", ((ARCH_V5_REL, "arch", 5), (REV_V7_REL, "rev", 7)))
+def test_arch_v5_and_rev_v7_are_latest_and_have_matching_version_flags(rel, role, n):
+    assert _latest(role) == f"v{n}.md"
+    text = (REPO / rel).read_text(encoding="utf-8")
+    assert f"id: atelier:worker-team-{role}@v{n}\n" in text
+    assert f"version: v{n}\n" in text
+    assert f"（v{n}）\n" in text.split("\n## ", 1)[0]
+    assert not findings_for(rel, text).errors
+
+
+@pytest.mark.parametrize("sentence", ARCH_V5_NEW_SENTENCES)
+def test_arch_v5_without_a_new_sentence_is_flagged(sentence):
+    text = (REPO / ARCH_V5_REL).read_text(encoding="utf-8")
+    assert sentence in text
+    assert findings_for(ARCH_V5_REL, text.replace(sentence, "", 1)).errors
+
+
+@pytest.mark.parametrize("sentence", REV_V7_NEW_SENTENCES)
+def test_rev_v7_without_a_new_sentence_is_flagged(sentence):
+    text = (REPO / REV_V7_REL).read_text(encoding="utf-8")
+    assert sentence in text
+    assert findings_for(REV_V7_REL, text.replace(sentence, "", 1)).errors
+
+
+def test_arch_v4_and_rev_v6_are_not_bound_by_the_new_sentences():
+    arch = (REPO / ARCH_V4_REL).read_text(encoding="utf-8")
+    rev = (REPO / REV_V6_REL).read_text(encoding="utf-8")
+    assert all(s not in arch for s in ARCH_V5_NEW_SENTENCES)
+    assert all(s not in rev for s in REV_V7_NEW_SENTENCES)
+    assert not findings_for(ARCH_V4_REL, arch).errors
+    assert not findings_for(REV_V6_REL, rev).errors
