@@ -4043,7 +4043,8 @@ class Index:
             " ".join(map(str, header.get("tags") or [])), " ".join(map(str, header.get("refs") or [])), body,
         ]))
         with self._tx():
-            self._delete(ulid)
+            # fts.ulid is UNINDEXED: deleting there scans the whole table, so skip it for a new session (#866)
+            self._delete(ulid, fts=self.db.execute("SELECT 1 FROM sessions WHERE ulid=?", (ulid,)).fetchone() is not None)
             self.db.execute(
                 "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
                 (ulid, md5, json.dumps(header, ensure_ascii=False, default=str), text,
@@ -4054,9 +4055,10 @@ class Index:
         with self._tx():
             self._delete(ulid)
 
-    def _delete(self, ulid: str) -> None:
+    def _delete(self, ulid: str, fts: bool = True) -> None:
         self.db.execute("DELETE FROM sessions WHERE ulid=?", (ulid,))
-        self.db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
+        if fts:
+            self.db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
         self.db.execute("DELETE FROM cloud_missing WHERE ulid=?", (ulid,))
 
     def add_missing(self, ulids: Iterable[str]) -> None:
