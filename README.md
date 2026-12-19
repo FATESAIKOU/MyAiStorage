@@ -203,7 +203,7 @@ agora push session --all    # 把這台機器還沒送到 Drive 的全部推完�
 給「要丟掉這台機器的 state 之前，先確定沒有東西只存在這裡」的呼叫方（例如重建容器前）。能力偵測看 `agora capabilities --json` 的 `cli.push_all_flag`（`true`），不要比對 `capabilities.version`。
 
 - **做什麼**：在總期限內等上傳鎖（等法和 `push <id>` 相同），拿到鎖後跑背景上傳器那一套：先送 outbox（`.done-` 與只剩 `.old-` 的條目會先放回去），再處理待移垃圾桶的佇列，反覆到送完或沒有進展為止。前置沿用 push 的：補存中斷的接續、`AGORA_PUSH_DEADLINE_SECONDS`（預設 240）、SIGTERM。不做鏡像 push、不起脫離的上傳器、不放租約。
-- **stdout 恰好一行** `{"remaining": <n>}`，不論怎麼結束（含 SIGTERM、輸入錯）。物件目前只有 `remaining` 一個鍵，以後只會往後加鍵。`n` 是這些名字的聯集：outbox（含 `.old-`／`.done-`／`.tmp-` 殘骸）、待移垃圾桶的佇列（只算 ULID 形狀的名字）、中斷的接續（`pending/*.json`）、`outbox/.bad`、`pending/.bad`。數不出來時 `n` 是 `null`（state 目錄不存在或讀不了）。其他訊息一律走 stderr。
+- **stdout 恰好一行** `{"remaining": <n>}`，`_begin_drain` 標記之後的任何結束（含 SIGTERM、輸入錯）。兩個例外：argparse 用法錯（stdout 空）、`_begin_drain` 標記之前到達的 SIGTERM（沒有那一行）；MLP 對 stdout 空要當 null。物件目前只有 `remaining` 一個鍵，以後只會往後加鍵。`n` 是這些名字的聯集：outbox（含 `.old-`／`.done-`／`.tmp-` 殘骸）、待移垃圾桶的佇列（只算 ULID 形狀的名字）、中斷的接續（`pending/*.json`）、`outbox/.bad`、`pending/.bad`。數不出來時 `n` 是 `null`（state 目錄不存在或讀不了）。其他訊息一律走 stderr。
 - **`exit 0` ⇔ `remaining == 0`**（唯一例外是 exit 1 的輸入錯）。所以 exit 0 時不必看 stderr：補存時若碰到別的 owner 的背景上傳器，`agora-uploader-owner` marker 與 JSON `owner-mismatch` 仍會印，但全部送完就回 0，不是 7。
 - **輸入錯 exit 1**（沒有跑 drain，stdout 照樣一行）：帶了 id、`--not-exist-upload`、`--local-only`、`--remote`、`--json`，型態不是 `session`，或 `AGORA_PUSH_DEADLINE_SECONDS` 不合法。其他動作帶 `--all`（例如 `search session --all`）也是 exit 1，但那不是 drain，stdout 是空的。**id 寫在 `--all` 後面**（`push session --all agora:X`）是 argparse 自己判的：在 CPython 3.12.3 是 exit 2、stdout 空，較新的修補版可能走 exit 1 加一行；呼叫方把「stdout 空、非 0」當成沒有 drain、數不出來。state 目錄不存在：exit 2、`{"remaining": null}`，不建立任何目錄（指錯的 state 目錄若存在而且是空的，會回 0：呼叫方要確認 `AGORA_STATE_DIR` 指到對的 state）。
 

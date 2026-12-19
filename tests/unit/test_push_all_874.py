@@ -595,8 +595,9 @@ def test_c13_the_two_registered_test_files_carry_the_874_entries():
 
 def _readme_section() -> str:
     text = (Path(cli.__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
-    start = text.index("push session --all")
-    return text[start:start + 12000]
+    start = text.index("\n### push session --all（#874）\n")
+    end = text.find("\n### ", start + 1)
+    return text[start:end if end != -1 else len(text)]
 
 
 @pytest.mark.parametrize("needle", [
