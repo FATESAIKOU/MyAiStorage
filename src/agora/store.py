@@ -4340,7 +4340,27 @@ def sync_due(paths: Paths) -> bool:
         return True
     if not math.isfinite(last):         # "nan" and "inf" parse, but are no time
         return True
-    return now() - last >= SYNC_THROTTLE_S
+    return now() - last >= sync_throttle_seconds()
+
+
+def sync_throttle_seconds() -> int:
+    """`AGORA_SYNC_THROTTLE_SECONDS` (#863), default SYNC_THROTTLE_S.
+
+    A positive integer is used; anything else (empty, 0, negative, not a number) falls
+    back to the default and prints one line to stderr, like `stale_sync_minutes`.
+    """
+    value = os.environ.get("AGORA_SYNC_THROTTLE_SECONDS")
+    if value is None:
+        return SYNC_THROTTLE_S
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number <= 0:
+        print(f"[agora] AGORA_SYNC_THROTTLE_SECONDS={value!r} 不是正整數，"
+              f"改用預設 {SYNC_THROTTLE_S}", file=sys.stderr)
+        return SYNC_THROTTLE_S
+    return number
 
 
 #: #611 PR-3: how old the local index may get before `search --no-sync` says so.

@@ -38,6 +38,7 @@ uv tool install --editable .     # 之後就有 agora 指令
 
 第一次執行時，agora 會在 Drive 建一個 `agora/` 資料夾，並把它的 folder ID 記到 `~/.config/agora/config.json`。
 
+- **同步節流秒數**（#863）：`sync`、`search` 等經節流的指令，距上次同步（`<state>/last-sync`）不到這麼多秒就不重新列 Drive。預設 300 秒，`AGORA_SYNC_THROTTLE_SECONDS` 可調（worker 由部署端設 600）；要給正整數，不是的（含空字串、0、負數）退回 300，並在 stderr 印一行 `[agora] AGORA_SYNC_THROTTLE_SECONDS='<值>' 不是正整數，改用預設 300`。`search --no-sync` 的過舊門檻另由 `AGORA_STALE_SYNC_MINUTES`（預設 15 分鐘）決定，節流調到 900 秒以上時要一併調大；`search --strict` 不受節流。
 - **上傳後的確認查詢有自己的上限**（#787、#817）：`push`／背景上傳把一份版本送上去之後，會直接問 Drive「那個資料夾裡的 `session.md` 是不是剛送的那一份」——同一輪要確認的版本不超過 16 筆時逐筆問，超過 16 筆時改成一次列出 `sessions/` 整庫（一批只問一次）。逐筆那一問超過 60 秒（`AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS` 可調，慢網路可調大）就算「查不到」，整份版本留在 outbox 下一輪重送；這個上限只管 outbox 的確認，跟上面 sync 存在檢查的 10 秒（`AGORA_LOOK_TIMEOUT_SECONDS`）分開，也跟 `--not-exist-upload` 復活前那個存在查詢（走 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS`，預設 300 秒）分開。要給大於 0 的整數，不然出錯。
 
 ## 指令
