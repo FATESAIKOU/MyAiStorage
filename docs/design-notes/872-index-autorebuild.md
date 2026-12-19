@@ -91,7 +91,7 @@ with lock:
 **只自癒「開啟時（開檔、`_ready()`、鎖內 `_to_wal`／DDL）就丟 CORRUPT 或 NOTADB」的損壞。以下不保證，也不在本單偵測：**
 - 頁級靜默損壞：`_ready()` 通過者，例如 v2 第 2 頁清零（`Index` 成功，資料讀到空列）、第 3／4 頁損壞（查詢時才丟 11）。要抓需 `quick_check`（成本未驗）；之後查詢丟 CORRUPT 時，該指令 exit 2，仍須手動刪 `index.sqlite*`。若實際遇到，另開 d：唯讀 `agora cache check`（G4 §3.4 草案）。
 - 查詢中途才出現的 malformed：不涵蓋——`Index` 方法二十多個、散在 `search`／`list`／TUI 執行緒，包 retry 要處理連線被換、半途結果作廢；且 PMO 範圍只要「確認」。
-- **垃圾 `-wal`**：SQLite 忽略檔頭無效的 WAL，不報錯、不重建；**WAL 裡尚未 checkpoint 的列會靜默消失**。索引（派生資料，mirror 才是真相）因此比 mirror 少列。補回要分兩類（`sync` 的補回迴圈只走 Drive 清單，`for u, f in remote.items()`，`store.py:4594`；而「本機有」的集合 `local = set(before) | set(index.known())` 也來自索引，`:4697`）：
+- **垃圾 `-wal`**：SQLite 忽略檔頭無效的 WAL，不報錯、不重建；**WAL 裡尚未 checkpoint 的列會靜默消失**。索引（派生資料，mirror 才是真相）因此比 mirror 少列。補回要分兩類（`sync` 的補回迴圈只走 Drive 清單，`for u, f in remote.items()`，`store.py:4594`；而「本機有」的集合 `local = set(before) | set(index.known())` 也來自索引，`:4692`）：
   - **Drive 上有的 session**：索引缺列＝`changed`（`:4603`、`:4623`），mirror 檔 md5 相符就不下載、直接 `index.put`（`:4644`、`:4683`）→ **下次 sync 補回**。outbox／pending-index 的項目由 `_index_outbox`、`index_pending` 補。
   - **「他機刪除、本機保留」的 session（`cloud_missing` 標記）**：不在 Drive 清單、在 mirror、不在 outbox（`store.py:4162-4163`）。索引列與標記一起丟失後，sync 既不補回（`remote` 沒有它），也因為 `local` 來自索引而不再把它當候選重新標記。**實跑（小例子，真的 `store.sync`＋假 Drive，暫存目錄）**：標記後刪掉它的索引列與標記，連跑兩輪 sync，列沒回來、標記是 `[]`；刪 `index.sqlite*` 重建後列回來（`cloud_missing` 為空），再 sync 一次才重新標回。**也就是：它從搜尋靜默消失（mirror 本體仍在，不是資料遺失），直到下一次重建。**
   - **判斷**：垃圾 `-wal`（磁碟或複製出錯、WAL 檔頭被毀）本身罕見，且後果限於「他機已刪除、本機特地保留、且當時還有未 checkpoint 寫入」那一小類的可搜尋性，可以接受，不加保守處理；但這**不是**「sync 會補回」。若 PM 不接受，最小做法：偵測「`index.sqlite-wal` 存在、大小 > 0 且檔頭不是有效 WAL 魔數」就視為確認損壞、走同一條重建（約 +6 行；WAL 魔數 `0x377f0682／0x377f0683`；本單未驗證此偵測，也會把正在被別的行程寫入的 WAL 誤判的風險要先排除）。本單不採。
