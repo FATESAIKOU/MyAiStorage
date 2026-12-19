@@ -38,10 +38,17 @@ def test_env_600_takes_effect(monkeypatch, capsys):
     assert capsys.readouterr().err == ""
 
 
-@pytest.mark.parametrize("bad", ["", "0", "-5", "abc"])
+@pytest.mark.parametrize("bad", ["0", "-5", "abc"])
 def test_bad_value_falls_back_to_300_with_a_line(monkeypatch, capsys, bad):
     monkeypatch.setenv("AGORA_SYNC_THROTTLE_SECONDS", bad)
     assert _due(299) is False
     assert _due(300) is True
     err = capsys.readouterr().err
     assert f"[agora] AGORA_SYNC_THROTTLE_SECONDS={bad!r} 不是正整數，改用預設 300" in err
+
+
+def test_empty_value_is_unset_silently(monkeypatch, capsys):
+    monkeypatch.setenv("AGORA_SYNC_THROTTLE_SECONDS", "")
+    assert _due(299) is False
+    assert _due(300) is True
+    assert capsys.readouterr().err == ""

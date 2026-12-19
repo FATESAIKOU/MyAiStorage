@@ -4346,11 +4346,12 @@ def sync_due(paths: Paths) -> bool:
 def sync_throttle_seconds() -> int:
     """`AGORA_SYNC_THROTTLE_SECONDS` (#863), default SYNC_THROTTLE_S.
 
-    A positive integer is used; anything else (empty, 0, negative, not a number) falls
-    back to the default and prints one line to stderr, like `stale_sync_minutes`.
+    Unset or empty means the default (silently). A positive integer is used; anything
+    else (0, negative, not a number) falls back to the default and prints one line to
+    stderr, like `stale_sync_minutes`.
     """
     value = os.environ.get("AGORA_SYNC_THROTTLE_SECONDS")
-    if value is None:
+    if value is None or value == "":
         return SYNC_THROTTLE_S
     try:
         number = int(value)
