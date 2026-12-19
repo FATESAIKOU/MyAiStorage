@@ -390,7 +390,8 @@ def test_importing_again_inside_the_sync_throttle_finds_the_session_whose_index_
     p = paths()
     assert (p.cache / store.PENDING_INDEX / first.split(":")[1]).exists()
     restore()
-    assert (p.state / "last-sync").exists(), "the first import's sync is what throttles the second"
+    p.state.mkdir(parents=True, exist_ok=True)
+    (p.state / "last-sync").write_text(str(time.time()))      # #824: an import no longer syncs; a sync of an earlier command throttles it
     code, second, err = run(capsys, *_import_args(one))
     assert code == 0, err
     assert second == first, "a second Session was made for the same source"
@@ -404,14 +405,14 @@ def test_importing_again_offline_finds_the_session_whose_index_write_was_lost(on
     assert code == 0 and "索引更新失敗" in err
     restore()
     p = paths()
-    (p.state / "last-sync").unlink()                     # not throttled; Drive is what is out of reach
+    (p.state / "last-sync").unlink(missing_ok=True)      # not throttled; Drive is what is out of reach
 
     def offline(self):
         raise store.StoreError("offline")
     monkeypatch.setattr(store.Drive, "list_sessions", offline)
     code, second, err = run(capsys, *_import_args(one))
     assert code == 0, err
-    assert "連不上 Drive" in err
+    assert "連不上 Drive" not in err                      # #824: an import's pre-write step does not ask Drive at all
     assert second == first
     assert [d.name for d in p.mirror.iterdir()] == [first.split(":")[1]]
 
@@ -422,6 +423,8 @@ def test_a_marker_whose_index_write_fails_again_stays_for_the_next_sync(one, cap
     code, first, err = run(capsys, *_import_args(one))
     ulid = first.split(":")[1]
     p = paths()
+    p.state.mkdir(parents=True, exist_ok=True)
+    (p.state / "last-sync").write_text(str(time.time()))      # #824: the import no longer leaves the throttle stamp a sync did
     store.sync(p, throttle=True)                         # put is still broken
     assert (p.cache / store.PENDING_INDEX / ulid).exists()
     monkeypatch.setattr(store.Index, "put", real_put)

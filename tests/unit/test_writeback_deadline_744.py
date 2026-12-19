@@ -48,7 +48,7 @@ def test_merge_ids_stay_distinct_when_the_ulid_ends_in_zero():
 ], ids=["fork", "edit"])
 def test_c14_a_presync_gives_up_and_the_write_goes_on(world, env, monkeypatch, run, argv_of):
     (ulid,) = world(1, local=True)
-    slow(monkeypatch, LIST, 8, count=1)                  # only the pre-sync's listing hangs
+    slow(monkeypatch, f"sessions/{ulid}", 8, count=1)    # only the pre-sync's directed look hangs (#824)
     budget(monkeypatch, 1, WB)
     t0 = time.monotonic()
     code, out, err = run(*argv_of(ulid))
@@ -62,9 +62,9 @@ def test_c14_a_presync_gives_up_and_the_write_goes_on(world, env, monkeypatch, r
 
 
 def test_c14_a_without_the_deadline_the_old_code_waits_for_the_slow_listing(world, env, monkeypatch, run):
-    """The red/green pair: what the same command does when the listing is merely slow (no hang)."""
+    """The red/green pair: what the same command does when the look is merely slow (no hang)."""
     (ulid,) = world(1, local=True)
-    slow(monkeypatch, LIST, 2, count=1)
+    slow(monkeypatch, f"sessions/{ulid}", 2, count=1)
     budget(monkeypatch, 30, WB)
     t0 = time.monotonic()
     code, out, err = run("fork", "session", _id(ulid))
@@ -75,7 +75,7 @@ def test_c14_a_without_the_deadline_the_old_code_waits_for_the_slow_listing(worl
                                   ("edit", "session", f"agora:{ULID_X}", "--add-tag", "t")])
 def test_c14_a_missing_source_after_giving_up_is_exit_11_not_1(world, env, monkeypatch, run, argv):
     world(1)
-    slow(monkeypatch, LIST, 8)
+    slow(monkeypatch, f"sessions/{ULID_X}", 8)           # the directed look at the id this machine lacks (#824)
     budget(monkeypatch, 1, WB)
     paths = store.Paths.from_env()
     before = machine_state(paths)
@@ -108,15 +108,17 @@ def test_c14_a_every_listed_command_uses_the_presync_helper(world, env, monkeypa
 
 
 def test_c14_a_presync_helper_sources(world, env, monkeypatch):
-    """`_presync` passes a 15 s deadline built from the writeback variable, fresh each call."""
+    """`_presync` passes one 15 s deadline built from the writeback variable to every refresh, fresh each call (#824)."""
     (ulid,) = world(1, local=True)
     paths = store.Paths.from_env()
     budget(monkeypatch, 7, WB)
     seen = []
-    monkeypatch.setattr(cli, "_sync_for", lambda p, ids, deadline=None, kick=True: (seen.append(deadline), store.Index(p))[1])
+    monkeypatch.setattr(store, "refresh_one", lambda p, index, u, *, deadline=None: (seen.append(deadline), "current")[1])
+    cli._presync(paths, _merge_ids(ulid))
     cli._presync(paths, [_id(ulid)])
-    cli._presync(paths, [])
-    assert [d.budget() for d in seen] == [7, 7] and seen[0] is not seen[1]
+    cli._presync(paths, [])                                    # import: no id, no refresh, nothing to compare
+    assert len(seen) == 3 and [d.budget() for d in seen] == [7, 7, 7]
+    assert seen[0] is seen[1] and seen[0] is not seen[2]
 
 
 # ---- C-14 (B): fail closed ---------------------------------------------------------------
@@ -254,14 +256,15 @@ def test_c16_inline_upload_that_hangs_is_exit_3_with_the_entry_kept(world, env, 
 
 def test_c16_presync_and_upload_have_separate_budgets(world, env, monkeypatch, run):
     """The pre-sync gives up at its 1 s, then the upload's first Drive look gets its own 1 s:
-    two markers, and the total is bounded by twice the setting (plus the abort grace)."""
+    two markers, and the total is bounded by the settings (plus the abort grace)."""
     (ulid,) = world(1, local=True)
-    slow(monkeypatch, "--fast-list,--ignore-times", 8)      # the pre-sync listing, then the upload's own calls
+    slow(monkeypatch, f"sessions/{ulid},--ignore-times", 8)    # #824: the pre-sync's directed look, then the upload's own calls
+    monkeypatch.setenv("AGORA_LOOK_TIMEOUT_SECONDS", "1")      # `_refuse_if_gone`'s look (no deadline of its own) is slowed too: it gives up at 1 s
     budget(monkeypatch, 1, WB)
     t0 = time.monotonic()
     code, out, err = run("fork", "session", _id(ulid))
     took = time.monotonic() - t0
-    assert took < 2 * 1 + 6, took
+    assert took < 3 * (1 + 2) + 6, took                      # three bounded waits (1 s each, up to 2 s to stop rclone) + slack; a hang is 8 s each
     marks = marker_lines(err)
     assert any(m.startswith("agora-deadline presync ") for m in marks), marks
     assert any(m.startswith("agora-deadline upload ") for m in marks), marks

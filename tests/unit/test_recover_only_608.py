@@ -7,6 +7,7 @@ C-7 every other command still finishes all of them; C-12/C-13 the target and the
 two-id / no---agent cases are unchanged. The helpers come from the count file.
 """
 
+import time
 import fcntl
 import json
 from collections import Counter
@@ -248,6 +249,7 @@ def test_t9_open_lists_nothing_in_this_process_with_background_uploads(env, caps
 def test_t10_search_with_other_pending_records(env, capsys, calls_log):
     _, target, _ = _import(capsys)
     _five_others(env, capsys)
+    (paths().state / "last-sync").write_text(str(time.time()))     # #824: an import no longer leaves the stamp its sync did; search is throttled as before
     counts = _measure(calls_log, lambda: run(capsys, "search", "session"))
     print("\n(t10 search)", dict(counts))
     # S1 / C-7: search finishes all five. PR-2 (C-3): each record's existence check
