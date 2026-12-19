@@ -161,7 +161,7 @@ agora delete session agora:01K6… --yes
 agora delete session agora:01K6…, agora:01K7… --yes
 agora delete session agora:01K6… --force --yes    # 連正在接續的一起刪（會先警告）
 
-# pull／push 只吃給的 id（沒有 --all；id 的前綴決定意思，不從形狀猜）
+# pull／push 只吃給的 id（pull 沒有 --all；push 另有 --all，見下面「push session --all」；id 的前綴決定意思，不從形狀猜）
 # agora:X → agora 的 Session；opencode:<id>／claude:<id>／agy:<id> → 這台機器上的 agent session
 agora pull session agora:01K6…                    # 拿下 session.md 與它指到的原始檔
 agora pull session claude:0f1e…-uuid              # 把那個 session 的全文寫進本機快取
@@ -193,6 +193,37 @@ agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session
 升版不會自動改寫現存檔。含 `pr-link` 的舊對話首次以新版重新匯出時，閱讀版與先前保存的指紋可能改變一次，且相鄰訊息可能合併。twin 換版時，請在安全點以同一新版先正常重新匯出並確認已持久化，再重新取得準備指紋和 fork；準備、關閉與驗證期間都用同版，並停止舊版寫者寫入同一 session。若有未完成的寫入或同步狀態不明，應中止並重新準備，保留既有比較與租約檢查。
 
 `push session` 只傳指定 ID，不順帶排空其他 outbox；背景 uploader 仍處理全部。push 共用總期限，預設 240 秒，可用 `AGORA_PUSH_DEADLINE_SECONDS` 設定有限正秒數（最多 86400）；到期回 exit 11 並輸出階段及積壓。已確認的項目可能已完成，未經 md5 確認的保留待重試。
+
+### push session --all（#874）
+
+```bash
+agora push session --all    # 把這台機器還沒送到 Drive 的全部推完；不給 id
+```
+
+給「要丟掉這台機器的 state 之前，先確定沒有東西只存在這裡」的呼叫方（例如重建容器前）。能力偵測看 `agora capabilities --json` 的 `cli.push_all_flag`（`true`），不要比對 `capabilities.version`。
+
+- **做什麼**：在總期限內等上傳鎖（等法和 `push <id>` 相同），拿到鎖後跑背景上傳器那一套：先送 outbox（`.done-` 與只剩 `.old-` 的條目會先放回去），再處理待移垃圾桶的佇列，反覆到送完或沒有進展為止。前置沿用 push 的：補存中斷的接續、`AGORA_PUSH_DEADLINE_SECONDS`（預設 240）、SIGTERM。不做鏡像 push、不起脫離的上傳器、不放租約。
+- **stdout 恰好一行** `{"remaining": <n>}`，不論怎麼結束（含 SIGTERM、輸入錯）。物件目前只有 `remaining` 一個鍵，以後只會往後加鍵。`n` 是這些名字的聯集：outbox（含 `.old-`／`.done-`／`.tmp-` 殘骸）、待移垃圾桶的佇列（只算 ULID 形狀的名字）、中斷的接續（`pending/*.json`）、`outbox/.bad`、`pending/.bad`。數不出來時 `n` 是 `null`（state 目錄不存在或讀不了）。其他訊息一律走 stderr。
+- **`exit 0` ⇔ `remaining == 0`**（唯一例外是 exit 1 的輸入錯）。所以 exit 0 時不必看 stderr：補存時若碰到別的 owner 的背景上傳器，`agora-uploader-owner` marker 與 JSON `owner-mismatch` 仍會印，但全部送完就回 0，不是 7。
+- **輸入錯 exit 1**（沒有跑 drain，stdout 照樣一行）：帶了 id、`--not-exist-upload`、`--local-only`、`--remote`、`--json`，型態不是 `session`，或 `AGORA_PUSH_DEADLINE_SECONDS` 不合法。其他動作帶 `--all`（例如 `search session --all`）也是 exit 1，但那不是 drain，stdout 是空的。**id 寫在 `--all` 後面**（`push session --all agora:X`）是 argparse 自己判的：在 CPython 3.12.3 是 exit 2、stdout 空，較新的修補版可能走 exit 1 加一行；呼叫方把「stdout 空、非 0」當成沒有 drain、數不出來。state 目錄不存在：exit 2、`{"remaining": null}`，不建立任何目錄（指錯的 state 目錄若存在而且是空的，會回 0：呼叫方要確認 `AGORA_STATE_DIR` 指到對的 state）。
+
+| exit | 何時 | stderr |
+|---|---|---|
+| 0 | 全部送完，`remaining` 是 0 | — |
+| 1 | 輸入錯 | `[agora] …` |
+| 2 | state 不存在或讀不了、上傳路徑的其他錯誤、非預期例外 | `[agora] …` |
+| 3 | 還有剩：推不動、有接續還在跑、`.bad` 裡有東西、舊格式條目、F1 殘骸（`.old-` 加 `.tmp-/session.md`，要等下一次存入才收尾） | `[agora] …` |
+| 7／8 | 剩下的 id 被租約拒絕，8 優先。**7 要讀 JSON 的 `code`**：`occupied`（別人持有，也可能是身分變數設錯）、`lost`、`stale-base`（別台已改過，要人處理） | `agora-lease-conflict`／`agora-lease-unverified agora:<ULID>` 加 JSON 行 |
+| 11 | 期限用完（等鎖、補存、單次呼叫逾時被吞掉但總期限已過也算） | `agora-deadline push budget_seconds=<N> elapsed_seconds=<N>` |
+| 12 | 限流窗擋下 | `agora-rate-limited push next=<時刻> retry_after_seconds=<N>`（每個行程一行） |
+| 13 | 這次 drain 的上傳批次被記成離線 | 不印 `agora-remote-offline`：`--all` 的離線是整批的事實，沒有每個 id 的 rc；`push <id>` 的離線仍是 exit 2 |
+| 143 | 被 SIGTERM，而且還有剩 | — |
+
+- **11／12 不代表重試一定會好**：分類先看期限與限流，所以 `remaining` 裡可能還有 `.bad`、F1 殘骸這類不會自己變好的項目。重試後若變成 3，就交給人處理。
+- **`.bad` 會算進 `remaining`**：裡面可能是唯一的一份。`.bad` 非空時 drain 不會回 0；把內容取出、確認之後刪掉 `.bad` 裡那一份，再 drain 一次。
+- **舊格式條目與 F1 殘骸**（`.old-` 加 `.tmp-/session.md`）drain 送不出去，會一直回 3；用 `agora outbox status --json` 查（`form=partial`）。
+- **租約與身分**：條目不記錄 owner／host，送出時用的是 drain 這個行程的身分。Drive 上沒有租約的 session 一定送得對；別人持有的有效租約會回 7，條目留在原處；別人的租約已過期時，drain 會用錯的身分接管它。所以 `docker exec` 要用跑 agent 的使用者，帶同樣的 `HOME`／`AGORA_STATE_DIR`／`AGORA_CACHE_DIR`／`AGORA_CONFIG`，以及和 sidecar 相同的 `AGORA_LEASE_OWNER`／`AGORA_LEASE_HOST`（同一個 state 目錄的寫者都要用同一組）。
+- **呼叫順序**：先關掉所有 agent，再 `push session --all`，回 0 之後才搬 cache、停舊容器；非 0 就不要刪舊容器（cache 裡 Drive 上已有的 session 的未送更新，會在新容器第一次完整同步時被雲端的舊版蓋掉）。
 
 每次 rclone 呼叫都有上限：列表等操作預設 300 秒，copy／move 預設 1800 秒（可容許約 40 KB/s 的 70 MB 傳輸）。可用 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS` 設定有限正秒數覆寫；逾時後未確認的 outbox 項目保留，下一輪可重試。慢速網路可按需要提高。超大的 Drive 列表（例如數萬個檔案的 `lsjson -R`）可能超過 300 秒，遇到列表逾時就用 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS` 調高。
 
@@ -320,7 +351,7 @@ Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時�
 - 讀取先於寫入：窗結束後，讀取（`show`、`search`、列表與下載）可以先走，寫入（上傳、刪除）再晚一個起始窗長（預設 5 秒）；`show`（含 `show --no-sync`）、`show --remote`、`search --strict`、`agora lease inspect` 執行期間會在 state 目錄的 `read-intent.d/` 放一個空檔，結束就刪掉，背景上傳器在拿上傳鎖之前看到它就最多讓 `AGORA_UPLOAD_YIELD_SECONDS`（預設 5 秒）。這只是盡力而為：上傳器已經在跑的那一批不會被打斷，行程被殺留下的檔超過 120 秒就被忽略；`AGORA_UPLOAD_YIELD_SECONDS=0` 關掉讓出。
 - 環境變數（都是本機行程的設定）：`AGORA_BACKOFF_BASE_SECONDS`（起始窗長，大於 0、最多 3600，預設 5）、`AGORA_BACKOFF_MAX_SECONDS`（上限，大於 0、最多 86400 且不小於起始窗長，預設 300）、`AGORA_UPLOAD_YIELD_SECONDS`（上傳器讓給讀取的秒數，0～60，預設 5）、`AGORA_RCLONE_RETRIES`（1～10）與 `AGORA_RCLONE_LOW_LEVEL_RETRIES`（1～20）——後兩個預設不設、不傳給 rclone；設了才會原樣加上 `--retries`／`--low-level-retries`，讓 rclone 在內部重試用光預算之前就放棄並回報限流。值不合法時：會碰 Drive 的前景指令在做任何事之前就以結束碼 1 拒絕，並指名那個變數；不碰 Drive 的指令（`show --local-only`、`search --no-sync`、`capabilities`）不讀這些變數、不受影響（`show --no-sync` 仍會連 Drive 同步，所以視為 Drive 讀取：照樣先驗證、也放讀取意圖檔）；`agora lease` 不走退避的閘門，壞值只在 stderr 印一行並用預設；背景上傳器不能回報結束碼，改用預設值並在 `upload.log` 寫一行 `背景退避設定有誤，改用預設：<變數名>`。
 - 部分被限流時（同一個指令裡只有某幾次呼叫被限流），第一次限流之後的 Drive 呼叫會被擋，所以該指令可能比沒有退避時少做一些：寫回前的刷新被限流時，指令以本機索引繼續，但要再問 Drive 的那一步（例如 `fork`、`edit`、`merge`、`continue` 確認來源）若也被窗擋下，結束碼是 12 且沒有寫入（本機沒有來源 ID 時也是 12）；寫回不再同步別的 session，也不再推進同步節流時鐘，也不在寫回前叫起上傳器（較早的未送出項由該指令寫入後的上傳或下一個讀取類同步送出）；`import` 寫入前不連 Drive；大庫上 `agora-deadline presync` 原本幾乎每次到期的寫回都會出現（整庫列表一定先用完預算），改後只在這幾個 session 的定向刷新真的用完預算時才出現；查看失敗或資料夾是空的時不印任何 `agora-*` 行，只印一行 `[agora]` 說明；`delete` 的 Drive 那一半留在佇列等之後的指令（`AGORA_UPLOAD=inline` 時結束碼是 3 並帶一行 `agora-rate-limited upload`）；不會遺失資料。
-- 機器可讀的宣告在 `agora capabilities --json`：`backoff_state_file`、`backoff_scope`（`per-state-dir`）、`backoff_env`、`outbox_status_json_version`、`outbox_errors_file`、`cli.outbox_status_command`。
+- 機器可讀的宣告在 `agora capabilities --json`：`backoff_state_file`、`backoff_scope`（`per-state-dir`）、`backoff_env`、`outbox_status_json_version`、`outbox_errors_file`、`cli.outbox_status_command`、`cli.push_all_flag`（#874）。
 - **`agora outbox status [--json]`（#744 PR-D）**：只讀的快照，**不連網、不取任何鎖、不寫任何檔、不起行程**（連 state 目錄不存在都不會建），所以在限流窗裡、上傳器正在跑時都能放心問。結束碼：能給出快照就是 0（包括 0 筆、某些來源讀不到）；用法錯 1；內部錯誤 2；不會是 11～14。stderr 恰一行 `agora-outbox-status <N> entries snapshot_at=<時刻>`，文字與 `--json` 都有。
   - 文字：第一行 `outbox: <N> 筆（快照 <時刻>，可能已過期）`，第二行 `上傳器：alive|none|unknown[ owner=…]`，有限流記錄時一行：窗還沒到寫入時刻是 `限流：下次 <時刻> 連續 <n> 次`（時刻是寫入計時器，與 `retry-wait` 那筆的 `next_retry` 同一刻），到了或過了那一刻是 `限流：窗已過（<時刻>，連續 <n> 次），下次呼叫即可重試`，之後每筆一行 `agora:<ULID> stage=… kind=… last_attempt=… next_retry=… owner=…`（`-` 是 null）。
   - `--json`：`v`（目前 1）、`snapshot_at`、`uploader`、`rate_limit`、`config`、`sources`、`entries`，鍵序固定；新欄位只加在物件末尾、不改 `v`，改名、刪除或改型別要升 `v`。**`unknown` 與 `null` 的意思是「這個命令不知道」，不是錯誤也不是沒事**：`sources` 會說是哪個來源缺（`missing`）、壞（`invalid`／`unreadable`）或探不到（`lock_probe: unavailable`）。

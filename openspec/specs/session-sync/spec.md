@@ -31,6 +31,8 @@
 
 `agora push session <agora id>…` MUST 先送出 outbox，再把每個給的、雲端還在的 Session 的 `session.md` 與它的原始檔寫回 Drive，同名覆蓋。**分段儲存的 Session，原始檔是 `agora.raw.segments` 列出的每一個段**：本機缺的段 MUST 用本機的整份原始檔按 manifest 的 `size` 切出來再傳；MUST NOT 上傳不在這份 manifest 裡的分段、MUST NOT 上傳整份 raw。**本機沒有整份原始檔、而且 Drive 上缺段時 MUST 拒絕這一個（exit 非 0），MUST NOT 只傳 `session.md` 讓 manifest 指到不存在的段。** 從鏡像送出時，Drive 上多出來的檔不刪；從 outbox 送出時（批次上傳），依「舊段只刪被取代與過期」規則該清的 `seg-*` 會被刪掉，其餘多出來的檔仍然不刪。本機沒有那個原始檔、但 Drive 上已經有完整的原始檔（或完整的段）時，只傳 `session.md`；Drive 上不完整時拒絕這一個。舊的原始檔、下載到一半的檔、以 `.` 開頭的檔 MUST NOT 被上傳。不是 `chunks/1` 的 Session MUST 拒絕 push 它的 raw（只傳 `session.md` 也不行：那會讓 manifest 不存在），並說明沒有原地轉存、要重匯請用 `agora import … --as-new`。
 
+`agora push session --all`（#874）是唯一不給 id 的 push：MUST 在期限內等上傳鎖、把本機 outbox 與待移垃圾桶的佇列全部送完；stdout MUST 恰好一行 `{"remaining": n}`（`n` 含 outbox、佇列、中斷的接續與 `.bad`；數不出來是 `null`），結束碼 MUST 滿足「0 若且唯若 `remaining` 是 0」（輸入錯的 exit 1 除外）。細節見 README 的「push session --all」。
+
 #### Scenario: 覆蓋雲端的版本
 - **WHEN** 本機改過某個 Session 的 `session.md`，執行 `agora push session agora:X`
 - **THEN** Drive 上的 `session.md` 變成本機的版本

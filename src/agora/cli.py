@@ -10,6 +10,7 @@
     agora delete   session <id> --yes [--force]
     agora edit     session <id> [--header-file F] [--header K=V]...
     agora show     session <id> [--raw]
+    agora push     session --all   (send everything not on Drive yet; stdout {"remaining": n}, #874)
 
 Every write prints the agora id first, so outputs chain into the next command.
 """
@@ -3683,7 +3684,24 @@ def cmd_pull(args, paths: store.Paths) -> int:
 
 def cmd_push(args, paths: store.Paths) -> int:
     """`agora push session <agora id>…`: send the given sessions to Drive (T1 R5/R7)."""
+    if args.all:
+        return _drain(args, paths)
     return _pull_or_push(args, paths, "push")
+
+
+def _drain(args, paths: store.Paths) -> int:
+    """`agora push session --all` (#874): the exit code of what `drain.run` left. The `remaining`
+    line is `main`'s; 11 and 12 are `RemoteStop`s that leave for `_main`'s handler."""
+    from agora import drain
+    res = drain.run(paths, deadline=args.deadline)
+    if not res.left:
+        return 0
+    if res.offline:
+        return EXIT_REMOTE_OFFLINE
+    lease_exit = _lease_exit(sorted(res.left))
+    if lease_exit is not None:
+        return lease_exit
+    return EXIT_ERROR if res.error else EXIT_IN_OUTBOX
 
 
 def _pull_or_push(args, paths: store.Paths, action: str) -> int:
@@ -3962,6 +3980,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="pull：給的 id 雲端沒有時，刪掉本機的副本（agent 的 id 是刪它的全文快取）")
     p.add_argument("--not-exist-upload", action="store_true",
                    help="push：給的 id 雲端沒有時，把它傳回去；只推指定項，總期限預設 240 秒，逾時 exit 11")
+    p.add_argument("--all", action="store_true",
+                   help="push：把本機還沒送到 Drive 的全部推完（不給 id）；stdout 恰一行 {\"remaining\": n}，"
+                        "exit 0 才是全部送完（#874，結束碼見 README）")
     return p
 
 
@@ -4116,26 +4137,81 @@ def _default_deadline_id(args) -> str | None:
     return None
 
 
+class _Drain:
+    """`push --all` (#874): where stdout really is, and whether the closing line is due."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.paths = None          # set once `--all` is parsed: from then on `main` prints the closing line
+        self.stdout = None
+        self.finishing = False     # the closing line is being written: a TERM must not cut it
+
+
+_DRAIN = _Drain()
+
+
 def _terminate_push(signum, frame) -> None:
     """SIGTERM during `push`: unwind to the cleanup, then ignore any further TERM (#777 C-5).
 
-    The second one must not interrupt the reaping of the children and the lock release."""
+    The second one must not interrupt the reaping of the children and the lock release - nor, for
+    `push --all`, the closing line (#874): once that has begun, TERM only gets ignored."""
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if _DRAIN.finishing:
+        return
     raise store.PushTerminated()
 
 
 def main(argv: list[str] | None = None) -> int:
     publish.OWNER_MISMATCH.clear()
     publish.OWNER_MISMATCH_HOST.clear()
+    _DRAIN.reset()
     # `_main` installs `_terminate_push` for the push it parses; this puts the old handler back.
     old_handler = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
+    rc = EXIT_ERROR
     try:
-        return _owner_mismatch_exit(_main(argv))
-    except store.PushTerminated:
-        return 128 + signal.SIGTERM
+        try:
+            rc = _owner_mismatch_exit(_main(argv))
+        except store.PushTerminated:
+            rc = 128 + signal.SIGTERM
+        finally:
+            _DRAIN.finishing = True
+    except store.PushTerminated:        # a TERM that landed before `finishing` was set
+        rc = 128 + signal.SIGTERM
     finally:
+        if _DRAIN.paths is not None:    # `push --all`: exactly one stdout line, whatever happened (#874 C-874-10)
+            from agora import drain
+            n = drain.remaining(_DRAIN.paths)
+            sys.stdout = _DRAIN.stdout
+            sys.stdout.write(json.dumps({"remaining": n}) + "\n")
+            sys.stdout.flush()
+            rc = drain.exit_after(rc, n)
         if old_handler is not None:
             signal.signal(signal.SIGTERM, old_handler)
+    return rc
+
+
+def _begin_drain(args) -> int | None:
+    """`--all` as soon as it is parsed (#874): mark `push --all`, check what it may not be mixed with.
+
+    The mark comes first and the TERM handler right after it: from here on `main` prints the one
+    `{"remaining": n}` line whatever happens, and stdout is stderr until then, so no other print can
+    reach it. Returns an exit code to stop with, or None to go on."""
+    if args.action != "push":
+        print(f"[agora] {args.action} 不吃 --all（只有 push 吃）", file=sys.stderr)
+        return EXIT_INPUT
+    _DRAIN.paths = store.Paths.from_env()
+    _DRAIN.stdout, sys.stdout = sys.stdout, sys.stderr
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _terminate_push)
+    clash = [name for name, on in (("session id", _split_ids(args.ids)), ("--not-exist-upload", args.not_exist_upload),
+                                   ("--local-only", args.local_only), ("--remote", args.remote),
+                                   ("--json", args.json)) if on]
+    if clash:
+        print(f"[agora] push --all 不能和 {'、'.join(clash)} 一起用", file=sys.stderr)
+        return EXIT_INPUT
+    return None
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -4172,6 +4248,8 @@ def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     args.agent_arg = [*args.agent_arg, *agent_arg_dash]
     args.agent_arg_dash = agent_arg_dash
+    if args.all and (rc := _begin_drain(args)) is not None:
+        return rc
     if args.local_only:
         # #744 M2: before everything that recovers, notifies or repairs (the `lease`／`migrate`／
         # `capabilities` seam): this mode only reads, and waits for nothing.
@@ -4253,6 +4331,10 @@ def _main(argv: list[str] | None = None) -> int:
     except InputError as e:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_INPUT
+    if args.all and not paths.state.is_dir():
+        print(f"[agora] state 目錄不存在：{paths.state}（push --all 不建立它；"
+              "確認 AGORA_STATE_DIR 指到對的地方）", file=sys.stderr)
+        return EXIT_ERROR
     try:
         with _held_stderr(held, cas), _upload_deadline_of(args), _read_intent_of(args, paths):
             # #608 C-19: a continue of exactly one Session names that record, so its refusal can

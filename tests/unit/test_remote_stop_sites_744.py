@@ -79,6 +79,7 @@ REMOTE_SITES = collections.Counter({
     ("store.py", "_segments_gone"): 1, ("store.py", "read_raw_readonly"): 1,
     ("store.py", "refresh_one"): 1,                                            # #824 (C-824-5): the download's own re-raise
     ("cache.py", "pull"): 1, ("cache.py", "push"): 2, ("cache.py", "_fresh_drive"): 1,
+    ("drain.py", "run"): 1,                                                    # #874: `push --all`'s pure re-raise in front of its error capture
     ("cli.py", "_lost_in_cloud"): 1, ("cli.py", "cmd_search"): 1, ("cli.py", "_strict_lease"): 1,
     ("cli.py", "_resolve"): 1, ("cli.py", "recover_pending"): 1,
     ("lease.py", "inspect"): 1, ("background.py", "process_trash_queue"): 1,
@@ -96,7 +97,7 @@ REMOTE_SITES = collections.Counter({
 DEADLINE_SITES = collections.Counter({
     ("store.py", "_run"): 1,                                                   # ① (names the phase on the deadline's `op`)
     ("background.py", "start"): 1,                                             # ⑤ (inline run: a deadline is DEADLINE; a limit never gets here)
-    ("cache.py", "push"): 1,                                                   # ⑥ (lock wait: only a deadline has a holder)
+    ("cache.py", "wait_upload_lock"): 1,                                       # ⑥ (lock wait: only a deadline has a holder; #874 moved it out of `push`)
     ("lease.py", "_look"): 1,                                                  # ⑭ (C-40: a deadline is `unverified`, a limit goes on)
     ("lease_cli.py", "main"): 1,                                               # ⑰ (a deadline is 11; a limit is answered per id, C-74)
 })
@@ -134,7 +135,7 @@ def _handlers() -> list[tuple[str, str, str, bool]]:
 
 def test_c70_the_table_covers_every_handler_and_none_is_missing():
     handlers = _handlers()
-    assert len(handlers) == 53 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())
+    assert len(handlers) == 54 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())
 
 
 def test_c70_every_converted_site_catches_the_base_and_every_other_site_is_unchanged():
@@ -149,10 +150,10 @@ def test_c70_the_counts_are_29_plus_the_new_pure_ones_and_the_own_handling_ones(
     handlers = _handlers()
     pure = [h for h in handlers if h[2] == "RemoteStop" and h[3]]
     own = [h for h in handlers if h[2] == "RemoteStop" and not h[3]]
-    assert len(pure) == 32, pure                          # the 29 of C1b, `fork_ops`, `migrate._listing` and #824's `refresh_one`
+    assert len(pure) == 33, pure                          # the 29 of C1b, `fork_ops`, `migrate._listing`, #824's `refresh_one` and #874's `drain.run`
     by_module = collections.Counter(m for m, *_ in pure)
     assert by_module == {"store.py": 20, "cache.py": 4, "cli.py": 4, "lease.py": 1, "background.py": 1,
-                         "fork_ops.py": 1, "migrate.py": 1}
+                         "fork_ops.py": 1, "migrate.py": 1, "drain.py": 1}
     assert sorted((m, f) for m, f, *_ in own) == sorted([
         ("cli.py", "recover_pending"), ("store.py", "_confirm_missing"), ("store.py", "_sync_round"),
         ("store.py", "_upload_batch"), ("cli.py", "_presync"), ("cli.py", "cmd_import"), ("cli.py", "_import_into_session"),
@@ -948,7 +949,7 @@ def _(c, stop):
     assert ulid in store.outbox_ulids(c.paths)
 
 
-@row("kept: cache.push#0 (lock wait) (⑥)", only=("deadline",))
+@row("kept: cache.wait_upload_lock#0 (lock wait) (⑥)", only=("deadline",))
 def _(c, stop):
     c.paths.state.mkdir(parents=True, exist_ok=True)
     held = store.hold_upload_lock(c.paths)
@@ -962,6 +963,22 @@ def _(c, stop):
         assert caught.value.holder is not None                              # only a deadline has a lock holder to name
     finally:
         held.close()
+
+
+@row("drain.run#0 (re-raise before the error capture)")
+def _(c, stop):
+    """#874: `background.run` lets any stop out; `drain.run` must not turn it into a `Result` or an error line."""
+    from agora import deadline as dl, drain
+    ulid, _ = _seg_stage(c.paths, data_of(1))
+    c.mp.setattr(background, "run", boom(stop))
+    with raises_that_very_stop(stop) as caught:
+        drain.run(c.paths, deadline=dl.Deadline(60))
+    assert caught.value is stop
+    lock = store.hold_upload_lock(c.paths)
+    assert lock is not None                                                  # the upload lock was let go
+    lock.close()
+    assert ulid in store.outbox_ulids(c.paths)
+    assert "[agora]" not in c.capsys.readouterr().err                        # not said as an ordinary failure
 
 
 def _site_of(name: str) -> tuple[str, str]:

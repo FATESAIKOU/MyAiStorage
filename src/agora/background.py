@@ -171,7 +171,7 @@ def process_trash_queue(paths: store.Paths, drive: store.Drive) -> None:
 
 
 def run(paths: store.Paths | None = None, *, notices: bool = False,
-        deadline: Deadline | None = None) -> int:
+        deadline: Deadline | None = None, lock=None) -> int:
     """Upload and delete until there is nothing left, then look once more.
 
     `notices` says who is watching: the detached process writes its own words to
@@ -181,6 +181,10 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
     `deadline` (#744 C-22) is the foreground caller's budget for an inline run: it is handed to
     the `Drive`, and when it runs out `DeadlineExceeded` leaves `run` with the lock let go and
     every unfinished entry still in the outbox. The detached uploader never passes one.
+
+    `lock` (#874) is an upload lock the caller already holds (`push --all` waited for it): the first
+    round works under it instead of taking one without blocking, and `run` lets it go with the rest.
+    Later rounds take their own, as always.
     """
     paths = paths or store.Paths.from_env()
     print("[agora] 背景上傳開始", file=sys.stderr, flush=True)
@@ -188,10 +192,12 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
         print(bad, file=sys.stderr, flush=True)
     held = True       # F1: a run that never got the lock has no "剩下" to report
     limited = False
+    given = lock          # not the loop's variable: a closed lock must never be handed to a second round
     while True:
         if notices:
             _give_way_to_reads(paths)       # C-36: only the detached uploader; inline and push are in someone's way already
-        lock = store.hold_upload_lock(paths)
+        lock = given if given is not None else store.hold_upload_lock(paths)
+        given = None
         if lock is None:
             # P8 / T7 F1: not a run of our own, so no start/finish pair that reads like
             # one - the holder looks again before it lets go, so ours is its.
