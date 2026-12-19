@@ -1,6 +1,6 @@
 # 873：`--strict` 期限用完的提示；warm 進行中一般 `search` 用本機索引
 
-狀態：設計 v1（作者模式，架構師親寫；待非作者審查者照架構清單審，PMO 向本人說明）。
+狀態：設計 v1.1（PM 已於 12-19 決定 J-1～J-3；加原型驗證結果；作者模式，架構師親寫；待非作者審查者照架構清單審，PMO 向本人說明）。
 基於 main b9cea663 的讀碼。F 設計 v1.1（`835-snapshot.md` §2.6，commit 19bed3e6，未 push）的 C-835-17～19 在此重寫成 C-873-1～7。未讀真資料、未連 Drive、未碰 MLP repo。
 
 ## 0. 結論與判斷點
@@ -8,10 +8,10 @@
 1. **(3) 不讀 warm 狀態檔，也不靠環境變數或「索引存在且 last-sync 不存在」。** 用**既有**的 `inflight`（#744 C-57）：讓非節流的同步輪（warm 的 `search --strict` 就是）在進行中也持有 state 目錄的 flock；節流的一般 `search` 本來就看到 `busy` 就立刻用本機索引。agora 不需要知道 warm 是什麼，MLP 零配合。
 2. (2) 只在 `_main` 的 `RemoteStop` 處理多印一行；marker、exit 碼、stdout 不變。
 3. (1) 只加測試。
-4. 判斷點（請 PM 逐條決定）：
-   - **J-1** 範圍：非節流輪都持有 `inflight`（`pull`、`show`、寫回前置、`search --strict` 進行中，同機的一般 `search` 都改用本機索引），不只 warm。我建議接受（見 §3.2）。
-   - **J-2** 提示 (2) 也涵蓋 exit 12（限流）。建議是：`--no-sync` 在限流時同樣有用。
-   - **J-3** warm 剛開始、索引還空時，一般 `search` 會立刻回「0 列」。建議只靠既有那一行 stderr 說明，不另加訊息（§2.3、R-1）。
+4. 判斷點（**PM 已決定（12-19）：J-1、J-2、J-3 都照建議**）：
+   - **J-1（PM 已決定（12-19）：接受）** 範圍：非節流輪都持有 `inflight`（`pull`、`show`、寫回前置、`search --strict` 進行中，同機的一般 `search` 都改用本機索引），不只 warm。我建議接受（見 §3.2）。
+   - **J-2（PM 已決定（12-19）：接受）** 提示 (2) 也涵蓋 exit 12（限流）。建議是：`--no-sync` 在限流時同樣有用。
+   - **J-3（PM 已決定（12-19）：接受，不另加提示）** warm 剛開始、索引還空時，一般 `search` 會立刻回「0 列」。建議只靠既有那一行 stderr 說明，不另加訊息（§2.3、R-1）。
 
 ## 1. 現況（讀碼，main b9cea663）
 
@@ -88,7 +88,7 @@
 ## 3. 風險與未決
 
 - 3.1 **R-1（J-3）**：空索引回 0 列，agent 可能誤以為沒有 session。只靠既有 stderr 行。由 PM 決定。
-- 3.2 **R-2（J-1）範圍**：非節流輪進行中，同機的一般 `search`、`_sync_for` 的第一段（節流的 presync）都會用本機索引。`_sync_for` 在 id 不認得時仍會再跑一輪非節流的完整同步（`cli.py:434-435`），所以不會誤報「找不到」；`cli.py:429-436` 以外的節流呼叫者只有 `sync_child.py:34`（背景同步，短路是想要的）。**要確認**：PR 跑全測試，看 `test_list_singleflight_744.py`、`test_inflight_744.py` 是否仍綠（我預期 `test_c57_only_throttled_rounds_take_part`、`..._cold_machine_...` 仍綠；未實跑）。
+- 3.2 **R-2（J-1）範圍**：非節流輪進行中，同機的一般 `search`、`_sync_for` 的第一段（節流的 presync）都會用本機索引。`_sync_for` 在 id 不認得時仍會再跑一輪非節流的完整同步（`cli.py:434-435`），所以不會誤報「找不到」；`cli.py:429-436` 以外的節流呼叫者只有 `sync_child.py:34`（背景同步，短路是想要的）。**原型驗證（12-19，架構師）**：在 main b9cea663 的一份副本（用完已刪）只改 `store.sync` 那段（非節流輪先 `mkdir` state、一律 `inflight.hold`、只有節流輪遇 `busy` 才短路），實跑：`test_list_singleflight_744.py`＋`test_inflight_744.py` 29 passed；`test_search_stale_611.py`＋`test_deadline_regression_744.py`＋`test_cli_sync.py` 104 passed。含 `test_c57_only_throttled_rounds_take_part` 與 `test_c57_a_cold_machine_...`，都沒改測試就綠。**仍未驗**：C-873-5 的兩行程情形（子行程停在 `lsjson` 時另一行程的一般 `search` 在 5 秒內回）、`kick_uploader` 子行程不繼承鎖（3.3）、`cli.py` 提示那 4 行（原型沒改 cli）、全套測試；這些由 PR 的測試驗。
 - 3.3 `kick_uploader` 起的子行程不繼承 flock fd（`os.open` 預設不可繼承，PEP 446）；PR 要用測試釘住（C-873-6）。
 - 3.4 state 目錄由非節流輪建立：新機上 `agora search --strict` 之前 state 目錄可能不存在；建立它是 `last-sync` 本來也要做的事（`write_atomic`），只是提早。
 - 3.5 #744 C-57 的文字（「只有節流的輪參加」）要改成「非節流的輪持有、不短路」；歸 PM 在收尾處理 spec（§6）。
