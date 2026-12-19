@@ -1,8 +1,24 @@
-# #874 把本機還沒送到 Drive 的全部推完：`agora push session --all`（設計 v1.1）
+# #874 把本機還沒送到 Drive 的全部推完：`agora push session --all`（設計 v1.2）
 
 - 工單：MyAiStorage#874（d；新公開介面，架構師必經）。需求來源：MLP#2913 設計 §3.4 的 D-A1（G4：同一台 worker 重建時，在 stop 舊容器之前先把它的 outbox 送完）。
-- 模式：**作者模式**（架構師 claude-opus-5-5 親寫）。v1 在 2026-12-19 寫成（da6a30d5），經非作者審查 `REVIEW-874.md`（anthropic/claude-sonnet-5-5，結論「要修」：中 6、低 7）；本版 v1.1 逐條修正，要再送非作者複審。
+- 模式：**作者模式**（架構師 claude-opus-5-5 親寫）。v1 在 2026-12-19 寫成（da6a30d5），經非作者審查 `REVIEW-874.md`（anthropic/claude-sonnet-5-5，結論「要修」：中 6、低 7）；v1.1（50901322）經非作者複審 `REVIEW-874-2.md`（同一審查者模型、全新 session，結論「要修」：中 2、低 8；上一輪的中 1～6、低 1～7 判定已修對）；本版 v1.2 逐條修正，只改文件。
 - 標示：「讀碼」附 `path:line`（main 1677652a）；「推論」是讀碼推出、沒有跑過；「未驗」是沒有證據。契約編號 C-874-n、決定編號 D-874-n 是本單自己的。
+
+## v1.1 → v1.2 修了什麼（REVIEW-874-2）
+
+| 審查編號 | 修正 | 位置 |
+|---|---|---|
+| 中-1 | 抽出 `cache.wait_upload_lock` 與 `drain.run` 的 `except RemoteStop: raise` 會讓 `test_remote_stop_sites_744.py` 的站點表轉紅。§3.4 改列出這張表要**新增或改名**的每一處（站點改名 1、新增站點 1、計數 53→54、32→33、`by_module` 加 `drain.py`、新增 1 列，並把 1 列改名），也寫明為什麼這是登記、不是放寬；§12 的「其他既有測試一律不改」改成列出清單 | §3.4、§6、§12 |
+| 中-2 | `push session --all agora:X`（id 在旗標之後）在本 worker 的 CPython 3.12.3 上，argparse 就以 exit 2 結束，stdout 空，根本走不到標記那一步。C-874-1 改成：id 在前的寫法是 exit 1 加一行；id 在後的寫法取決於 Python 版本，契約不釘。§3.2 舉這個例子，並說明對 MLP 的意義 | §3.1 第 2 步、§3.2、C-874-1 |
+| 低-1 | `test_push_deadline_777.py:64,499` monkeypatch 的是 `store.hold_upload_lock`（加上 `:65` 的 `upload_holder_snapshot`），不是 `acquire_upload_lock_nb`。1b：`run(lock=)` 用完第一圈後要把交進來的鎖設回 None，不能拿參數當迴圈變數 | §3.5、§2 |
+| 低-2 | src 重估為約 125 行（`cli` 約 55） | §0、§6 |
+| 低-3 | 標記時**先標記、緊接著**就裝 `_terminate_push`（不用等到 `cli.py:4250`）。順序不能反過來 | §3.1 第 1 步 |
+| 低-4 | README 補一句：`--all` 回 exit 0 時，不必理會 stderr 的 `agora-uploader-owner` marker | §3.3、C-874-14 |
+| 低-5 | C-874-2 的改壞點改成新設計裡做得到的：拿掉 `background.py:204` 的 `restore_done`，或讓 drain 不呼叫 `background.run` | C-874-2 |
+| 低-6 | 只對 `trash-queue` 過濾 ULID 形狀；outbox、`pending`、兩個 `.bad` 不論名字都算 | §3.2、C-874-8 |
+| 低-7 | README 補一句：11／12 時 `remaining` 裡可能有 `.bad` 這類不會自己變好的項目 | §3.3 |
+| 低-8 | 照 `cache.push` 的寫法，`held = None` 之後把等鎖也放進 `try` | §3.1 第 5 步 |
+| 精簡 | 刪掉 `_DRAIN.done`：收尾在最外層 `finally`，本來就只會跑一次 | §3.1 第 7 步 |
 
 ## v1 → v1.1 修了什麼
 
@@ -26,13 +42,13 @@
 
 ## 0. 一頁摘要
 
-- **介面**：`agora push session --all`，不能帶 id、`--not-exist-upload`、`--local-only`、`--remote`、`--json`。前置沿用 push 的（補存中斷的接續、`AGORA_PUSH_DEADLINE_SECONDS`、SIGTERM、11／12 的 marker）。
+- **介面**：`agora push session --all`，不能帶 id、`--not-exist-upload`、`--local-only`、`--remote`、`--json`。id 寫在 `--all` 後面時，視 Python 版本，argparse 可能直接以 exit 2 結束、stdout 空（§3.2）。前置沿用 push 的（補存中斷的接續、`AGORA_PUSH_DEADLINE_SECONDS`、SIGTERM、11／12 的 marker）。
 - **做什麼**：
   1. 在期限內**等**上傳鎖，等法和 push 是同一段（`cache.wait_upload_lock`）。
   2. 拿到鎖後，把鎖交給 `background.run(paths, deadline=, lock=held)`，跑背景上傳器原本那套：`restore_done`，再反覆整批送 outbox 和垃圾桶佇列，直到送完或沒有進展。
   3. 由新模組 `drain.py` 分類結果。
 - **stdout**：`parse_args` 一成功、只要是 `push --all`，就**恰好一行** `{"remaining": n}`。
-  - `n` 是下面這些 ULID 的聯集：outbox（含殘骸）、待移垃圾桶、中斷的接續、`outbox/.bad`、`pending/.bad`。
+  - `n` 是下面這些名字的聯集：outbox（含殘骸）、待移垃圾桶（只算 ULID 形狀的名字）、中斷的接續、`outbox/.bad`、`pending/.bad`。
   - 數不出來時 `n` 是 `null`。
 - **exit**：`0 ⇔ remaining == 0`（唯一例外是 exit 1 的輸入錯）。還有剩的時候，依序判斷：11 期限 → 12 限流 → 13 離線 → 8／7 租約 → 2 錯誤 → 3。
 - **capabilities**：`cli.push_all_flag: true`；`capabilities.version` 從 18 升到 19（測試只能寫 `>=`）。
@@ -41,7 +57,7 @@
   - 別人持有的有效租約：7，條目留在原處。
   - 別人的租約已過期：drain 會用錯的身分接管它。
   - 所以 `docker exec` 要用 worker 使用者，並帶和 sidecar 相同的 `AGORA_LEASE_OWNER`／`AGORA_LEASE_HOST`／`AGORA_*` 路徑變數（D-874-3）。
-- **規模**：一個 PR。src 約 105 行：`drain.py` 約 60、`cli` 約 35、`cache` 淨約 5、`background` 約 3、`fingerprint` 2。另有 README 約 20 行、測試約 300～350 行，既有測試要改 1 處。
+- **規模**：一個 PR。src 約 125 行：`drain.py` 約 60、`cli` 約 55、`cache` 淨約 5、`background` 約 3、`fingerprint` 2。另有 README 約 25 行、測試約 300～350 行。既有測試要改 2 個檔：`CLI_CAPS`，以及 `test_remote_stop_sites_744.py` 的站點表（§3.4）。
 
 ## 1. 現況（讀碼）
 
@@ -94,7 +110,7 @@
 | `drain.py`（新） | `run(paths, *, deadline) -> Result`、`remaining(paths) -> int \| None`、`exit_after(rc, n) -> int` | 等鎖並送出，交給 `background.run`；分類（11／12 用丟例外表示，其餘回傳）；唯讀計數；套用 ⇔ 規則 | 不印 stdout，不印租約 marker（那是 `cli._lease_exit` 的工作，D-69a），不碰 `signal` |
 | `cli.py` | `--all` 旗標與檢查；`_main` 在 `parse_args` 之後立刻標記；`cmd_push` 在 `--all` 時呼叫 `_drain`（把 `Result` 轉成結束碼，必要時呼叫 `_lease_exit`）；`main()` 的收尾；`_terminate_push` 加一個「收尾中只忽略」的判斷 | 指令介面、stdout、結束碼、SIGTERM | 不等鎖、不碰 Drive |
 | `cache.py` | 把 `push` 裡的等鎖迴圈抽成公開的 `wait_upload_lock(paths, drive, deadline)`；`push` 改呼叫它，行為不變 | 等鎖（push 與 drain 共用） | — |
-| `background.py` | `run(paths=None, *, notices=False, deadline=None, lock=None)`：第一圈用 `lock`（給了的話），之後各圈照舊自己拿 | 送出迴圈仍只有一份 | 不等鎖 |
+| `background.py` | `run(paths=None, *, notices=False, deadline=None, lock=None)`：第一圈用 `lock`（給了的話），用完就把它設成 None，之後各圈照舊自己拿。不能把參數直接當迴圈變數用 `lock or hold_upload_lock(...)`：`_UploadLock` 永遠為真，第二圈會拿到已關閉的鎖（低-1b） | 送出迴圈仍只有一份 | 不等鎖 |
 | `fingerprint.py` | `cli.push_all_flag: True`，version 升到 19 | 宣告能力 | — |
 | README | `push session --all` 一節 | 呼叫方要知道的事 | — |
 
@@ -110,18 +126,19 @@ agora push session --all
 
 1. **標記**：`parse_args` 一回來（在 `--local-only`／`--remote` 早退之前，`cli.py:4175-4181`），只要 `args.action == "push" and args.all`：
    - 記下 `_DRAIN.paths = store.Paths.from_env()`；
-   - 保存原本的 `sys.stdout`，把 `sys.stdout` 換成 `sys.stderr`。
+   - 保存原本的 `sys.stdout`，把 `sys.stdout` 換成 `sys.stderr`；
+   - **緊接著**在主執行緒裝上 `_terminate_push`（低-3）。`_main` 在 `cli.py:4250` 對 push 會再裝一次，沒有影響。順序一定是**先標記、後裝 handler**：反過來的話，TERM 落在兩者之間會一行都沒印（審查 S1 模擬過）。標記之前收到的 TERM 照預設行為處理，這時還沒做任何 IO，stdout 是空的，呼叫方要當成 `null`。
 
    之後不論怎麼結束，都會走 §3.1 的收尾。
 2. **輸入檢查**（任何 IO 之前；不符就 exit 1；rclone 0 次）：
-   - `push --all` 帶了 id、`--not-exist-upload`、`--local-only`、`--remote` 或 `--json`，或型態不是 `session`，或 `AGORA_PUSH_DEADLINE_SECONDS` 不合法：exit 1，stdout 照樣印那一行。
+   - `push --all` 帶了 id（argparse 收得下的寫法，例如 `push session agora:X --all`）、`--not-exist-upload`、`--local-only`、`--remote` 或 `--json`，或型態不是 `session`，或 `AGORA_PUSH_DEADLINE_SECONDS` 不合法：exit 1，stdout 照樣印那一行。
+   - `push session --all agora:X`（id 在旗標後面）：在本 worker 的 CPython 3.12.3 上，`parse_args` 就丟 `unrecognized arguments`、exit 2，stdout 空，不會走到第 1 步（審查中-2 實測；本作者也用同一個直譯器重現了）。推論：較新的 3.12.x 修補版（CI 用的 `python-version: "3.12"`）可能接受這種寫法，那就會走 exit 1 加一行；沒有驗過。
    - 其他動作帶 `--all`：exit 1，印 `[agora] <動作> 不吃 --all（只有 push 吃）`。這種情況不是 drain，所以 stdout 是空的。
 3. **state 不存在**：`paths.state` 不是目錄時，印 `[agora] state 目錄不存在：<路徑>（push --all 不建立它…）`，回 2。不建立任何目錄。
 4. **前置**：沿用 push 原有的（SIGTERM、期限、`recover_pending`）。
 5. **`drain.run(paths, deadline=)`**：
    - 先記 `since = int(store.now())`，建 `Drive(paths, deadline=deadline)`。
-   - `held = cache.wait_upload_lock(paths, drive, deadline)`。等不到時丟 `DeadlineExceeded`，並帶上 `holder`。
-   - 在 `try` 裡跑 `background.run(paths, deadline=deadline, lock=held)`，`finally` 裡 `held.close()`。
+   - 照 `cache.push` 的寫法（低-8）：`held = None`，然後 `try: held = cache.wait_upload_lock(paths, drive, deadline); background.run(paths, deadline=deadline, lock=held)`，`finally: if held is not None: held.close()`。等不到鎖時丟 `DeadlineExceeded`，並帶上 `holder`。
    - 非 `RemoteStop` 的 `StoreError` 在這裡接住，印 `[agora] <訊息>`，記成 `Result.error`。`RemoteStop` 照常往外丟。
 6. **分類**（`drain.run` 的最後一步；`left = unsent(paths)`，定義見 §3.2）：
    1. `left` 是空的：回 `Result(left=∅)`。
@@ -148,8 +165,7 @@ agora push session --all
        except store.PushTerminated:                        # TERM 落在上面 finally 設旗標之前
            rc = 128 + signal.SIGTERM
        finally:
-           if _DRAIN.paths is not None and not _DRAIN.done:
-               _DRAIN.done = True
+           if _DRAIN.paths is not None:                    # 最外層 finally：只會跑一次（v1.2 刪掉 _DRAIN.done）
                n = drain.remaining(_DRAIN.paths)
                _DRAIN.stdout.write(json.dumps({"remaining": n}) + "\n"); _DRAIN.stdout.flush()
                sys.stdout = _DRAIN.stdout
@@ -174,16 +190,16 @@ agora push session --all
 
 - 只要第 1 步標記過，stdout 就**恰好一行**：`{"remaining": <n>}\n`，用 `json.dumps` 產生。物件只有 `remaining` 一個鍵；以後只會往後加鍵、不會改名。
 - `n = len(drain.unsent(paths))`，計算方式：
-  - 取下面五個來源的聯集，**每個名字都要符合 `store._ULID_NAME`**（低-4）：
-    - `outbox_folders(paths)` 的鍵（`outbox/<U>`、`.old-`、`.done-`、F1 的 `.tmp-`）
-    - `queued_for_trash(paths)`
-    - `pending/<U>.json` 的檔名主幹
-    - `outbox/.bad/<U>`
-    - `pending/.bad/<U>.json` 的檔名主幹
+  - 取下面五個來源的名字的聯集：
+    - `outbox_folders(paths)` 的鍵（`outbox/<U>`、`.old-`、`.done-`、F1 的 `.tmp-`），**不論名字**：`outbox_ulids` 本來就收任何非點開頭的資料夾（`store.py:1754`）
+    - `queued_for_trash(paths)`，**只算符合 `store._ULID_NAME` 的**：這是唯一不過濾檔名的來源（`store.py:1548-1550`），也只有它會被雜檔撐大（v1.1 低-4；v1.2 依 REVIEW-874-2 低-6 縮小到這一處）
+    - `pending/*.json` 的檔名主幹，不論名字（`recover_pending` 也是用 `*.json` 去找）
+    - `outbox/.bad/` 底下每一項，不論名字（`quarantine` 用的是原本的名字）
+    - `pending/.bad/` 底下每一項，去掉 `.json` 後的名字，不論名字
   - 全程唯讀：不改名、不取鎖。
 - `n` 是 `null` 的情況：`paths.state` 不是目錄，或讀上面任一處時丟出 `OSError`。
 - `.bad` 會算進去（中-1）：`.bad` 裡可能是唯一的副本，而 G4 會把整個 state 丟掉；drain 自己也可能把條目搬進 `.bad`（`store.py:3498`）。所以 `.bad` 非空時，drain 不會回 0，要由人處理：把內容取出、確認之後刪掉 `.bad` 裡那一份，再 drain 一次。另外在 stderr 補印既有的 `bad_count` 那一行。
-- argparse 本身判定的用法錯（exit 2）stdout 是空的，呼叫方要把它當成 `null`。
+- argparse 本身判定的用法錯（exit 2）stdout 是空的，呼叫方要把它當成 `null`。例如 `push session --all agora:X`（中-2，§3.1 第 2 步）。對 MLP 的意義：MLP 固定只下 `push session --all`，不帶 id，所以不會碰到這種情況；就算碰到，`stdout 空`＋非 0 等於「沒有 drain、數不出來」，照「非 0 不刪舊容器」處理就好。
 
 ### 3.3 結束碼
 
@@ -200,6 +216,8 @@ agora push session --all
 | 143 | 被 SIGTERM，而且還有剩 | 正數 | — |
 
 - `0 ⇔ remaining == 0` 除了 exit 1 都成立，由收尾強制。
+- **exit 0 時不必看 stderr 的 marker**（低-4）：補存時如果碰到別的 owner 的背景上傳器，`_owner_mismatch_exit` 會照樣印 `agora-uploader-owner` 與 JSON `owner-mismatch`，但收尾在它之後，全部送完就回 0。README 要寫明。
+- **11／12 不代表重試一定會好**（低-7）：分類先看期限與限流，所以 `remaining` 裡可能還有 `.bad`、F1 殘骸這類重試也不會消失的項目。README 要寫明：重試之後如果變成 3，就交給人處理。
 - 為什麼 13 不印 marker：`push <id>` 是逐個 id 判定離線，能帶 rc；`--all` 的離線是整批層級的事實（`outbox-errors.json`），沒有每個 id 的 rc。MLP 指名要 13，所以 `--all` 回 13；`push <id>` 仍然回 2，不變。
 
 ### 3.4 capabilities
@@ -208,11 +226,20 @@ agora push session --all
 - **必須修改的既有測試**（中-3）：在 `tests/unit/test_import_session_826.py` 的 `CLI_CAPS`（`:1181-1189`）加上 `"push_all_flag": True`。
   - **不要**把那行斷言改成子集比對。#826 C-13 的用意是「除了 `import_session_flag`，其他鍵不得被意外改動」，精確比對正是為了抓到這一點；加鍵是本單有意的改動，應該寫進預期值，而不是放寬檢查。
   - 這是既有的債：每個新增的 `cli` 鍵都要改這一處。本單不清這筆債。
+- **必須修改的既有測試，之二**（REVIEW-874-2 中-1）：`tests/unit/test_remote_stop_sites_744.py`。這個測試用 AST 掃描，依「`except` 所在的函式名」登記每一個 `RemoteStop`／`DeadlineExceeded` 的處理站點，用意是「新增或搬動的攔截一定要登記」（同檔 `test_c70_no_broad_…` 的說明）。本單會搬動一個站點、新增一個站點，所以要同步登記：
+  1. `DEADLINE_SITES`：`("cache.py", "push"): 1` 改名為 `("cache.py", "wait_upload_lock"): 1`（⑥ 等鎖，搬家）。
+  2. 列名 `"kept: cache.push#0 (lock wait) (⑥)"`（`:951`）改成 `"kept: cache.wait_upload_lock#0 (lock wait) (⑥)"`。列的內容可以照舊經 `cache.push` 觸發，`holder` 的斷言不動。
+  3. `REMOTE_SITES`：新增 `("drain.py", "run"): 1`。`drain.run` 在 `except StoreError` 前面有一個純的 `except store.RemoteStop: raise`。
+  4. 計數：`test_c70_the_table_covers_every_handler…` 的 `53` 改成 `54`；`test_c70_the_counts_are_29_plus…` 的 `len(pure) == 32` 改成 `33`，`by_module` 加 `"drain.py": 1`。
+  5. 新增一列 `@row("drain.run#0 (re-raise before the error capture)")`：讓 `background.run` 丟出 stop，斷言它原樣穿過 `drain.run`，鎖已放掉，條目還在。`test_c70_there_is_a_row_for_every_converted_site…` 會要求新站點至少有一列。
+  6. `REVIEWED_BROAD` **不動**：`drain.run` 的寬 `except StoreError` 前面有 `RemoteStop`，算有守門（`test_c70_no_broad_…` 的規則）。
+  - 這些都是**登記**，不是放寬：計數照樣是精確值，新站點也照樣要有一列實跑的測試。**不得**把精確計數改成 `>=`，也不得刪掉任何一列。PR 描述要附上不改時的紅燈輸出（審查 M1、M2 的輸出可以當作參考）。
+  - 若不想動這張表，另一個做法是 `drain` 自己帶一份約 10 行的等鎖碼、不抽出。這樣會有兩份等鎖碼，**不採用**（S 原則；審查也建議抽出並登記）。
 
 ### 3.5 相容性
 
 - 不帶 `--all` 的 `push`、其他指令、背景上傳器（`run` 沒給 `lock` 時）：行為與輸出都不變。D-777-1 照舊。
-- `cache.wait_upload_lock` 內部要照原樣經 `store.acquire_upload_lock_nb`、`store.upload_holder_snapshot` 呼叫，因為 `test_push_deadline_777.py:64,499` 會 monkeypatch `store` 上的這兩個名字。
+- `cache.wait_upload_lock` 內部要照原樣經 `store.acquire_upload_lock_nb`（它在 `store` 裡呼叫 `store.hold_upload_lock`）與 `store.upload_holder_snapshot` 呼叫。原因是 `test_push_deadline_777.py:64,499` 會 monkeypatch `store.hold_upload_lock`，`:65` 會用到 `store.upload_holder_snapshot`（低-1；v1.1 把 patch 的對象寫錯了）。
 
 ## 4. 依賴方向
 
@@ -239,10 +266,10 @@ agora push session --all
   - 新的 marker、狀態檔、環境變數。
 - **重用的**：`cache.push` 的等鎖迴圈、`background.run` 整段、`store.outbox_folders`／`queued_for_trash`、`outbox_errors.read`、`cli._lease_exit`、`remote_exit.emit`、`store._deadline_error`、`store.rate_hold`、`_main` 的前置。
 - **估計行數**（低-7 重估）：
-  - src 約 105：`drain.py` 約 60、`cli` 約 35、`cache` 淨約 5、`background` 約 3、`fingerprint` 2。
-  - README 約 20。
-  - 測試約 300～350。
-  - 既有測試要改 1 處（`CLI_CAPS`）。
+  - src 約 125（低-2 重估）：`drain.py` 約 60；`cli` 約 55（`main` 淨增約 14、`_DRAIN` 狀態約 10、輸入檢查約 12、`_drain` 約 12、`_terminate_push` 約 3、旗標 2）；`cache` 淨約 5；`background` 約 3；`fingerprint` 2。
+  - README 約 25。
+  - 測試約 300～350，另有既有測試的登記改動約 25 行。
+  - 既有測試要改 2 個檔（§3.4）：`CLI_CAPS`，以及 `test_remote_stop_sites_744.py`。
 - **更小的案（零程式）**：先 `outbox status --json`，再 `push session <全部 id>`。沒選，原因：
   - 垃圾桶佇列不會被處理；
   - 兩個指令之間有競態；
@@ -320,13 +347,14 @@ agora push session --all
 每條都要有測試。「改壞點」是指改壞實作時，這條測試必須轉紅。
 
 - **C-874-1（輸入）**：
-  - `push session --all agora:X`、`--all --not-exist-upload`、`--all --local-only`、`--all --remote`、`--all --json`、`AGORA_PUSH_DEADLINE_SECONDS=abc`：都是 exit 1、rclone 0 次、stdout 恰一行 `{"remaining": <n>}`。
+  - `push session agora:X --all`（id 在前）、`push session --all --not-exist-upload`、`--all --local-only`、`--all --remote`、`--all --json`、`AGORA_PUSH_DEADLINE_SECONDS=abc`：都是 exit 1、rclone 0 次、stdout 恰一行 `{"remaining": <n>}`。
   - `search session --all`：exit 1，stdout 空。
+  - `push session --all agora:X`（id 在後）**不釘結果**，因為 argparse 的行為取決於 Python 修補版：本 worker 的 3.12.3 是 exit 2 加 stdout 空；較新的版本可能走上一格的 exit 1 加一行（推論，未驗）。測試只斷言「exit 不是 0，而且 rclone 0 次」（中-2）。
   - 改壞點：標記放在 `--local-only` 早退之後；拿掉 id 檢查。
 - **C-874-2（全推）**：
   - 情境：outbox 有 17 筆，其中一筆是 `.done-<U>`、一筆只剩 `.old-<U>`。
   - 預期：假 Drive 上 17 筆都在且 md5 相符；exit 0；stdout 正好是 `{"remaining": 0}\n`。
-  - 改壞點：`selected=set()`、不呼叫 `restore_done`。
+  - 改壞點：拿掉 `background.run` 裡的 `store.restore_done(paths)`（`background.py:204`），`.done-` 那一筆就會留下；或讓 drain 不呼叫 `background.run`（低-5）。
 - **C-874-3（等鎖）**：
   - 測試先持有 `upload.lock`、1 秒後放掉：exit 0。
   - 持有超過期限（`AGORA_PUSH_DEADLINE_SECONDS=2`）：exit 11，有 `agora-deadline push budget_seconds=2`，`remaining` 等於筆數。
@@ -353,9 +381,9 @@ agora push session --all
   - 沒有租約、也沒有身分：0。
   - 設定：`AGORA_LEASE_SETTLE=0`，用 `_lease_gate.py`。
 - **C-874-8（`remaining` 的定義）**：
-  - 情境：假 Drive 全部失敗；state 裡有 `outbox/U1`、`.done-U2`、`.tmp-U3`（F1）、垃圾桶佇列 `U4`、`pending/U1.json`（重複）、`pending/U5.json`（持鎖中）、`outbox/.bad/U6`、`pending/.bad/U7.json`、垃圾桶佇列裡的非 ULID 雜檔 `x.tmp`。
-  - 預期：`remaining == 7`；收尾之後 `.old-`／`.done-` 的名字都沒有被改。
-  - 改壞點：用 `waiting_ulids`、不取聯集、不數 `.bad`、不過濾 ULID。
+  - 情境：假 Drive 全部失敗；state 裡有 `outbox/U1`、`.done-U2`、`.tmp-U3`（F1）、垃圾桶佇列 `U4`、`pending/U1.json`（重複）、`pending/U5.json`（持鎖中）、`outbox/.bad/U6`、`pending/.bad/U7.json`、`outbox/.bad/manual-copy`（非 ULID 名字），以及垃圾桶佇列裡的非 ULID 雜檔 `x.tmp`。
+  - 預期：`remaining == 8`（`x.tmp` 不算，`manual-copy` 要算）；收尾之後 `.old-`／`.done-` 的名字都沒有被改。
+  - 改壞點：用 `waiting_ulids`、不取聯集、不數 `.bad`、垃圾桶佇列不過濾、`.bad` 被 ULID 過濾（低-6）。
 - **C-874-9（⇔ 與 owner-mismatch）**：
   - (a) state 空、`drain.run` 被 monkeypatch 成直接丟 `DeadlineExceeded`：exit 0，`remaining` 0。這格允許替換 `drain.run`：測的是收尾的規則，不是 drain 本身。
   - (b) 假 Drive 的 md5 不符，留下 1 筆：exit 3。
@@ -370,8 +398,8 @@ agora push session --all
   - 改壞點：不轉向 stdout；`_terminate_push` 不看 `finishing`。
 - **C-874-11（`null`）**：`AGORA_STATE_DIR` 指到不存在的路徑：exit 2、`{"remaining": null}`、rclone 0 次、那個路徑之後仍不存在。
 - **C-874-12（垃圾桶與補存）**：垃圾桶佇列一筆，加上一筆沒有人持鎖的 pending：都送完，exit 0。
-- **C-874-13（capabilities）**：`cli.push_all_flag is True`、`version >= 19`，`_version_guard` 照過；`CLI_CAPS` 依 §3.4 改法（中-3）。
-- **C-874-14（README）**：寫出指令、§3.3 的表（含 7 要讀 `code`、13 沒有 marker）、stdout 契約、`.bad` 會計入、§7.2 的要求與順序、R-1、R-2。審查時逐項對照。
+- **C-874-13（capabilities 與既有測試的登記）**：`cli.push_all_flag is True`、`version >= 19`，`_version_guard` 照過；`CLI_CAPS` 與 `test_remote_stop_sites_744.py` 依 §3.4 改（前者是中-3，後者是 REVIEW-874-2 中-1），計數仍是精確值，新站點有一列實跑。
+- **C-874-14（README）**：寫出指令、§3.3 的表（含 7 要讀 `code`、13 沒有 marker、exit 0 不看 stderr marker、11／12 時可能有不會自己好的項目）、stdout 契約（含 id 寫在 `--all` 後面時是 argparse 的 exit 2）、`.bad` 會計入、§7.2 的要求與順序、R-1、R-2。審查時逐項對照。
 
 v1 的 C-874-13（背景上傳器不變）與 C-874-14（push 不帶 `--all` 不變）已刪除：它們只是「CI 綠」，不是新契約，見 §12。
 
@@ -387,8 +415,11 @@ v1 的 C-874-13（背景上傳器不變）與 C-874-14（push 不帶 `--all` 不
 ## 12. PR 切分
 
 - **一個 PR**（d）：src、README、測試、capabilities。
-  - PR 描述要列出「必須修改的既有測試：`test_import_session_826.py` 的 `CLI_CAPS` 加 `push_all_flag`」，並附上不改時的紅燈輸出。
-  - 其他既有測試一律不改。如果非改不可，實作者要先回報 PM。
+  - PR 描述要列出必須修改的既有測試，並各附上不改時的紅燈輸出（§3.4）：
+    - `test_import_session_826.py` 的 `CLI_CAPS` 加 `push_all_flag`；
+    - `test_remote_stop_sites_744.py`：站點改名 1、新增站點 1、計數 53→54、32→33、`by_module` 加 `drain.py`、列改名 1、新增列 1。
+  - 除此之外的既有測試一律不改。如果非改不可，實作者要先回報 PM。
+  - 推論：MyCodeQuality 的 Q1 檢查對超過 1000 行的檔案會擋 PR（`.github/workflows/quality.yml` 的註解），`cli.py` 早就超過了，所以本 PR 可能需要架構師審過之後加上 `quality:arch-ok` label。`drain.py` 是新檔，約 60 行。
 - 總圖與決策清單已經隨本設計更新；合併後由架構師把 D-874-1～3 改成「已實作」。
 - **MLP 的 pin**：要包含實作 PR 的 merge commit（目前還沒有；main 1677652a 沒有 `--all`），並以 `cli.push_all_flag` 判斷能不能用。
 
