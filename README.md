@@ -336,6 +336,11 @@ Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時�
 | `~/.cache/agora/` | 鏡像與搜尋索引（含整份原始檔），刪掉也會重建 |
 | `~/.local/state/agora/` | `outbox/`（等著上傳的）、`trash-queue/`（等著移到 Drive 垃圾桶的）、`pending/`（接續中的）、`upload.log`（背景的記錄）、`rate-state.json`（被 Drive 限流的記錄，刪掉就是重設）、`outbox-errors.json`（outbox 裡每一筆最後一次上傳失敗的種類，只給 `agora outbox status` 看）、`*/.bad/`（讀不了的壞檔，每個指令都會提示）——**不要刪** |
 
+**cache 目錄可搬移（穩定契約，#871）**：`AGORA_CACHE_DIR`（預設 `~/.cache/agora/`）整個目錄，在**沒有任何 agora 行程開著它**的時候，可以搬到別處或改名，新位置設成 `AGORA_CACHE_DIR` 就直接能用——不重建索引、不必重下載，第一次同步只補差異。
+- **整個目錄一起搬**：`index.sqlite` 與它的 `index.sqlite-wal`、`index.sqlite-shm` 要一起（行程被 SIGKILL 時，已提交的列可能只在 `-wal` 裡；只搬 `index.sqlite` 會悄悄缺列，或整份被當成空的索引從鏡像重建），`download-staging/` 也要一起（第一次同步只下載差異靠它；沒帶，第一次大量同步就整庫重抓）。用同一個檔案系統的 `mv`／`rename` 最簡單；跨檔案系統就先複製到新位置旁邊，再 `rename`。
+- **state 不必也不該一起搬**：`~/.local/state/agora/`（outbox、租約記號、`last-sync` 等）綁著舊環境的 agent 檔、行程與租約身分；新環境用空的 state。
+- **以後不得往 cache 的檔案內容（含索引）存絕對路徑或主機綁定的東西**（路徑、主機名、容器名、uid）；契約由 `tests/unit/test_cache_movable_871.py` 固定。
+
 ## 測試
 
 ```bash
