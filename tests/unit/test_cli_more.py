@@ -589,7 +589,8 @@ def test_killed_agora_does_not_finish_early(env, capsys, tmp_path, claude_env, m
     work.mkdir()
     lay_fixture(claude_env["home"], work)
     _, parent, _ = run(capsys, "import", "session", "--external-session-id", CL_SID, "--agent", "claude")
-    monkeypatch.setenv("SCRIPT_MODE", "append-sleep-ignore")
+    monkeypatch.setenv("SCRIPT_MODE", "append-sleep-ignore-term")   # the orphan reaper (#229) TERMs it when agora is killed
+    monkeypatch.setenv("AGORA_ORPHAN_GRACE", "120")                  # ... and may not KILL it before the test does
     monkeypatch.setenv("SCRIPT_MARKER", str(claude_env["marker"]))
     proc = cli_child("continue", "session", parent, "--agent", "claude", "--dir", str(work))
     pid = int(wait_marker(claude_env["marker"]).split("pid=")[1].split()[0])
@@ -600,7 +601,7 @@ def test_killed_agora_does_not_finish_early(env, capsys, tmp_path, claude_env, m
     assert len(list(paths().pending.glob("*.json"))) == 1  # still protected
     source = lambda: store.Index(paths()).header(parent.split(":")[1])["agora"]["source"]["session_id"]
     assert source() == CL_SID                               # not finished yet
-    os.kill(pid, signal.SIGTERM)
+    os.kill(pid, signal.SIGKILL)
     wait_gone(pid)          # the lock frees only once the agent is really gone
     run(capsys, "show", "session", parent)
     assert source() != CL_SID
