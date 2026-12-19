@@ -45,7 +45,7 @@
 | A. agora 讀 `~/.local/state/agora-warm/status` | 直接 | **越界**：那是 MLP 的 30-agora 寫的、格式與路徑不是 agora 的契約；agora 要認識 `warming`／`failed`／`interrupted`，MLP 一改就壞；非 MLP 環境永遠沒有檔案；狀態在 warm 被 SIGKILL 時會卡在 `warming`（trap 擋不到 KILL），一般 `search` 就永遠不同步 | 不採 |
 | B. MLP 在 warm 時設環境變數／旗標 | 邊界乾淨 | warm 是背景 hook，**agent 的環境不繼承它的環境變數**（sidecar 開 agent）；要 MLP 改 sidecar 與 agent 啟動；也要改 `search` 的旗標面 | 不採 |
 | C. 「索引存在且 `last-sync` 不存在」 | 不用外部資訊 | 把「從來沒同步成功過」都當成「有人在同步」：使用者第一次一般 `search` 永遠不同步，`last-sync` 永遠寫不出來 → **鎖死** | 不採 |
-| **D. `inflight`：有別的行程**正在列 Drive** | 直接觀察事實，行程死了鎖就釋放（不會卡）；agora 自己的機制（#744 C-57），MLP 零配合；warm 以外的長輪（`pull`、`show`）也一併受益 | 非節流輪要先建 state 目錄；範圍變成「所有非節流輪」（J-1） | **採用** |
+| **D. `inflight`：有別的行程正在列 Drive** | 直接觀察事實，行程死了鎖就釋放（不會卡）；agora 自己的機制（#744 C-57），MLP 零配合；warm 以外的長輪（`pull`、`show`）也一併受益 | 非節流輪要先建 state 目錄；範圍變成「所有非節流輪」（J-1） | **採用** |
 
 ### 2.3 (3) 行為
 
