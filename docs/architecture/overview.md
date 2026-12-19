@@ -40,8 +40,8 @@
 | `agents/claude_raw.py`（#342） | 185 | claude raw 封包格式：`FORMAT`、`_pack_raw`／`_unpack_raw`、`_RAW_HEAD`／`_AUX_SEP`、aux 串流編碼 `_iter_aux`、`_aux_files`、`PackedRaw` |
 | `agents/opencode.py` | 1648 | opencode adapter |
 | `agents/agy*.py` | 339＋363＋165＋582＋592 | agy adapter，分成 agy／agy_store／agy_wire／agy_restore／agy_summaries |
-| `src/memrecall/*`（#738，設計提案、未實作） | 待 PR-1 之後補 | 獨立套件（與 `aicomm` 同類）：`agora_cli`（唯讀子行程包裝）、`store`（SQLite 圖索引）、`indexer`、`graph`（E1～E4）、`retrieve`、`cli`；`scope`（#833：`index` 的範圍解析與成員判斷，純函式）；不 import `agora` |
-| `skills/session-recall/SKILL.md`（#738，設計提案） | — | agent 的固定檢索步驟（技能文件，不是程式） |
+| `src/memrecall/*`（#738 PR-1 #742、PR-1b #746、PR-2 #754、PR-3 #756、PR-3b #760；#833 #836；已實作） | 1915（main 736a6586：`agora_cli` 176、`store` 452、`indexer` 382、`graph` 230、`retrieve` 361、`scope` 120、`cli` 185，另 `__init__` 6、`__main__` 3） | 獨立套件（與 `aicomm` 同類），七個模組：`agora_cli`（唯讀子行程包裝）、`store`（SQLite 圖索引）、`indexer`、`graph`（E1～E4）、`retrieve`、`cli`；`scope`（#833 新增，738 設計 §1 沒有：`index` 的範圍解析與成員判斷，純函式）；不 import `agora` |
+| `skills/session-recall/SKILL.md`（#738 PR-4 #761，已合入） | — | agent 的固定檢索步驟（技能文件，不是程式） |
 
 ## 依賴方向
 
@@ -96,7 +96,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 3. `tui → cli` 只能 lazy。
 4. 新增雙向依賴時，要在這裡記一筆，並寫明哪一邊是 lazy。
 
-**`memrecall`（#738，設計提案）**：與 `agora` 之間只有**子行程（CLI）邊界**，沒有 import；`agora`、`aicomm` 與啟動管理程式不 import `memrecall`（C-17 以 AST 守門）。套件內部：`cli → {retrieve, indexer, store, graph, agora_cli}`（`agora_cli` 僅為建構並注入 `indexer` 的組合根）；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；#833 加 `scope → graph`，`indexer`、`retrieve`、`cli` 各加 `→ scope`；`agora_cli` 只用標準庫＋pyyaml（解析 agora 的 yaml header；datetime 一律正規化成 `…T…Z` 字串）。無環。
+**`memrecall`（#738、#833，已實作；邊以 `tests/unit/test_memrecall_deps.py` 的 `ALLOWED` 守門）**：與 `agora` 之間只有**子行程（CLI）邊界**，沒有 import；`agora`、`aicomm` 與啟動管理程式不 import `memrecall`（C-17 以 AST 守門）。套件內部：`cli → {retrieve, indexer, store, agora_cli}`（`agora_cli` 僅為建構並注入 `indexer` 的組合根；`cli` 不 import `graph`，本總圖舊版多列的 `cli → graph` 不存在，設計 `738-memrecall.md:45` 與守門的 `ALLOWED` 也都沒有）；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；#833 加 `scope → graph`，`indexer`、`retrieve`、`cli` 各加 `→ scope`；`agora_cli` 只用標準庫＋pyyaml（解析 agora 的 yaml header；datetime 一律正規化成 `…T…Z` 字串）。無環。
 
 ## agora push 期限與 selected 過濾（#777；設計 `docs/design-notes/777-push-deadline.md`；決策 D-777-1～3）
 
@@ -109,8 +109,8 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 
 ## 公開介面清單（目前收錄的部分）
 
-- **指令**：`agora = "agora.cli:main"`；`pmo = "pmo.cli:main"`（PMO skill，見下節）；`memrecall = "memrecall.cli:main"`（#738，設計提案：`find`／`neighbors`／`index`／`status`；退出碼 0 含空陣列／2 用法錯／3 記憶層不可用）；#833：`index` 必須明示範圍：`--role <id>`／`--only <ULID>`（可重複）或 `--all`，另有 `--dry-run`，環境變數 `MEMRECALL_INDEX_SCOPE`；`status`／`find` 標示 `index_scope`。
-- **技能**：`skills/session-recall/SKILL.md`（#738，設計提案）。
+- **指令**：`agora = "agora.cli:main"`；`pmo = "pmo.cli:main"`（PMO skill，見下節）；`memrecall = "memrecall.cli:main"`（#738，已實作：`find`／`neighbors`／`index`／`status`；退出碼 0 含空陣列／2 用法錯／3 記憶層不可用）；#833：`index` 必須明示範圍：`--role <id>`／`--only <ULID>`（可重複）或 `--all`，另有 `--dry-run`，環境變數 `MEMRECALL_INDEX_SCOPE`；`status`／`find` 標示 `index_scope`。
+- **技能**：`skills/session-recall/SKILL.md`（#738 PR-4 #761，已合入）。
 - **agent 介面**：`agents/base.py` 的 `Agent`（Protocol）：`export`、`turns`、`native`、`append_native`、`list_sessions`、`last_message`、`search_text`、`summarize`、`start_native`、`collect`；`Exported`（raw 的載體：`raw_file`／`raw_md5`／`raw_size`／`raw`，以及 `turns`；`raw_digest()`、`raw_source()` 統一「有檔用檔、否則 bytes」，#340）；模組函式 `turns_of`、`reading_of`、`reading`。
 - **#744 期限、限流與 outbox 狀態（已實作）**：`show session <id> --remote`、`agora outbox status [--json]`；退出碼 11（期限）、12（限流）、13／14（遠端離線／不在）；機器行 `agora-deadline`、`agora-rate-limited`、`agora-outbox-status`；state 檔 `rate-state.json`、`outbox-errors.json`；`capabilities.version` 18。細節見下面 #744 一節。
 - **push 期限（#777）**：環境變數 `AGORA_PUSH_DEADLINE_SECONDS`（前景 push 的總期限，預設 240 秒、最大 86400 秒，到期 exit 11）與 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS`（每次 rclone 呼叫的上限，有限正數；無效值 exit 1）。`agora capabilities` 的 version 是 12，公布 `push_deadline_env`、`rclone_call_timeout_env`。
@@ -381,16 +381,16 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 本人接受 best_effort，PM J-695-1～13 提議發布前定向檢查已有租約的 session；`upload_batch`／`push_mirror` 以函式內 import 接入 `lease.py`，沿用本機寫鎖和 outbox。受管更新比對既有 md5，無租約走既有路徑，離線依本機曾見記號分流。無原子保證；同身分重用、不同身分共用 outbox、租約釋放後舊 outbox 仍可覆寫，與 MLP 現行 C-5／C-26 不等價，接線前須協調。新 session 先租約未支援；完整契約、反例、測試與回退見 `docs/design-notes/695-cross-machine-lease.md`、D-62；尚未實作，待非作者審查。
 
-## #738 session 記憶層 `memrecall`（設計提案 v1，待非作者審查）
+## #738 session 記憶層 `memrecall`（已實作：PR-1～PR-3b、PR-4 技能；#833 索引範圍）
 
 新增獨立套件 `src/memrecall`（與 `aicomm` 同類），**不 import `agora`，只以子行程呼叫其 CLI**；`agora`、`aicomm` 與啟動管理程式不依賴它。完整設計與契約 C-1～C-25、C-D1～C-D6；PR 切分含 PR-1b（節流、schema_version、datetime 正規化） 見 `docs/design-notes/738-memrecall.md`。
 
-- **依賴方向**：`cli → {retrieve, indexer, store, graph, agora_cli}`（`agora_cli` 僅為建構並注入 `indexer` 的組合根）；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；#833 加 `scope → graph`，`indexer`、`retrieve`、`cli` 各加 `→ scope`；`agora_cli` 只用標準庫＋pyyaml（解析 agora 的 yaml header；datetime 一律正規化成 `…T…Z` 字串）。無環。
+- **依賴方向**：`cli → {retrieve, indexer, store, agora_cli}`（`agora_cli` 僅為建構並注入 `indexer` 的組合根；`cli` 不 import `graph`）；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；#833 加 `scope → graph`，`indexer`、`retrieve`、`cli` 各加 `→ scope`；`agora_cli` 只用標準庫＋pyyaml（解析 agora 的 yaml header；datetime 一律正規化成 `…T…Z` 字串）。無環。
 - **模組**：`agora_cli`（唯讀子行程包裝、`--no-sync`、credscan 子行程包裝）、`store`（SQLite 單檔：`nodes`／`edges`／`chunks`＋FTS5，`meta.schema_version` 不符即重建，0600、不放 `/tmp`；PR-2 起 role 改存 `node_roles` 多 role 全存）、`indexer`（版本鍵增量、單輪 `show` 上限與 `deferred` 續取〔預設 20〕、刪除標記、credscan 閘）、`graph`（E1～E4 派生、無環保證、角色樹）、`retrieve`（`Retriever` Protocol＋`FtsGraph`）、`cli`。
 - **公開介面**：指令 `memrecall = "memrecall.cli:main"`：`find`、`neighbors`、`index`、`status`；退出碼 0（含空陣列）／2 用法錯／3 記憶層不可用（fail-open）。技能 `skills/session-recall/SKILL.md`。
 - **邊界**：圖索引是派生資料，可由 agora 內容完整重建，單向 agora→索引，永不回寫；memrecall 自己不寫任何 session、不加任何 tag（#462／D-29 的 merge 產物依既有決定帶 `role:R`，索引器容受）。agora 本身不新增指令與 header 欄位（可選 d 單：`search --json` 加 `parents`）。
 - **#833 索引範圍（已實作；D-833-1）**：`index` 只對範圍（角色樹與／或指定 ULID）`show`；範圍由列表的 `tags`／`parents` 算（`scope.members`，軟刪節點當橋），範圍外不進索引，退出範圍以 `store.descope` 刪（只保留子節點指向它的 E1；**仍存在的**索引檔位元組也不留：寫入連線 `secure_delete=ON` 蓋頁面；`descope`／`hard_delete` 在刪除的同一個交易寫待清旗標 `fts_scrub_pending`，同輪（`run_index` 結尾）或下次開檔以 FTS5 `optimize` 合併段落、與清旗標同一個交易，不用 FTS5 的 `secure-delete` 選項、不設 SQLite 版本下限；**不在保證內**：每次刪除的交易期間 rollback journal（`index.sqlite3-journal`）含被刪原文、commit 後只 unlink 不覆寫；換範圍重建以 `os.replace` 換掉的舊檔；已釋出的檔案系統區塊、快照、SSD；沒有 `secure_delete` 的舊版本寫過的檔（含 main 上 #738 的 `--all` 索引以 `--all` 續用））；`meta.index_scope`／`index_scope_rule` 記範圍，換範圍重建；J-2 的規則切換點是 `scope.ROLE_RULE`。見 `docs/design-notes/833-memrecall-index-scope.md`。
-- 範圍：以上尚未實作；模組行數待 PR-1 之後補。總圖正本三節（模組地圖、依賴方向、公開介面清單）已同步列入 memrecall；本節是摘要。
+- 範圍：以上都已實作並合入 main——#738 PR-1 #742、PR-1b #746、PR-2 #754、PR-3 #756、PR-3b #760（重建原子性、`index` 互斥、`status` 唯讀等）、PR-4 #761（技能）；#833 #836（`git log -- src/memrecall skills/session-recall`）。模組行數（main 736a6586，合計 1915）見模組地圖。與 agora CLI 的契約由 #852 的契約測試（#856，`tests/unit/test_memrecall_agora_contract_852.py`）以真 agora 驗；`index` 的 `show` 同步成本待 #854 量。架構仍維持 D-65 的 A（12-19 再評估，見 decisions D-65）。總圖正本三節（模組地圖、依賴方向、公開介面清單）已同步列入 memrecall；本節是摘要。
 
 ## #744 遠端讀寫的期限與退避（PR-A／A2／B／C0、C1a～C1e、C1d-2、PR-D 全部已實作）
 
