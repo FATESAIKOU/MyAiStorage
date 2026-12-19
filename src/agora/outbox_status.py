@@ -51,8 +51,9 @@ def _past(t: float) -> str | None:
 
 
 def _epoch(stamp: str) -> float | None:
-    """Seconds since the epoch of a `YYYY-MM-DDTHH:MM:SSZ` stamp; None when no such moment exists (`2026-02-30`)."""
-    if not isinstance(stamp, str) or _STAMP.match(stamp) is None:
+    """Seconds since the epoch of a `YYYY-MM-DDTHH:MM:SSZ` stamp; None when no such moment exists (`2026-02-30`,
+    or a leap-second second 60 / 61, which `time.strptime` lets through)."""
+    if not isinstance(stamp, str) or _STAMP.match(stamp) is None or int(stamp[17:19]) >= 60:
         return None
     try:
         return float(calendar.timegm(time.strptime(stamp, _STAMP_FORMAT)))
