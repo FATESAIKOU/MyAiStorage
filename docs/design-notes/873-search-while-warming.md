@@ -1,6 +1,6 @@
 # 873：`--strict` 期限用完的提示；warm 進行中一般 `search` 用本機索引
 
-狀態：設計 v1.1（PM 已於 12-19 決定 J-1～J-3；加原型驗證結果；作者模式，架構師親寫；待非作者審查者照架構清單審，PMO 向本人說明）。
+狀態：設計 v1.2（依 REVIEW-873 修中 A、中 B、低 C；PM 已於 12-19 決定 J-1～J-3；加原型驗證結果；作者模式，架構師親寫；待非作者審查者照架構清單審，PMO 向本人說明）。
 基於 main b9cea663 的讀碼。F 設計 v1.1（`835-snapshot.md` §2.6，commit 19bed3e6，未 push）的 C-835-17～19 在此重寫成 C-873-1～7。未讀真資料、未連 Drive、未碰 MLP repo。
 
 ## 0. 結論與判斷點
@@ -32,7 +32,7 @@
 
 | 模組 | 改動 | 不做 |
 |---|---|---|
-| `store.py`（`sync`，約 +6 行） | 非節流的輪也 `inflight.hold`（先 `paths.state.mkdir(parents=True, exist_ok=True)`）；**`busy` 時只有節流的輪短路，非節流的輪照跑** | 不認識 warm、不讀 MLP 的任何檔；不改 `inflight.py`、不改 `_sync_round` |
+| `store.py`（`sync`，約 +6 行） | 非節流的輪也 `inflight.hold`；**`busy` 時只有節流的輪短路，非節流的輪照跑**；**`mkdir` 只在非節流輪**，節流輪的 `absent` 語意不變（#744 C-57 v3 冷機器格）。程式形狀寫死（實作照此，不另解讀）：`if not throttle: paths.state.mkdir(parents=True, exist_ok=True)` → `with inflight.hold(paths.state) as got:` → `if throttle and got == "busy": say(…); return index`。**不得保留無條件的 `if got == "busy"`**（會讓 warm 的 `search --strict` 被短路）；**不得把 `mkdir` 放到所有輪**（節流輪在冷機器就不再回 `absent`，改壞 #744 的冷機器測試格） | 不認識 warm、不讀 MLP 的任何檔；不改 `inflight.py`、不改 `_sync_round` |
 | `cli.py`（`_main` 的 `RemoteStop` 分支，約 +4 行） | `args.action == "search" and args.strict` 時多印一行提示 | 不改 marker、exit 碼、stdout；不改 `cmd_search` |
 | 測試 | 新 `tests/unit/test_search_hint_873.py`（§5） | — |
 
@@ -91,7 +91,10 @@
 - 3.2 **R-2（J-1）範圍**：非節流輪進行中，同機的一般 `search`、`_sync_for` 的第一段（節流的 presync）都會用本機索引。`_sync_for` 在 id 不認得時仍會再跑一輪非節流的完整同步（`cli.py:434-435`），所以不會誤報「找不到」；`cli.py:429-436` 以外的節流呼叫者只有 `sync_child.py:34`（背景同步，短路是想要的）。**原型驗證（12-19，架構師）**：在 main b9cea663 的一份副本（用完已刪）只改 `store.sync` 那段（非節流輪先 `mkdir` state、一律 `inflight.hold`、只有節流輪遇 `busy` 才短路），實跑：`test_list_singleflight_744.py`＋`test_inflight_744.py` 29 passed；`test_search_stale_611.py`＋`test_deadline_regression_744.py`＋`test_cli_sync.py` 104 passed。含 `test_c57_only_throttled_rounds_take_part` 與 `test_c57_a_cold_machine_...`，都沒改測試就綠。**仍未驗**：C-873-5 的兩行程情形（子行程停在 `lsjson` 時另一行程的一般 `search` 在 5 秒內回）、`kick_uploader` 子行程不繼承鎖（3.3）、`cli.py` 提示那 4 行（原型沒改 cli）、全套測試；這些由 PR 的測試驗。
 - 3.3 `kick_uploader` 起的子行程不繼承 flock fd（`os.open` 預設不可繼承，PEP 446）；PR 要用測試釘住（C-873-6）。
 - 3.4 state 目錄由非節流輪建立：新機上 `agora search --strict` 之前 state 目錄可能不存在；建立它是 `last-sync` 本來也要做的事（`write_atomic`），只是提早。
-- 3.5 #744 C-57 的文字（「只有節流的輪參加」）要改成「非節流的輪持有、不短路」；歸 PM 在收尾處理 spec（§6）。
+- 3.5 #744 C-57 範圍被翻轉：歸 PM 收尾處理主 spec，**PR 說明要列出下面的原文與新文**（原文取自 `docs/design-notes/744-backoff-status.md:501`，原樣）。
+  - 原文：「涵蓋範圍**：只有節流的同步；非節流的同步（`_sync_for` 在本機缺 id 時的第二次同步、`strict`、`show --remote` 的定向查看）不參與（審查 L3）。」
+  - 新文：「涵蓋範圍：**所有**同步輪都在進行中持有 `inflight`（非節流輪先建 state 目錄；#873）。`busy` 時只有節流的輪短路用本機索引；非節流的輪（`_sync_for` 在本機缺 id 時的第二次同步、`strict`、`show --remote` 的定向查看、warm）照跑、不等待。節流輪遇 `absent`（冷機器、state 目錄不存在）不取鎖照常同步，不變。」
+  - `docs/design-notes/744-backoff-status.md` 不改（歷史設計），PR 說明註明以 #873 為準。
 
 ## 4. 給實作的契約（C-873-n）
 
@@ -101,8 +104,8 @@
 | C-873-2 | `search session --strict` 遇 `AGORA_REMOTE_DEADLINE_SECONDS=1` 與慢的假 rclone → exit 11、stdout 空、stderr 第一行以 `agora-deadline search-strict ` 開頭（字面不變），之後有一行含 `search session --no-sync` | 拿掉提示 → 紅；提示印在 marker 之前 → 第一行格紅；改了 marker 字面或 exit 碼 → 紅 |
 | C-873-3 | 限流（`AGORA_REMOTE_DEADLINE_SECONDS` 內假 rclone 回 429）→ exit 12、第一行 `agora-rate-limited search-strict…`，同樣有 C-873-2 的提示行 | 只在 `DeadlineExceeded` 印 → 此格紅 |
 | C-873-4 | 其他指令（`show`、`search` 不帶 `--strict` 的失敗）的 `RemoteStop` 不印這行 | 去掉 `args.strict` 條件 → 此格紅 |
-| C-873-5 | 起點是 **state 目錄不存在**。一個非節流輪（子行程，假 rclone 停在 `lsjson`）在列表時，另一個行程的一般 `search`（到期）在 5 秒內 exit 0，stderr 恰有一行 `[agora] 另一個 agora 正在列 Drive，這次用本機索引`，rclone 呼叫數沒有因它增加 | 非節流輪不持有 `inflight`，或不先建 state 目錄 → `search` 卡住（紅） |
-| C-873-6 | 非節流輪遇 `busy`（別人持有）：照跑、不等待、結果與改動前相同（`test_c57_only_throttled_rounds_take_part` 的情形）；`search --strict` 遇 `busy` 也列表一次、不印 busy 行。輪結束（成功、期限用完、例外）後鎖都已釋放；`kick_uploader` 的子行程不持有鎖（結束後另一行程立刻取得 `held`） | 非節流輪遇 `busy` 也短路 → warm 失效（紅）；例外時沒釋放 → 取不到鎖（紅） |
+| C-873-5 | **測試前提：起點是 state 目錄不存在**（測試先 assert 這點，再起持有者；持有者的非節流輪自己建目錄）。一個非節流輪（子行程，假 rclone 停在 `lsjson`）在列表時，另一個行程的一般 `search`（到期）在 5 秒內 exit 0，stderr 恰有一行 `[agora] 另一個 agora 正在列 Drive，這次用本機索引`，rclone 呼叫數沒有因它增加 | 非節流輪不持有 `inflight`，或不先建 state 目錄 → `search` 卡住（紅）；節流輪也 `mkdir`（冷機器格：節流 `search` 在 state 目錄不存在時仍回 `absent`、不建目錄，沿用 `test_c57_a_cold_machine_...`）→ 該格紅 |
+| C-873-6 | 非節流輪遇 `busy`（別人持有）：照跑、不等待、結果與改動前相同（`test_c57_only_throttled_rounds_take_part` 的情形）；`search --strict` 遇 `busy` 也列表一次、不印 busy 行。輪結束（成功、期限用完、例外）後鎖都已釋放；`kick_uploader` 的子行程不持有鎖（結束後另一行程立刻取得 `held`） | 保留無條件 busy 短路（`if got == "busy"` 沒加 `throttle and`）→ warm 的 `search --strict` 被擋而紅；例外時沒釋放 → 取不到鎖（紅） |
 | C-873-7 | 一般 `search` 在 `last-sync` 未到期（節流中）→ 不碰 `inflight`、不列 Drive（現況，不變） | 改成每次都 `hold` → 此格不變，故不是改壞點；用來防止回歸 |
 
 測試契約的層級：單元測試（`_deadline_744_world` 的 `env`／`run` 與 `fake_rclone`，沿用 `test_list_singleflight_744.py` 的 `start_holder`／`release`）；C-873-5 要兩個行程（子行程只用既有 `start_holder` 風格的 helper，假 rclone 用 `FAKE_RCLONE_DELAY…`）。驗收門檻由 PM 定。
