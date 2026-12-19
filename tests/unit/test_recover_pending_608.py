@@ -176,7 +176,7 @@ def test_f_fast_path_miss(env, capsys, monkeypatch, calls_log):
     (paths().mirror / target.split(":")[1] / "session.md").unlink()
     counts = _measure(calls_log, lambda: _open_target(capsys, monkeypatch, target))
     print("\n(f-miss)", dict(counts))
-    # Miss goes to the full sync (_sync_for). Since PR-2 (C-3) the final write's _lost_in_cloud
-    # (_write_target) answers with one directed look, so the one listing this path used to make
-    # is now a look. Design 7.1 predicted "unchanged" for this row; the call site is C-3's.
-    assert counts == Counter({"directed": 1}), counts
+    # Miss goes to the pre-write refresh (#824: `refresh_one`; it was the throttled `_sync_for`): one directed
+    # look and one download of that session.md (the mirror comes back), then the final write's
+    # _lost_in_cloud (_write_target) answers with one directed look (PR-2, C-3).
+    assert counts == Counter({"directed": 2, "other": 1}), counts

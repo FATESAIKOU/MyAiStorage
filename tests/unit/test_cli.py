@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -100,6 +101,15 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "load_agent", lambda name: agent)
     monkeypatch.setattr(cli, "_start_child", in_process_start_child)
     return agent
+
+
+def _to_drive(agora_id):
+    """#824: a write-back command asks Drive about its source first and takes Drive's version when it differs. A test
+    that tampers with the session on this machine only has to put the same files on Drive too (what another machine's
+    edit would do), or Drive's untouched version comes back over the tampering."""
+    ulid = agora_id.split(":")[1]
+    shutil.copytree(store.Paths.from_env().mirror / ulid, Path(os.environ["FAKE_REMOTE"]) / "agora" / "sessions" / ulid,
+                    dirs_exist_ok=True)
 
 
 def run(capsys, *argv):
@@ -595,7 +605,7 @@ def test_import_batch_syncs_once(env, capsys, monkeypatch):  # review S1-3
     monkeypatch.setattr(cli.store, "sync", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
     run(capsys, "import", "session", "--external-session-id", "ses_a,ses_b,ses_a",
         "--agent", "opencode")
-    assert len(calls) == 1
+    assert len(calls) == 0       # #824 (A-3): the import's pre-write step asks Drive nothing, so a batch syncs not at all
 
 
 def test_merge_needs_an_agent(env, capsys):
@@ -1052,6 +1062,7 @@ def test_an_old_merge_asks_to_be_merged_again(env, capsys):  # review Y2
     hdr["agora"]["merge"]["kind"] = "summary"                  # what a v6 merge looks like
     md.write_text(h.dump_document(hdr, body))
     store.Index(paths).put(m.split(":")[1], store.md5_file(md), hdr, body)
+    _to_drive(m)                                               # #824: Drive has that old merge too; its own newer one would come back
     code, _, err = run(capsys, "continue", "session", m, "--agent", "opencode", "--dir", "/tmp")
     assert code == 1 and "舊版的 merge" in err and f"agora merge session {a} {b}" in err
 
@@ -1110,6 +1121,7 @@ def test_a_broken_stored_section_is_refused(env, capsys):  # review v7 A2
     _, body = h.split_document(md.read_text())
     md.write_text(h.dump_document(hdr, body))
     store.Index(paths).put(ab.split(":")[1], store.md5_file(md), hdr, body)
+    _to_drive(ab)
     code, _, err = run(capsys, "merge", "session", ab, a, "--agent", "opencode")
     assert code == 1 and "sections.json 壞了" in err
 
@@ -1318,7 +1330,9 @@ def test_continue_and_edit_ask_drive_even_right_after_a_sync(env, capsys):
     that still says "yes". The delete came after it, so only a fresh listing sees it."""
     _, a, _ = _import(capsys)
     ulid = a.split(":")[1]
-    assert (store.Paths.from_env().state / "last-sync").exists()   # the throttle is armed
+    state = store.Paths.from_env().state
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "last-sync").write_text(str(time.time()))             # the throttle is armed (#824: an import no longer syncs, so arm it)
     shutil.rmtree(Path(os.environ["FAKE_REMOTE"]) / "agora" / "sessions" / ulid)
 
     code, _, err = run(capsys, "continue", "session", a, "--agent", "opencode")

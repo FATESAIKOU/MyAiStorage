@@ -243,9 +243,8 @@ def _stage_one(paths: store.Paths, title: str) -> str:
 
 
 def test_two_imports_inside_five_minutes_list_drive_once(env, capsys, monkeypatch):
-    """batch-commands MODIFIED: the import's own sync is throttled, so a second import
-    does not stand in front of Drive again - it would be the same listing it already
-    has, and the listing is the slow part (F4).
+    """batch-commands MODIFIED, then #824 (A-3): an import's pre-write step asks Drive nothing, so neither import
+    stands in front of Drive and neither touches the throttle stamp (it used to sync, throttled, once).
 
     What is compared is the throttle stamp, not a call count: the upload path lists
     Drive too, so counting listings would count that instead.
@@ -254,14 +253,12 @@ def test_two_imports_inside_five_minutes_list_drive_once(env, capsys, monkeypatc
     code, _, err = _import(capsys, "ses_a")
     assert code == 0, err
     stamp = store.Paths.from_env().state / "last-sync"
-    assert stamp.exists(), "第一次匯入同步過，節流記錄在了"
-    before = stamp.read_text()
+    assert not stamp.exists(), "匯入前不再同步，也就沒有節流記錄"
 
     code, _, err = _import(capsys, "ses_b")
 
     assert code == 0, err
-    assert stamp.read_text() == before, \
-        "五分鐘內的第二次匯入不該再列一次檔（節流記錄沒有被更新）"
+    assert not stamp.exists(), "第二次匯入也沒有列檔"
 
 # --- G5: regressions that used to hang instead of fail ---------------------------
 

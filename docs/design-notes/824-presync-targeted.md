@@ -1,7 +1,7 @@
-# #824 寫回前的 presync：整庫同步換成對目標 session 的定向刷新（設計 v1.1，待核准）
+# #824 寫回前的 presync：整庫同步換成對目標 session 的定向刷新（設計 v1.2，架構師已核准）
 
 - 工單：MyAiStorage#824（d；經 #835 r1 §4.4 改判為必經設計）。核准者模式：作者 anthropic/claude-sonnet-5-5（effort high），專案架構師 arch-w1-15 核准。
-- 狀態：**提案（v1.1，依架構師審查 `ARCH-824-review.md` 修正一輪）**。第 3 節的介面全部是「待架構師核准的提案」，不超出 #835 r1 §4.2 的 A-1～A-6；超出的地方都標在 §4.3。§9 的 Q-1～Q-12 已由架構師裁定（Q-2 的下游確認待 PM 詢問 MLP PM）。
+- 狀態：**v1.2：架構師核准（`ARCH-824-review2.md`），隨實作 PR 併入複核的低-A／B／C**（v1.1 是依 `ARCH-824-review.md` 修正一輪）。第 3 節的介面全部是「待架構師核准的提案」，不超出 #835 r1 §4.2 的 A-1～A-6；超出的地方都標在 §4.3。§9 的 Q-1～Q-12 已由架構師裁定（Q-2 的下游確認待 PM 詢問 MLP PM）。
 - 依據：專案架構師 `ARCH-835-r1.md` §4（A-1～A-6、§4.3 互動風險）、`MEASURE-824-835.md`（worker 2301，真 Drive 唯讀，main 8a2ca907）、已核准設計 #744（`744-deadline-backoff.md` C-14、C-5）、#695（`695-cross-machine-lease.md` C-6）、#610（`610-recall-miss-after-writeback.md`）、#826（`import --session`）。讀碼以 main `8a2ca907`（本 worktree）為準。
 - 契約編號 C-824-n 是本單自己的；引用別單的寫成「#744 C-14」。決定編號 D-824-n（§8）。
 - 標示：「讀碼」附檔案與行號；「推論」是由讀碼推出、沒跑過；「未驗」是沒有證據。量測數字出自 MEASURE，**未獨立複驗**。
@@ -144,7 +144,7 @@ managed（有租約）的 session 在上傳前由 `publish.refuse` → `lease.ga
         1. **只用現有的 `Drive.download(ulid, "session.md", tmp)`**，不新增 rclone 呼叫形式。它本身就是寫 `.part-<pid>` 再 `os.replace`（`store.py:1065-1076`）。
         2. **`tmp` 在 `paths.cache` 底下、mirror 之外的私有目錄**，命名沿用 `download_many` 的 `.incoming-<pid>` 先例（`store.py:1112`；形式 `.<用途>-<pid>`，建議 `.refresh-<pid>`，避免與同行程的 `download_many` 共用目錄而互相 `rmtree`——此命名為作者的選擇，非審查指定）。mirror 與 cache 在同一個檔案系統（`store.py:159-161` 的註解），所以 `os.replace` 是原子的。**不放在 mirror 裡**：不讓 mirror 出現新的檔案種類（`rebuild_from_mirror` 掃 `*/session.md`，`store.py:4021`；`_stale_raw_files` 掃 `raw-*`，`store.py:1815`），對本機沒有的 id 也不會留下空的 `mirror/<ulid>/` 目錄。**任何結果都在 `finally` 裡清掉暫存檔**。
         3. **雲端版本完整與否只用 `raw_state(h.agora_of(hdr).get("raw"), look.files)`**（與 `mirror_one` 同一個函式，`store.py:2099`），不重寫第二套規則。`False` → 結果 `unfinished`，**本機原封不動**；`None`（舊格式或未知格式的 raw）→ 與 `mirror_one` 相同，照樣 replace 並 `index.put`，結果 `updated`（C-824-5 (b)）；`True` → 同樣往下。
-        4. **順序**：下載到 `tmp` → 核對 `md5_file(tmp) == look.files["session.md"]`（不同 → 結果 `failed`：下載到的不是剛才看到的那一版）→ 解析 header 與 `raw_state` → **最後一次**第 1 步判斷（現在成立 → 結果 `local`，不 replace、mirror 不變；這是 C-824-4 (b) 的 TOCTOU 那條，**取代 v1 放在查看之後的「再讀一次」**：查看之後就判太早，下載還要約 3 s）→ `os.replace(tmp, mirror/<ulid>/session.md)` → `index.put(ulid, md5, hdr, body)`，md5 用 `look.files["session.md"]`。結果 `updated`。
+        4. **順序**：下載到 `tmp` → 核對 `md5_file(tmp) == look.files["session.md"]`（不同 → 結果 `failed`：下載到的不是剛才看到的那一版）→ 解析 header 與 `raw_state` → **最後一次**第 1 步判斷（現在成立 → 結果 `local`，不 replace、mirror 不變；這是 C-824-4 (b) 的 TOCTOU 那條，**取代 v1 放在查看之後的「再讀一次」**：查看之後就判太早，下載還要約 3 s）→ **`mirror/<ulid>/` 在 `os.replace` 之前那一刻才 `mkdir`**（`unfinished`、`failed`、`local` 都不建，本機沒有的 id 才不留空目錄；低-C）→ `os.replace(tmp, mirror/<ulid>/session.md)` → `index.put(ulid, md5, hdr, body)`，md5 用 `look.files["session.md"]`。結果 `updated`。
         5. **`mirror_one` 的簽名與行為零變動**（sync／pull 的呼叫點不動；C-824-12 涵蓋既有測試）。
 
 `_presync` 把這些結果轉成指令的行為（C-824-6～8）；`refresh_one` 本身只回結果，不印字。
@@ -157,7 +157,7 @@ managed（有租約）的 session 在上傳前由 `publish.refuse` → `lease.ga
 | C-824-2（md5 相同用本機） | 目標不在第 1 步集合，雲端 `session.md` md5 等於本機列 md5 且 mirror 檔 md5 相符 → 結果 `current`；`calls.log` 恰一次 `lsjson gdrive:sessions/<ulid>`（沒有 `-R`）、**沒有** copy／copyto、mirror 與索引不動 | 假 Drive 由「另一台」上傳；本機 `sync` 過；斷言 `calls.log` 的 rclone 子指令序列 | 改回呼叫 `store.sync`（出現 `-R`）；`current` 也下載 |
 | C-824-3（md5 不同，只下載這一個） | 目標不在第 1 步集合，雲端 md5 ≠ 本機 → 恰一次 `lsjson …/<ulid>`＋一次 `copyto …/<ulid>/session.md`；mirror 檔 md5＝雲端、索引列更新（搜得到新標題）、`cloud_missing` 標記清掉；**同庫其他 session 的 mirror／索引不動**；`stage_base`（寫回後新 entry 的 `base_md5`）＝雲端 md5；寫回的內容疊在雲端版本上 | 「另一台」改了標籤與標題後，本機 `edit --add-tag` 一次；斷言上述每項與 `calls.log` 只出現這個 ulid | 不下載（`base_md5` 仍是舊 md5，轉紅）；下載整庫（出現其他 ulid 或 `-R`）；`os.replace` 後沒 `index.put` |
 | C-824-4（絕不在有未送出項時覆蓋 mirror；#695 基底） | 本機 session 有未送出的 outbox 項（基底 B0），雲端已被別台改成 B1：寫回指令完成後 mirror 仍是 outbox 那版、新 entry 的 `base_md5` 仍是 B0、`calls.log` **沒有**對該 session 的 download；後續上傳是否被 `stale-base` 擋仍由 `publish.refuse`（本單不碰，既有 #695 測試保持綠）。**TOCTOU**：在**下載完成之後、`os.replace` 之前**（最後一次第 1 步判斷之前）由測試掛鉤 stage 一個 outbox 項 → 結果 `local`，mirror 不變（暫存檔已清掉） | 兩格：(a) 事先就有 outbox；(b) 下載期間才出現（monkeypatch `Drive.download` 的外包裝，在回傳前呼叫 `store.stage`；另可再加一格掛在 `_directed_look` 回傳前，同樣結果）。兩格都斷言 mirror md5、outbox `base_md5`、`calls.log`、`paths.cache` 下沒有殘留的暫存檔 | (a) 拿掉第 1 步；(b) 拿掉 §3.1 第 4 步 b-4 的**最後一次判斷**；任一個讓 mirror 變成 B1、`base_md5` 變 B1 而轉紅。**這一條是 r1 §4.3 與 PMO 條件指定要有的轉紅測試**。(b) 歸「守門」（§6.1）：對舊碼轉紅的原因是整庫同步下載了 B1，不是 TOCTOU 那條，所以它對舊碼的紅燈不算數；**實作報告必須附「拿掉最後一次判斷就轉紅」的紅燈輸出** |
-| C-824-5（雲端版本不完整時本機原封不動；專用刷新路徑的契約，Q-1 (c)） | (a) 本機已有完整的 session（行與 mirror 檔都在）；雲端 `session.md` md5 不同，且它的 header 指到的 raw 在雲端還沒齊（`raw_state(...) is False`）→ 結果 `unfinished`：本機 mirror 檔、索引列、`cloud_missing` 標記**位元組不變**，暫存檔已清掉；指令用本機繼續、不報「找不到」。(b) **`raw_state is None`**（舊格式或未知格式的 raw）：與 `mirror_one` 相同，照樣 replace 並 `index.put`，結果 `updated`（中-3 第 3 點，低-5 (b)）。(c) 下載到的暫存檔 md5 ≠ 剛才查看到的 `look.files["session.md"]` → 結果 `failed`，本機不動。(d) 任何結果（含例外）後 `paths.cache` 底下沒有暫存檔；mirror 裡沒有新的檔案種類，本機沒有的 id 不留下空的 `mirror/<ulid>/` | (a) 假 Drive：另一台先傳新 `session.md`、raw 少一段；本機 `fork` 一次；斷言 mirror 雜湊、`index.known()`、指令 exit 0。(b) 造一個 raw 格式本版不讀的 session（`raw_state` 回 `None`）由「另一台」改過，本機 `fork`；斷言 mirror md5＝雲端、索引列更新。(c) 假 rclone 在查看與下載之間換掉 `session.md`（`FAKE_RCLONE_*` 沒有直接開關；用 monkeypatch `Drive.download` 外包裝改寫雲端檔，夾具未驗）。(d) 對每格掃 `paths.cache` 與 mirror 目錄樹 | (a) 直接用現行 `mirror_one`（`store.py:2100-2102` 會 unlink＋`index.drop`；mirror 檔消失、`fork` 報找不到而轉紅）；(b) 把 `None` 當 `False`；(c) 不核對 md5；(d) 少了 `finally` 清理、或暫存放進 mirror。**Q-1 (c) 已裁定採用，此格不再是「預期失敗的對照」**；(a) 對現行 `mirror_one` 的紅燈仍要附進實作報告 |
+| C-824-5（雲端版本不完整時本機原封不動；專用刷新路徑的契約，Q-1 (c)） | (a) 本機已有完整的 session（行與 mirror 檔都在）；雲端 `session.md` md5 不同，且它的 header 指到的 raw 在雲端還沒齊（`raw_state(...) is False`）→ 結果 `unfinished`：本機 mirror 檔、索引列、`cloud_missing` 標記**位元組不變**，暫存檔已清掉；指令用本機繼續、不報「找不到」；stderr 有「<ulid> 還沒寫完（raw 不在或 md5 不符），下次再試」那一句（低-A：本機有沒有這個 id 都印，由 `_presync` 經 `store.warn` 印，`refresh_one` 不印）。(b) **`raw_state is None`**（舊格式或未知格式的 raw）：與 `mirror_one` 相同，照樣 replace 並 `index.put`，結果 `updated`（中-3 第 3 點，低-5 (b)）。(c) 下載到的暫存檔 md5 ≠ 剛才查看到的 `look.files["session.md"]` → 結果 `failed`，本機不動。(d) 任何結果（含例外）後 `paths.cache` 底下沒有暫存檔；mirror 裡沒有新的檔案種類，本機沒有的 id 不留下空的 `mirror/<ulid>/` | (a) 假 Drive：另一台先傳新 `session.md`、raw 少一段；本機 `fork` 一次；斷言 mirror 雜湊、`index.known()`、指令 exit 0。(b) 造一個 raw 格式本版不讀的 session（`raw_state` 回 `None`）由「另一台」改過，本機 `fork`；斷言 mirror md5＝雲端、索引列更新。(c) 假 rclone 在查看與下載之間換掉 `session.md`（`FAKE_RCLONE_*` 沒有直接開關；用 monkeypatch `Drive.download` 外包裝改寫雲端檔，夾具未驗）。(d) 對每格掃 `paths.cache` 與 mirror 目錄樹 | (a) 直接用現行 `mirror_one`（`store.py:2100-2102` 會 unlink＋`index.drop`；mirror 檔消失、`fork` 報找不到而轉紅）；(b) 把 `None` 當 `False`；(c) 不核對 md5；(d) 少了 `finally` 清理、或暫存放進 mirror。**Q-1 (c) 已裁定採用，此格不再是「預期失敗的對照」**；(a) 對現行 `mirror_one` 的紅燈仍要附進實作報告 |
 | C-824-6（A-2，本機沒有的 id） | id 本機沒有、雲端 `alive`：一次查看＋一次下載，索引收進它，指令照常往下走（`fork`／`merge` 讀得到來源）；`calls.log` 沒有 `-R`。id 本機沒有、雲端 `gone`：exit 1「找不到 agora:<id>」（#706 的字樣不變，理由見本列末），沒有整庫列表；`orphans`：同 `gone`。**id 本機沒有、雲端 `unfinished`（低-5 (a)）**：`_presync` 不動本機，印一行沿用 sync 的句子「<ulid> 還沒寫完（raw 不在或 md5 不符），下次再試」（`store.py:4569`），之後走現行的「找不到」（exit 1，字樣不變）；沒有整庫列表、本機沒有新檔 | 四格：alive／gone／orphans／unfinished；`machine_state` 前後只差索引收進的那一個（alive）或完全相同（gone、orphans、unfinished） | 不做 `mirror_one`（alive 那格 exit 1）；`gone` 時改去列整庫（出現 `-R`）；`gone` 時回 exit 11；`unfinished` 時把半成品留進 mirror 或索引。**「找不到 agora:<id>」字樣不得改（低-6）**：sidecar 以這個前綴比對（`_NOT_FOUND_PREFIX = '[agora] 找不到 '`，MyLinuxPool `modules/sidecar/src/sidecar/adapters/session/agora/session_admin.py`，本機 clone cfbd96185；引自審查報告 §3 低-6，**作者未獨立查證**），字樣一改，下游的「找不到」分派就失效 |
 | C-824-7（本機有、雲端說不在 → 走現行路徑） | id 本機有列、查看說 `gone`／`orphans`：`_presync` 不改本機；指令接著的 `_refuse_if_gone` 照現行說「在別台被刪」並拒絕（exit 1，字樣不變）。整庫列表**只**出現在 `_lost_in_cloud` 裡（現行，一次，在 `really_gone` 再查一次確認後） | 沿用既有 `_lost_in_cloud` 的測試（`test_writeback_deadline_744.py:174-197` 一帶不改斷言）；新增一格：fork 一個雲端已被別台 purge 的 session，斷言 exit、字樣、`calls.log` 中 `-R` 恰一次且出現在兩次 `lsjson …/<ulid>` 之後 | 在 `_presync` 裡自己決定「被刪」並改標記；`gone` 時當成 `current` 繼續寫（`_refuse_if_gone` 沒機會擋） |
 | C-824-8（`failed`／`empty` → 以本機繼續） | 查看失敗（rc≠0、≠3 的 `StoreError`，包含單筆 10 s 逾時；輸出讀不懂）或資料夾為空：本機有 → 指令用本機照常寫入、exit 0，stderr 一行 `[agora] …`（說明看不到雲端、以本機版本繼續）。**不印 `agora-*` marker**（它不是 `RemoteStop`；Q-2）；本機沒有 → 行為與現況相同（見 §3.3） | 假 rclone `FAKE_RCLONE_FAIL=sessions/<ulid>` 讓定向查失敗（rc=1，不含 "directory not found" 的訊息）；另測 `FAKE_RCLONE_DELAY_MATCH=sessions/<ulid>`＋`FAKE_RCLONE_DELAY_SECONDS=<n>`＋`AGORA_LOOK_TIMEOUT_SECONDS=1` 的單筆逾時（`fake_rclone.py:98-101`；`FAKE_RCLONE_DELAY` 是另一個開關，`fake_rclone.py:136`，用來看慢上傳，**不用**它） | 把 `failed` 當 `gone`（會走到 `_refuse_if_gone` 的整庫列表而轉紅：多一次 `-R`）；`failed` 時中止指令 |
@@ -199,7 +199,7 @@ def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline |
 ```
 
 - **簽名**（v1.1，審查中-1、低-1、低-2）：`refresh_one(paths, index, ulid, *, deadline=None) -> RefreshState`。結果型別是 `Literal` 型別別名（不是字串 tuple），cli 的分支可以靜態檢查；**沒有 `drive` 參數、沒有 `warn` 參數**（它不印字，介面最小）。`Drive` 由 `refresh_one` 自己在第 1 步不成立之後才建（§3.1 第 2 步）；期限由 `deadline` 傳入，cli 對所有 id 傳同一個 `Deadline`。
-- **錯誤契約**（低-3 的單一說法）：Drive 的**查看與下載失敗都不丟**（回 `failed`）；**`RemoteStop`（`DeadlineExceeded`、`RateLimited`）原樣向上丟**；**設定錯誤照 `look_timeout()` 丟 `StoreError`**（`AGORA_LOOK_TIMEOUT_SECONDS` 壞值，「a setting error: raise, never "not seen"」，`store.py:2354`）。**行為變化**：`merge` 以前不會讀這個變數（`_lost_in_cloud` 只在 continue／fork／edit），改後 merge 在需要查看時也會因壞值失敗（exit 2，零寫入）；只在第 1 步不成立時才讀（Q-10，已裁定接受）。
+- **錯誤契約**（低-3 的單一說法）：Drive 的**查看與下載失敗都不丟**（回 `failed`）；**`RemoteStop`（`DeadlineExceeded`、`RateLimited`）原樣向上丟**；**設定錯誤照 `look_timeout()` 丟 `StoreError`**（`AGORA_LOOK_TIMEOUT_SECONDS` 壞值，「a setting error: raise, never "not seen"」，`store.py:2354`）。**本機的 `OSError`（磁碟滿、權限）不當成 `failed` 吞掉**：照 `mirror_one` 的現況往上丟（fail loud），暫存目錄仍在 `finally` 清掉（低-C）。**行為變化**：`merge` 以前不會讀這個變數（`_lost_in_cloud` 只在 continue／fork／edit），改後 merge 在需要查看時也會因壞值失敗（exit 2，零寫入）；只在第 1 步不成立時才讀（Q-10，已裁定接受）。
 - **store 的公開名稱只有兩個**：`refresh_one` 與 `local_write_pending`；沒有 `holds_local`。「本機為準」的完整判斷（`local_write_pending(...) or continuing(...)`）**只寫在 `refresh_one` 的第 1 步**。
 - 抽出共用的本機判斷（**純重構**）：
 
@@ -223,7 +223,7 @@ def _presync(paths, ids):
     try:
         for i in ids:
             state = store.refresh_one(paths, index, _ulid_of(i), deadline=deadline)
-            …（failed／empty：印一行 [agora]；其餘不印）
+            …（failed／empty／unfinished：各印一行 [agora]；其餘不印；unfinished 本機有沒有這個 id 都印，經 `store.warn`）
     except store.RemoteStop as e:
         …（同現行：absent 的 id → e.tag("presync", absent[0]) 後 raise；否則 remote_exit.emit(e, "presync")＋原句 [agora]，回傳索引）
     return index
@@ -283,18 +283,18 @@ A-1～A-6 全部照 r1；本單新增的只有：`local_write_pending` 的抽出
 | R-3 | `list_one` 單次耗時、單筆逾時分佈在真 Drive 上未驗 | 未驗（Q-11） |
 | R-4 | §3.3 的舊碼行為（離線＋本機沒有 id）是讀碼推論 | 實作前特徵化 |
 | R-5 | 假 rclone 的單一資料夾 `lsjson` 能否模擬「雲端版本不完整」（header 指到沒傳完的 raw）；`FAKE_RCLONE_*` 沒有直接開關，可能要由「另一台」的 `store.stage`＋少傳一段 raw 造出 | 未驗，實作時決定夾具；造不出來要在報告寫明 |
-| R-6 | 失敗的查看不印 `agora-*` marker：若下游有人把 `agora-deadline presync` 當成「寫回前沒有確認雲端」的訊號，期限以外的 `failed` 不會再出現這個訊號；且大庫上這個 marker 的出現頻率大幅降低（低-7）。架構師讀 MyLinuxPool 本機 clone（cfbd96185）的結果（引自審查報告 §4 Q-2，作者未獨立查證）：sidecar 依結束碼 11／12 分派，`agora-deadline` 只出現在一個 sidecar 測試裡當作「不是狀態行」的樣本；clone 是不是最新、非 sidecar 的使用者（腳本、儀表）有沒有在用，都未驗。**PM 已向 PMO 詢問，未驗** | 未驗（Q-2；(i)／(ii) 走法見 §9） |
+| R-6 | 失敗的查看不印 `agora-*` marker：期限以外的 `failed` 不會再出現 `agora-deadline presync`；且大庫上這個 marker 的出現頻率大幅降低（低-7，寫進 README）。**已查實，風險不成立**：MLP PM 與 PMO 確認 MLP master 沒有任何程式解析 `agora-deadline presync`（架構師讀 MLP 本機 clone cfbd96185 也一致：sidecar 依結束碼 11／12 分派，`agora-deadline` 只在一個 sidecar 測試裡當「不是狀態行」的樣本） | 已查實（Q-2；走 (i)） |
 | R-7 | 寫回不再推進 `last-sync`：以前（小庫）寫回順帶把節流時鐘前進，之後的讀取指令會晚一點才同步 | 推論，影響上限是多一次讀取指令的同步，可接受 |
 | R-8 | `continue` 在 `seen_current` 回 `None` 後才進 `_presync`（`cli.py:2903-2905`）：`seen_current` 因「md5 不同」或「查看失敗」回 `None` 時，`refresh_one` 會對同一個 session 再查一次（兩次 `list_one`） | 接受，罕見（Q-6） |
 | R-9 | 寫回前不再 kick 上傳器（中-2，§3.5-4）：以前到期的同步一進 `_sync_round` 就 `kick_uploader`（`store.py:4460-4461`），大庫上即使 presync 逾時，較早的 outbox 項也會先被叫起來送；改後這些項要等該指令 stage 後的 `_uploaded` 或下一個讀取類同步。continue 期間（接續結束前）較早的項晚送。推論，未跑過 | 接受（架構師裁定：「寫回指令 stage 之後本來就會經 `_uploaded` 啟動上傳器」）；C-824-11 inline 那一格釘住「stage 之前不叫起」 |
 
-## 8. 決定（提案，待核准；D-824-1～6 的細節已含 v1.1 修正）
+## 8. 決定（架構師已核准；D-824-1～6 的細節已含 v1.1／v1.2 修正）
 
 - **D-824-1**：寫回前置由整庫同步換成對每個目標 id 的一次定向刷新（A-1）；`_presync` 名稱與簽名不變，期限環境變數不改名；`refresh_one(paths, index, ulid, *, deadline=None) -> RefreshState`，第 1 步判斷只在 `refresh_one` 內、`Drive` 晚建。**取代 #744 C-14 (A) 的「整庫同步」部分，exit／marker 契約不變**（理由欄照此寫入 `decisions.md`）。
 - **D-824-2**：本機有未送出寫入（`outbox_folders` 含 `.done-`、pending-index、垃圾桶佇列、接續中）時以本機為準、不查、不建 `Drive`、**絕不覆蓋 mirror**。
 - **D-824-3**：雲端版本不完整時本機原封不動（`unfinished`）；不使用會刪本機檔的現行 `mirror_one` 路徑，改走「下載到 `paths.cache` 下的私有暫存 → `raw_state` → 最後一次本機判斷 → `os.replace`＋`index.put`」（Q-1 (c)，§3.1 第 4 步 b）；`mirror_one` 不改。
 - **D-824-4**：import（無 id）寫入前不呼叫 Drive，但保留 `Index(paths)` 與 `index_pending` 兩個本機步驟。
-- **D-824-5**：查看失敗（`failed`／`empty`）以本機繼續、只印 `[agora]` 說明、不新增 marker；marker 與 exit 11／12 只來自 `RemoteStop`（字面不變）。
+- **D-824-5**（定案）：查看失敗（`failed`／`empty`）以本機繼續、只印 `[agora]` 說明、不新增 marker；marker 與 exit 11／12 只來自 `RemoteStop`（字面不變）。理由：MLP PM 與 PMO 已確認 MLP master 沒有任何程式解析 `agora-deadline presync`，所以不為 `failed` 假造 marker 沒有下游成本。`unfinished` 也印一行說明（本機有沒有都印，低-A）。
 - **D-824-6**：不做背景列表（A-6）；delete、CAS edit、上傳器、`import --session` 不碰；**寫回前不 kick 上傳器**（較早的 outbox 項改由該指令 stage 後的 `_uploaded` 或下一個讀取類同步送出，§3.5-4、R-9）。
 
 ## 9. 已裁定的問題（Q-n）
@@ -304,7 +304,7 @@ A-1～A-6 全部照 r1；本單新增的只有：`local_write_pending` 的抽出
 | # | 問題 | 裁定（理由一句） |
 |---|---|---|
 | Q-1 | `mirror_one` 在雲端版本不完整時刪本機檔與索引列（R-1）。(a) 照 r1 重用／(b) 給 `mirror_one` 加關閉刪除的參數／(c) `refresh_one` 另走「下載到暫存名 → 檢查 → `os.replace`」 | **採 (c)**，形狀照 §3.1 第 4 步 b 的五點：不改 sync／pull 共用的 `mirror_one`（零回歸），同時把 TOCTOU 的窗縮到 replace＋put，而且「是否完整」仍只有 `raw_state` 一套規則。(a) 不接受 |
-| Q-2 | 查看 `failed`／`empty` 要不要有 marker？下游有沒有解析 `agora-deadline presync`？ | **`failed`／`empty` 只印 `[agora]` 說明，不印 marker**（marker 的格式只為 `RemoteStop` 定義，`remote_exit.py:32-39`；假造 `agora-deadline` 會讓 budget／elapsed 欄位說謊）。**下游是否解析 `agora-deadline presync`：PM 已向 PMO 詢問，未驗**（架構師讀 MLP 本機 clone 的結果見 R-6）。兩種結果的走法見表下 |
+| Q-2 | 查看 `failed`／`empty` 要不要有 marker？下游有沒有解析 `agora-deadline presync`？ | **`failed`／`empty` 只印 `[agora]` 說明，不印 marker**（marker 的格式只為 `RemoteStop` 定義，`remote_exit.py:32-39`；假造 `agora-deadline` 會讓 budget／elapsed 欄位說謊）。**下游查實：MLP PM 與 PMO 確認 MLP master 沒有解析 `agora-deadline presync`，走 (i)**；D-824-5 定案 |
 | Q-3 | id 本機沒有、定向查 `gone`：直接「找不到」還是補整庫佐證？ | **直接「找不到」（exit 1），不做整庫佐證**：這一步不改任何本機狀態，整庫佐證只為「刪除標記」存在（S1-4b）；`_refuse_if_gone` 在標頭不存在時本來就直接丟「找不到」，不列整庫（`cli.py:503-506`） |
 | Q-4 | 本機有、查看 `gone` 時 `_lost_in_cloud` 仍列整庫一次且沒有期限（`cli.py:472`、`:507`） | **本單不改**：整庫列表只在雲端說「不在」時發生，而且是刪除判斷的保護；沒有期限是既有問題，另開 d |
 | Q-5 | merge 沒有 `_refuse_if_gone` | **另開 d**：merge 補 `_refuse_if_gone` 是行為變更（可能拒絕今天能完成的 merge），不屬於「換 presync 的實作」 |
@@ -316,13 +316,7 @@ A-1～A-6 全部照 r1；本單新增的只有：`local_write_pending` 的抽出
 | Q-11 | 合併前要不要在 worker 2301 做唯讀量測 | **要做唯讀量測，但不擋合併**：量單一 session 的 `list_one` 與一次下載，決定 Q-6 與 15 s 預算夠不夠。真 Drive 的操作由 PM 決定授權與執行（比照 MEASURE），結果寫進 D-824-1；R-3 在量到之前標「未驗」 |
 | Q-12 | `refresh_one`、`local_write_pending` 要不要進 `overview.md` 的公開介面清單 | **進 overview、不進 README**：它們是 store 的公開邊界、不是使用者介面；總圖的改動與設計同一個 PR |
 
-**Q-2 的兩種結果**（下游解析情況回來之後照其中一條走；回來之前按 (i) 實作，因為 (ii) 的差別只是 cli 多一行）：
-
-- (i) **沒有任何使用者把 `agora-deadline presync`（exit 0 那一行）當訊號**：照 D-824-5 實作。只需在 README 與 PR 說明寫出低-7 的頻率變化（§6.3）。
-- (ii) **有使用者把它當成「寫回前沒有確認雲端」的訊號**：
-  - 本單仍不為 `failed` 假造 `agora-deadline`。
-  - 另開 d，新增一個獨立的 marker（例如 `agora-presync-unverified agora:<ULID>`），放在 `failed`／`empty` 那行 `[agora]` 前面；格式與它的 regex 由該 d 定，並通知那位使用者改看新的 marker。
-  - 如果 PM 要求兩件事一起上線，就把那個 d 排在本單之後、同一批合併。`refresh_one` 已經回 `failed`／`empty`，cli 加一行即可，不用改介面。
+**Q-2 的結果**（已查實，走 (i)；原本的 (ii)——有使用者把 `agora-deadline presync` 當訊號時另開 d 加獨立 marker——不成立，不做）：沒有任何使用者把 `agora-deadline presync`（exit 0 那一行）當訊號，照 D-824-5 實作；只需在 README 與 PR 說明寫出低-7 的頻率變化（§6.3）。
 
 ## 10. 被捨棄的方案
 
