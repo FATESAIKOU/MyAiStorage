@@ -77,6 +77,7 @@ REMOTE_SITES = collections.Counter({
     ("store.py", "_delete_batch"): 1, ("store.py", "_prepare_updates"): 2, ("store.py", "_upload_batch"): 5,
     ("store.py", "_sync_round"): 3, ("store.py", "delete_session"): 2, ("store.py", "_ensure_segmented"): 1,
     ("store.py", "_segments_gone"): 1, ("store.py", "read_raw_readonly"): 1,
+    ("store.py", "refresh_one"): 1,                                            # #824 (C-824-5): the download's own re-raise
     ("cache.py", "pull"): 1, ("cache.py", "push"): 2, ("cache.py", "_fresh_drive"): 1,
     ("cli.py", "_lost_in_cloud"): 1, ("cli.py", "cmd_search"): 1, ("cli.py", "_strict_lease"): 1,
     ("cli.py", "_resolve"): 1, ("cli.py", "recover_pending"): 1,
@@ -133,7 +134,7 @@ def _handlers() -> list[tuple[str, str, str, bool]]:
 
 def test_c70_the_table_covers_every_handler_and_none_is_missing():
     handlers = _handlers()
-    assert len(handlers) == 52 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())
+    assert len(handlers) == 53 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())
 
 
 def test_c70_every_converted_site_catches_the_base_and_every_other_site_is_unchanged():
@@ -148,9 +149,9 @@ def test_c70_the_counts_are_29_plus_the_new_pure_ones_and_the_own_handling_ones(
     handlers = _handlers()
     pure = [h for h in handlers if h[2] == "RemoteStop" and h[3]]
     own = [h for h in handlers if h[2] == "RemoteStop" and not h[3]]
-    assert len(pure) == 31, pure                          # the 29 of C1b, `fork_ops` and `migrate._listing`
+    assert len(pure) == 32, pure                          # the 29 of C1b, `fork_ops`, `migrate._listing` and #824's `refresh_one`
     by_module = collections.Counter(m for m, *_ in pure)
-    assert by_module == {"store.py": 19, "cache.py": 4, "cli.py": 4, "lease.py": 1, "background.py": 1,
+    assert by_module == {"store.py": 20, "cache.py": 4, "cli.py": 4, "lease.py": 1, "background.py": 1,
                          "fork_ops.py": 1, "migrate.py": 1}
     assert sorted((m, f) for m, f, *_ in own) == sorted([
         ("cli.py", "recover_pending"), ("store.py", "_confirm_missing"), ("store.py", "_sync_round"),
@@ -318,6 +319,18 @@ def _(c, stop):
     with raises_that_very_stop(stop) as caught:
         store._look_at(drive, "A" * 26, None)
     assert caught.value is stop
+
+
+@row("store.refresh_one (#824)")
+def _(c, stop):
+    (ulid,) = c.world(1, local=True)
+    index = store.Index(c.paths)
+    index.drop(ulid)                                                  # no local row: the refresh has to download
+    c.mp.setattr(store.Drive, "download", boom(stop))
+    with raises_that_very_stop(stop) as caught:
+        store.refresh_one(c.paths, index, ulid)
+    assert caught.value is stop                                       # not `failed`, and the private directory is gone
+    assert not any(p.name.startswith(".refresh-") for p in c.paths.cache.iterdir())
 
 
 @row("store._confirm_missing (②)")
@@ -691,7 +704,7 @@ def _args(*argv):
 def _(c, stop):
     c.world(1, local=True)
     known = next(iter(store.Index(c.paths).known()))
-    c.mp.setattr(cli, "_sync_for", boom(stop))
+    c.mp.setattr(store, "refresh_one", boom(stop))                     # #824: the pre-write step asks one session, not a sync
     index = cli._presync(c.paths, [f"agora:{known}"])                  # the id is here: the command goes on with the local index
     assert known in index.known()
     lines, _ = _marker_and_code(c, 0)

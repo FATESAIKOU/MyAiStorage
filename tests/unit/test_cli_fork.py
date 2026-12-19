@@ -162,11 +162,20 @@ def _fork_session():
                 if h.agora_of(hdr).get("relation") == "fork")
 
 
+def _to_drive(agora_id):
+    """#824: a fork asks Drive about its source first and takes Drive's version when it differs. These tests
+    rewrite the source's header on this machine by hand, so the same file goes to Drive too (as the edit of
+    another machine would); otherwise Drive's older version comes back over the rewrite."""
+    ulid = agora_id.split(":")[1]
+    shutil.copy(paths().mirror / ulid / "session.md", Path(os.environ["FAKE_REMOTE"]) / "agora" / "sessions" / ulid / "session.md")
+
+
 def _rewrite_header(agora_id, hdr):
-    """Change a session's header by hand: the mirror first, then the index row."""
+    """Change a session's header by hand: the mirror first, then the index row (and Drive's copy, see `_to_drive`)."""
     path = paths().mirror / agora_id.split(":")[1] / "session.md"
     path.write_text(h.dump_document(hdr, body_of(agora_id)), encoding="utf-8")
     store.index_file(store.Index(paths()), path)
+    _to_drive(agora_id)
 
 
 # --- the new session, and the original left alone -----------------------------------
@@ -486,6 +495,7 @@ def _break_case_of(agora_id, entity="mybrain-plus"):
     text = path.read_text(encoding="utf-8")
     path.write_text(text.replace("case: mybrain:aistorage", f"case: {entity}:x"), encoding="utf-8")
     store.index_file(store.Index(paths()), path)
+    _to_drive(agora_id)
 
 
 def test_a_header_this_version_does_not_know_stops_before_the_agent(env, capsys):
@@ -582,6 +592,7 @@ def test_verified_is_copied_into_the_fork(env, capsys):
     path = paths().mirror / a.split(":")[1] / "session.md"
     path.write_text(h.dump_document(hdr, body_of(a)), encoding="utf-8")
     store.index_file(store.Index(paths()), path)
+    _to_drive(a)
 
     _, b, _ = _fork(capsys, a)
 

@@ -35,6 +35,7 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from agora import backoff, inflight, remote_words
 from agora import header as h
@@ -2387,6 +2388,13 @@ def _folder_state(look: _Look) -> str:
 folder_state = _folder_state       # public name for `lease.Leases.held` (#826 L-5)
 
 
+def local_write_pending(paths: Paths, ulid: str) -> bool:
+    """This session has a write here that Drive has not confirmed yet: it sits in the outbox
+    (`.done-` and the other leftovers too), in the trash queue, or has a pending-index marker."""
+    return (ulid in queued_for_trash(paths) or ulid in outbox_folders(paths)
+            or (paths.cache / PENDING_INDEX / ulid).exists())
+
+
 def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = None, *, warn=warn) -> dict | None:
     """Return the verified local header when one directed look confirms it.
 
@@ -2396,8 +2404,7 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
     so `_directed_look` answers a failed look (#634 C-1, C-7).
     """
     def local():
-        if (ulid in queued_for_trash(paths) or ulid in outbox_folders(paths)
-                or (paths.cache / PENDING_INDEX / ulid).exists()):
+        if local_write_pending(paths, ulid):
             return None
         row = index.row(ulid)
         if not row or not row[0] or not index.cloud_has(ulid):
@@ -2441,6 +2448,75 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
         warn(f"本機狀態讀不到（{e}），改走完整同步")
         return None
     return before[1] if after == before else None
+
+
+RefreshState = Literal["local", "current", "updated", "unfinished", "gone", "orphans", "empty", "failed"]
+
+
+def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline | None = None) -> RefreshState:
+    """The pre-write refresh of one session (#824): one directed look, and Drive's session.md only
+    when it differs. Says nothing; the caller words the result.
+
+    local       a write of ours is still pending (outbox, trash queue, pending-index, a running
+                continue): the local copy rules, Drive is not asked and no `Drive` is built
+    current     Drive's session.md is the one we have
+    updated     Drive's was newer: mirror and index now hold it
+    unfinished  Drive's newer version is not whole yet (its raw is missing): nothing local moved
+    gone, orphans, empty  what the look found (`_folder_state`); nothing local moved
+    failed      no answer from the look, or the download was not the version the look saw
+
+    A Drive failure is `failed`, never raised. `RemoteStop` goes up as it is; a bad
+    `AGORA_LOOK_TIMEOUT_SECONDS` raises `StoreError`; a local `OSError` raises (fail loud).
+    `mirror_one` is not used: on an unfinished raw it deletes the local file and the index row,
+    and the write's own target must not vanish.
+    """
+    def pending() -> bool:
+        return local_write_pending(paths, ulid) or continuing(paths, ulid)
+
+    if pending():
+        return "local"
+    try:
+        drive = Drive(paths, deadline=deadline)
+    except (OSError, ValueError):
+        return "failed"
+    look = _directed_look(drive, ulid)
+    state = _folder_state(look)
+    if state != "alive":
+        return state
+    md5 = look.files["session.md"]
+    mirror = paths.mirror / ulid / "session.md"
+    try:
+        row = index.row(ulid)
+    except (sqlite3.Error, ValueError):
+        row = None
+    if row and row[0] == md5 and index.cloud_has(ulid) and mirror.exists() and md5_file(mirror) == md5:
+        return "current"
+    # Down into a private directory beside the mirror (never in it), and only renamed in at the end
+    # after a last look at the local side: nothing of Drive's lands over a pending write.
+    tmp_dir = paths.cache / f".refresh-{os.getpid()}"
+    try:
+        try:
+            drive.download(ulid, "session.md", tmp_dir / "session.md")
+        except RemoteStop:
+            raise
+        except StoreError:
+            return "failed"
+        if md5_file(tmp_dir / "session.md") != md5:
+            return "failed"
+        try:
+            hdr, body = h.split_document((tmp_dir / "session.md").read_text(encoding="utf-8"))
+        except (h.HeaderError, UnicodeDecodeError):
+            return "failed"
+        if raw_state(h.agora_of(hdr).get("raw"), look.files) is False:
+            return "unfinished"
+        if pending():
+            return "local"
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp_dir / "session.md", mirror)
+        index.put(ulid, md5, hdr, body)
+        return "updated"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def really_gone(drive: Drive, ulid: str, say) -> bool:

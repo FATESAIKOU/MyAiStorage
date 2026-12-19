@@ -320,6 +320,9 @@ def test_import_same_source_from_cold_cache(env, capsys, tmp_path, monkeypatch):
     monkeypatch.setenv("AGORA_CONFIG", str(other / "config"))
     monkeypatch.setenv("AGORA_CACHE_DIR", str(other / "cache"))
     monkeypatch.setenv("AGORA_STATE_DIR", str(other / "state"))
+    # #824: an import asks Drive nothing before it writes (A-3), so a cold cache is filled by a sync first
+    # (any read command does one); without it the second import cannot see the first (README, design Q-8).
+    store.sync(paths(), kick=False)
     _, second, _ = run(capsys, "import", "session", "--external-session-id", "ses_a", "--agent", "opencode")
     assert second == first
 

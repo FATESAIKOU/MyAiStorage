@@ -66,6 +66,8 @@ def test_the_whole_migration_drops_only_what_the_last_inventory_says(world, caps
     # B's source is cut down, then everything but the one being continued is re-imported
     path = world.tmp / "chome" / ".claude" / "projects" / "-proj" / f"{SID[2]}.jsonl"
     path.write_text("".join(path.read_text().splitlines(keepends=True)[:4]))
+    # #824: an import no longer syncs first, so the stuck entry reaches the local index by the sync its pre-sync used to run
+    store.sync(store.Paths.from_env(), kick=False)
     for n in (1, 2, 4):
         code, out = _import(capsys, SID[n])
         assert code in (0, 3), out.err          # 3: inline mode says "not all uploaded" while D's stuck entry waits
