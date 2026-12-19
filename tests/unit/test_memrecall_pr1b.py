@@ -168,8 +168,9 @@ def test_unbalanced_quotes_in_agora_cmd_is_unavailable(world, monkeypatch, capsy
     assert 'unavailable' in capsys.readouterr().err
 
 
-def test_c22_failed_row_keeps_one_slot_while_healthy_backlog_lasts(world, monkeypatch):
-    world.put(ULID_A, show_exit=1)
+@pytest.mark.parametrize('rc', [1, 9, 10])
+def test_c22_failed_row_keeps_one_slot_while_healthy_backlog_lasts(world, monkeypatch, rc):
+    world.put(ULID_A, show_exit=rc)
     world.run()
     assert world.shows(ULID_A) == 1
     for i in range(10):
