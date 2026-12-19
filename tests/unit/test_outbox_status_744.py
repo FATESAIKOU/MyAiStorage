@@ -1359,7 +1359,8 @@ def test_c44_the_first_and_the_last_time_that_can_be_printed_are_still_taken(pat
     assert entry(s, u(2))["last_error"] == {"kind": "offline", "at": "9999-12-31T23:59:59Z"}
 
 
-@pytest.mark.parametrize("ts", ["2026-02-30T00:00:00Z", "2027-13-01T00:00:00Z", "2027-01-15T24:00:00Z", "0000-01-01T00:00:00Z"])
+@pytest.mark.parametrize("ts", ["2026-02-30T00:00:00Z", "2027-13-01T00:00:00Z", "2027-01-15T24:00:00Z", "0000-01-01T00:00:00Z",
+                                "2026-12-17T08:00:60Z", "2026-12-17T08:00:61Z"])
 def test_c44_a_row_time_that_is_no_date_is_no_time_and_the_command_still_answers(paths, capsys, ts):
     mk(paths, u(1))
     put_errors(paths, {u(1): {"kind": "other", "at": NOW - 5}})
@@ -1386,6 +1387,7 @@ def test_c44_a_directory_time_that_cannot_be_printed_is_null_and_the_command_sti
 
 def test_c44_the_helpers_give_none_not_an_error_for_a_moment_that_does_not_exist():
     assert outbox_status._epoch("2026-02-30T00:00:00Z") is None and outbox_status._epoch("2027-01-15T08:00:00Z") == NOW
+    assert outbox_status._epoch("2026-12-17T08:00:60Z") is None and outbox_status._epoch("2026-12-17T08:00:61Z") is None
     assert outbox_status._past(1e300) is None and outbox_status._past(-1e13) is None and outbox_status._past(NOW) == "2027-01-15T08:00:00Z"
     assert not outbox_status._is_stamp("2026-02-30T00:00:00Z") and outbox_status._is_stamp("2027-01-15T08:00:00Z")
 
@@ -1422,3 +1424,18 @@ def test_c47_the_readme_says_both_limit_lines_and_what_a_set_aside_entry_is():
     assert "限流：窗已過（<時刻>，連續 <n> 次），下次呼叫即可重試" in README and "限流：下次 <時刻> 連續 <n> 次" in README
     assert "沒人持鎖且是一般 outbox 資料夾＝`staged`" in README and "沒人持鎖又沒有更具體的判定時是 `unknown`" in README
     assert "改名、刪除或改型別要升 `v`" in README
+
+
+
+def test_c49_pins_current_behaviour_a_swallowed_folder_id_failure_is_not_recorded_and_last_error_stays_null(paths, env, monkeypatch):
+    """釘現況（不是契約；#850 §4(f)、設計補記 4「不擴大登記點」）：`_prepare_updates` 的 `except StoreError`
+    吞掉 `folder_ids()` 的失敗，只 `say(...)`，這一筆更新留在 outbox，但沒有登記到 `outbox-errors.json`，
+    所以 `outbox status` 的 `last_error` 是 null。若日後要擴大登記點，這條會轉紅，應連同設計一起改。"""
+    a, _ = _stage(paths, data_of(1, tag=1), title="甲")
+    assert upload(paths) == []
+    _stage(paths, data_of(2, tag=1), title="甲", ulid=a, update=True, kind="continue")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "--dirs-only")                                         # only `folder_ids()` fails
+    assert upload(paths) == [a]                                                                    # the update stays in the outbox
+    assert not (paths.state / outbox_errors.FILE).exists()
+    e = entry(snap(paths), a)
+    assert e["stage"] == "staged" and e["last_error"] is None
