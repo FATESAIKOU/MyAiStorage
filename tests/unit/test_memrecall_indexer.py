@@ -14,6 +14,7 @@ import sys
 import pytest
 
 from memrecall import indexer
+from memrecall.agora_cli import LIST_ARGS, ShowFailed
 from memrecall.indexer import CredScan, body_sha256
 from _memrecall_world import FAKE, ULID_A, ULID_B, ULID_C, raw_fp, world  # noqa: F401
 
@@ -29,7 +30,44 @@ def test_c12_list_argv_is_fixed_and_only_read_subcommands_are_used(world):
     assert searches and all(c == ["search", "session", "--json", "--fingerprint", "--no-sync"]
                             for c in searches)
     assert all(c[0] in ("search", "show") for c in calls)
-    assert all(c[:2] == ["show", "session"] and len(c) == 3 for c in calls if c[0] == "show")
+    shows = [c for c in calls if c[0] == "show"]
+    assert shows and all(c == ["show", "session", c[2], "--local-only"] for c in shows)   # C-859-1
+
+
+def test_c859_1_every_show_of_several_rounds_carries_local_only(world):
+    """First sight, an update and a failed-then-retried row: no `show` without `--local-only`, and
+    nothing but the listing and those shows reaches agora (C-859-9: no warm-up call)."""
+    world.put(ULID_A)
+    world.put(ULID_B, show_exit=9)
+    world.run()
+    world.put(ULID_A, "changed text\n")
+    world.put(ULID_B)
+    world.run()
+    world.run()
+    calls = world.calls()
+    shows = [c for c in calls if c[0] == "show"]
+    assert len(shows) >= 4
+    assert all(c == ["show", "session", c[2], "--local-only"] for c in shows)
+    assert all(c == list(LIST_ARGS) for c in calls if c[0] != "show")
+    assert sum(c == list(LIST_ARGS) for c in calls) == 3          # one listing per round, nothing more
+    assert {c[2] for c in shows} == {f"agora:{ULID_A}", f"agora:{ULID_B}"}
+
+
+@pytest.mark.parametrize("bad", ["", "-x"])
+def test_c859_5_malformed_listing_id_is_show_failed_and_does_not_stop_the_round(world, bad):
+    """A listing row whose id the guard would refuse: ShowFailed, no child, the round goes on."""
+    world.put(ULID_A)
+    world.sc["rows"].append({"id": bad, "relation": "import", "tags": [], "title": "bad",
+                             "in_outbox": False, "missing_in_cloud": False,
+                             "content_fingerprint": raw_fp("x"), "updated_at": "2026-01-02T00:00:00Z"})
+    world.save()
+    with pytest.raises(ShowFailed, match=repr(bad)):
+        world.cli.show_session(bad)
+    r = world.run()
+    assert world.node(ULID_A)["state"] == "active"
+    assert r.unindexed == [bad]
+    assert world.node(bad)["state"] == "unindexed" and world.node(bad)["note"] == "show_failed"
+    assert not [c for c in world.calls() if c[:2] == ["show", "session"] and c[2] == bad]
 
 
 def test_c13_no_write_subcommand_ever_reaches_agora(world):
@@ -45,6 +83,71 @@ def test_c13_no_write_subcommand_ever_reaches_agora(world):
 def test_c12_agora_cli_refuses_a_write_subcommand_itself(world):
     with pytest.raises(ValueError):
         world.cli._run(("edit", "session", "agora:x"))
+
+
+BAD_ARGV = [
+    ("show", "session", "agora:x"),                                  # plain show would sync
+    ("show", "session", "agora:x", "--remote"),
+    ("show", "session", "agora:x", "--raw"),
+    ("show", "session", "agora:x", "--local-only", "--remote"),
+    ("show", "session", "agora:x", "--remote", "--local-only"),
+    ("show", "session", "--remote", "--local-only"),                 # an option where the id belongs
+    ("show", "session", "--local-only"),
+    ("show", "session", "agora:x", "--local-only", "--json"),
+    ("show", "--local-only"),
+    ("search", "session", "--json", "--fingerprint"),               # no --no-sync
+    ("search", "session", "--json", "--fingerprint", "--no-sync", "--strict"),
+    ("search", "session", "--json", "--no-sync"),
+    ("capabilities", "--json"),
+    ("edit", "session", "agora:x"),
+    ("show", "session", "agora:x", "--local-only", ""),
+]
+
+
+@pytest.mark.parametrize("argv", BAD_ARGV, ids=[" ".join(a) or "empty" for a in BAD_ARGV])
+def test_c859_3_agora_cli_accepts_only_the_two_shapes(world, argv):
+    """Anything but LIST_ARGS or `show session <id> --local-only` is refused before a child starts."""
+    with pytest.raises(ValueError):
+        world.cli._run(argv)
+    assert world.calls() == []
+
+
+def test_c859_3_agora_cli_still_accepts_the_two_shapes(world):
+    world.put(ULID_A)
+    world.cli._run(LIST_ARGS)
+    world.cli._run(("show", "session", f"agora:{ULID_A}", "--local-only"))
+    assert world.calls() == [list(LIST_ARGS), ["show", "session", f"agora:{ULID_A}", "--local-only"]]
+
+
+# --- C-859-5: exit 9 / 10 are an ordinary show failure ---------------------
+
+@pytest.mark.parametrize("rc", [1, 9, 10])
+def test_c859_5_show_exit_9_and_10_are_show_failed_not_deleted_and_retry(world, rc):
+    world.put(ULID_A, "alpha beta gamma\n")
+    world.run()
+    assert world.node(ULID_A)["state"] == "active"
+    chunks = world.store.chunk_texts(ULID_A)
+    sha = world.node(ULID_A)["body_sha256"]
+    world.put(ULID_A, "delta epsilon zeta\n", show_exit=rc)        # fingerprint moved, show fails
+    r = world.run()
+    n = world.node(ULID_A)
+    assert r.unindexed == [ULID_A]
+    assert n["state"] == "unindexed" and n["note"] == "show_failed" and n["state"] != "deleted"
+    assert n["last_try_round"] is not None
+    assert world.store.chunk_texts(ULID_A) == chunks and n["body_sha256"] == sha
+    assert world.store.fts_hits("beta gam") == [ULID_A]
+    before = world.shows(ULID_A)
+    world.run()
+    assert world.shows(ULID_A) == before + 1 and world.node(ULID_A)["state"] == "unindexed"   # retried
+    world.put(ULID_A, "delta epsilon zeta\n")                       # mirror caught up
+    world.run()
+    assert world.node(ULID_A)["state"] == "active"
+    assert world.store.fts_hits("epsilon") == [ULID_A]
+
+
+def test_c859_5_unknown_id_in_local_only_is_exit_9_from_the_fake_too(world):
+    with pytest.raises(ShowFailed, match="exited 9"):
+        world.cli.show_session(f"agora:{ULID_C}")
 
 
 # --- C-15 / C-15a / C-20 ---------------------------------------------------

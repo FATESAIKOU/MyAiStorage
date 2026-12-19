@@ -5,9 +5,10 @@ Every other memrecall test talks to `tests/fakes/fake_agora_cli.py`; if agora ch
 runs `python -m agora.cli` as a child, in the isolated home of `isolated_home`, over a fake
 Drive (`fake_rclone`, `AGORA_UPLOAD=inline`), and `CredScan` runs `python -m agora.credscan`.
 
-Nothing here is a new requirement on memrecall: where the test pins what AgoraCli does with an
-exit code (`ShowFailed` / `Unavailable` for everything non-zero, agora_cli.py `_run`), the comment
-says "current behaviour". If agora or memrecall changes on purpose, change the assertion with it.
+Since #859 `show_session` runs `show session <id> --local-only`: it never reaches Drive, an id the
+mirror lacks is exit 9 and an unreadable document exit 10, both `ShowFailed` like any non-zero exit
+(C-859-4..10 of docs/design-notes/859-memrecall-show-local.md). If agora or memrecall changes on
+purpose, change the assertion with it.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve
 import json
 import random
 import string
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,7 +26,7 @@ import pytest
 
 from agora import store
 from agora import header as h
-from memrecall.agora_cli import AgoraCli, CredScan, ShowFailed, Unavailable
+from memrecall.agora_cli import AgoraCli, CredScan, ShowFailed, Unavailable, split_document
 
 FAKE_RCLONE = Path(__file__).resolve().parent.parent / "fakes" / "fake_rclone.py"
 LIMIT = "googleapi: Error 429: Rate Limit Exceeded, rateLimitExceeded"
@@ -195,63 +197,99 @@ def test_show_session_matches_the_listing(world):
         assert header["agora"]["created_at"] == rows[title]["created_at"]
 
 
-# ---------------------------------------------------------------- non-zero exit codes (current behaviour)
+# ---------------------------------------------------------------- show_session never leaves the machine (#859)
 
-def test_show_unknown_session_is_show_failed(world):
-    """agora exits 1 (not found); current behaviour: `ShowFailed`, no way to tell it from any other failure."""
-    with pytest.raises(ShowFailed, match="exited 1"):
+def test_show_unknown_session_is_exit_9_local_miss(world):
+    """C-859-6: `show --local-only` of an id the mirror lacks -> agora exit 9; `ShowFailed`, like any other failure."""
+    with pytest.raises(ShowFailed, match="exited 9"):
         _cli().show_session(UNKNOWN)
 
 
-def test_show_rate_limited_is_exit_12_and_show_failed(world, monkeypatch):
-    """#744: a session this machine has never mirrored, Drive says 429 -> agora exit 12 (`agora-rate-limited`).
-    Current behaviour: `ShowFailed("agora show exited 12")`; memrecall does not know "rate limited"."""
+@pytest.mark.parametrize("fail", [(LIMIT, None), (OFFLINE, "7")], ids=["rate-limited", "offline"])
+def test_show_unknown_session_with_a_broken_drive_is_still_exit_9_and_no_rclone(world, tmp_path, monkeypatch, fail):
+    """C-859-6/-7: a limited or unreachable Drive (was exit 12 / 13 with plain `show`) changes nothing:
+    the answer is the local miss, and the fake rclone is not called at all."""
+    message, rc = fail
     monkeypatch.setenv("FAKE_RCLONE_FAIL", "--config")
-    monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", LIMIT)
-    with pytest.raises(ShowFailed, match="exited 12"):
+    monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", message)
+    if rc:
+        monkeypatch.setenv("FAKE_RCLONE_FAIL_RC", rc)
+    calls = tmp_path / "calls.log"
+    before = calls.read_text(encoding="utf-8")
+    with pytest.raises(ShowFailed, match="exited 9"):
         _cli().show_session(UNKNOWN)
-
-
-def test_show_offline_is_exit_13_and_show_failed(world, monkeypatch):
-    """Drive unreachable and no local copy -> agora exit 13 (`agora-remote-offline`).
-    Current behaviour: `ShowFailed("agora show exited 13")`."""
-    monkeypatch.setenv("FAKE_RCLONE_FAIL", "--config")
-    monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", OFFLINE)
-    monkeypatch.setenv("FAKE_RCLONE_FAIL_RC", "7")
-    with pytest.raises(ShowFailed, match="exited 13"):
-        _cli().show_session(UNKNOWN)
+    assert calls.read_text(encoding="utf-8") == before
 
 
 def test_show_of_a_mirrored_session_survives_a_rate_limit(world, monkeypatch):
-    """With a local copy agora answers from it (exit 0), so memrecall sees a normal document even when
-    Drive is limited; the limit only shows on stderr, which AgoraCli ignores. Current behaviour."""
+    """With a local copy agora answers from it (exit 0) even when Drive is limited; it never asks Drive."""
     monkeypatch.setenv("FAKE_RCLONE_FAIL", "--config")
     monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", LIMIT)
     header, body = _cli().show_session(world["base"])
     assert header["title"] == "base" and body.startswith("## user")
 
 
-def test_show_remote_miss_is_exit_14(world):
-    """`show --remote` of an id Drive does not have -> exit 14. AgoraCli.show_session never passes
-    `--remote` (the only way to see 14), so this goes through `_run`; current behaviour: plain `Unavailable`."""
-    with pytest.raises(Unavailable, match="exited 14") as err:
+def test_show_session_never_calls_rclone(world, tmp_path):
+    """C-859-7: neither a mirrored session nor an unknown id touches Drive (the fake logs every call)."""
+    calls = tmp_path / "calls.log"
+    before = calls.read_text(encoding="utf-8")
+    cli = _cli()
+    cli.show_session(world["base"])
+    cli.show_session(world["merged"])
+    with pytest.raises(ShowFailed):
+        cli.show_session(UNKNOWN)
+    assert calls.read_text(encoding="utf-8") == before
+
+
+def test_agora_cli_refuses_show_remote_and_plain_show(world):
+    """C-859-3: `show --remote` (agora exit 14 on a miss) and plain `show` are not sent; the guard raises first."""
+    with pytest.raises(ValueError):
         _cli()._run(("show", "session", UNKNOWN, "--remote"))
-    assert not isinstance(err.value, ShowFailed)         # `_run` raises Unavailable; show_session would wrap it
+    with pytest.raises(ValueError):
+        _cli()._run(("show", "session", world["base"]))
 
 
-def test_show_local_only_miss_is_exit_9(world):
-    """`show --local-only` of an id the mirror lacks -> exit 9. Never sent by AgoraCli.show_session;
-    through `_run` it is a plain `Unavailable("agora show exited 9")`. Current behaviour."""
-    with pytest.raises(Unavailable, match="exited 9"):
-        _cli()._run(("show", "session", UNKNOWN, "--local-only"))
-
-
-def test_show_local_only_unreadable_is_exit_10(world, drive):
-    """`show --local-only` of a mirror document that cannot be read as a session -> exit 10; same handling as 9."""
+def test_show_local_only_unreadable_is_exit_10_show_failed(world, drive):
+    """C-859-6: a mirror document that cannot be read as a session -> exit 10; `ShowFailed`, same handling as 9."""
     doc = drive.mirror / world["base"].split(":", 1)[1] / "session.md"
     doc.write_text("not a session document\n", encoding="utf-8")
-    with pytest.raises(Unavailable, match="exited 10"):
-        _cli()._run(("show", "session", world["base"], "--local-only"))
+    with pytest.raises(ShowFailed, match="exited 10"):
+        _cli().show_session(world["base"])
+
+
+def _plain_show_body(agora_id: str) -> str:
+    """The body of `agora show session <id>` (no `--local-only`), cut from its output."""
+    out = subprocess.run([*AGORA, "show", "session", agora_id], capture_output=True, check=True).stdout
+    return split_document(out.decode("utf-8"))[1]
+
+
+def test_show_session_body_line_ends_equal_plain_show(drive):
+    """C-859-4(2): CRLF and a lone CR in the stored body come out as LF, equal to what plain `show` prints."""
+    raw = "## user\r\nhello\rthere\r\n\r\n## assistant\nhi\r"
+    paths = drive
+    agora_id = _stage(paths, _header("crlf"), raw)
+    assert b"\r" in (paths.mirror / agora_id.split(":", 1)[1] / "session.md").read_bytes()    # the fixture really kept CR
+    _, body = _cli().show_session(agora_id)
+    assert "\r" not in body
+    assert body == _plain_show_body(agora_id) == "## user\nhello\nthere\n\n## assistant\nhi\n"
+
+
+def test_outbox_window_listing_says_in_outbox_and_show_returns_the_mirror_version(world, drive):
+    """C-859-10: a rewrite staged but not yet remembered. The listing flags `in_outbox` with the new
+    content_fingerprint; `--local-only` answers from the mirror (the old body, exit 0, not a miss).
+    A new session only staged is not in the listing at all."""
+    cli = _cli()
+    base = world["base"]
+    old_fp = _rows(cli)["base"]["content_fingerprint"]
+    hdr, old_body = cli.show_session(base)
+    new_body = "## user\nrewritten\n"
+    store.stage(drive, hdr, new_body, b'{"x": 2}', update=True)       # no remember: the crash window
+    store.stage(drive, _header("brand-new"), "## user\nnew\n", b'{"x": 3}')
+    rows = _rows(cli)
+    assert set(rows) == {"base", "offset", "child", "merged"}          # the new session is not listed
+    assert rows["base"]["in_outbox"] is True
+    assert rows["base"]["content_fingerprint"] != old_fp
+    assert cli.show_session(base)[1] == old_body != new_body
 
 
 def test_exit_codes_that_cannot_happen_from_list(world, monkeypatch):

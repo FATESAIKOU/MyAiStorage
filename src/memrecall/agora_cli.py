@@ -1,8 +1,10 @@
 """The only door to agora: read-only subprocess calls to its command line (C-12, C-13).
 
 Two calls exist and nothing else: the listing (`search session --json --fingerprint
---no-sync`, never `--strict`, never without `--no-sync`) and `show session <id>`.
-A failure of either is `Unavailable`; the caller decides what that means.
+--no-sync`, never `--strict`, never without `--no-sync`) and `show session <id> --local-only`
+(#859: reads the local mirror, never syncs). Neither reaches the network. `_run` refuses any
+other argv before a child starts. A failure of either is `Unavailable`; the caller decides
+what that means.
 """
 
 from __future__ import annotations
@@ -20,7 +22,6 @@ import yaml
 
 AGORA_CMD_ENV = "MEMRECALL_AGORA_CMD"
 LIST_ARGS = ("search", "session", "--json", "--fingerprint", "--no-sync")
-READ_ONLY_SUBCOMMANDS = frozenset({"search", "show"})
 TIMEOUT_S = 120
 CREDSCAN_CMD_ENV = "MEMRECALL_CREDSCAN_CMD"
 _HIT_LINE = re.compile(r"^  ([a-z0-9-]+): (\d+)$")
@@ -78,6 +79,14 @@ def _split_cmd(text: str) -> list[str]:
         raise Unavailable("command from the environment has unbalanced quotes") from None
 
 
+def _is_allowed(args: tuple[str, ...]) -> bool:
+    """C-859-3: exactly the listing, or `show session <id> --local-only` with a real id."""
+    if args == LIST_ARGS:
+        return True
+    return (len(args) == 4 and args[:2] == ("show", "session") and args[3] == "--local-only"
+            and bool(args[2]) and not args[2].startswith("-"))
+
+
 class AgoraCli:
     def __init__(self, cmd: Sequence[str] | None = None, timeout: float = TIMEOUT_S):
         if cmd is None:
@@ -86,8 +95,9 @@ class AgoraCli:
         self.timeout = timeout
 
     def _run(self, args: Sequence[str]) -> str:
-        if args[0] not in READ_ONLY_SUBCOMMANDS:
-            raise ValueError(f"memrecall only reads agora: {args[0]!r}")
+        args = tuple(args)
+        if not _is_allowed(args):
+            raise ValueError(f"memrecall only sends the listing and `show --local-only`: {list(args)!r}")
         try:
             proc = subprocess.run([*self.cmd, *args], capture_output=True, timeout=self.timeout)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -111,9 +121,14 @@ class AgoraCli:
         return rows
 
     def show_session(self, agora_id: str) -> tuple[dict, str]:
-        """(header, body) of one session; body as `show` prints it (line ends already LF)."""
+        """(header, body) of one session; body as plain `show` prints it (line ends already LF).
+
+        `--local-only` keeps the stored CR, so CRLF and lone CR are turned into LF here (C-859-4).
+        """
+        if not agora_id or agora_id.startswith("-"):   # the guard in `_run` would raise ValueError
+            raise ShowFailed(f"listing gave an id that cannot be shown: {agora_id!r}")
         try:
-            text = self._run(("show", "session", agora_id))
+            text = self._run(("show", "session", agora_id, "--local-only"))
             head, body = split_document(text)
             header = yaml.safe_load(head)
         except ShowFailed:
@@ -125,7 +140,7 @@ class AgoraCli:
         header = _normalize_datetimes(header)
         if isinstance(header.get("agora"), dict):     # created_at / updated_at live here
             header["agora"] = _normalize_datetimes(header["agora"], strings=True)
-        return header, body
+        return header, body.replace("\r\n", "\n").replace("\r", "\n")
 
 
 class CredScan:
