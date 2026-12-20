@@ -10,7 +10,7 @@
 | 模組 | 行數 | 職責 |
 |---|---|---|
 | `cli.py` | 3116 | `agora` 指令的入口與各子指令；`continue` 的前景流程（代理監看、輪的結果、最後一次寫回、寫回目標解析） |
-| `continue_shell.py`（#341） | 274 | `continue` 兩條子行程邊界在外殼這一側的協議：啟動、逾時、收行程群組、錯誤對應、diff 套回、狀態編解碼 |
+| `continue_shell.py`（#341） | 394 | `continue` 兩條子行程邊界在外殼這一側的協議：啟動、逾時、收行程群組、錯誤對應、diff 套回、狀態編解碼 |
 | `errors.py`（#341） | 5 | 全 CLI 共用的 `InputError` |
 | `round_child.py` | 109 | periodic round 的子行程本體（`python -m agora.round_child`） |
 | `start_child.py` | 59 | startup load 的子行程本體（`python -m agora.start_child`） |
@@ -64,7 +64,7 @@ tui             → cache, header, store, agents.agy；lazy: agents.base, cli（
                   ＋ tui_sync                                          [#491 設計中]
 sync_child      → store                                                [#491 設計中；#870：`store` 以 `-m agora.sync_child` 起它，不 import（無環）]
 tui_sync        → （標準函式庫）                                       [#491 設計中；不得 import tui、textual、cli、store、sync_child]
-continue_shell  → header, store, errors, agents.base                   [#341；不得 import cli／round_child／start_child]
+continue_shell  → header, store, errors, agents.base, backoff[#896]     [#341；不得 import cli／round_child／start_child]
 cli             → header, orphan_guard, private_tmp, store, agents.agy, agents.opencode, agents.base,
                   continue_shell[#341], errors[#341]
                   lazy: background, cache, migrate, tui, agents.claude, agents.agy_store

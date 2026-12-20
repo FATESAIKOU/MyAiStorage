@@ -68,6 +68,8 @@ continue_shell._start_payload(payload) -> dict             # 不變
 - 重用：`RemoteStop.tag`、`remote_exit.emit`、cli 現有的 `except store.RemoteStop`（不改）。
 - 略過：不做通用例外序列化（pickle／反射）；不傳 traceback；不傳 `__cause__`；不為 `StoreError` 以外的類型加欄位。
 - 估計：`continue_shell` +約 35 行；`start_child` ±3 行；測試約 +120 行。
+- **實作後實際**（#900）：`continue_shell` 約 +125 行（394 行）、測試檔 503 行，都超出上面的估計。超出的原因：(1) 欄位名常數 20 個（寫讀共用，補 P-6）；(2) 還原端的驗證比 §2 嚴：數字要有限（finite）、`retry_after`／`consecutive` 要嚴格 int（排除 bool）、Hold 的 `kind` 要在白名單內。理由：`stop` 來自子行程的 JSON，壞值若混進 `Hold`／`DeadlineExceeded`，會在父端 `remote_exit.marker` 或印時間時才炸，而不是在還原函式內退回舊行為。
+- **已知取捨**：`_HOLD_KINDS = ("read", "write")` 複製了 `backoff.Kind` 的字面值（兩份知識）；日後 `Kind` 新增值，還原會悄悄退回舊行為（exit 2）而不是報錯。可簡化的方向（不阻擋）：欄位名改用字面字串、Hold 以 `try: Hold(**d) except TypeError` 還原並去掉白名單；PM 要保留現狀就維持此記載。
 
 ## 7. 被捨棄的方案
 

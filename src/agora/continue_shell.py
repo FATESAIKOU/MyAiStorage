@@ -310,14 +310,17 @@ def _decode_remote_stop(kind: str | None, text: str, stop: object) -> store.Remo
                 and (write_not_before is None or _is_finite_number(write_not_before))
                 and hold_kind in _HOLD_KINDS):
             return None
-        exc = store.RateLimited(backoff.Hold(
-            next_retry_at=next_retry_at,
-            retry_after=retry_after,
-            consecutive=consecutive,
-            scope=scope,
-            write_not_before=write_not_before,
-            kind=hold_kind,
-        ))
+        try:
+            exc = store.RateLimited(backoff.Hold(
+                next_retry_at=next_retry_at,
+                retry_after=retry_after,
+                consecutive=consecutive,
+                scope=scope,
+                write_not_before=write_not_before,
+                kind=hold_kind,
+            ))
+        except (OverflowError, ValueError, OSError):
+            return None
     else:
         return None
     if cli_op is not None or cli_id is not None:

@@ -209,6 +209,19 @@ def test_c896_6_legacy_payload_without_stop_falls_back(kind):
 # --- C-896-7 -----------------------------------------------------------------
 
 
+def _bad_rl_hold_payload(**overrides):
+    hold = {
+        "next_retry_at": NOW,
+        "retry_after": 60,
+        "consecutive": 1,
+        "scope": "default",
+        "write_not_before": None,
+        "kind": "read",
+    }
+    hold.update(overrides)
+    return {"err": {"kind": "RateLimited", "text": "m", "stop": {"cli_op": None, "cli_id": None, "hold": hold}}}
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -285,6 +298,19 @@ def test_c896_6_legacy_payload_without_stop_falls_back(kind):
         _deadline_payload(holder=123),
         _deadline_payload(cli_op=123),
         _deadline_payload(cli_id=123),
+        pytest.param(_bad_rl_hold_payload(next_retry_at=1e300), id="rl-next_retry_at-1e300"),
+        pytest.param(_bad_rl_hold_payload(next_retry_at=-1e300), id="rl-next_retry_at-neg-1e300"),
+        pytest.param(_bad_rl_hold_payload(next_retry_at=float("nan")), id="rl-next_retry_at-nan"),
+        pytest.param(_bad_rl_hold_payload(next_retry_at=float("inf")), id="rl-next_retry_at-inf"),
+        pytest.param(
+            _bad_rl_hold_payload(kind="write", write_not_before=NOW + 120.0, next_retry_at=float("nan")),
+            id="rl-write-next_retry_at-nan",
+        ),
+        pytest.param(_bad_rl_hold_payload(retry_after=3.0), id="rl-retry_after-float"),
+        pytest.param(_bad_rl_hold_payload(consecutive=True), id="rl-consecutive-bool"),
+        pytest.param(_bad_rl_hold_payload(scope=5), id="rl-scope-non-str"),
+        pytest.param(_bad_rl_hold_payload(write_not_before="x"), id="rl-write_not_before-non-num"),
+        pytest.param(_deadline_payload(budget=float("nan")), id="dl-budget-nan"),
     ],
 )
 def test_c896_7_malformed_stop_falls_back_without_type_error(payload):
@@ -294,7 +320,7 @@ def test_c896_7_malformed_stop_falls_back_without_type_error(payload):
     err = exc_info.value
     assert type(err).__name__ == kind
     assert not isinstance(err, store.RemoteStop)
-    assert not isinstance(err, (TypeError, KeyError))
+    assert not isinstance(err, (TypeError, KeyError, OverflowError))
     assert str(err) == "m"
 
 
