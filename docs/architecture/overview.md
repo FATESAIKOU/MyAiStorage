@@ -19,7 +19,7 @@
 | `background.py` | 143 | 背景上傳器 |
 | `cache.py` | 455 | 預覽、快取 |
 | `tui.py` | 2281 | 互動介面 |
-| `sync_child.py`（#491，設計中） | 約 60 | 互動介面背景同步的子行程本體（`python -m agora.sync_child`） |
+| `sync_child.py`（#491，設計中；#870 加 `--background`） | 約 70 | 互動介面背景同步的子行程本體（`python -m agora.sync_child`）；#870 起也供一般 `search` 到期時分離起它做背景同步（自帶期限，持 `inflight`）；環境變數 `AGORA_SYNC=inline`、`AGORA_BACKGROUND_SYNC_DEADLINE_SECONDS`、`AGORA_BACKGROUND_SYNC_MAX_AGE_SECONDS` |
 | `tui_sync.py`（#491，設計中） | 約 150 | 背景同步子行程的起、讀與結果解讀（`BackgroundSync`、`SyncOutcome`、`parse_outcome`）；不 import Textual |
 | `migrate.py` | 495 | 舊格式盤點與遷移 |
 | `orphan_guard.py` | 298 | agora 被 `kill -9` 時不讓 agent 變成孤兒 |
@@ -62,7 +62,7 @@ cache           → header, store, agents.base
 migrate         → header, store；lazy: agents.base, agents.claude, agents.agy_store, agents.opencode
 tui             → cache, header, store, agents.agy；lazy: agents.base, cli（為了避開循環）
                   ＋ tui_sync                                          [#491 設計中]
-sync_child      → store                                                [#491 設計中]
+sync_child      → store                                                [#491 設計中；#870：`store` 以 `-m agora.sync_child` 起它，不 import（無環）]
 tui_sync        → （標準函式庫）                                       [#491 設計中；不得 import tui、textual、cli、store、sync_child]
 continue_shell  → header, store, errors, agents.base                   [#341；不得 import cli／round_child／start_child]
 cli             → header, orphan_guard, private_tmp, store, agents.agy, agents.opencode, agents.base,
