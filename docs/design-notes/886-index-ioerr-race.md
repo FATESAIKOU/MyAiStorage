@@ -4,7 +4,7 @@
 
 ## 0. 結論
 
-1. **改什麼**：`Index.__init__` 對 SQLite 的 **I/O 錯誤（`SQLITE_IOERR` 與其擴充碼）**不再原樣丟出，而是**走持鎖路徑再看一次**：(a) 無鎖快路徑遇 IOERR → 關連線、落到既有持鎖段；(b) 持鎖段的 `_setup` 遇 IOERR → 在**同一把鎖內**關掉連線、用新連線**重做一次 `_setup`**；第二次仍 IOERR 就**原樣丟出**（exit 1，與今天相同）。
+1. **改什麼**：`Index.__init__` 對 SQLite 的 **I/O 錯誤（`SQLITE_IOERR` 與其擴充碼）**不再原樣丟出，而是**走持鎖路徑再看一次**：(a) 無鎖快路徑遇 IOERR → 關連線、落到既有持鎖段；(b) 持鎖段的 `_setup` 遇 IOERR → 在**同一把鎖內**關掉連線、用新連線**重做一次 `_setup`**；第二次仍 IOERR 就**原樣丟出**（例外原樣往上：CLI 為 **exit 2＝`EXIT_ERROR`**〔`src/agora/exit_codes.py` 的「unexpected error」〕，裸 Python 行程為 traceback 的 exit 1；與今天相同）。
 2. **`_setup` 階段（連線建立與準備）的 IOERR 重試只有一個負責層（§3.2；範圍見 §3.4）**：由 `_setup_again_on_ioerr` **統一負責、一處、一次**；`_to_wal` 既有的重試迴圈**不再吸收 IOERR**（它原本是為「別的寫者握著」的 BUSY／LOCKED 設計的，§2.2）。理由：避免兩套預算疊加（30 s 迴圈＋單次重做＝持續 IOERR 時持鎖約 60 s）、且在**同一條連線**上空轉 30 s 對「檔案被換」類錯誤沒有意義。
 3. **不改什麼**：**不**改成一律持鎖；IOERR **仍不是損壞**——不刪檔、不重建、不印「索引檔損壞」；#872 的「只在確認 `CORRUPT`／`NOTADB` 才重建」一字不動；無新環境變數、無新旗標、無新檔案、無新 sleep。
 4. **範圍外（F-5，明寫）**：`_setup` 回傳**之後**的 `rebuild_from_mirror` 與最後的 `PRAGMA user_version` 寫入（`store.py:4064-4067`）**不納入**本單的重試：IOERR 在那裡照舊原樣丟出（§3.4）。
@@ -141,7 +141,7 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 | C-886-2b | **持鎖段 DDL（`_tx`）只丟一次**（前提：v1 索引；`Index._tx` hook：第 1 次呼叫丟 IOERR）→ **成功**，`_connect` 總計 **2**（快路徑 1＋重做 1），同 2a 其餘斷言 | 同上 |
 | C-886-2c | **持鎖段 `_to_wal` 的 `PRAGMA journal_mode = WAL` 只丟一次 IOERR**（前提：v1 索引；**在 `_connect` 層注入**：`Index._connect` 包一層，真實 `_connect` 之後把 `self.db` 換成連線代理，代理的 `execute("PRAGMA journal_mode = WAL")` 前 N 次丟指定錯誤並**計次**，**其餘一律以 `__getattr__` 委派真連線**〔`execute` 其他語句、`close`、以及 `_tx` 例外路徑會讀的 `in_transaction` 等屬性——只有 `execute`／`close` 的代理會在 `_tx` 的 rollback 路徑把真錯誤換成 `AttributeError`，L-1〕）→ **成功**；`PRAGMA journal_mode = WAL` **共 2 次嘗試**（每個 `_setup` 一次，**不是迴圈**）；`_connect` 總計 2；無損壞行、無刪除；**重做不刪存在的 db 的 `-wal`／`-shm`**（L-3：映像中它們在重做前後不被刪；只有 db 不存在時才清 stale） | **還原 `_to_wal` 的 IOERR 排除（m1）→嘗試次數遠大於 2（紅）**；重做亂刪 `-wal`／`-shm`→映像格紅 |
 | C-886-2d | **「第二次仍失敗即原樣丟出」對照**（前提：2d(`_tx`、`_to_wal`、`_connect`) 用 v1 索引讓流程進持鎖段；`_ready` 用健康索引即可）：hook 在**持鎖段連續兩次**丟 IOERR → `Index(paths)` 丟出**那個例外物件**；**檔案映像不變、`rebuilds == []`、無刪除、stderr 空**；**呼叫次數上限**（總計）：`_ready` ＝ **3**（快路徑 1＋持鎖 2）、`_tx` ＝ **2**、`_connect`（hook 每次都丟）＝ **3**（快路徑 1＋持鎖第一次 1＋重做 1）、`PRAGMA journal_mode = WAL`（`_connect` 層代理）＝ **2**；無第三次 | 重試變迴圈→次數格紅；吞掉第二次→外洩格紅；第二次 IOERR 時刪檔→映像格紅 |
-| C-886-3 | **IOERR 持續（對照既有 C-872-9）**：(a) `_ready` hook 每次都丟（健康索引）：快路徑 **1**＋持鎖段 **2**＝**共 3 次**；丟出**同一個例外物件**（`raised.value is exc`）；映像不變、`rebuilds == []`、無刪除、stderr 空（即 C-872-9 的 `ioerr`＋`ready` 參數，**一字不改仍綠**）；(b) `_tx`／`_to_wal` 行為（前提：v1 索引，否則 `_ready` 回 True、這兩個方法根本不會被呼叫）：持鎖段各 **2 次**（C-872-9 的 `to_wal`／`ddl` 參數同樣不改仍綠）；(c) CLI：`cli.main(["search","session","--no-sync"])` 在持續 IOERR 下 **exit 1**、stderr 含 `disk I/O error`、索引檔位元組不變 | 迴圈→次數格紅；重試後吞掉 IOERR→外洩格紅；持續 IOERR 時刪檔→映像格紅；次數寫錯→格紅 |
+| C-886-3 | **IOERR 持續（對照既有 C-872-9）**：(a) `_ready` hook 每次都丟（健康索引）：快路徑 **1**＋持鎖段 **2**＝**共 3 次**；丟出**同一個例外物件**（`raised.value is exc`）；映像不變、`rebuilds == []`、無刪除、stderr 空（即 C-872-9 的 `ioerr`＋`ready` 參數，**一字不改仍綠**）；(b) `_tx`／`_to_wal` 行為（前提：v1 索引，否則 `_ready` 回 True、這兩個方法根本不會被呼叫）：持鎖段各 **2 次**（C-872-9 的 `to_wal`／`ddl` 參數同樣不改仍綠）；(c) CLI：`cli.main(["search","session","--no-sync"])` 在持續 IOERR 下 **exit 2（`EXIT_ERROR`，`cli._main` 把非預期例外轉成的碼；v4 以前誤寫 exit 1，v4.1 更正）**、stderr 含 `disk I/O error`（`[agora] 非預期的錯誤：OperationalError: disk I/O error（AGORA_DEBUG=1 看細節）`）、索引檔位元組不變 | 迴圈→次數格紅；重試後吞掉 IOERR→外洩格紅；持續 IOERR 時刪檔→映像格紅；次數寫錯→格紅 |
 | C-886-4 | **IOERR 從不引發刪除**：(a) 快路徑 IOERR＋持鎖段兩次 IOERR→`unlinks` 為空；(b) 先 IOERR 再真的 CORRUPT（`garbage(world.db)` 之後第一次嘗試注入 IOERR，重做時暴露 NOTADB）→**一次**刪除、**一行**損壞說明、結果完整；(c) 損壞→刪除→重建的第二個 `_setup` 丟一次 IOERR→再看一次成功，**刪除仍只有一次**、損壞行仍只有一行 | IOERR 進損壞分支→(a) 紅（即審查者的 m3：3 個 C-872-9 參數也紅）；重試吃掉真損壞→(b) 紅；(c) 刪兩次→紅 |
 | C-886-5 | **`_to_wal` 的迴圈對 BUSY 仍重試、對 IOERR 不重試**（F-1／F-2：**不用**方法層 hook 斷言迴圈——方法層 hook 會整個取代 `_to_wal`，迴圈根本不執行）：用 C-886-2c 的 **`_connect` 層連線代理（同樣要 `__getattr__` 委派其餘屬性與方法）**，`PRAGMA journal_mode = WAL` 丟 **BUSY（code 5 `database is locked`）** 前 3 次、第 4 次起走真實作 → **成功**，嘗試次數 **> 2**（斷言只寫「多於 2」，不依牆鐘）；BUSY 持續（`monkeypatch.setattr(store, "INDEX_BUSY_MS", 300)` 縮短期限）→ 到期後丟出 BUSY，嘗試次數 **> 2**；對照：IOERR 持續→嘗試次數**恰 2**（2c／2d） | **還原 `_to_wal`（m1）→IOERR 次數紅；`_is_ioerr` 把 BUSY 算進去（m2）→BUSY 嘗試次數 2（`> 2` 紅）**；`_to_wal` 的 BUSY 重試被一併拿掉→BUSY 格紅 |
 | C-886-6 | **固定交錯點的「勝者剛換檔」（取代負載）**：快路徑 `_ready` 第 1 次丟 IOERR；`fcntl.flock` 包裝器在第一次 `LOCK_EX` 之前把**勝者的好索引**（含只有勝者才有的 sentinel，仿 `put_sentinel`）換進來 → `Index(paths)` 看到勝者的索引（`opened == ulids | {sentinel}`、`st_ino` 等於勝者的）、**沒有刪除、沒有重建、沒有損壞行** | 快路徑不走持鎖路徑→看不到 sentinel；重試前自己刪檔→inode 格紅 |
@@ -155,7 +155,7 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 
 ## 6. 風險
 - **R-1 持續 IOERR 的持鎖時間**：**純 IOERR**：本設計（選項 A）兩次嘗試立即浮出，毫秒級；若採選項 B，`_to_wal` 步驟約 30 s、加重做約 60 s，且 `flock` 等待者無上限（既有）。**混合（先 BUSY 後 IOERR）**：推論約 4×`INDEX_BUSY_MS`（≈120 s），本設計與 v1／B 同量級，未實測（§3.2）。
-- **R-2 遮蓋真的 I/O 故障**：只多一次嘗試，持續錯誤仍 exit 1、訊息原樣；磁碟真的壞時多花一次 `_connect`＋`_setup`（毫秒級）。
+- **R-2 遮蓋真的 I/O 故障**：只多一次嘗試，持續錯誤仍原樣丟出（CLI exit 2、裸行程 exit 1）、訊息原樣；磁碟真的壞時多花一次 `_connect`＋`_setup`（毫秒級）。
 - **R-3 更多行程進持鎖段**：只在 IOERR 時；鎖本來就為了這個窗口（沒有新鎖）。
 - **R-4 效益未量化**（§2.4）：這是依邏輯與確定性測試的修補，不是量過的修補；J-886-2 保留後路。
 - **R-5 `_to_wal` 行為改動**：IOERR 不再被迴圈吸收；**沒有已知依賴**（還原後 #872 全檔仍 66 passed，F-1）；C-886-5 在 `_connect` 層釘住「BUSY 仍重試、IOERR 不重試」（還原 m1 與 m2 都轉紅）。**對暫時性 IOERR 不再等 30 s 是已接受的取捨**（§3.2 trip-wire）。
@@ -218,3 +218,7 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 | L-4 C-886-7 不是契約 | **成立** | 移出契約表，改為表下的「範圍宣告（非契約）」 |
 | 確認審查的實跑：v3 程式改動下 #872 全檔 66 passed（141 s）；m1／m2 探針轉紅 | 採為正向證據 | 不動；實作 PR 仍要重跑 #872 全檔並實跑 m1～m5 |
 | 未驗（沿用） | — | 混合 4× 未實測；真實 IOERR；3.45.1 以外版本；C-886 測試尚未實作 |
+
+## 12. 實作對照與更正（結構審查 47a57343；`ARCH-886-struct.md`）
+- **C-886-3(c) 的 exit 碼更正（設計文字改、程式不改）**：CLI 在持續 IOERR 下的實際退出碼是 **2（`EXIT_ERROR`，`src/agora/exit_codes.py:6` 「header, Drive, agent or unexpected error」）**，不是 1（`EXIT_INPUT` 是「cannot be done」類，與 IOERR 無關）。我 v1 起把「原樣丟出」寫成「exit 1」是把**裸 Python 行程的 traceback 退出碼（c11 子行程看到的 1）**與 CLI 的碼混為一談。**判斷：改設計文字**——exit 2 是既有的、被 `cli._main` 對所有非預期例外使用的碼；改程式讓 IOERR 回 1 會新增一個特例、違反「不加新機制」。設計 §0-1、§4 C-886-3(c)、R-2 已更正。
+- 實作與設計的其他對照見 `ARCH-886-struct.md`（逐項：`_is_ioerr`、`_drop_connection`、`_setup_again_on_ioerr`、快路徑條件、`_to_wal` 的 IOERR 處理）。
