@@ -38,7 +38,7 @@ uv tool install --editable .     # 之後就有 agora 指令
 
 第一次執行時，agora 會在 Drive 建一個 `agora/` 資料夾，並把它的 folder ID 記到 `~/.config/agora/config.json`。
 
-- **同步節流秒數**（#863）：`sync`、`search` 等經節流的指令，距上次同步（`<state>/last-sync`）不到這麼多秒就不重新列 Drive。預設 300 秒，`AGORA_SYNC_THROTTLE_SECONDS` 可調（worker 由部署端設 600）；空字串視為未設（用 300）；要給正整數，不是的（0、負數、非數字）退回 300，並在 stderr 印一行 `[agora] AGORA_SYNC_THROTTLE_SECONDS='<值>' 不是正整數，改用預設 300`。`search --no-sync` 的過舊門檻另由 `AGORA_STALE_SYNC_MINUTES`（預設 15 分鐘）決定，節流調到 900 秒以上時要一併調大；`search --strict` 不受節流。
+- **同步節流秒數**（#863）：`sync`、`search` 等經節流的指令，距上次同步（`<state>/last-sync`）不到這麼多秒就不重新列 Drive。預設 300 秒，`AGORA_SYNC_THROTTLE_SECONDS` 可調（worker 由部署端設 600）；空字串視為未設（用 300）；要給正整數，不是的（0、負數、非數字）退回 300，並在 stderr 印一行 `[agora] AGORA_SYNC_THROTTLE_SECONDS='<值>' 不是正整數，改用預設 300`。`search --no-sync` 的過舊門檻另由 `AGORA_STALE_SYNC_MINUTES`（預設 15 分鐘）決定，節流調到 900 秒以上時要一併調大；`search --strict` 不受節流。同一台機器上另一個 agora 正在列 Drive 時（`search --strict`、`pull`、`show --remote`、背景暖機都算），到期的節流指令不另外再列一輪，stderr 印 `[agora] 另一個 agora 正在列 Drive，這次用本機索引` 並用本機索引回結果（exit 0）；非節流的指令（`search --strict` 等）照樣連 Drive、不等待（#873）。
 - **上傳後的確認查詢有自己的上限**（#787、#817）：`push`／背景上傳把一份版本送上去之後，會直接問 Drive「那個資料夾裡的 `session.md` 是不是剛送的那一份」——同一輪要確認的版本不超過 16 筆時逐筆問，超過 16 筆時改成一次列出 `sessions/` 整庫（一批只問一次）。逐筆那一問超過 60 秒（`AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS` 可調，慢網路可調大）就算「查不到」，整份版本留在 outbox 下一輪重送；這個上限只管 outbox 的確認，跟上面 sync 存在檢查的 10 秒（`AGORA_LOOK_TIMEOUT_SECONDS`）分開，也跟 `--not-exist-upload` 復活前那個存在查詢（走 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS`，預設 300 秒）分開。要給大於 0 的整數，不然出錯。
 
 ## 指令
@@ -110,7 +110,7 @@ agora search session --filter agent=claude --filter tags=csv
 agora search session --filter generated.by~=opencode
 agora search session                          # 沒有 filter＝列出全部
 agora search session --filter text~=CSV --no-sync   # 不連 Drive，只查本機索引
-agora search session --strict                  # 一定連 Drive；連不上或找不到 sessions/ 就 exit 2，不退回本機索引；只有 exit 0 且 stdout 是 JSON 陣列（空結果 []）才算「沒有候選」
+agora search session --strict                  # 一定連 Drive；連不上或找不到 sessions/ 就 exit 2，不退回本機索引；只有 exit 0 且 stdout 是 JSON 陣列（空結果 []）才算「沒有候選」；期限用完（exit 11）或限流（exit 12）時 stderr 第一行仍是 marker，之後多一行提示改用 `--no-sync`（#873）
 agora search session --filter tags=ai:claude-work --json   # 機器可讀：一個 JSON 陣列（欄位見 docs/design.md 5.1）
 agora search session --sort updated --limit 10   # 依標頭最後被動過的時間（edit --add-tag 會刷新），只取前 10 筆
 # 每行：agora id、對話日期、agent、標題或摘要；最後更新日與對話日期不同時補

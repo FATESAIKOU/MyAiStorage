@@ -4392,6 +4392,8 @@ def _main(argv: list[str] | None = None) -> int:
             print(f"[agora] push 期限用完：階段 {e.op or '本機處理'}，outbox {count} 筆，已過 {int(e.elapsed)} 秒{holder}", file=sys.stderr)
         else:
             print(f"[agora] 遠端期限用完，沒有完成（{e}）", file=sys.stderr)
+        if args.action == "search" and args.strict:    # #873: the marker stays the first line; this is after it
+            print("[agora] 本機索引仍可用：agora search session --no-sync（不連 Drive，結果可能落後）", file=sys.stderr)
         return code
     except (h.HeaderError, store.StoreError, AgentError) as e:
         print(f"[agora] {e}", file=sys.stderr)

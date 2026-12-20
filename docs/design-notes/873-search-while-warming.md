@@ -34,7 +34,7 @@
 |---|---|---|
 | `store.py`（`sync`，約 +6 行） | 非節流的輪也 `inflight.hold`；**`busy` 時只有節流的輪短路，非節流的輪照跑**；**`mkdir` 只在非節流輪**，節流輪的 `absent` 語意不變（#744 C-57 v3 冷機器格）。程式形狀寫死（實作照此，不另解讀）：`if not throttle: paths.state.mkdir(parents=True, exist_ok=True)` → `with inflight.hold(paths.state) as got:` → `if throttle and got == "busy": say(…); return index`。**不得保留無條件的 `if got == "busy"`**（會讓 warm 的 `search --strict` 被短路）；**不得把 `mkdir` 放到所有輪**（節流輪在冷機器就不再回 `absent`，改壞 #744 的冷機器測試格） | 不認識 warm、不讀 MLP 的任何檔；不改 `inflight.py`、不改 `_sync_round` |
 | `cli.py`（`_main` 的 `RemoteStop` 分支，約 +4 行） | `args.action == "search" and args.strict` 時多印一行提示 | 不改 marker、exit 碼、stdout；不改 `cmd_search` |
-| 測試 | 新 `tests/unit/test_search_hint_873.py`（§5） | — |
+| 測試 | 新 `tests/unit/test_search_while_warming_873.py`（§5） | — |
 
 依賴方向不變（`cli → store → inflight`），沒有新模組、新 import、新環境變數、新旗標。總圖與決策清單：見 §6。
 
@@ -50,7 +50,7 @@
 ### 2.3 (3) 行為
 
 - 一般 `search`（節流）到期時，若另一個行程持有 `inflight`：立刻印既有那一行 `[agora] 另一個 agora 正在列 Drive，這次用本機索引`（stderr，文字不改），用本機索引回結果，exit 0。既有行為，不改。
-- **與 `--strict` 的關係**：`--strict` 與非節流的輪**永不短路**：它要連 Drive 確認，`busy` 也照跑、不等待。所以 **warm 的 `search --strict` 不會被這條短路**（C-873-4）。
+- **與 `--strict` 的關係**：`--strict` 與非節流的輪**永不短路**：它要連 Drive 確認，`busy` 也照跑、不等待。所以 **warm 的 `search --strict` 不會被這條短路**（C-873-6）。
 - 空索引：warm 才開始時，一般 `search` 可能回 0 列。stderr 有既有那一行，且 `pending_index_count` 的「索引未齊」提示不涵蓋這種情形；要不要加提示是 J-3，建議**不加**（行為由 PM 定；加了要改 `cmd_search` 與 JSON 行形狀的測試）。
 - 與 **#870**（穩態、沒有別的行程在列、遠端慢）：**不解決**。那種情形一般 `search` 仍等一整輪，要給節流輪一個短期限，是另一張單；本單的 `inflight` 範圍擴大不會妨礙它。
 
@@ -112,7 +112,7 @@
 
 ## 5. 測試策略與 PR 切分
 
-- 一個 PR（agora，小）：`store.py`、`cli.py`、`tests/unit/test_search_hint_873.py`（新；第一行 `import _guard`）。契約對照表放在 PR 說明。
+- 一個 PR（agora，小）：`store.py`、`cli.py`、`tests/unit/test_search_while_warming_873.py`（新；第一行 `import _guard`）。契約對照表放在 PR 說明。
 - 不連真 Drive、不讀真目錄（`isolated_home`）。
 - 先跑現有的 `test_list_singleflight_744.py`、`test_inflight_744.py`、`test_search_stale_611.py`、`test_deadline_regression_744.py`、`test_cli_sync.py`。
 - 不需要 MLP 配合：warm 繼續用 `search --strict`，不改。**給 MLP PM 的需求：無。** 好處：warm 進行中 agent 的一般 `search` 不再等；唯一可觀察的差別是它會立刻回本機索引（可能是空的，R-1）。
