@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agora import header as h
+from agora import publish
 from agora import store
 from agora.agents.base import reading_of
 
@@ -429,7 +430,6 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                 with drive.stage("列表"):
                     look = store._directed_look(drive, ulid)
                 if look.there is None:
-                    from agora import publish
                     publish.unverified_if_seen(paths, [ulid])
                     rc = look.error.returncode if look.error is not None else None
                     raise store.StoreError(
@@ -441,7 +441,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                 _push_mirrored(paths, drive, ulid, listed=look.files, listed_is_directed=True)
             else:
                 if isinstance(listing, store.StoreError):
-                    from agora import publish      # #695 C-7: a lease seen here makes this 8, not just failed
+                    # #695 C-7: a lease seen here makes this 8, not just failed
                     publish.unverified_if_seen(paths, [ulid])
                     raise store.StoreError(f"連不上 Drive：{listing}") from listing
                 if ulid in staged:
@@ -470,14 +470,14 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                     _push_back(paths, drive, ulid, listing, fresh=fresh is True)
                 else:
                     _push_mirrored(paths, drive, ulid, listed=listing.get(ulid),
-                                   override="overwrite" if not_exist_upload else None)
+                                   override=publish.OVERWRITE if not_exist_upload else None)
             done += 1
         except store.RemoteStop:     # #777 C-2: the whole push ran out - not one item's failure
             raise
         except Exception as e:      # one session must not stop the rest (review K5)
             failed += 1
             if kind == "agora" and store._ULID_NAME.fullmatch(ulid):
-                from agora import publish      # #792: a lease refusal is not an upload failure
+                # #792: a lease refusal is not an upload failure
                 offline = _offline_error(e)
                 if offline is not None:
                     rc = offline.returncode if offline.returncode is not None else -1
@@ -591,7 +591,7 @@ def _push_back(paths: store.Paths, drive: store.Drive, ulid: str,
                 f"稍後重試：列表正常後直接 push（不加旗標）或先 pull，才不會用本機的舊版蓋掉它")
         raise store.StoreError(
             f"{ulid} 列表裡沒有，直接查是空的，不能確認它真的不在，這次不傳；下一次再試")
-    _push_mirrored(paths, drive, ulid, need_raw=True, listed=look.files, override="revive")
+    _push_mirrored(paths, drive, ulid, need_raw=True, listed=look.files, override=publish.REVIVE)
     # A crash earlier may have left the pre-send folder ID of the folder that is gone now. The
     # folder just put back has another ID, and the next round would read that as "purged and
     # re-created by our own copy" and take the revived session down (#173). It is revived on

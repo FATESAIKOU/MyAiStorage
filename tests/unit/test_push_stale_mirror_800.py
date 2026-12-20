@@ -1272,3 +1272,15 @@ def test_c800_17_b_m_n_revive_invalid_hash_is_exit_8(env, tmp_path, monkeypatch,
     assert rc == 8
     assert _uploads(tmp_path, mark) == []
     assert hashlib.md5((_cloud_dir(env, u_chunks) / "session.md").read_bytes()).hexdigest() == other_md5
+
+
+@pytest.mark.parametrize("bad_override", ["overwrite ", "gone", "bogus", ""])
+def test_refuse_mirror_unknown_override_raises_value_error(env, bad_override):
+    paths = store.Paths.from_env()
+    ulid = _new_ulid()
+    md5 = _make_session(paths, ulid, "v1_local", kind="none")
+    drive = store.Drive(paths)
+    with pytest.raises(ValueError):
+        publish.refuse_mirror(drive, paths, ulid, md5, {"session.md": md5},
+                              base=("row", md5), snapshot=b"x", override=bad_override)
+    assert ulid not in publish.REFUSED

@@ -10,6 +10,10 @@ from __future__ import annotations
 
 from agora import lease, store
 
+#: Valid `override` modes for `refuse_mirror` / `push_mirror` (#800).
+OVERWRITE = "overwrite"
+REVIVE = "revive"
+
 _UNKNOWN_MSG = (
     "雲端上沒有可用的 session.md md5（缺檔、缺 hash、列表不完整或查詢不到），"
     "為免蓋掉雲端上其實存在的版本，這次不傳。暫時性的列表問題請稍後重試。"
@@ -118,6 +122,8 @@ def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5:
                   snapshot: bytes | None = None,
                   override: str | None = None) -> None:
     """C-6 for a mirror push, plus #800 stale-base / UNKNOWN guard for unmanaged sessions."""
+    if override not in (None, OVERWRITE, REVIVE):
+        raise ValueError(f"unknown override: {override!r}")
     errors: dict[str, lease.LeaseError] = {}
     try:
         managed, remote, code = lease.gate(drive, paths, [(ulid, listed)], errors=errors)[ulid]
@@ -130,13 +136,13 @@ def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5:
         REFUSED[ulid] = code
         # `from errors.get(ulid)`: a failed look stays the cause, so push can still say offline (#792)
         raise lease.LeaseError(code) from errors.get(ulid)
-    if managed or listed is None or override == "overwrite":
+    if managed or listed is None or override == OVERWRITE:
         return
 
     has_key = "session.md" in listed
     remote_md5 = listed.get("session.md")
     valid_hex = isinstance(remote_md5, str) and bool(store._HEX32.fullmatch(remote_md5))
-    if override == "revive":
+    if override == REVIVE:
         if not has_key:
             return
         if not valid_hex:
