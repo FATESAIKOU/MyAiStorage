@@ -159,13 +159,18 @@ repo 內看得到的呼叫端（memrecall、孿生契約測試）都是 `--no-sy
 
 ## 5. 風險與資料面（逐條；含 #626 提過的預算切斷風險）
 
-- **R-1 預算切斷誤吞（#626 R1／R2）**：A 不在前景路徑加任何預算，所以 `_lost_in_cloud`、`_write_target`、`_directed_look` 等 `except StoreError` 都沒有新的被切斷來源。背景行程用的是 `sync` 既有的 `deadline`（#744 C-5：切斷＝丟 `DeadlineExceeded`，不退回離線、不寫 `last-sync`、不移動標記）。**不可逆風險＝無**：背景行程只寫本機索引／mirror／`last-sync`／`unfinished`／`cloud_missing` 標記，與前景同步同一份程式碼；**與現行 `sync` 一樣會 `kick_uploader`（`store.py:4599-4600`，有待上傳項目就起上傳器——前景 `search` 今天也這樣；不把 `kick=False` 寫進實作，那會改現行行為）**，但不刪 Drive 上的東西（低-1）。`_lost_in_cloud`（`cli.py:454`）、`_write_target`（`cli.py:1764`）在別的指令路徑，這條路沒有新的被切斷來源。
+- **R-1 預算切斷誤吞（#626 R1／R2）**：A 不在前景路徑加任何預算，所以 `_lost_in_cloud`、`_write_target`、`_directed_look` 等 `except StoreError` 都沒有新的被切斷來源。背景行程用的是 `sync` 既有的 `deadline`（#744 C-5：切斷＝丟 `DeadlineExceeded`，不退回離線、不寫 `last-sync`、不移動標記）。**資料風險等同現況（REVIEW-870-impl 低-1 更正；v1.2 的「只寫本機、不上傳、不刪」不實）**：背景同步做的事＝**與現在前景 `sync` 完全相同，只是換成另一個行程**。包含 `sync()` 預設的 `kick_uploader`（`store.py:4599-4600`：有待上傳項目就起上傳器，上傳 outbox；`queued_for_trash` 非空時，上傳器的 `process_trash_queue` 會處理待移垃圾桶的佇列，`background.py:148-159`）——前景 `search` 今天也這樣；**不把 `kick=False` 寫進實作**，那會改現行行為。所以本單沒有新增任何資料風險類別，只是這些工作多了一個可能發生在背景行程的時點（期限、並行與 #610 的保護都是 `sync` 既有的）。 `_lost_in_cloud`（`cli.py:454`）、`_write_target`（`cli.py:1764`）在別的指令路徑，這條路沒有新的被切斷來源。
 - **R-2 `cloud_missing` 標記**：背景同步也會跑 `_confirm_missing`，和前景一樣只在完整列表之後標記。**列表或下載階段**期限用完 → `raise out_of_budget`（`store.py:4725`）在標記與 `last-sync` 之前，兩者都不動；**但缺失確認階段**期限用完是 `except RemoteStop … break`（`store.py:2614`）後函式正常返回、`last-sync` 照寫（確認留到下一輪，約 300 s 後；標記不會錯，只是慢），所以 C-870-9 限定在列表階段（低-3）。
 - **R-3 與寫入的並行**：背景同步與 `continue`／`import` 的寫回並行，靠既有的 #610 `guard`／`_local_ahead`（TUI 的背景同步早就是這個情形，#491）。
 - **R-4 行程洩漏／風暴**：背景行程自帶期限（900 s）並持 `inflight`，結束就放；重複起行程由 `inflight`（C-870-6）＋`bg-sync-attempt` 60 s 間隔（C-870-7）擋住。遠端離線時最壞＝每 60 s 一個短命行程各打一次列表，不比今天每次 `search` 都等一次差。`bg-sync-attempt` 的檢查與寫入不是原子的：兩個 `search` 同時通過會多起一個行程，但它在 `sync()` 的 busy 分支（`store.py:4578-4580`）立刻返回，有界（低-8）。
 - **R-5 讀到過舊資料**：agent 一次可能讀到落後一輪的索引（≤ 節流 ＋ 一輪）。stderr 那一行帶年齡（不再另印 #611 的句子，見 §3.1 第 5 點）。這是設計的取捨，不是缺陷；要新鮮用 `--strict`。
 - **R-6 測試與正式環境的差異**：conftest 預設 `AGORA_SYNC=inline`，既有測試不受影響；背景路徑只被新測試涵蓋。要由 C-870-1／2／7 的真子行程測試證明真的起得來（C-870-9 是行程內呼叫，證不了這點）（含 `-m agora.sync_child` 在 `uv run` 下找得到 `agora`）。
 - **R-7（未驗）** `close_fds=True`＋`start_new_session=True` 下，背景行程不繼承父行程的 `continue` 鎖 fd（`background.py` 注解 design M3 同題）。讀碼成立（`os.open` 預設不可繼承、`Popen(close_fds=True)`、鎖在 `with` 區塊內且 Popen 前已放），**沒有任何契約實測它**：C-870-2 的真子行程只驗「父行程結束後背景仍完成」，C-870-9 改行程內呼叫、不涉及子行程。實作時若要驗，另加一格（起子行程後立刻另一行程取 `inflight` 得 `held`）；本設計不要求。
+- **R-9 未驗／不做（REVIEW-870-impl 低-3、低-4；REVIEW-870-arch L1／L3）**：
+  - `bg-sync-attempt` 在 `Popen` **之前** touch（`_spawn_background_sync`）：`Popen` 失敗而退回前景同步後，接下來 60 s 內的到期 `search` 不會再試前景、直接回本機索引（`recent`）。無害（前景同步剛跑過一輪），不改程式（L3）。
+  - integration 測試（`tests/integration/`）沒有設 `AGORA_SYNC=inline`（設計 §3.2 把它放在非 integration 分支，與 `AGORA_UPLOAD` 同處）：整合測試的預設 `search` 在真 Drive 上可能走背景路徑、回到上一輪索引。需要真的 rclone 設定，**這裡無法跑，未驗**；不改程式，由 PM 決定要不要在整合分支也設（低-3）。
+  - `sync_or_defer(paths, say=warn)` 的 `say` 參數目前沒有呼叫端傳值（`cli.py:633`）：**不做**，不改程式（低-4；與 `sync()` 的 `say` 簽名風格一致，留著無害）。
+  - `index.db.execute("SELECT 1 FROM sessions")` 直接碰 `Index` 連線判「索引空」：同模組、`known()` 較貴，**不做**（L1）。
 - **R-8（未驗）** 真 Drive 的列表時間（22～26 s）取自工單內文，沒有重新量；缺失確認的耗時沒量。
 
 ## 6. PM 要定的點（J-870-1～6：PMO 12-20 採建議；J-870-7：PMO 已知會，不問本人；J-870-8、J-870-9 待 PM）
@@ -197,7 +202,8 @@ repo 內看得到的呼叫端（memrecall、孿生契約測試）都是 `--no-sy
 | 中-2 #611 C-4 | **採更小做法**：背景路徑不呼叫 `_warn_stale_sync`，一行背景提示自己帶年齡且不以 `[agora] 本機索引` 開頭；C-4 與既有測試不改（C-870-8 釘住）。PM 若要明確修訂 C-4，見 J-870-9（範圍與測試改法已寫） |
 | 中-3 §4.1 孿生引用 | **修**：更正為 `--no-sync`、無 `--fingerprint`（`test_twin_contract.py:21-22`）；結論與給 MLP 的需求重寫；sidecar 實際旗標、#611 P2 更新者標「未驗」；C-870-13 加入孿生形狀 |
 | 中-4 MAX_AGE 取捨 | **寫明**：§0 第 4 點改成有條件的完成判準；新增 §2.1 三選項與代價；J-870-8 建議改 3600 s（理由在表中） |
-| 低-1 「不上傳」 | 修：R-1 改寫（會 `kick_uploader`，與現行同；不改 `kick`） |
+| 低-1 「不上傳」 | v1.2 修過一次但仍殘留「不刪 Drive」「只寫本機」；**REVIEW-870-impl 低-1 更正**：R-1 改成「背景同步＝與前景 `sync` 完全相同、只是換行程，資料風險等同現況」（含 kick 上傳器與處理垃圾桶佇列）；不改 `kick` |
+| REVIEW-870-impl 低-3／低-4、REVIEW-870-arch L1／L3 | 寫進 R-9（未驗／不做），不改程式 |
 | 低-2 exit 11 | 修（並採精簡）：刪 exit-11 對應；C-870-9 改斷言狀態 |
 | 低-3 `_confirm_missing` 期限 | 修：R-2 寫明；C-870-9 限定列表階段；行號更正為 4725／2614 |
 | 低-4 conftest 分支 | 修：寫在 §3.2（非 integration 分支，與 `AGORA_UPLOAD` 同處） |
