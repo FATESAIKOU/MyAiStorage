@@ -4125,6 +4125,7 @@ class Index:
         waited out by SQLite's busy handler; a writer holding the write lock (an older agora
         mid-write) makes the switch fail at once, so that case is retried here. Every attempt
         gets only the time left, so the whole thing stays within INDEX_BUSY_MS.
+        An I/O error is not absorbed by this loop: it goes to `_setup_again_on_ioerr` (#886).
         """
         deadline = time.monotonic() + INDEX_BUSY_MS / 1000
         while True:

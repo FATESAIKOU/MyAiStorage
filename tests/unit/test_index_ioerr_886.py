@@ -19,6 +19,8 @@ import fcntl
 import gc
 import os
 import sqlite3
+import time
+import types
 
 import pytest
 
@@ -313,7 +315,7 @@ def test_c3b_under_the_lock_only_two_attempts(world, capsys, monkeypatch, rebuil
     no_damage(capsys, rebuilds, unlinks)
 
 
-def test_c3c_cli_exits_1_and_leaves_the_index_alone(world, capsys, monkeypatch):
+def test_c3c_cli_exits_error_and_leaves_the_index_alone(world, capsys, monkeypatch):
     """C-886-3 (c): `search session --no-sync` with an I/O error that never goes away: a non-zero exit, the message
     on stderr, the index file byte for byte as it was."""
     before = world.db.read_bytes()
@@ -324,7 +326,7 @@ def test_c3c_cli_exits_1_and_leaves_the_index_alone(world, capsys, monkeypatch):
     monkeypatch.setattr(store.Index, "_ready", boom)
     capsys.readouterr()
     code = cli.main(["search", "session", "--no-sync"])
-    assert code != 0        # the CLI turns the unexpected error into its own exit code (2 today, not 1)
+    assert code == cli.EXIT_ERROR       # the CLI turns the unexpected error into EXIT_ERROR (2), not 1
     assert "disk I/O error" in capsys.readouterr().err
     assert world.db.read_bytes() == before
 
@@ -343,11 +345,11 @@ def test_c4a_ioerr_never_deletes(world, capsys, monkeypatch, rebuilds, unlinks):
 
 
 def test_c4b_ioerr_then_real_damage_deletes_once(world, capsys, monkeypatch, unlinks):
-    """C-886-4 (b): garbage file; the first attempt under the lock gets an I/O error; the redo finds the real
-    NOTADB: one delete, one damage line, a whole index."""
+    """C-886-4 (b): garbage file; the first attempt under the lock (`_connect` call 2) gets an I/O error; the
+    redo (call 3) finds the real NOTADB: one delete, one damage line, a whole index."""
     garbage(world.db)
     spy = Spy(monkeypatch)
-    spy.hook("_to_wal", lambda n: n == 1)
+    spy.hook("_connect", lambda n: n == 2)      # 1: first step (real NOTADB); 2: under the lock (I/O); 3: the redo (NOTADB); 4: after the delete
     capsys.readouterr()
 
     assert opened(world.paths) == world.ulids
@@ -360,7 +362,7 @@ def test_c4c_ioerr_in_the_setup_after_the_delete_is_looked_at_again(world, capsy
     delete, one damage line."""
     garbage(world.db)
     spy = Spy(monkeypatch)
-    spy.hook("_to_wal", lambda n: n == 2)       # 1: the damaged file (NOTADB, real); 2: after the delete
+    spy.hook("_setup", lambda n: n == 2)        # 1: the damaged file (NOTADB, real); 2: after the delete (I/O); 3: the redo
     capsys.readouterr()
 
     assert opened(world.paths) == world.ulids
@@ -386,10 +388,17 @@ def test_c5_busy_is_retried_inside_to_wal_and_succeeds(world, capsys, monkeypatc
 
 
 def test_c5_busy_that_lasts_is_raised_after_the_deadline_with_many_attempts(world, monkeypatch):
-    """C-886-5: BUSY every time with a short INDEX_BUSY_MS: BUSY raised when the time is up; > 2 attempts
-    (the assertion counts attempts, not seconds)."""
+    """C-886-5: BUSY every time; a fake clock (+0.1 s per call) makes the deadline come after a fixed number
+    of attempts: BUSY raised when the time is up; > 2 attempts (no wall clock involved)."""
     make_v1(world.db)
-    monkeypatch.setattr(store, "INDEX_BUSY_MS", 300)
+    now = [0.0]
+
+    def tick():
+        now[0] += 0.1
+        return now[0]
+
+    monkeypatch.setattr(store, "time", types.SimpleNamespace(
+        monotonic=tick, sleep=lambda s: None, time=time.time))
     state = proxy_wal(monkeypatch, lambda n: busy())
     with pytest.raises(sqlite3.OperationalError) as raised:
         store.Index(world.paths)
