@@ -70,7 +70,13 @@
     },
     "secretary-pmo": {
       "backend": "aicompany-channel",
-      "issue": 9
+      "issue": 69,
+      "retired": [
+        {
+          "issue": 9,
+          "until": "2026-12-20T13:13:56Z"
+        }
+      ]
     },
     "team-findashboard-w1": {
       "backend": "aicompany-channel",
