@@ -85,7 +85,7 @@ repo 內看得到的呼叫端（memrecall、孿生契約測試）都是 `--no-sy
    - **索引太舊**（`sync_age` **嚴格大於**常數 `BACKGROUND_MAX_AGE_S`＝3600 s；剛好 3600 s 不算太舊）→ 照舊前景同步（§2.1、§4.1）。沒有環境變數、沒有壞值處理。
    - 先試 `inflight.hold`：`busy` → 印 #873 的既有那行，回本機索引（不起行程）。`held` → 立刻放開。
    - 距上次背景嘗試不到 `BG_SYNC_RETRY_S`（60 s，`<state>/bg-sync-attempt` 的 mtime，J-870-4）→ 不起行程，回本機索引（不再印提示）。
-   - 否則寫 `bg-sync-attempt`、起**分離的背景行程** `python -m agora.sync_child --background`（`start_new_session=True`、`close_fds=True`、stdin／stdout／stderr 接 `DEVNULL`、`env=None`；形狀仿 `background.start`，`background.py:306-308`），印一行 stderr：`[agora] 到期的同步改在背景進行，這次先用本機索引（上次同步在 N 分鐘前）`，回本機索引。**這一行不以 `[agora] 本機索引` 開頭**（那是 #611 的前綴，C-4 的斷言用它）。
+   - 否則寫 `bg-sync-attempt`、起**分離的背景行程** `python -m agora.sync_child --background`（`start_new_session=True`、`close_fds=True`、stdin／stdout／stderr 接 `DEVNULL`、`env=None`；形狀仿 `background.start`，`background.py:306-308`），印一行 stderr：`[agora] 到期的同步改在背景進行，這次先用本機索引（上次同步在 N 分鐘前）`，回本機索引。**這一行不以 `[agora] 本機索引` 開頭**（那是 #611 的前綴，C-4 的斷言用它；句子本身含「這次先用本機索引」，C-870-8 只要求整行等於這句）。**起不了背景行程**（`Popen` 丟 `OSError`）→ 退回前景 `sync`（C-870-17），不印這一行。
 5. 之後 `cmd_search` 的流程不變：`pending_index_count` 提示、`--json` 列形狀、`--fingerprint` 都不動。**不呼叫 `_warn_stale_sync`（中-2，採更小做法）**：新鮮度由上面那一行自己帶（「上次同步在 N 分鐘前」），所以 #611 的 C-4（plain `search` 不印 `[agora] 本機索引…` 過舊提示、不讀 `AGORA_STALE_SYNC_MINUTES`）**完全不變、既有測試不改**。（若 PM 想要背景路徑也印 #611 的三種句子，就是修訂 C-4，見 J-870-9。）
 6. 背景行程：`sync_child` 加 `--background`：以**常數** 900 s（`sync_child.BACKGROUND_SYNC_DEADLINE_S = 900`，定義在 `sync_child.py`，精簡：不開環境變數；**實作要在呼叫時讀取**這個模組屬性，不可在 import 時綁成預設參數，否則 C-870-9 的 `monkeypatch.setattr(sync_child, …)` 無效）為 `deadline` 呼叫 `store.sync(paths, throttle=True, deadline=Deadline(900))`；用 `inflight` 持有；期限用完 → `DeadlineExceeded` 照 `sync_child` 現有的 `except Exception`（exit 2）結束，**不新增 exit 碼對應**（子行程的 stdout／stderr／exit 碼都沒有讀者）；**`last-sync` 不前進、已下載且建好索引的留著**（#744 C-5／C-6 現成行為，限列表與下載階段，見 R-2）。`busy`／節流未到 → 立刻 exit 0。
 7. 沒有新的 `_prepare_deadlines` 驗證（沒有新的期限環境變數）。
@@ -129,7 +129,8 @@ repo 內看得到的呼叫端（memrecall、孿生契約測試）都是 `--no-sy
 | C-870-5 | 節流未到：`search` 不起行程、不碰 `inflight`、不印提示（現況） | 每次都起行程 → 呼叫數／行程數紅 |
 | C-870-6 | 另一個行程持 `inflight`（#873 的情形）：回本機索引、印 #873 的既有那行、**不起行程** | 不先看 `busy` → 多起行程紅 |
 | C-870-7 | 連續兩次到期 `search`（間隔 < `BG_SYNC_RETRY_S`，背景行程失敗或未完成）：只起一個背景行程；第二次不再印提示、不起行程。兩個 `search` 同時通過檢查最多多起一個短命行程（它在 `sync()` 的 busy 分支返回），有界（低-8） | 沒有 `bg-sync-attempt` → 起兩個（紅） |
-| C-870-8 | **#611 C-4 不變（中-2）**：背景路徑的 stderr **不含** `[agora] 本機索引` 前綴、背景那一行**整行不含「本機索引」**、也不含「不是正整數」（`AGORA_STALE_SYNC_MINUTES=abc` 時不讀它）；既有 `test_T4_C4_plain_search_does_not_print_even_when_the_stamp_stays_stale` 與 `test_T4_C4_strict_does_not_print_it` 一字不改仍綠 | 背景路徑呼叫 `_warn_stale_sync` → 前綴斷言紅；有人把背景句子改回含「本機索引」→ 紅 |
+| C-870-8 | **#611 C-4 不變（中-2；對齊實作，PM 決定）**：背景路徑的 stderr：(1) **沒有任何一行以 `[agora] 本機索引` 開頭**（#611 C-4 的前綴）；(2) 不含「不是正整數」（`AGORA_STALE_SYNC_MINUTES=abc` 時不讀它）；(3) 背景那一行**整行等於 §3.1 第 4 點的句子**：`[agora] 到期的同步改在背景進行，這次先用本機索引（上次同步在 N 分鐘前）`（N＝`int(年齡秒 // 60)`）。句子本身含「這次先用本機索引」（PM 決定保留），所以**不能**再要求整行不含「本機索引」；既有 `test_T4_C4_plain_search_does_not_print_even_when_the_stamp_stays_stale` 與 `test_T4_C4_strict_does_not_print_it` 一字不改仍綠 | 背景路徑呼叫 `_warn_stale_sync` 或把句子改成以 `[agora] 本機索引` 開頭 → (1) 紅；句子被改字 → (3) 紅；讀了 `AGORA_STALE_SYNC_MINUTES` → (2) 紅 |
+| C-870-17 | **起不了背景行程時退回前景（實作多出的退路，補記）**：`_spawn_background_sync` 因 `OSError` 起不了行程 → `sync_or_defer` 退回 `sync(paths, throttle=True)`（前景，與改動前相同），不印背景那一行、不回落後的索引 | 起不了就照樣回本機索引並印「改在背景進行」→ 說謊（紅） |
 | C-870-9 | 背景同步在**列表階段**遇期限用完：**測試做法寫死——行程內呼叫 `sync_child.main(["--background"])`，以 `monkeypatch.setattr(sync_child, "BACKGROUND_SYNC_DEADLINE_S", 1)` 縮短期限、假 rclone 列表延遲 5 s**（不新增任何公開環境變數，也不起真子行程）：`last-sync` 不前進、本機索引與 mirror 沒有半套檔（`machine_state` 比對同 #744 測試）、再呼叫一次（過了 retry 間隔）會再嘗試。**不斷言 exit 碼**（低-2） | 把 `DeadlineExceeded` 當離線吞掉而寫 `last-sync` → 紅 |
 | C-870-10 | `--strict`、`--no-sync`、`show`／`continue` 等其他指令：行為與耗時不變（沿用既有測試，加 `--strict` 不被短路、不起行程各一格） | `--strict` 也走 `sync_or_defer` → warm 失效紅 |
 | C-870-11 | 門檻是常數（REVIEW-870-2）：設定 `AGORA_BACKGROUND_SYNC_MAX_AGE_SECONDS=1`（或 `0`、`abc`）對 `search` 的分支與 stderr **完全沒有影響**（不讀它）；索引年齡**剛好** 3600 s → 背景路徑，3601 s → 前景（嚴格大於） | 讀了該環境變數 → 紅；`>=` 寫成 `>`／反過來 → 邊界格紅 |
@@ -215,4 +216,5 @@ repo 內看得到的呼叫端（memrecall、孿生契約測試）都是 `--no-sy
 | REVIEW-870-2 低-2 C-870-9 手法矛盾 | **寫死**：行程內呼叫 `sync_child.main(["--background"])`＋`monkeypatch` 縮 `BACKGROUND_SYNC_DEADLINE_S`；不新增公開環境變數；R-7 改寫為「未驗」並說明沒有契約實測 fd 繼承 |
 | REVIEW-870-3 N-1～N-3＋C-870-12 數字 | **修**（文字同步）：§0 第 5 點 42 行；R-6 改 C-870-1／2／7；`BACKGROUND_SYNC_DEADLINE_S` 定義在 `sync_child.py` 且呼叫時讀取；C-870-12 統一用真常數 3601／3000 |
 | REVIEW-870-2 低-3 行數不加總 | **修**：store +35、sync_child +4、cli +2、conftest +1＝約 42 行（§3.2、§3.4 一致） |
-| REVIEW-870-2 新增建議：C-870-8 加「背景那行不含『本機索引』」斷言 | **採**：C-870-8 的斷言除前綴外加「整行不含 `本機索引`」（見下） |
+| REVIEW-870-2 新增建議：C-870-8 加「背景那行不含『本機索引』」斷言 | v1.3 曾採；**被取代（實作對齊，PM 決定）**：背景句子保留「這次先用本機索引」，C-870-8 改成三條（無行以 `[agora] 本機索引` 開頭、不含「不是正整數」、整行等於 §3.1 的句子），見下一列 |
+| 實作對齊（C-870-8 改寫、C-870-17、README） | C-870-8 改寫如上；新增 C-870-17（起不了背景行程時退回前景同步，實作多出的退路，補記）；README 的 `search` 段（`AGORA_SYNC=inline`、背景更新那一行）**由實作補**（設計 §7 原本就列為同一 PR 的項目，這裡只記實際由實作完成） |

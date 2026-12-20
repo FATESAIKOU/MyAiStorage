@@ -630,7 +630,7 @@ def cmd_search(args, paths: store.Paths) -> int:
         index = store.sync(paths, throttle=False, strict=True, strict_missing=True,
                            **_kw(deadline=getattr(args, "deadline", None)))
     else:
-        index = store.Index(paths) if args.no_sync else store.sync(paths, throttle=True)
+        index = store.Index(paths) if args.no_sync else store.sync_or_defer(paths)
     if args.no_sync:    # #611 PR-3 / C-4: only this path; other commands never read the threshold
         _warn_stale_sync(paths)
     pending = store.pending_index_count(paths)
