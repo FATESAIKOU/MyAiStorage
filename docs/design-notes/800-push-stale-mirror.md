@@ -1,6 +1,6 @@
 # 800：mirror 比雲端舊時，`push` 不可把舊內容推上去
 
-狀態：設計 v1.3（依 REVIEW-800-3 修中 5、低；PM 決定 J-800-2～7 採建議、J-800-8 切兩個 PR；作者模式，架構師親寫；待非作者審查者複審）。基於 main df7c9148 的讀碼、假 rclone 重現、一份副本上的原型實測（已還原；**原型是 v1 的早期方案，不是 v1.2／v1.3 的驗證**）。未連真 Drive、未讀真目錄。證據檔（不在 repo）：`/home/worker/work/MyAiStorage-team/m800/`。**複審者請直接核對 §9.3 處理表**（逐條列了改了哪一節、哪一條契約）。
+狀態：設計 v1.4（依 REVIEW-800-4；**PM 決定縮小、不再加機制**：UNKNOWN 一律 fail-closed exit 8，不做確證查詢；另含 PMO 12-20 追加：MLP 讀碼確認 §3.8、可貼單的已知限制與主 spec 同步位置 §3.7；作者模式，架構師親寫；待非作者審查者複審）。基於 main df7c9148 的讀碼、假 rclone 重現、一份副本上的原型實測（已還原；**原型是 v1 的早期方案，不是 v1.2～v1.4 的驗證**）。未連真 Drive、未讀真目錄；MLP 只讀 `origin/master`。證據檔（不在 repo）：`/home/worker/work/MyAiStorage-team/m800/`。**複審者請直接核對 §9.4 處理表**。
 
 ## 0. 結論（保證收窄；X 是「盡力的本地版本比對」，不是 compare-and-swap）
 
@@ -10,10 +10,10 @@
 4. **兩個必要的做法（v1.1 矩陣逼出、v1.2 修正細節）**：
    - **同一份快照貫穿**（高 2）：`push_mirror` 讀一次 `data`，M、守門、上傳、備份、驗證、記錄全部從這份位元組來。`_chunks` 分支本來就這樣；**無 raw 分支（`_push_session_md_only`）現在不是**（它自己重讀 mirror 並直接上傳 mirror 檔，`store.py:1971-1976`），要改簽名並從快照上傳。
    - **條件記錄索引**（高 1；v1.3 收窄）：推送成功後，在**受限的單一連線**（不經 `Index(paths)`：無 `flock`、不建庫、不重建，`T＝min(2.0, 剩餘期限)`）的一個 `BEGIN IMMEDIATE` 交易內，**只有「索引列仍等於本次捕捉的 base」且「mirror 重算仍等於快照 M」才記錄**，否則不寫、保留較新的那列。後果：下一次 push 可能被保守拒絕，使用者備份＋pull 後恢復（§3.3）。不發明新的持久化基底、不加互斥。
-5. **Drive 呼叫數**：production 常規路徑（`listed` 是有效 md5 的 dict）**+0**（§1.3）；**只有 `listed` 無法判斷（缺 key／空 hash／空資料夾）時多 1 次定向查詢**（§2），`listed=None` 的直接呼叫（只出現在測試）另多 1 次。多的本機成本是唯讀連線與條件寫。
+5. **Drive 呼叫數 +0**（§1.3）：守門只用呼叫端本來就持有的 `listed`，**沒有任何確證查詢**（v1.3 的 `_folder_state` 確證查詢整段刪除，§2、§9.4）。多的本機成本是唯讀連線與條件寫。
 6. **切兩個 PR（J-800-8，PM 已決定）**：PR-1＝「快照貫穿」，**是併發行為修正，不是行為中性**（兩次讀之間 mirror 被換掉時，結果由「推新檔」變成「推快照」；新增暫存檔的寫入失敗模式；§8）；**PR-1 不修 #800 的 stale 守門**（舊 mirror 仍能覆蓋雲端）。PR-2＝守門、備份、條件記錄。
-7. **UNKNOWN 不再一律拒絕（J-800-4 v1.3 重議，中 3）**：缺 key／空 hash／空資料夾先做 1 次確證查詢；`orphans`／`gone` 放行（孤兒資料夾照常補全），`empty`／`failed` fail-closed 且有出路（重試；永遠空的資料夾＝人工刪除後走 `--not-exist-upload`，殘餘風險寫明）（§2.2）。
-8. src：PR-1 約 25 行、PR-2 約 115 行；測試 PR-1 約 130 行、PR-2 約 360 行（估計，未實作驗證）。
+7. **UNKNOWN 一律 fail-closed（J-800-4 v1.4，PM 決定縮小）**：缺 key、空 hash、空列表、漏檔、`gone` 與 PRESENT 矛盾，一律 exit 8，**不確證、不放行 orphan**。出路＝重試（暫時性），或使用者確認雲端確實沒有這個 session 後加 `--not-exist-upload`（既有旗標，明確的人為覆寫；v1.4 讓旗標在「ULID 已列在列表中」的路徑也生效，§2.3）。**行為變更（寫明）**：只有孤兒檔的資料夾、列表缺 md5 的項目，今天 push 會補上，v1.4 起需要旗標。
+8. src：PR-1 約 25 行、PR-2 約 85 行（v1.3 的 115 行因刪確證查詢而下修）；測試 PR-1 約 130 行、PR-2 約 300 行（估計，未實作驗證）。
 
 ## 1. 現況
 
@@ -78,37 +78,44 @@
 →「推送成功後更新記錄」是方案的必要部分（不是優化）。**注意（v1.2 更正）**：這個原型在**守門當下才讀索引**；v1.2 設計是**在讀 mirror 之前先捕捉 I**，所以上述兩個「在守門前 `stage`＋`remember`」的 `test_segment_write.py` 測試預期**不再需要改**（捕捉到的 I 仍等於 R，快照照推；見 §4.2）。這一點**未重跑原型驗證**。`proto-test-run.log` 的檔案內只有第一輪（`5 failed, 405 passed`）的摘要；「補記錄後剩 3 個」是我另外對 4 個測試的重跑結果，**該次輸出沒有存檔**，視為未附證據。
 
 
-## 2. 雲端證據：什麼才算 PRESENT／ABSENT／UNKNOWN，以及 UNKNOWN 怎麼出得去
+## 2. 雲端證據與 UNKNOWN（v1.4：最簡單的版本）
 
 `publish.refuse_mirror`（`publish.py:99-118`）是 mirror push 的唯一守門，兩條 `push_mirror` 分支都經它（`store.py:1973` 無 raw、`store.py:2022` chunks）。今天它對 unmanaged 什麼都不比。
 
-**雲端證據不從 `lease.gate` 的 `remote` 取**（失敗與不存在都回 None，`lease.py:227-234`），而是**呼叫端本來就持有的 `listed`**。「沒有這個 key」不等於「不存在」；「key 在但 md5 是空字串」不等於「缺檔」（`store.py:1053-1059`：列表項沒回 hash 時輸出 `files[name] = ""`）；整庫列表可能在壞的一天漏資料夾或檔案（#152，`cache.py:562-570`）；`_Look(True, {})` 只證明「查詢成功」，空 `files` 不是「不存在」的證據（`store.py:2259-2266`）。
+**證據只來自呼叫端本來就持有的 `listed`，不做任何額外查詢**（v1.3 的確證查詢引出租約、alive 無 hash、CLI 空目錄分流、orphan 漏檔等新洞，整段刪除）。「沒有這個 key」不等於「不存在」；「key 在但 md5 是空字串」不等於「缺檔」（`store.py:1053-1059`：列表項沒回 hash 時輸出 `files[name] = ""`）；列表可能在壞的一天漏檔（#152，`cache.py:562-570`）。所以：
 
 ### 2.1 三態與動作（unmanaged；managed 的分支一個位元都不動）
 
-| `listed`（呼叫端給的證據） | 狀態 | 動作 |
+| `listed` | 狀態 | 動作 |
 |---|---|---|
-| 有 `session.md`，值是 32 位小寫 hex | **PRESENT**（R＝該值） | §3.1 判斷表 |
-| 其他：dict 沒有 `session.md` key、值為 `""`／非 hex、`{}`、`None`、或 `gone=True` 與 PRESENT 矛盾 | **UNKNOWN** | **做一次確證用的定向查詢**（`store._directed_look`，**+1 次 Drive 呼叫，僅此情形**），再依 §2.2 判；**不是直接拒絕** |
+| `session.md` 的值是 32 位小寫 hex | **PRESENT**（R＝該值） | §3.1 判斷表 |
+| `gone=True`（**ABSENT 證據**；來源見 §2.3）且 `listed` 沒有有效 `session.md` md5 | **ABSENT** | 放行（復活，與今天相同） |
+| 其他一切：dict 沒有 `session.md` key、值為 `""`／非 hex、`{}`、**`gone=True` 但 `listed` 帶有效 md5（矛盾）** | **UNKNOWN** | **fail-closed**：`REFUSED[ulid]="unverified"`、`LeaseError("unverified")`、exit **8**，不上傳、不確證；話術見 §2.2 |
+| `listed is None`（**只有直接呼叫 `push_mirror(…, listed=None)`**；production 的三個呼叫點 `cache.py:441`、`472`、`593` 都傳 dict） | **不套用本守門**（維持今天行為） | 不新增行為；測試以 spy 斷言 production 呼叫點不傳 None（C-800-6(e)） |
 
-### 2.2 確證查詢的結果（取代 v1.2 的「一律 fail-closed」；中 3）
+### 2.2 拒絕訊息與出路（寫進話術與 README）
 
-REVIEW-800-3 指出：v1.2 對「只有孤兒檔的資料夾」要求改走 `--not-exist-upload` 不可行——只有整庫**沒列出該 ULID** 才會進 `_push_back`（`cache.py:454-470`），已列出的孤兒資料夾走一般 mirror push（`cache.py:472`）；即使進 `_push_back`，`cache.py:586-592` 對「資料夾在、有孤兒檔」與「資料夾在、空」都明確拒絕，只有 rc=3 或 fresh 才傳。所以那個「出路」不存在，v1.2 的那句**撤回**。改成用同一個既有判準——`_folder_state`（`store.py` 的 alive／failed／empty／orphans／gone 五種答案；sync 的存在檢查已經這樣讀：「資料夾裡只剩沒有 session.md 的檔（孤兒），當成不在了」）：
+UNKNOWN 的人話（`LeaseError` 的訊息，經 `cache.push` 的「傳不上去：…」印出）：「雲端上沒有可用的 `session.md` md5（缺檔、缺 hash、列表不完整或查詢不到），為免蓋掉雲端上其實存在的版本，這次不傳。**暫時性的列表問題請稍後重試；若你確認雲端確實沒有這個 session，再加 `--not-exist-upload`（明確覆寫）。**」README 的 `push session` 與 exit 碼表（8）補同一句。MLP 的 sidecar 會把 exit 8 當成 `offline／lease_unverified`（§3.8），所以「重試」對自動化也是現成的路徑。
 
-| 確證查詢的答案 | 狀態 | 動作 | 使用者的出路 |
-|---|---|---|---|
-| `alive`（`there=True` 且 `session.md` 是 hex） | **PRESENT**（R 用**這次**查到的值，**取代**先前任何證據，含 `gone=True`） | §3.1 判斷表 | — |
-| `orphans`（資料夾在、有檔、**沒有** `session.md`） | **ABSENT**：沒有可被覆蓋的 `session.md` | **放行**（與今天 push 補全孤兒資料夾的行為相同；與 sync 把孤兒當成不在的規則一致） | 不需要出路：照常 push 就補全 |
-| `gone`（`there=False`，rc=3／`directory not found`） | **ABSENT** | 放行（復活；原本就由 `_push_back`／`_absent` 把關） | — |
-| `empty`（資料夾在、什麼都沒有）或 `failed`（查詢失敗） | **UNKNOWN（仍未證實）** | **fail-closed 8**（`unverified`，保留 #792 的離線原因鏈），不上傳；話術：「雲端查不到可確認的 session.md（資料夾是空的或查詢失敗），為免蓋掉雲端上其實存在的版本，這次不傳；稍後重試」 | **重試**（暫時性的壞列表／壞的一天會自己好，這與 `--not-exist-upload` 對空答案的既有政策相同：「不能確認，下一次再試」）。**殘餘風險（如實）**：資料夾**永遠**是空的（例如 purge 殘留）時，push 會一直 8；人工出路＝在 Drive 上刪掉那個空資料夾後，session 走既有的 `--not-exist-upload`（rc=3 路徑）。這種資料夾極少見，不為它放寬「空答案不是證據」的 #152 規則 |
+**殘餘風險（如實）**：(a) 對**永遠**不回 md5 的來源，重試沒有用，只剩旗標覆寫（人為決定）；(b) 旗標覆寫是使用者的明確決定，若雲端其實有較新的 `session.md`，覆寫會蓋掉它（旗標的既有語意）；(c) 本守門對 UNKNOWN 不查證，所以**不能**區分「真的不存在」與「列表漏了」，一律保守。
 
-**`gone` 的來源與優先序（中 4）**：
-- `gone=True` **只由** `_push_back`（它已用 `_directed_look` 確證 rc=3，或 `_fresh_drive`）經 `_push_mirrored(…, gone=True)`→`push_mirror(…, gone=True)`→`refuse_mirror(…, gone=True)` **明確傳入**；`cache.py:593`、`cache.py:601-618` 目前只傳 `listed`，要新增並完整穿過這三層。`_push_chunked` 自己遇 rc=3 時（`store.py:2017`）也只在本呼叫內成立。
-- **最新的證據優先**：同一次 push 內，**後一次**查到的 PRESENT／UNKNOWN 取代**較早**的 `gone`；只有後一次也是 rc=3 才算 gone。具體：(a) chunks：`_push_back` 不傳 `listed_is_directed`，所以 `_push_chunked` 會**再 `list_one` 一次**（`store.py:2010-2022`）——若 `_push_back` 得 rc=3 後、這次 `list_one` 之前另一台建立了 session（回有效 md5），**以這次為準＝PRESENT**，`gone=True` 被忽略；(b) 無 raw：`_push_session_md_only` 沒有第二次查詢，沿用 `_push_back` 緊接著的那次確證（中間沒有別的 Drive 呼叫），明確接受；(c) **矛盾輸入**：`gone=True` 但 `listed` 帶有效 md5 → 一律當 PRESENT（不放行）。
+### 2.3 CLI 實際會走到哪裡（REVIEW-800-4 中 3：逐分支寫明；不改 `cache.push` 的空列表／缺列分流）
+
+| 情形 | 既有行為（不改） | v1.4 |
+|---|---|---|
+| 略過整庫列表（1～16 個 id、無旗標）：定向查詢 `look.there=True` 且 `look.files={}`（空資料夾） | `cache.py:429-440`：`_absent(…, "沒有傳")` 並 `continue`（**不呼叫** `refuse_mirror`；不是失敗） | **不變** |
+| 同上，`look.files` 非空但沒有可用 `session.md` md5（孤兒檔／缺 hash） | `cache.py:441` 直接 `_push_mirrored`，今天會**補上** | **UNKNOWN→exit 8**（行為變更） |
+| 整庫列表：ULID **不在**列表且無旗標 | `cache.py:446-452`：`_absent` | 不變 |
+| 整庫列表：ULID 在列表、`listing[ulid]` 有有效 `session.md` | `cache.py:472` `_push_mirrored` | §3.1 判斷表 |
+| 整庫列表：ULID 在列表、但 `listing[ulid]` 缺 `session.md` 或 hash 為空（孤兒檔） | 今天補上 | **UNKNOWN→exit 8**（行為變更）；**加 `--not-exist-upload` 時**走覆寫（見下） |
+| `--not-exist-upload`：ULID **不在**列表 | `cache.py:454-470` → `_push_back`（既有規則：定向查詢 rc=3／fresh 才傳，其餘拒絕；`cache.py:582-591`） | 不變；`_push_back` 對 `push_mirror` 傳 `gone=True`（它已確證） |
+| `--not-exist-upload`：ULID **在**列表且是 UNKNOWN | 今天走 `cache.py:472`（旗標沒有作用） | **旗標在此路徑生效**：`cache.py:472` 改傳 `gone=not_exist_upload`（一個傳遞參數，不是新機制）→ UNKNOWN 視為 ABSENT 放行；**`listed` 帶有效 md5 時旗標不覆寫**（矛盾→UNKNOWN→exit 8，話術提示先 `pull`） |
+
+`gone` 因此只有兩個來源，都是**使用者或既有確證**的明確表示：`_push_back`（已確證 rc=3／fresh）與 `--not-exist-upload`（人為覆寫）。不新增任何 Drive 查詢。**測試要走真正的 CLI 各分支**（C-800-6(b)），不能只直接呼叫守門。
 
 ## 3. 方案（X：盡力的本地版本比對）
 
-### 3.1 判斷（unmanaged、PRESENT）
+### 3.1 判斷（unmanaged、PRESENT；UNKNOWN 見 §2）
 
 M＝**快照**的 `session.md` md5、R＝雲端 md5、I＝本機索引該列的 md5（`push_mirror` **在讀 mirror 之前**捕捉，§3.3）。
 
@@ -140,17 +147,17 @@ X／Y／Z 比較見 v1.1（不重貼）。**保證敘述**：X 是「盡力的�
 
 **`store.push_mirror` 的新流程**（兩條分支共用）：
 
-1. **捕捉 base（只捕捉、不判斷）**：`base = _index_base(paths, ulid, drive)`，**不經 `Index(paths)`**（它的建構會 `flock` 無期限等待、可在損壞／升版時刪庫重建，`store.py:4012-4065`，REVIEW-800-3 中 2；也會改變 managed 與 M＝R 的行為）。作法：先 `drive.check_deadline("索引")`（**`RemoteStop` 往上拋，不吞成 sqlite 警告**）；索引檔不存在→`("norow",)`；檔存在則 `sqlite3.connect("file:…/index.sqlite?mode=ro", uri=True, timeout=T)`，確認 `PRAGMA user_version == INDEX_VERSION` 且表齊（`_INDEX_TABLES`），`SELECT md5 FROM sessions WHERE ulid=?`→`("row", md5)`／`("norow",)`（表正常、沒這一列）；**任何 `sqlite3.Error`（含 `unable to open database file`、權限、busy、損毀、schema 不符）→`("error", exc)`，不當作 `norow`**（檔案存在時打不開不等於沒有索引）。`T = min(2.0, drive.deadline.remaining())`；沒有 deadline 的指令（例如 `drive.deadline is None`）`T = 2.0`。
+1. **捕捉 base（只捕捉、不判斷）**：`base = _index_base(paths, ulid, drive)`，**不經 `Index(paths)`**（它的建構會 `flock` 無期限等待、可在損壞／升版時刪庫重建，`store.py:4012-4065`，REVIEW-800-3 中 2；也會改變 managed 與 M＝R 的行為）。作法：先 `drive.check_deadline("索引")`（**`RemoteStop` 往上拋，不吞成 sqlite 警告**）；索引檔不存在→`("norow",)`；檔存在則 `sqlite3.connect("file:…/index.sqlite?mode=ro", uri=True, timeout=T)`，確認 `PRAGMA user_version == INDEX_VERSION` 且表齊（`_INDEX_TABLES`），`SELECT md5 FROM sessions WHERE ulid=?`→`("row", md5)`／`("norow",)`（表正常、沒這一列）；**任何 `sqlite3.Error`（含 `unable to open database file`、權限、busy、損毀、schema 不符）→`("error", exc)`，不當作 `norow`**（檔案存在時打不開不等於沒有索引）。`T = min(2.0, drive.deadline.remaining())`；沒有 deadline 時 `T = 2.0`。**期限的實際約束（REVIEW-800-4 中 6）**：在**每一個**可能阻塞的步驟（開連線、`BEGIN IMMEDIATE`、重算 mirror md5 的整檔讀取）**之前重算剩餘時間、之後重檢 `drive.check_deadline`**；可保證的是「步驟之間不超期」，**不保證單一步驟內部（SQLite 的 busy 等待上限＝`T`、整檔讀取）不跨過期限**——本機 I/O 沒有可中斷的 deadline。若 busy 等待到頂時**期限已用完**（`T` 是被剩餘時間壓低的），拋 `DeadlineExceeded`（exit 11），**不當成警告吞掉**；若只是撞到 2.0 s 的上限而期限仍有餘，才警告並略過（推送仍成功）。
 2. `data = (folder / "session.md").read_bytes()`（既有）；`M = md5(data)`；從 `data` 解 raw block。
 3. **所有後續動作都用 `data`**：守門（`refuse_mirror(…, mirror_md5=M, base=base, snapshot=data, gone=…)`）、備份、上傳、驗證、記錄。
    - chunks 分支：已經是（`store.py:2038` 把 `data` 寫進暫存）。
    - **無 raw 分支**：`_push_session_md_only` 目前 `md5_file(folder/"session.md")` 並直接 `drive.upload(folder / "session.md", …)`（`store.py:1971-1976`）。改簽名為 `_push_session_md_only(drive, paths, ulid, listed, data, digest)`：在 `paths.state / f"pushbatch-{pid}"`（同 `_push_chunked` 的位置與清理，`finally` 清掉）把 `data` 寫成暫存 `session.md` 再 `drive.upload`。
 4. 驗證 Drive 的 md5＝M 之後，**條件記錄索引**：`record_pushed(paths, ulid, expect=base_md5, md5=M, header, body, deadline)`（`store.py` 模組函式，**不是 `Index(paths)`**）：
    - 前置：捕捉到的 base 是 `("row", I)` 且判斷表走的是「I＝R 放行」那格；M＝R（no-op）、`norow`、`error` 不寫。
-   - 先 `drive.check_deadline("索引")`；索引檔不存在→略過；`sqlite3.connect(path, timeout=T, isolation_level=None)`（**不 `flock`、不建庫、不升版、不重建**），驗 `user_version`／表，不符→略過並警告。
+   - 先 `drive.check_deadline("索引")`；索引檔不存在→略過；`sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=T, isolation_level=None)`（**`mode=rw` 不會建立檔案**：即使「檢查存在」與「open」之間檔案被移除，也只會 `unable to open`→略過並警告，不會建出空庫；**不 `flock`、不升版、不重建**），驗 `user_version`／表，不符→略過並警告。
    - 一個 `BEGIN IMMEDIATE` 交易內：(i) 讀這一列的 md5，**不等於 `expect` → ROLLBACK、不寫**；(ii) **讀 mirror 的 `session.md` 重算 md5，不等於 M（mirror 已被別的行程換掉，例如 `remember` 已複製、索引尚未寫）→ ROLLBACK、不寫**；(iii) 通過才刪舊列＋寫新列＋清 `cloud_missing`，COMMIT。寫入用的是從 `Index.put` 抽出的**交易內共用函式**（`_write_row(db, ulid, md5, header, body)`；`Index.put` 改成 `with self._tx(): _write_row(...)`），不是在交易內再呼叫 `put`（它會再 `BEGIN`），所以 `sessions`／`fts`／`cloud_missing` 維持同一個交易的原子性。
    - 任何 `sqlite3.Error`（含 busy）→警告、不寫、推送仍成功；`DeadlineExceeded` 不吞。
-5. **後果（寫明）**：條件不成立時索引保留較新的那列（不倒退）；下一次 push 時 I≠R（R 是剛推上去的 M），會被保守拒絕（備份＋pull 後恢復）；若 outbox 之後成功發布，則 R＝M＝I 恢復一致。
+5. **後果（寫明）**：條件不成立時**不寫、索引保持原樣**（E5：保留較新的那列；E7：仍是 base）；下一次 push 時 I≠R（R 是剛推上去的 M），會被保守拒絕（備份＋pull 後恢復）；若 outbox 之後成功發布，則 R＝M＝I 恢復一致。
 
 **這個保證的真正範圍（中 1，寫實）**：`BEGIN IMMEDIATE` 只序列化 **SQLite 的寫者**：它能防「索引列已經被改成別的 md5」，**不能**序列化「檔案替換」，也**不能**證明「沒有正在進行的較新本機寫入」。`remember` 先 `copy_atomic` 到 mirror、之後才 `index_file`（`store.py:1838-1849`）；中間索引仍等於 base。(ii) 的 mirror 重算把這個窗口縮到「檢查到 COMMIT 之間」，**不消除**。已知限制：
 - (K1) mirror 已換、索引尚未寫，且另一行程**之後**成功寫索引→索引終為較新版（OK）；**若它索引寫入失敗或行程中止**→留下 mirror 新、index 舊（pending marker 只在 sqlite 例外時留，中止則沒有）；若此時 index 剛好等於雲端，`sync` 的 `before.get(u)==md5 且 mirror 存在` 會略過重新索引（`store.py:4695-4699`）。本設計**不處理**（需要另行設計同步機制，超出本單）。
@@ -176,16 +183,15 @@ X／Y／Z 比較見 v1.1（不重貼）。**保證敘述**：X 是「盡力的�
 | 情形 | 今天 | 本設計 |
 |---|---|---|
 | 列表整個失敗／定向查詢失敗（`cache.py:429-436`、`443-446`） | 已拒絕「連不上 Drive」 | 不變（含 #792 離線原因鏈） |
-| UNKNOWN 且確證結果 `empty`／`failed` | 放行後 `drive.upload`（可能盲寫） | **fail-closed 8**（§2.2） |
-| UNKNOWN 且確證結果 `orphans`／`gone` | 放行 | **放行（不變）** |
+| UNKNOWN（§2.1：缺 key、空 hash、空列表、漏檔、gone 與 PRESENT 矛盾） | 放行後 `drive.upload`（可能盲寫） | **fail-closed 8**；出路＝重試或 `--not-exist-upload`（§2.2、§2.3） |
 | managed、或 M＝R，遇索引 busy／損毀 | （不適用） | **不新增拒絕**（base 只捕捉不判斷；唯讀連線無建檔／重建副作用） |
 
 - **#695**：managed 分支、`lease.gate`、碼表、exit 7／8、marker／JSON 格式不動；J-695-24 被修訂的範圍＝「mirror push、PRESENT、R≠M 且 R≠I」；exit 7 語意由「租約衝突」擴為「unmanaged 的雲端版本與這台記錄不同」，README exit 碼表補一句；PR 說明貼 J-695-24 原文與新文。
-- **#744**：Drive 呼叫的期限規則不變；UNKNOWN 的確證查詢走既有 `Drive` 的期限；本機 sqlite（捕捉與記錄）**兩端都**用 `min(2.0, 剩餘期限)`＋先 `check_deadline`，`DeadlineExceeded` 往上拋、不吞；**不經 `Index(paths)`，所以沒有無期限的 `flock`／重建**；`sqlite` busy 時的實際耗時**未量測**（上限由參數保證）。
+- **#744**：Drive 呼叫的期限規則不變（本單不新增 Drive 呼叫）；本機 sqlite（捕捉與記錄）**兩端都**用 `min(2.0, 剩餘期限)`＋先 `check_deadline`，`DeadlineExceeded` 往上拋、不吞；**不經 `Index(paths)`，所以沒有無期限的 `flock`／重建**；`sqlite` busy 時的實際耗時**未量測**（上限由參數保證）。
 - **#826**：`import --session` 走 outbox，不經守門；離線情形**未實跑（未驗）**。
 - **#870**：背景 sync 與 push 的交錯見 E2／E3／E7。
 - **離線 stage／import**：outbox 路徑不經 `refuse_mirror`（只有兩個呼叫點）；本地保存與 outbox 保留不受影響（讀碼）。
-- **`listed=None` 的直接呼叫**（只出現在測試）：`lease.gate` 自己查一次，UNKNOWN 確證再查一次＝多 1 次；production 不走此路。
+- **`listed=None` 的直接呼叫**（只出現在測試）：不套用本守門（§2.1）；`lease.gate` 的既有行為不變。
 
 ### 3.5 仍不保護（如實列）
 
@@ -202,9 +208,42 @@ X／Y／Z 比較見 v1.1（不重貼）。**保證敘述**：X 是「盡力的�
 
 建議單內容：標題「agora：unmanaged session 的 outbox 更新條目（`.update`）以過期 `base_md5` 送出時，會蓋掉雲端較新的版本」；事實＝`probe-before.txt` 的 D 行（stage base＝V1、雲端已是 V2'，`upload_batch` 後雲端變第三版）、`publish.refuse` 對 unmanaged「never refused here」（`publish.py:69`、`83-92`）；`continue`、`import --session`、背景上傳器都經這條；要決定拒絕後條目怎麼收尾（保留 outbox＋exit 7、自動 fork、合併提示）與是否讓 unmanaged 更新也 `base_check`；層級 c，架構師必經。單號待 PM 開。**本單未覆蓋，寫進 D-800-1。**
 
+### 3.7 已知限制：可貼 #800 單的文字，與要同步的主 spec 位置（PMO 追加 (b)）
+
+**可貼到 #800 單的「已知限制」**（原樣貼上即可）：
+
+> **#800 已知限制（設計 v1.4，PR-1／PR-2 合併後仍成立）**
+> 本單對 **unmanaged** session 的 `agora push session <id>`（mirror push）加上「盡力的本地版本比對」：雲端 `session.md` 的 md5 與本機 mirror 不同、而且不等於本機索引上次記錄的版本時，**不覆寫**（exit 7，拒絕當下先備份 mirror 到 `<state>/push-rejected/`，再請 `agora pull`）；雲端 md5 不可用（缺檔、缺 hash、列表不完整、查詢不到）時 exit 8，不上傳。**這不是 compare-and-swap；保證只在「索引記的版本真的是這台上次看到的雲端版本、且比對到上傳之間沒有競爭」時成立。以下情形仍不保護：**
+> 1. **本機 mirror 被還原成舊版**（或被未協調的寫入換回舊值），而雲端自上次記錄後沒有變：md5 沒有順序，與「手動編輯 mirror」不可分，會放行。要擋只能「mirror 與雲端不同就一律拒絕」，代價是拿掉「pull 後編輯 mirror 再 push」的流程（已決定不採）。
+> 2. **比對到上傳之間的競爭（TOCTOU）**：Drive 沒有 compare-and-swap；窗口＝無 raw 一次上傳、chunks 先傳缺的段再傳 `session.md`（大 raw 可能數分鐘）。managed session 由租約保護，unmanaged 沒有。
+> 3. **檔案／索引交錯**：`remember` 先寫 mirror、後寫索引；若另一行程在中間中止或索引寫入失敗，會留下「mirror 新、索引舊」；條件記錄只序列化 SQLite 寫者，不序列化檔案替換。相同 md5 的 ABA、索引庫被替換也不在保證內。
+> 4. **outbox 更新條目（`continue`、`import --session` 寫回、背景上傳器）對 unmanaged 的過期 `base_md5`**：本單**未覆蓋**，實測雲端會被蓋成第三版；另單追蹤（#<待開>）。
+> 5. **索引重建、缺列**時只是偏保守地拒絕（exit 7），不是保護。
+> 6. **行為變更**：只有孤兒檔的資料夾、列表缺 md5 的項目，今天 push 會補上；本單起 exit 8，需稍後重試或在確認雲端沒有該 session 後加 `--not-exist-upload`。永遠不回 md5 的來源只剩旗標覆寫。
+> 7. 拒絕之前若背景 `sync` 已用雲端版本覆蓋了 mirror，尚未讀到的本機編輯已不在，備份補救不了（既有行為）。
+
+**要同步的主 spec 位置（PM 在 PR 收尾處理；本設計不改 `openspec/specs/`）**：
+- `openspec/specs/session-sync/spec.md`：`### Requirement: push 只寫回該寫的檔案`（第 30 行起）——(i) 內文「同名覆蓋」需加例外句：**unmanaged 且雲端版本與這台上次記錄的不同時不覆寫**；(ii) `#### Scenario: 覆蓋雲端的版本`（約第 37 行）加前提「雲端自本機上次記錄後沒有變」；(iii) 新增 Scenario：**雲端較新（unmanaged）→ exit 7、不覆寫、有備份**、**雲端 md5 不可用 → exit 8**、**`--not-exist-upload` 覆寫 UNKNOWN**。
+- 同檔或 `docs/design.md` 的 exit 碼表（README「exit 碼」表第 7、8 列）：7 的語意由「租約衝突」擴為「…或 unmanaged 的雲端版本與這台記錄不同」；8 補「雲端 md5 不可用」。
+- 已知限制（上列 1～5）建議放進 spec 的 `#### Scenario` 之外的**備註段**，不要寫成 MUST。
+- #695 的 J-695-24 原文（`publish.py` 模組說明：「Every other session takes the existing path unchanged, so an ordinary publish, a mirror push of an edited mirror, … behaves exactly as on main」）在 PR 說明貼原文與新文。
+
+### 3.8 MLP 有沒有對單一 id 做 mirror push（PMO 追加 (a)；讀 MLP `origin/master`，唯讀）
+
+**版本與方法**：`/home/worker/work/MyLinuxPool` 的預設分支是 **`master`**（不是 main；工作樹乾淨、與 `origin/master` 同步，`cfbd96185 Merge pull request #2887 …`，12-19）；只用 `git grep`／`git show origin/master:<path>`，未切 branch、未改任何檔。
+
+**結論：有。** 孿生（twin）切換流程對**單一 id**呼叫 `agora push session <id>`：
+- 指令組裝：`modules/sidecar/src/sidecar/adapters/session/agora/session_admin.py:344` 原樣 `'push': ('push', 'session'),`；`:383` 原樣 `if args[:2] == list(_COMMANDS['push']): return len(args) == 3 and _id_ok(args[2])`（**只允許恰好一個 id，不允許 `--all`**）；`:868` 原樣 `output = self._call(_build('push', ref.value), self._bound('push', timeout), classify_deadline=True, classify_lease=True)`。
+- 呼叫者：`modules/sidecar/src/sidecar/core/twin_runner.py`——`_precheck`（docstring 原樣「Push roleless T with bounded retry under precheck budget, before closing S.」，約 `:3444-3474`，呼叫 `self._session_admin.push(run.T, timeout=call_timeout)`）；step 2「push(T) with bounded exponential retry」（約 `:3840-3861`，`pushed = self._session_admin.push(T, timeout=call_timeout)`）；rollback／barrier（約 `:4620-4640`，`self._push_with_retry(run, ref, budget, …)`）。`T` 是孿生的**目標 session**。
+- **exit 碼的映射**：`session_admin.py:641-643` 原樣 `elif classify_lease and result.returncode in (7, 8): code = 'refused' if result.returncode == 7 else 'offline'; reason = 'lease_conflict' if result.returncode == 7 else 'lease_unverified'`；`:672-675` 同樣把 7→`_Exit2Error('refused', 'lease_conflict')`、8→`_Exit2Error('offline', 'lease_unverified')`。**對 #800 的意義**：新的 stale-base（exit 7）在 sidecar 會顯示成 `refused／lease_conflict`（原因字串名稱不精確，但流程上是「拒絕、不關 S」）；UNKNOWN／索引錯誤（exit 8）會顯示成 `offline／lease_unverified`（走重試）。**未驗**：`refused` 與 `offline` 的 `retryable` 實際值（`session_admin_error` 的欄位在本次沒有讀）；T 在這個時點是否一定在 outbox（若是，`push` 先送 outbox、對該 id 的 mirror push 不會走到守門）。
+- **沒有**對 `push session --all` 的呼叫：`git grep` 搜 `modules`、`scripts`、`shared-configs`（`origin/master`）找不到程式呼叫；`--all` 只出現在文件與 README 的建議呼叫順序。**所以 README 建議的「先 `push session --all` 再搬 cache」在 MLP 程式裡未實作（未驗是否另有 shell 腳本在 repo 之外）**。
+- 另有一處寫進 `openspec/changes/sidecar-cross-machine-session-lock/writer-inventory.md:28`（原樣 `| push | :630-632 | twin_runner.py:2268,2719,2750 | agora push session …（('push','session')） | 無（PR-4e） |`）——行號是舊的盤點，以上面的行號為準。
+
+**對本設計的結論**：G2／孿生切換**確實會**對單一 id 做 `agora push session <id>`，所以 #800 的 exit 7／8 **會被 MLP 看到**；兩者都落在 sidecar 既有的 `lease_*` 分類內，不需要 MLP 改碼就不會被當成未知錯誤（**未驗**實際重試行為與 `retryable`）。MLP 側若想區分「租約衝突」與「stale-base」，那是 MLP 的分類字串問題，建議 MLP PM 評估，**不是本單的前提**。
+
 ## 4. 契約（C-800-n）
 
-共同做法：`tests/unit`，`env` 假 rclone；「另一台」＝另一組 `AGORA_CACHE_DIR`／`AGORA_STATE_DIR`；本機 `store.sync(kick=False)`；整庫分支 `monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)`；呼叫數讀 `calls.log`。**每條涉及 session.md 內容的契約，無 raw（`kind none`）與 chunks 兩種 raw 都要測。**
+共同做法：`tests/unit`，`env` 假 rclone；「另一台」＝另一組 `AGORA_CACHE_DIR`／`AGORA_STATE_DIR`；本機 `store.sync(kick=False)`；整庫分支 `monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)`；呼叫數讀 `calls.log`。**每條涉及 session.md 內容的契約，無 raw（`kind none`）與 chunks 兩種 raw 都要測；CLI 分支要走真正的 `cache.push`／`cli.main`。**
 
 ### 4.1 契約表（PR-1：C-800-14；PR-2：其餘）
 
@@ -213,14 +252,14 @@ X／Y／Z 比較見 v1.1（不重貼）。**保證敘述**：X 是「盡力的�
 | C-800-1 | **A1 略過分支**：unmanaged、mirror＝V1、索引＝V1、雲端＝V2'、outbox 空 → `push session <id>`：exit **7**；雲端 `session.md` 仍是 V2'；mirror、outbox 不變；stderr 內**依序**有 marker 行 `agora-lease-conflict agora:<U>` 與緊接的 JSON 行 `{"id": "agora:<U>", "code": "stale-base"}`（同 ID；不要求它們相對於人話的先後）；另有一行人話含備份結果；備份成功時 `<state>/push-rejected/<U>-<M>.md` 存在且位元組＝快照 | 拿掉守門→exit 0＋雲端變 V1；改碼→exit 紅；marker 與 JSON 合併／不同 ID→紅 |
 | C-800-2 | **A2 整庫分支**：同 C-800-1，`DIRECTED_BATCH_MAX=0`，斷言走了整庫 | 只在略過分支加→紅 |
 | C-800-3 | **合法編輯與連續編輯**：pull 後編輯 mirror、雲端沒動→exit 0、雲端＝mirror；**同案例的 `lsjson`／`copy`／`copyto` 次數與改動前一致**（PR 內先量基準寫死）；連續兩次「編輯→push」第二次也 exit 0（靠條件記錄成功）。**交錯的真測試分兩格（不宣稱全時序）**：(a) E5：推送途中另一行程 `remember` V2 並**完成索引**→V2 的索引列、mirror、outbox 都不倒退、雲端是 V1 快照；其後 outbox 發布 V2，再 push 不被誤拒；(b) E7：另一行程 `copy_atomic` V2 到 mirror 但**尚未寫索引**→不記錄（索引仍是 base）；之後該行程分別「索引寫成功」（終態索引＝V2）與「中止」（終態索引＝base，**記錄為已知限制 K1，斷言不崩潰、不上傳**） | M≠R 一律拒絕→紅；無條件寫索引→(a) 紅；不重算 mirror→(b) 紅；沒有記錄→第二次紅；多打 Drive→次數格紅 |
-| C-800-4 | **分叉、缺基底、索引錯誤（參數化）**：(a) M≠I 且 R≠I→exit 7、雲端不變、備份；(b) 索引檔不存在或表正常無該列→exit 7；(c) 索引檔**存在但開不了**（權限、`unable to open`、損毀、schema 不符、busy）→exit 8、無上傳，**且不被判成 `norow`**；(d) **M＝R 或 managed 時索引錯誤不產生新拒絕**；(e) `pull` 後再 push 恢復；(f) 短 deadline 下（`AGORA_REMOTE_DEADLINE_SECONDS` 或 push 期限）捕捉與記錄**不超過期限**，`DeadlineExceeded` 往上拋（exit 11）、不變成 sqlite 警告 | (b)(c) 放行→紅；(c) 判 norow→紅；(d) 開頭就判斷→紅；(f) 吞掉 RemoteStop→紅 |
-| C-800-5 | **同版**：M＝R→session.md 不重傳（併入既有 #810 回歸：擴充其斷言，不新增測試檔） | — |
-| C-800-6 | **雲端狀態與確證**（指定路徑）：(a) 直接測 `publish.refuse_mirror`：`listed={"session.md": <hex>}`→PRESENT；`{}`、`{"other": …}`、`{"session.md": ""}`、`{"session.md": "not-hex"}`→UNKNOWN→確證查詢（替換 `store._directed_look`）：回 `alive`→以**新查到的 R** 判斷；`orphans`→放行；`gone`→放行；`empty`→exit 8；`failed`→exit 8（#792 原因鏈）；每格**斷言只多 1 次查詢**；(b) 真實路徑 CLI：**真有孤兒檔的資料夾**，不帶 `--not-exist-upload` 的 `push session <id>`→照常補全成功（不盲寫、不鎖死）；空資料夾→exit 8 且話術含「稍後重試」；帶旗標時依 `_push_back` 既有規則（orphans／empty 拒絕）不變；rc=3 與 fresh→可復活；(c) 無 raw 與 chunks 各一格；(d) 既有「空列表／缺 md5」測例**逐測例標明**：復活與新 Drive 的意圖不變（一字不改仍綠）；「列表缺 md5 的 push」意圖由「盲傳」改為「確證後依證據」——預期改變的測例在 PR 內逐一列出 | UNKNOWN 直接放行→紅；UNKNOWN 直接拒絕（不確證）→孤兒補全測例紅；把缺 key／空 hash 當 PRESENT 或 ABSENT→紅 |
+| C-800-4 | **分叉、缺基底、索引錯誤（參數化）**：(a) M≠I 且 R≠I→exit 7、雲端不變、備份；(b) 索引檔不存在或表正常無該列→exit 7；(c) 索引檔**存在但開不了**（權限、`unable to open`、損毀、schema 不符、busy）→exit 8、無上傳，**且不被判成 `norow`**；(d) **M＝R 或 managed 時索引錯誤不產生新拒絕**；(e) `pull` 後再 push 恢復；(f) 短 deadline 下（push 期限）：**期限已用完時**捕捉與記錄在每個阻塞步驟前後重檢，`DeadlineExceeded` 往上拋（exit 11），**busy 等待到頂而期限已用完時也拋 exit 11、不變成 sqlite 警告**；只撞到 2.0 s 上限而期限仍有餘→警告略過、推送仍成功（exit 0）；斷言**不保證**單一步驟內部不跨期限（已知範圍） | (b)(c) 放行→紅；(c) 判 norow→紅；(d) 開頭就判斷→紅；(f) 吞掉 RemoteStop→紅 |
+| C-800-5 | **同版與單一證據來源**：M＝R→session.md 不重傳（併入既有 #810 回歸：擴充其斷言，不新增測試檔）；**守門比對的 R 與 #810 的「是否上傳」判斷（`listed.get("session.md") != digest`／chunks 的 `same`）讀的是同一個 `listed` 值**（v1.4 沒有第二個 R 來源；以 spy 斷言 `refuse_mirror` 不另查） | 守門另用別處的 R→兩者不一致時紅 |
+| C-800-6 | **UNKNOWN 一律 exit 8，與 CLI 分支（§2.3）**：(a) 直接測 `publish.refuse_mirror`：`listed={"session.md": <hex>}`→PRESENT；`{}`、`{"other": …}`、`{"session.md": ""}`、`{"session.md": "not-hex"}`→exit 8、無上傳、**無任何額外 Drive 呼叫**；`gone=True` 且無有效 md5→放行；**`gone=True` 且 `listed` 帶有效 md5（矛盾）→exit 8**；(b) **真正的 CLI 各分支**（不只直接呼叫守門）：略過分支＋孤兒檔資料夾→exit 8；略過分支＋空資料夾→**既有** `_absent`「沒有傳」（不變、不是失敗）；整庫＋ULID 在列表缺 `session.md`／空 hash→exit 8；整庫＋ULID 不在列表→既有 `_absent`；`--not-exist-upload`＋ULID 在列表且 UNKNOWN→放行覆寫；`--not-exist-upload`＋ULID 在列表且帶有效 md5→照 §3.1 判斷表（過期則 exit 7／矛盾則 exit 8，**旗標不覆寫有效證據**）；`--not-exist-upload`＋ULID 不在列表→既有 `_push_back` 規則（rc=3／fresh 可復活，其餘拒絕）不變；(c) 無 raw 與 chunks 各一格；(d) 既有「復活」「新 Drive」「空列表／缺 md5」測例**逐測例標明意圖是否改變**：復活與新 Drive 的意圖不變（一字不改仍綠）；「列表缺 md5／孤兒檔的 push」意圖由「照傳」改為「exit 8；旗標可覆寫」——預期改變的測例在 PR 內逐一列出；(e) production 的三個呼叫點（`cache.py:441`、`472`、`593`）**以 spy 斷言 `listed` 不是 None** | UNKNOWN 放行→紅；UNKNOWN 時多打 Drive→呼叫數格紅；旗標覆寫了有效 md5→紅；`gone` 與有效 md5 矛盾仍放行→紅；production 呼叫點傳 None→(e) 紅 |
 | C-800-7 | （併入 C-800-4） | — |
 | C-800-8 | **交錯（§3.3 E1～E7）**：E1 不保護——測試記錄行為（`I＝R`、M 舊→放行），decisions 標已知限制；**E2 兩個排程**：正確讀序（sync 在 I 與 M 之間完成→M＝R no-op、不拒不傳）與**反事實**（`monkeypatch` 逆序，先 M、sync 完成、再 I→**斷言確實誤放行並上傳舊 M**，證明測試敏感）；E3 M 之後 `stage`＋`remember`→快照照推（既有 `test_segment_write.py` 兩測試維持）；E4 無 raw 與 chunks：讀後把 mirror 換成 V2→上傳的位元組＝快照、驗證與記錄用快照；E5、E7 見 C-800-3；E6 不測（已知限制） | 無 raw 仍上傳 mirror 檔→E4 紅；讀序顛倒→E2 正確排程變誤放行（紅） |
 | C-800-9 | **B 路徑（檢查後才 stage）**：略過分支、unmanaged、雲端＝V2'、mirror＝V1，**注入點在最後一次 `_waiting` 檢查之後**（包裝 `store._directed_look`：回傳前 `store.stage` 一筆新版、**不 `remember`**；前置斷言 `_waiting` 為假）→exit 7、雲端仍 V2'、outbox 條目還在 | 守門只看 `staged` 快照→紅 |
 | C-800-10 | **managed 不變**：managed、mirror≠雲端→仍 exit **8**；managed 且 M＝R→放行；managed 時索引壞也不改行為（併 C-800-4(d)）；沿用 #695 既有測試一字不改 | 新判斷放到 managed 之前／開頭讀索引並拒絕→紅 |
-| C-800-11 | **條件記錄單元（`record_pushed`）**：(a) 條件成立→`Index.md5`＝M（用快照，不重讀 mirror）；(b) 索引列已被改（E5）→不寫、回 False；(c) mirror 重算≠M（E7）→不寫；(d) 索引檔不存在／schema 不符／`unable to open`→略過並警告、不建庫、不重建、**不 `flock`**；(e) **持有 `index.lock` 的另一行程存在時，推送仍在期限內完成**（因為不經 `Index(paths)`）；(f) busy（另一行程持寫鎖）→在 `T` 內放棄、警告、推送仍成功；(g) `DeadlineExceeded` 不吞；(h) 寫入用 `_write_row`，`sessions`／`fts`／`cloud_missing` 原子（交易中途失敗三表都不變）；無 raw 與 chunks 各一格 | 無條件寫→(b) 倒退；用重讀 mirror 記錄→(c) 紅；走 `Index(paths)`→(d)(e) 紅；吞 RemoteStop→(g) 紅 |
+| C-800-11 | **條件記錄單元（`record_pushed`）**：(a) 條件成立→`Index.md5`＝M（用快照，不重讀 mirror）；(b) 索引列已被改（E5）→不寫、回 False；(c) mirror 重算≠M（E7）→不寫；(d) 索引檔不存在／schema 不符／`unable to open`→略過並警告、**不建庫（含「檢查存在後、open 前檔案被移除」的競爭：結果不得出現新建的空 `index.sqlite`，用 `mode=rw`）**、不重建、**不 `flock`**；(e) **持有 `index.lock` 的另一行程存在時，推送仍在期限內完成**（因為不經 `Index(paths)`）；(f) busy（另一行程持寫鎖）→在 `T` 內放棄、警告、推送仍成功；(g) `DeadlineExceeded` 不吞；(h) 寫入用 `_write_row`，`sessions`／`fts`／`cloud_missing` 原子（交易中途失敗三表都不變）；無 raw 與 chunks 各一格 | 無條件寫→(b) 倒退；用重讀 mirror 記錄→(c) 紅；走 `Index(paths)`→(d)(e) 紅；吞 RemoteStop→(g) 紅 |
 | C-800-12 | （決策文件：D 未覆蓋；K1／K2 已知限制；不是測試） | — |
 | C-800-13 | **備份失敗與一致性**：(a) 寫入失敗（`monkeypatch` 讓寫備份丟 `OSError`）→仍 exit 7、人話含「沒有備份成功」且**不含**「已另存」；(b) 同名檔存在但損毀→原子重寫、成功話術；重寫也失敗→失敗話術；(c) 同名併發（兩個行程寫同一份）→最後檔案位元組＝快照、無殘留暫存檔；(d) 備份位元組＝守門快照（守門與備份之間換掉 mirror 也一樣）；無 raw 與 chunks 各一格 | 失敗仍說已另存→紅；失敗改碼→紅；備份重讀 mirror→(d) 紅 |
 | C-800-14 | **PR-1（快照貫穿；併發行為修正）**：無 raw：(a) 讀 `data` 後把 mirror 換成 V2 → 上傳到 Drive 的位元組＝快照 V1；(b) 守門後換 → 同；(c) 上傳進行中換 → 同；(d) 暫存檔寫入失敗（`monkeypatch` 讓 `_write_file` 丟 `OSError`）→`StoreError`（「傳不上去」）、**無上傳呼叫**、`pushbatch-<pid>` 清乾淨；(e) 上傳中 `KeyboardInterrupt`／期限用完→暫存清乾淨；(f) managed 與 `--not-exist-upload` 復活路徑結果不變；(g) 無競爭時結果、exit 碼、Drive 呼叫數**與改動前相同** | 仍上傳 mirror 檔→(a)(b)(c) 紅；清理在 `finally` 外→(d)(e) 紅 |
@@ -234,8 +273,8 @@ X／Y／Z 比較見 v1.1（不重貼）。**保證敘述**：X 是「盡力的�
 ## 5. 精簡
 
 - 砍掉：另設同步基底記錄（Y）、新互斥、新環境變數／旗標／exit 碼／marker、傳前再查（J-800-5）、路徑 D 的修補（另單）。REVIEW-800 精簡全採（契約 5 併 #810、7 併 4、12 留決策文件）。
-- 重用：呼叫端的 `listed`、`_folder_state` 五態判準、`Index._tx` 的 `BEGIN IMMEDIATE` 與抽出的 `_write_row`、`publish.REFUSED` 與 `cli._lease_exit`、`_push_chunked` 的 `pushbatch-<pid>` 暫存與清理、`write_atomic` 的形狀。
-- **估計（未實作驗證）**：PR-1 src 約 25 行、測試約 130 行（C-800-14）；PR-2 src 約 115 行（`publish.py` 約 +45：三態與確證、`gone`、`base`、備份；`store.py` 約 +70：`_index_base` 唯讀 約 +20、`record_pushed`＋`_write_row` 抽出 約 +25、備份 約 +15、`push_mirror` 流程 約 +10）、測試約 360 行；README 兩句。
+- 重用：呼叫端的 `listed`、`Index._tx` 的 `BEGIN IMMEDIATE` 與抽出的 `_write_row`、`publish.REFUSED` 與 `cli._lease_exit`、`_push_chunked` 的 `pushbatch-<pid>` 暫存與清理、`write_atomic` 的形狀。
+- **估計（未實作驗證；v1.4 下修）**：PR-1 src 約 25 行、測試約 130 行（C-800-14）；PR-2 src 約 85 行（`publish.py` 約 +25：三態、`gone`、`base`、備份呼叫；`store.py` 約 +55：`_index_base` 唯讀 約 +20、`record_pushed`＋`_write_row` 抽出 約 +25、備份 約 +15、`push_mirror` 流程 約 +10；`cache.py` 約 +5：`gone` 穿過 `_push_back`／`cache.py:472` 與 `_push_mirrored`）、測試約 300 行；README 兩句。v1.3 的確證查詢（約 +30 行 src、約 60 行測試）已刪。
 - 更小的案：只做三態＋拒絕、不備份、不記錄——連續編輯會誤拒、拒絕後可能丟編輯，不選。
 
 ## 6. 風險
@@ -243,11 +282,11 @@ X／Y／Z 比較見 v1.1（不重貼）。**保證敘述**：X 是「盡力的�
 - **R-1 索引不可信時偏保守**：多一次備份＋pull，無遺失。
 - **R-2 基底限制、TOCTOU、檔案／索引交錯（K1／K2）**：§3.5。
 - **R-3 備份與同步**：§3.1。
-- **R-4 與 G2**：G2 收尾是 `push session --all`（drain outbox），不經本守門；MLP 側是否另有對特定 id 的 mirror push **未驗**；若有，被擋是 exit 7／8＝雲端較新、兩邊不同或無法確認，呼叫方應當成「不要刪舊容器」。
+- **R-4 與 G2／MLP（§3.8，已讀 MLP master 碼）**：**孿生切換確實對單一 id 呼叫 `agora push session <id>`**，所以 exit 7／8 會被 sidecar 看到（分別映射 `refused／lease_conflict`、`offline／lease_unverified`）；MLP 程式沒有 `push session --all` 的呼叫。`retryable` 實際值與 T 是否在 outbox 未驗。
 - **R-5 報告不實（路徑 B）**：另單。
 - **R-6（未驗）**：真 Drive 上索引 md5 與列表 md5 格式一致（假 rclone 實測一致）；`record_pushed` 在真實並發下只靠 `BEGIN IMMEDIATE` 語意推論，PR 以兩行程測試驗證。
 - **R-7 既有測試**：§4.2。
-- **R-8 行為改變**：「列表缺 md5／空 hash／空資料夾」的 push 不再盲傳，改為確證後依證據；空資料夾與查詢失敗 fail-closed（出路見 §2.2）。
+- **R-8 行為改變**：只有孤兒檔的資料夾、列表缺 md5／空 hash 的項目，push 不再盲傳而是 exit 8；出路＝重試或確認後加 `--not-exist-upload`（§2.2、§2.3）；對永遠不回 md5 的來源，只剩旗標覆寫（人為決定，風險寫明）。
 - **R-9 本機 sqlite 等待**：上限由 `min(2.0, 剩餘期限)` 保證；busy 時實際耗時**未量測**。
 - **R-10 PR-1 的行為變更**：兩次讀之間 mirror 被換掉時，PR-1 之前會推新檔、之後推快照；暫存檔新增磁碟空間／權限失敗模式與清理時機（§8）。
 
@@ -258,7 +297,7 @@ X／Y／Z 比較見 v1.1（不重貼）。**保證敘述**：X 是「盡力的�
 | J-800-1 | 方案 X（本人已採；盡力的本地版本比對） | 已定 |
 | J-800-2 | 拒絕：exit 7＋專用話術＋拒絕當下自動備份 | 已採 |
 | J-800-3 | 路徑 D 另開 c 單 | 已採（單號待 PM 開） |
-| J-800-4 | **（v1.3 重議）UNKNOWN 不再一律 fail-closed**：先做 1 次確證查詢；`orphans`／`gone`→放行（孤兒資料夾照常補全，無需任何旗標）；只有 `empty`／`failed` fail-closed（出路＝重試；永遠空的資料夾＝人工刪除後走 `--not-exist-upload`，殘餘風險已寫）；缺列／索引錯誤 fail-closed（7／8） | **請 PM 確認新版**（範圍比 v1.2 小，沒有無出路的拒絕） |
+| J-800-4 | **（v1.4，PM 決定）UNKNOWN 一律 fail-closed exit 8，不確證、不放行 orphan**；出路＝重試或確認後加 `--not-exist-upload`（旗標在「ULID 已列在列表」的路徑也生效，`cache.py:472` 傳 `gone=not_exist_upload`；有效 md5 時旗標不覆寫）。行為變更：orphan-only 資料夾、缺 hash 項目需旗標；永遠空的資料夾沿用既有 `_absent`（不變）。殘餘風險已寫（§2.2） | 已決定（本版落實） |
 | J-800-5 | 長傳輸傳前再查一次（+1 呼叫） | 先不做 |
 | J-800-6 | 路徑 B 的「報告不實」另單 | 另開 d |
 | J-800-7 | 1 個既有夾具改預期（§4.2） | 已採 |
@@ -267,12 +306,29 @@ X／Y／Z 比較見 v1.1（不重貼）。**保證敘述**：X 是「盡力的�
 ## 8. PR 切分與總圖／決策清單
 
 - **PR-1（併發行為修正；不是行為中性，不修 #800 的 stale 守門）**：`store.py`（`_push_session_md_only` 簽名與暫存上傳；`push_mirror` 傳 `data`／`digest`）、`tests/unit/test_push_snapshot_800.py`（新；第一行 `import _guard`；C-800-14）。**行為變更清單**：(1) 兩次讀之間（讀 `data` 後、守門後、上傳中）mirror 被換掉：之前推新檔，之後推快照；(2) 新增 `<state>/pushbatch-<pid>/` 暫存寫入——磁碟空間不足、權限失敗會讓該 session 的 push 失敗（`StoreError`），失敗與中斷時於 `finally` 清理（與 chunks 分支相同）；(3) 無競爭時結果、exit 碼、Drive 呼叫數、協定都不變。PR 說明寫明：PR-1 單獨合併後，舊 mirror 仍可覆蓋較新的雲端版本（#800 未修）。
-- **PR-2（依賴 PR-1）**：`publish.py`、`store.py`（`_index_base`、`record_pushed`＋`_write_row`、備份、`push_mirror` 流程）、`cache.py`（`gone` 參數穿過 `_push_back`→`_push_mirrored`→`push_mirror`）、`tests/unit/test_push_stale_mirror_800.py`（新）、§4.2 的 1 處夾具、README（`push session` 與 exit 碼表各一句）。PR 說明貼 J-695-24 原文與新文。
+- **PR-2（依賴 PR-1）**：`publish.py`、`store.py`（`_index_base`、`record_pushed`＋`_write_row`、備份、`push_mirror` 流程）、`cache.py`（`gone` 參數穿過 `_push_back`、`cache.py:472` 的 `--not-exist-upload` 路徑→`_push_mirrored`→`push_mirror`）、`tests/unit/test_push_stale_mirror_800.py`（新）、§4.2 的 1 處夾具、README（`push session` 與 exit 碼表各一句）。PR 說明貼 J-695-24 原文與新文。
 - `overview.md`：不改。`decisions.md`：D-800-1 更新到 v1.3。
 
 ## 9. 審查處理表
 
-### 9.3 REVIEW-800-3（openai/gpt-6，commit 8b84ffb；本輪，請直接核對這一節）
+### 9.4 REVIEW-800-4（openai/gpt-6，commit ca64f03；本輪，請直接核對這一節）
+
+PM 決定**縮小、不再加機制**：v1.3 的確證查詢（`_folder_state`）整段刪除，J-800-4 改回「UNKNOWN 一律 fail-closed exit 8」。下表逐條標明「因簡化而消失」或「仍修」。
+
+| 項 | 核對 | 處理 |
+|---|---|---|
+| 高 1 確證結果出現租約，不能沿用 unmanaged 判定 | **成立**（`lease.py:220-221` 的快速路徑會在舊列表無 lease 時先判 unmanaged；`store.py:2373-2390` 的 `orphans`） | **因簡化而消失**：v1.4 不做確證查詢，沒有「第二次查到租約」的情形；守門只用 `listed`，managed 判定仍是 `lease.gate` 對**同一份 `listed`** 的既有行為（不變） |
+| 中 2 alive 但 md5 無效的確證結果不在決策表 | **成立**（`store.py:1053-1059`、`2384-2390`） | **消失**：無確證；`listed` 中 md5 無效＝UNKNOWN→exit 8（§2.1 表第三列，C-800-6(a) 含 `""` 與非 hex） |
+| 中 3 CLI 空目錄／旗標路徑與 C-800-6 不一致 | **成立**（`cache.py:429-440` 的 `_absent` 先於守門；`:454` 才進 `_push_back`；`:472` 在列表內仍走一般 push） | **仍修，且比預期大**：§2.3 把每個 CLI 分支的**既有行為／v1.4 行為**逐列寫明；**不改 `cache.push` 的空列表／缺列分流**（空資料夾維持既有 `_absent`，不再承諾 exit 8）；因為 `--not-exist-upload` 在「ULID 已列在列表」的路徑**今天沒有作用**，v1.4 讓 `cache.py:472` 傳 `gone=not_exist_upload`，使旗標成為真正的人為覆寫（PM 的「出路＝旗標」才成立）；C-800-6(b) 改為真 CLI 各分支測試。永久空資料夾的出路不再宣稱（維持既有 `_absent`／`_push_back` 規則） |
+| 中 4 `orphans` 放行重開盲寫風險 | **成立** | **消失（方向反轉）**：v1.4 **不放行 orphan**；孤兒檔／缺 key／缺 hash 一律 exit 8，只有使用者加旗標才覆寫（人為決定，殘餘風險寫在 §2.2(b)(c)） |
+| 中 5 較新的 R 要同時驅動守門與上傳／no-op | **對 v1.3 成立；在 v1.4 因簡化而消失**：v1.4 沒有「確證後的新 R」，守門與 #810 的 no-op 判斷本來就讀同一個 `listed` | **仍補一格防回歸**：C-800-5 斷言兩者用同一個 `listed` 值、`refuse_mirror` 不另查 |
+| 中 6 `gone` 規則自相矛盾；`mode=rw`；deadline 實作細節 | **成立**（`:92` 與 `:107` 互相矛盾；`sqlite3.connect` 預設可建庫；單一 deadline check 不能約束多步驟） | **仍修**：(a) 矛盾規則統一為「`gone` 只是 ABSENT 證據；與有效 md5 矛盾→UNKNOWN→exit 8」（§2.1、C-800-6(a)(b)）；(b) 記錄端改 `file:…?mode=rw` URI（不會建庫，含「檢查後 open 前檔案被移除」的競爭測試，C-800-11(d)）；(c) 期限：每個阻塞步驟前重算剩餘時間、後重檢，**明寫不保證單一步驟內部不跨期限**；busy 到頂且期限已用完→`DeadlineExceeded`（exit 11），否則警告成功（§3.3-1，C-800-4(f)） |
+| §9.3 逐條核對（中 1～5、低 6） | 審查者確認方向正確；中 1「保留較新的那列」過度概括 | **修**：§3.3 後果句改為「不寫、索引保持原樣（E5 較新列；E7 仍是 base，K1）」 |
+| 「J-800-4 不宜稱沒有無出路的拒絕」 | **成立** | v1.4 不再宣稱「沒有無出路」：§2.2 寫明殘餘風險（永遠不回 md5 的來源只剩旗標覆寫；旗標覆寫可能蓋掉較新的雲端版本）與出路 |
+| PMO 追加 (a) MLP 有無對 id 的 mirror push | 已讀 MLP `origin/master`（預設分支是 `master`，不是 main） | **有**（孿生切換 `_precheck`／step 2／rollback 都對單一 id 呼叫 `agora push session <id>`）；行號與原樣引用、exit 7／8 映射、未驗項目見 §3.8、R-4 |
+| PMO 追加 (b) §3.6 限制寫進單與 spec | — | §3.7：可貼 #800 單的「已知限制」全文＋要同步的主 spec 位置（`openspec/specs/session-sync/spec.md` 的「push 只寫回該寫的檔案」與 exit 碼表）；PR 收尾由 PM 處理 |
+
+### 9.3 REVIEW-800-3（v1.3 的處理；其中**中 3、中 4 的確證查詢方案已被 v1.4 取代**，見 9.4）（openai/gpt-6，commit 8b84ffb；本輪，請直接核對這一節）
 
 | 項 | 核對 | 改了什麼（節／契約） |
 |---|---|---|
