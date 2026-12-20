@@ -10,7 +10,7 @@
 | 模組 | 行數 | 職責 |
 |---|---|---|
 | `cli.py` | 3116 | `agora` 指令的入口與各子指令；`continue` 的前景流程（代理監看、輪的結果、最後一次寫回、寫回目標解析） |
-| `continue_shell.py`（#341） | 274 | `continue` 兩條子行程邊界在外殼這一側的協議：啟動、逾時、收行程群組、錯誤對應、diff 套回、狀態編解碼 |
+| `continue_shell.py`（#341） | 394 | `continue` 兩條子行程邊界在外殼這一側的協議：啟動、逾時、收行程群組、錯誤對應、diff 套回、狀態編解碼 |
 | `errors.py`（#341） | 5 | 全 CLI 共用的 `InputError` |
 | `round_child.py` | 109 | periodic round 的子行程本體（`python -m agora.round_child`） |
 | `start_child.py` | 59 | startup load 的子行程本體（`python -m agora.start_child`） |
@@ -64,13 +64,13 @@ tui             → cache, header, store, agents.agy；lazy: agents.base, cli（
                   ＋ tui_sync                                          [#491 設計中]
 sync_child      → store                                                [#491 設計中；#870：`store` 以 `-m agora.sync_child` 起它，不 import（無環）]
 tui_sync        → （標準函式庫）                                       [#491 設計中；不得 import tui、textual、cli、store、sync_child]
-continue_shell  → header, store, errors, agents.base                   [#341；不得 import cli／round_child／start_child]
+continue_shell  → header, store, errors, agents.base, backoff[#896]     [#341；不得 import cli／round_child／start_child]
 cli             → header, orphan_guard, private_tmp, store, agents.agy, agents.opencode, agents.base,
                   continue_shell[#341], errors[#341]
                   lazy: background, cache, migrate, tui, agents.claude, agents.agy_store
 session_writeback → lease, publish, store, header, errors, agents.base   [#826 設計中；不得 import cli、cas_edit、background]
 round_child     → cli, private_tmp, store, continue_shell[#341]
-start_child     → cli, store
+start_child     → cli, store, continue_shell[#896]
 agents/claude   → agents.base, private_tmp, store, agents.claude_raw[#342]；lazy: store
 agents/claude_raw → agents.base（只拿 AgentError）              [#342；不得 import agents.claude、store]
 agents/opencode → agents.base, private_tmp, store；lazy: header
@@ -118,7 +118,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 - **push 期限（#777）**：環境變數 `AGORA_PUSH_DEADLINE_SECONDS`（前景 push 的總期限，預設 240 秒、最大 86400 秒，到期 exit 11）與 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS`（每次 rclone 呼叫的上限，有限正數；無效值 exit 1）。`agora capabilities` 的 version 是 12，公布 `push_deadline_env`、`rclone_call_timeout_env`。
 - **import 寫回既有 session（#826，設計 v3、未實作；D-69）**：`agora import session --external-session-id <E> --agent <a> --session <S>`；寫前拒絕（stdout 空、不寫、不新建）回 1（`agora-writeback-refused`＋JSON code）／4／7／8／14，寫後（stdout `agora:<S>`）回 0／3／7／8，沿用既有 marker；`store.stage` 多一個關鍵字 `base=`；`lease.Leases.held`、`publish.base_snapshot` 新公開；capability `cli.import_session_flag`。另案 `AGORA_LEASE_HOST`（capability `lease_host_env`／`lease_host_env_name`）。
 - **store**：`Paths`、`StoreError`、`Drive`（`folder_id`、`list_sessions` …）、`Index`、`stage`、`remember`、`index_pending`、`upload_batch`、`push_outbox`、`kick_uploader`、`hold_upload_lock`、`sync`。不變式見 decisions D-1～D-7。`Index` 的「雲端沒有」標記只有增量的 `add_missing(ulids)`／`unmark_missing(ulids)`（#600 起沒有 `mark_missing`，沒有清空整張 `cloud_missing` 的入口）；讀仍是 `cloud_has`、`missing_in_cloud`。`Drive.list_one(ulid, *, timeout=None)`。見下面「agora sync 的缺失確認」。（#602，PR #606）`seen_current(paths, index, ulid, drive=None, *, warn=warn) -> dict | None`、`Index.row(ulid)` 與唯讀的 `Drive.known_root() -> str | None`，見「agora continue 的開啟單查」。（#824，已實作，D-824-1～6）`refresh_one(paths, index, ulid, *, deadline=None) -> RefreshState`（寫回前對一個 session 做一次定向查，只在雲端較新時下載那一個 session.md；本機有未送出的寫入時不查、不建 `Drive`、不動 mirror）與 `local_write_pending(paths, ulid) -> bool`（`seen_current` 抽出的本機判斷，純重構）；`cli._presync(paths, ids)` 的職責改為對每個 id 呼叫 `refresh_one`、印說明行、把 `RemoteStop` 轉成 exit 11／12，不再呼叫 `store.sync`（`_sync_for` 仍給讀取類指令用）。
-- **continue 的子行程協議**（在 continue_shell）：stdin 送一份 JSON 狀態，stdout 回一份 JSON payload；round 的 payload 必含 `ROUND_DIFF_KEYS`；load 的錯誤用 `{"err": {"kind", "text"}}` 回報。
+- **continue 的子行程協議**（在 continue_shell）：stdin 送一份 JSON 狀態，stdout 回一份 JSON payload；round 的 payload 必含 `ROUND_DIFF_KEYS`；load 的錯誤用 `{"err": {"kind", "text"}}` 回報；RemoteStop（DeadlineExceeded／RateLimited）另帶可省略的 `stop` 物件（#896，`continue_shell.child_error` ↔ `_raise_child_error`）。
 
 ## PMO skill（#110；`docs/design-notes/110-pmo-skill.md`）— 定案（本人 2026-11-02～03）；T-1～T-5 已 merge，T-6 是 `skills/pmo/SKILL.md`、環境說明範本與本節
 

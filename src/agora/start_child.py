@@ -18,8 +18,9 @@ payload on fd 1. The load itself says nothing on stdout (the agent CLIs it
 runs have their output captured), so the pipe carries only the one payload.
 stderr is left as the shell's own, so the child's warnings read exactly where
 the shell's always did. An error comes back as
-`{"err": {"kind": <class name>, "text": str(e)}}`, and the shell raises the
-same class again, so the exit codes and the words stay the CLI's.
+`{"err": {"kind": <class name>, "text": str(e)}}` (a `RemoteStop` also carries
+`stop`; see `continue_shell.child_error`), and the shell raises the same class
+again, so the exit codes and the words stay the CLI's.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ import json
 import os
 import sys
 
-from agora import cli, store
+from agora import cli, continue_shell, store
 
 
 def run(state: dict, paths: store.Paths | None = None) -> dict:
@@ -41,7 +42,7 @@ def run(state: dict, paths: store.Paths | None = None) -> dict:
     try:
         return cli._load_for_launch(paths or store.Paths.from_env(), state)
     except Exception as e:      # answered, the way a round answers its own failure
-        return {"err": {"kind": type(e).__name__, "text": str(e)}}
+        return {"err": continue_shell.child_error(e)}
 
 
 def main() -> int:
