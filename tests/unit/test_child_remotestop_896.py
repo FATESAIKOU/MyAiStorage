@@ -310,7 +310,14 @@ def _bad_rl_hold_payload(**overrides):
         pytest.param(_bad_rl_hold_payload(consecutive=True), id="rl-consecutive-bool"),
         pytest.param(_bad_rl_hold_payload(scope=5), id="rl-scope-non-str"),
         pytest.param(_bad_rl_hold_payload(write_not_before="x"), id="rl-write_not_before-non-num"),
+        pytest.param(json.loads(json.dumps(_bad_rl_hold_payload(next_retry_at=10**400))), id="rl-next_retry_at-int-overflow"),
+        pytest.param(
+            json.loads(json.dumps(_bad_rl_hold_payload(kind="write", write_not_before=10**400))),
+            id="rl-write_not_before-int-overflow",
+        ),
         pytest.param(_deadline_payload(budget=float("nan")), id="dl-budget-nan"),
+        pytest.param(json.loads(json.dumps(_deadline_payload(budget=10**400))), id="dl-budget-int-overflow"),
+        pytest.param(json.loads(json.dumps(_deadline_payload(elapsed=10**400))), id="dl-elapsed-int-overflow"),
     ],
 )
 def test_c896_7_malformed_stop_falls_back_without_type_error(payload):
