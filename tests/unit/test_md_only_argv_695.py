@@ -12,6 +12,7 @@ from __future__ import annotations
 import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve().parent.parent)); import _guard  # noqa: E402,F401  (T8: these helpers need isolation)
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -25,10 +26,10 @@ _BASE = ["--config", "<CONF>", "--ask-password=false", "--drive-root-folder-id",
 
 #: What is called for one edited mirror push of an unmanaged, raw-less session, in order (`<T>` is
 #: the test's temp dir, `<ULID>` the session): one directed look (#789),
-#: the session.md copy, then the one directed look after it.
+#: the session.md copy (#800 C-800-14: from the `pushbatch-<pid>` snapshot, not the mirror file), then the one directed look after it.
 MAIN_MD_ONLY_PUSH: list[list[str]] = [
     _BASE + ["lsjson", "gdrive:sessions/<ULID>", "--hash", "--files-only"],
-    _BASE + ["copyto", "<T>/a/cache/sessions/<ULID>/session.md", "gdrive:sessions/<ULID>/session.md"],
+    _BASE + ["copyto", "<T>/a/state/pushbatch-<PID>/session.md", "gdrive:sessions/<ULID>/session.md"],
     _BASE + ["lsjson", "gdrive:sessions/<ULID>", "--hash", "--files-only"],
 ]
 
@@ -86,7 +87,8 @@ def _calls(tmp_path: Path, ulid: str) -> list[list[str]]:
         args = json.loads(line)
         if "--config" in args:
             args[args.index("--config") + 1] = "<CONF>"
-        out.append([a.replace(str(tmp_path), "<T>").replace(ulid, "<ULID>") for a in args])
+        out.append([a.replace(str(tmp_path), "<T>").replace(ulid, "<ULID>")
+                    .replace(f"pushbatch-{os.getpid()}", "pushbatch-<PID>") for a in args])
     return out
 
 
