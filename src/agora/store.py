@@ -4561,17 +4561,21 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
     index. `strict_missing=True` (search --strict, #441) also raises when Drive has no
     `sessions/` at all; a session whose own files cannot be read is never an error.
 
-    A throttled round that is due holds `inflight.hold(<state>)` for its whole length (#744
-    C-57): while another process on this machine is listing, this one answers from the local
-    index like a round that is not due. Nothing is written; the lock goes with the process.
+    Every round holds `inflight.hold(<state>)` for its whole length (#744 C-57, widened by #873:
+    a round that is not throttled makes the state directory first). While another process on
+    this machine is listing, a throttled round that is due answers from the local index like a
+    round that is not due; a round that is not throttled (strict, `show --remote`, warm) goes on
+    and never waits. Nothing is written; the lock goes with the process.
     """
     say = warn      # the interactive mode passes its own sink, not the screen's (review K3)
     index = Index(paths)   # a bumped index is already back from the mirror
     index_pending(paths, index, say)    # local only: before the throttle and offline returns (#222)
     if throttle and not sync_due(paths):
         return index
-    with inflight.hold(paths.state) if throttle else contextlib.nullcontext("free") as got:
-        if got == "busy":
+    if not throttle:
+        paths.state.mkdir(parents=True, exist_ok=True)   # #873: a non-throttled round holds too, so the directory must exist
+    with inflight.hold(paths.state) as got:
+        if throttle and got == "busy":    # #873: only a throttled round gives way; strict / warm go on
             say("另一個 agora 正在列 Drive，這次用本機索引")
             return index
         try:
