@@ -4245,7 +4245,10 @@ def _main(argv: list[str] | None = None) -> int:
     except InputError as e:
         print(f"[agora] {e}", file=sys.stderr)
         return EXIT_INPUT
-    args = build_parser().parse_args(argv)
+    # `ids` is nargs="*": 3.12's argparse closes it empty when a flag comes first
+    # (`push session --not-exist-upload ID` -> "unrecognized arguments"; 3.13 reads it). The
+    # intermixed parse takes the flags first and the positionals after, so any order works (#882).
+    args = build_parser().parse_intermixed_args(argv)
     args.agent_arg = [*args.agent_arg, *agent_arg_dash]
     args.agent_arg_dash = agent_arg_dash
     if args.all and (rc := _begin_drain(args)) is not None:
