@@ -148,3 +148,38 @@ def test_ensure_raw_file_keeps_existing_deadline_without_calling_factory(env, ca
     )
     assert got == raw_path and got.is_file()
     assert drive.deadline is existing
+
+
+def test_fetch_raw_ensure_segmented_propagates_deadline_without_listing(env, capsys, monkeypatch):
+    monkeypatch.setenv('AGORA_UPLOAD', 'inline')
+    code, source, err = run(capsys, 'import', 'session', '--external-session-id', 'ses_a', '--agent', 'opencode')
+    assert code == 0, err
+    paths = store.Paths.from_env()
+    ulid = source.split(':')[1]
+    header = store.Index(paths).header(ulid)
+    raw_path = paths.mirror / ulid / store.raw_name(header['agora']['raw'])
+    raw_path.unlink(missing_ok=True)
+    assert not raw_path.exists()
+
+    stop = store.DeadlineExceeded('expired', op='download_segments', budget=1.0, elapsed=1.0)
+    download_calls = []
+
+    def fail_download(self, target_ulid, names, segdir):
+        download_calls.append((target_ulid, list(names)))
+        raise stop
+
+    monkeypatch.setattr(store.Drive, 'download_segments', fail_download)
+    monkeypatch.setattr(
+        store.Drive,
+        'list_one',
+        lambda self, *args, **kwargs: pytest.fail('Drive.list_one must not be called on RemoteStop'),
+    )
+    drive = store.Drive(paths)
+
+    with pytest.raises(store.DeadlineExceeded) as caught:
+        store.fetch_raw(paths, drive, ulid, header, retry=True)
+
+    assert caught.value is stop
+    assert isinstance(caught.value, store.RemoteStop)
+    assert len(download_calls) == 1 and download_calls[0][0] == ulid
+    assert not (paths.cache / 'segments' / ulid).exists()
