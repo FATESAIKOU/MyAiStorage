@@ -151,8 +151,9 @@ def _ulid_of(agora_id: str) -> str:
 
 def _fetch_raw(paths: store.Paths, ulid: str, header: dict) -> bytes:
     """Fetch raw bytes, reading `_remote_deadline()` only when not already in the local mirror."""
-    deadline = None if store.has_local_raw(paths, ulid, header) else _remote_deadline()
-    return store.fetch_raw(paths, store.Drive(paths, deadline=deadline), ulid, header)
+    return store.fetch_raw(
+        paths, store.Drive(paths), ulid, header, deadline_factory=_remote_deadline
+    )
 
 
 def _remote_deadline() -> dl.Deadline:

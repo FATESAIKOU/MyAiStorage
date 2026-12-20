@@ -85,3 +85,44 @@ def test_edit_local_raw_does_not_read_remote_deadline(env, capsys, monkeypatch):
     code, out, err = run(capsys, 'edit', 'session', source, '--add-tag', 'test:local-raw')
     assert code == 0, err
     assert 'test:local-raw' in store.Index(paths).header(ulid)['tags']
+
+
+def test_fetch_raw_deadline_factory_only_when_missing(env, capsys, monkeypatch):
+    monkeypatch.setenv('AGORA_UPLOAD', 'inline')
+    code, source, err = run(capsys, 'import', 'session', '--external-session-id', 'ses_a', '--agent', 'opencode')
+    assert code == 0, err
+    paths = store.Paths.from_env()
+    ulid = source.split(':')[1]
+    header = store.Index(paths).header(ulid)
+    store.ensure_raw_file(paths, store.Drive(paths), ulid, header)
+
+    # Local raw present: factory must not be called.
+    monkeypatch.setattr(cli, '_remote_deadline', lambda: pytest.fail('deadline_factory called on local hit'))
+    code, out, err = run(capsys, 'edit', 'session', source, '--add-tag', 'test:factory-local')
+    assert code == 0, err
+
+    # Local raw missing: factory called once and download is deadline-bounded.
+    (paths.mirror / ulid / store.raw_name(header['agora']['raw'])).unlink()
+    factory_calls = 0
+    clock = [0.0]
+
+    def make_deadline():
+        nonlocal factory_calls
+        factory_calls += 1
+        return deadline.Deadline(1, clock=lambda: clock[0])
+
+    monkeypatch.setattr(cli, '_remote_deadline', make_deadline)
+    real = store._communicate
+
+    def communicate(cmd, limit):
+        result = real(cmd, limit)
+        if '--files-from' in cmd and f'gdrive:sessions/{ulid}' in cmd:
+            clock[0] += 2.0
+        return result
+
+    monkeypatch.setattr(store, '_communicate', communicate)
+    code, out, err = run(capsys, 'edit', 'session', source, '--add-tag', 'test:factory-remote')
+    assert factory_calls == 1
+    assert code == 11
+    assert '遠端期限用完' in err
+    assert 'agora-deadline' in err
