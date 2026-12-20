@@ -1955,7 +1955,8 @@ def read_entry(folder: Path) -> dict:
 
 
 def _push_session_md_only(drive: Drive, paths: Paths, ulid: str, listed: dict | None,
-                          data: bytes, digest: str) -> None:
+                          data: bytes, digest: str, *,
+                          base: tuple | None = None, override: str | None = None) -> bool:
     """A session with no raw (a merge): session.md alone, then Drive's own md5 decides.
 
     `listed` is the listing the caller already made (C-7, J-695-35): an unmanaged session is
@@ -1974,8 +1975,10 @@ def _push_session_md_only(drive: Drive, paths: Paths, ulid: str, listed: dict | 
     """
     from agora import publish          # function-local: publish imports this module
     with drive.stage("列表"):
-        publish.refuse_mirror(drive, paths, ulid, digest, listed)   # #695 C-6, managed only
-    if listed is None or listed.get("session.md") != digest:        # #810 C-8
+        publish.refuse_mirror(drive, paths, ulid, digest, listed,
+                              base=base, snapshot=data, override=override)
+    need_upload = listed is None or listed.get("session.md") != digest        # #810 C-8
+    if need_upload:
         where = paths.state / f"pushbatch-{os.getpid()}"     # not `batch-*`: the uploader sweeps those
         shutil.rmtree(where, ignore_errors=True)
         try:
@@ -1993,10 +1996,12 @@ def _push_session_md_only(drive: Drive, paths: Paths, ulid: str, listed: dict | 
         remote = drive.list_one(ulid)
     if remote.get("session.md") != digest:
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
+    return need_upload
 
 
 def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: bytes, raw: dict,
-                  *, on_drive: dict[str, str] | None = None) -> None:
+                  *, on_drive: dict[str, str] | None = None,
+                  base: tuple | None = None, override: str | None = None) -> bool:
     """Send one mirrored `chunks/1` session: the segments Drive lacks, then session.md.
 
     `data` is the one read of session.md this push works from: `raw` (the manifest) was
@@ -2033,7 +2038,8 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
             else:
                 publish.unverified_if_seen(paths, [ulid])   # C-7: Drive cannot be read; 8 if a lease was seen here
                 raise
-    publish.refuse_mirror(drive, paths, ulid, digest, on_drive)
+    publish.refuse_mirror(drive, paths, ulid, digest, on_drive,
+                          base=base, snapshot=data, override=override)
     needed = {seg["file"] for seg in manifest if on_drive.get(seg["file"]) != seg["md5"]}
     same = on_drive.get("session.md") == digest          # #810 C-8
     if not whole.is_file():
@@ -2075,29 +2081,42 @@ def _push_chunked(drive: Drive, paths: Paths, folder: Path, ulid: str, data: byt
         raise StoreError(f"{ulid} 的 session.md 在 Drive 上的 md5 不符")
     if any(remote.get(seg["file"]) != seg["md5"] for seg in manifest):
         raise StoreError(f"{ulid} 的段在 Drive 上缺或 md5 不符")
+    return not same
 
 
 def push_mirror(drive: Drive, paths: Paths, ulid: str, header: dict,
-                listed: dict | None = None, *, listed_is_directed: bool = False) -> None:
+                listed: dict | None = None, *, listed_is_directed: bool = False,
+                override: str | None = None) -> None:
     """Send one mirrored session up: `session.md` and, for a raw, its segments.
 
     session.md is read once here; the raw block that decides what to send is parsed from
     those bytes, not from `header` (which the caller read earlier). `listed` is the caller's
     listing of this session, if it has one (see `_push_session_md_only`)."""
+    base = _index_base(paths, ulid, drive)
     folder = paths.mirror / ulid
     try:
         data = (folder / "session.md").read_bytes()
         raw = _raw_block(data)
     except (OSError, h.HeaderError, UnicodeDecodeError) as e:
         raise StoreError(f"{ulid} 的 session.md 讀不了：{e}") from None
+    digest = hashlib.md5(data).hexdigest()
     kind = raw_kind(raw)
     if kind == "chunks":
-        _push_chunked(drive, paths, folder, ulid, data, raw,
-                      on_drive=listed if listed_is_directed else None)
+        uploaded = _push_chunked(
+            drive, paths, folder, ulid, data, raw,
+            on_drive=listed if listed_is_directed else None,
+            base=base, override=override,
+        )
     elif kind == "none":
-        _push_session_md_only(drive, paths, ulid, listed, data, hashlib.md5(data).hexdigest())
+        uploaded = _push_session_md_only(
+            drive, paths, ulid, listed, data, digest,
+            base=base, override=override,
+        )
     else:
         raise StoreError(f"{ulid}：{LEGACY_RAW_MESSAGE}")      # never write the old layout back
+    if uploaded and base[0] == "row":
+        hdr, body = h.split_document(data.decode("utf-8"))
+        record_pushed(paths, ulid, base[1], digest, hdr, body, drive)
 
 
 def mirror_one(paths: Paths, drive: Drive, index: "Index", ulid: str,
@@ -4025,6 +4044,147 @@ def _is_ioerr(e: sqlite3.DatabaseError) -> bool:
     return code is not None and code & 0xFF == sqlite3.SQLITE_IOERR
 
 
+def _write_row(db: sqlite3.Connection, ulid: str, md5: str, header: dict, body: str) -> None:
+    """Delete any prior row for `ulid` and insert the new one inside an open transaction."""
+    source = h.agora_of(header).get("source") or {}
+    text = normalize("\n".join([
+        str(header.get("title") or ""), str(header.get("description") or ""),
+        " ".join(map(str, header.get("tags") or [])), " ".join(map(str, header.get("refs") or [])), body,
+    ]))
+    # fts.ulid is UNINDEXED: deleting there scans the whole table, so skip it for a new session (#866)
+    fts = db.execute("SELECT 1 FROM sessions WHERE ulid=?", (ulid,)).fetchone() is not None
+    db.execute("DELETE FROM sessions WHERE ulid=?", (ulid,))
+    if fts:
+        db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
+    db.execute("DELETE FROM cloud_missing WHERE ulid=?", (ulid,))
+    db.execute(
+        "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
+        (ulid, md5, json.dumps(header, ensure_ascii=False, default=str), text,
+         source.get("agent"), source.get("session_id"), sort_date(header)),
+    )
+    db.execute("INSERT INTO fts VALUES (?,?)", (ulid, text))
+
+
+def _sqlite_timeout(drive: Drive | None) -> float:
+    if drive is not None and drive.deadline is not None:
+        return max(0.0, min(2.0, drive.deadline.remaining()))
+    return 2.0
+
+
+def _index_base(paths: Paths, ulid: str, drive: Drive | None = None) -> tuple:
+    """Read `ulid`'s md5 from `index.sqlite` read-only without flock or rebuild (#800)."""
+    if drive is not None:
+        drive.check_deadline("索引")
+    db_path = paths.cache / "index.sqlite"
+    if not db_path.exists():
+        return ("norow",)
+    db = None
+    try:
+        timeout = _sqlite_timeout(drive)
+        db = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=timeout)
+        if drive is not None:
+            drive.check_deadline("索引")
+        if db.execute("PRAGMA user_version").fetchone()[0] != INDEX_VERSION:
+            return ("error", StoreError("index version mismatch"))
+        have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not (_INDEX_TABLES <= have):
+            return ("error", StoreError("index schema incomplete"))
+        row = db.execute("SELECT md5 FROM sessions WHERE ulid=?", (ulid,)).fetchone()
+        if drive is not None:
+            drive.check_deadline("索引")
+        return ("row", row[0]) if row else ("norow",)
+    except sqlite3.Error as e:
+        if drive is not None:
+            drive.check_deadline("索引")
+        return ("error", e)
+    finally:
+        if db is not None:
+            db.close()
+
+
+def record_pushed(paths: Paths, ulid: str, expect: str, md5: str, header: dict, body: str,
+                  drive: Drive | None = None) -> bool:
+    """Conditionally update `index.sqlite` after a verified push without flock or rebuild (#800)."""
+    if drive is not None:
+        drive.check_deadline("索引")
+    db_path = paths.cache / "index.sqlite"
+    if not db_path.exists():
+        return False
+    db = None
+    try:
+        timeout = _sqlite_timeout(drive)
+        db = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=rw", uri=True,
+                             timeout=timeout, isolation_level=None)
+        if drive is not None:
+            drive.check_deadline("索引")
+        if db.execute("PRAGMA user_version").fetchone()[0] != INDEX_VERSION:
+            warn(f"{ulid} 推送後略過更新索引：版本不符")
+            return False
+        have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not (_INDEX_TABLES <= have):
+            warn(f"{ulid} 推送後略過更新索引：資料表不完整")
+            return False
+        if drive is not None and drive.deadline is not None:
+            drive.check_deadline("索引")
+            db.execute(f"PRAGMA busy_timeout = {int(_sqlite_timeout(drive) * 1000)}")
+        db.execute("BEGIN IMMEDIATE")
+        committed = False
+        try:
+            if drive is not None:
+                drive.check_deadline("索引")
+            row = db.execute("SELECT md5 FROM sessions WHERE ulid=?", (ulid,)).fetchone()
+            if row is None or row[0] != expect:
+                return False
+            mirror_file = paths.mirror / ulid / "session.md"
+            try:
+                current = md5_file(mirror_file) if mirror_file.is_file() else None
+            except OSError:
+                current = None
+            if drive is not None:
+                drive.check_deadline("索引")
+            if current != md5:
+                return False
+            _write_row(db, ulid, md5, header, body)
+            if drive is not None:
+                drive.check_deadline("索引")
+            db.execute("COMMIT")
+            committed = True
+            return True
+        finally:
+            if not committed and db.in_transaction:
+                db.execute("ROLLBACK")
+    except sqlite3.Error as e:
+        if drive is not None:
+            drive.check_deadline("索引")
+        warn(f"{ulid} 推送後無法更新索引（{e}），略過")
+        return False
+    finally:
+        if db is not None:
+            db.close()
+
+
+def _backup_rejected(paths: Paths, ulid: str, mirror_md5: str, snapshot: bytes) -> tuple[bool, Path | str]:
+    """Atomically save the rejected mirror snapshot to `<state>/push-rejected/<ulid>-<md5>.md`."""
+    dest = paths.state / "push-rejected" / f"{ulid}-{mirror_md5}.md"
+    try:
+        if dest.is_file() and dest.read_bytes() == snapshot:
+            return True, dest
+    except OSError:
+        pass
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(snapshot)
+            os.replace(tmp, dest)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        return True, dest
+    except OSError as e:
+        return False, str(e)
+
+
 class Index:
     #: set by `sync` when the listing failed and it fell back to this local index (#744 C-7)
     offline_error: StoreError | None = None
@@ -4188,19 +4348,8 @@ class Index:
         return row[0] if row else None
 
     def put(self, ulid: str, md5: str, header: dict, body: str) -> None:
-        source = h.agora_of(header).get("source") or {}
-        text = normalize("\n".join([
-            str(header.get("title") or ""), str(header.get("description") or ""),
-            " ".join(map(str, header.get("tags") or [])), " ".join(map(str, header.get("refs") or [])), body,
-        ]))
         with self._tx():
-            # fts.ulid is UNINDEXED: deleting there scans the whole table, so skip it for a new session (#866)
-            self._delete(ulid, fts=self.db.execute("SELECT 1 FROM sessions WHERE ulid=?", (ulid,)).fetchone() is not None)
-            self.db.execute(
-                "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
-                (ulid, md5, json.dumps(header, ensure_ascii=False, default=str), text,
-                 source.get("agent"), source.get("session_id"), sort_date(header)))
-            self.db.execute("INSERT INTO fts VALUES (?,?)", (ulid, text))
+            _write_row(self.db, ulid, md5, header, body)
 
     def drop(self, ulid: str) -> None:
         with self._tx():

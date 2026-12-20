@@ -575,7 +575,17 @@ def test_push_checks_the_md5_drive_reports(drive, monkeypatch):   # S2-7
     ulid = _on_drive(paths)
     cache.pull(paths, [ulid], {})
     drive = store.Drive(paths)
-    monkeypatch.setattr(store.Drive, "list_one", lambda self, one, **kw: {"session.md": "0" * 32})
+    orig_list_one = store.Drive.list_one
+    calls = 0
+
+    def _fake_list_one(self, one, **kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return orig_list_one(self, one, **kw)
+        return {"session.md": "0" * 32}
+
+    monkeypatch.setattr(store.Drive, "list_one", _fake_list_one)
     with pytest.raises(store.StoreError, match="md5 不符"):
         store.push_mirror(drive, paths, ulid, store.h.split_document(
             (paths.mirror / ulid / "session.md").read_text())[0])

@@ -257,10 +257,11 @@ def test_c2_absent_empty_orphan_and_lease_only(world, tmp_path, monkeypatch):
     assert cache.push(a, [u_empty], {}) == (0, 0)
     assert list((world / "agora" / "sessions" / u_empty).iterdir()) == []
 
-    # (b) orphan folder (seg-* only, no session.md) -> completes upload
+    # (b) orphan folder (seg-* only, no session.md) -> #800 J-800-4: UNKNOWN fail-closed exit 8
     (world / "agora" / "sessions" / u_orphan / "session.md").unlink()
-    assert cache.push(a, [u_orphan], {}) == (1, 0)
-    assert (world / "agora" / "sessions" / u_orphan / "session.md").is_file()
+    publish.REFUSED.clear()
+    assert cli.main(["push", "session", u_orphan]) == 8
+    assert not (world / "agora" / "sessions" / u_orphan / "session.md").exists()
 
     # (c) lease.json only (no session.md) -> managed refusal exit 8
     for p in (world / "agora" / "sessions" / u_lease_only).iterdir():

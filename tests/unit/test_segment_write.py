@@ -1012,7 +1012,9 @@ def test_push_mirror_takes_the_manifest_from_the_session_md_it_sends_not_from_th
                          update=True, kind="continue")
     store.remember(paths, folder)                                  # the mirror now holds v2
 
-    store.push_mirror(store.Drive(paths), paths, ulid, old_header)
+    # #800: remember() already wrote v2 into index while Drive holds v1 (stale-base to the guard);
+    # this test checks one-read snapshot/manifest consistency, not stale refusal.
+    store.push_mirror(store.Drive(paths), paths, ulid, old_header, override="overwrite")
 
     assert "第二版" in (_drive_folder(env, ulid) / "session.md").read_text(encoding="utf-8")
     _consistent(env)
@@ -1238,8 +1240,11 @@ def test_push_unreadable_post_check_is_not_success(env, monkeypatch):
     _look_answers_unreadable_after(monkeypatch, ulid, after=1)   # the pre-check looks, the post-check not
     mark = len(_log(env, "calls.log"))
 
+    # #800: Drive folder was removed (list_one rc=3 -> on_drive={}); use override="revive"
+    # (matching "Drive lost it: the push must send all of it") so this test still reaches
+    # and checks the unreadable post-check reply.
     with pytest.raises(store.StoreError) as info:
-        store.push_mirror(store.Drive(paths), paths, ulid, {})
+        store.push_mirror(store.Drive(paths), paths, ulid, {}, override="revive")
     assert UNREADABLE_SHAPE in str(info.value) and "md5 不符" not in str(info.value)
     sent = [c for c in _log(env, "calls.log")[mark:] if "copy" in c or "copyto" in c]
     assert sent, "the copies should have gone before the check"

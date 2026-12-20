@@ -469,7 +469,8 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                             raise fresh
                     _push_back(paths, drive, ulid, listing, fresh=fresh is True)
                 else:
-                    _push_mirrored(paths, drive, ulid, listed=listing.get(ulid))
+                    _push_mirrored(paths, drive, ulid, listed=listing.get(ulid),
+                                   override="overwrite" if not_exist_upload else None)
             done += 1
         except store.RemoteStop:     # #777 C-2: the whole push ran out - not one item's failure
             raise
@@ -590,7 +591,7 @@ def _push_back(paths: store.Paths, drive: store.Drive, ulid: str,
                 f"稍後重試：列表正常後直接 push（不加旗標）或先 pull，才不會用本機的舊版蓋掉它")
         raise store.StoreError(
             f"{ulid} 列表裡沒有，直接查是空的，不能確認它真的不在，這次不傳；下一次再試")
-    _push_mirrored(paths, drive, ulid, need_raw=True, listed=look.files)
+    _push_mirrored(paths, drive, ulid, need_raw=True, listed=look.files, override="revive")
     # A crash earlier may have left the pre-send folder ID of the folder that is gone now. The
     # folder just put back has another ID, and the next round would read that as "purged and
     # re-created by our own copy" and take the revived session down (#173). It is revived on
@@ -600,7 +601,7 @@ def _push_back(paths: store.Paths, drive: store.Drive, ulid: str,
 
 def _push_mirrored(paths: store.Paths, drive: store.Drive, ulid: str, *,
                    need_raw: bool = False, listed: dict | None = None,
-                   listed_is_directed: bool = False) -> None:
+                   listed_is_directed: bool = False, override: str | None = None) -> None:
     """One session up from the mirror: the two files its header names.
 
     `need_raw` is for putting back a session Drive no longer has: there the raw is
@@ -615,4 +616,5 @@ def _push_mirrored(paths: store.Paths, drive: store.Drive, ulid: str, *,
         raw = h.agora_of(hdr).get("raw")
         if store.raw_kind(raw) == "chunks" and not (paths.mirror / ulid / store.raw_name(raw)).is_file():
             raise store.StoreError(f"標頭指到的 {store.raw_name(raw)} 本機沒有，不傳半套")
-    store.push_mirror(drive, paths, ulid, hdr, listed, listed_is_directed=listed_is_directed)
+    store.push_mirror(drive, paths, ulid, hdr, listed,
+                      listed_is_directed=listed_is_directed, override=override)
