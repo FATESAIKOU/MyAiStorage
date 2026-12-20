@@ -1048,7 +1048,7 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
             new_content = content_turn_count(turns_of(agent, exported))
             if not unchanged:
                 try:
-                    old_raw = store.fetch_raw(paths, store.Drive(paths), existing[0], old)
+                    old_raw = store.fetch_raw(paths, store.Drive(paths, deadline=_remote_deadline()), existing[0], old)
                     old_content = content_turn_count(agent.turns(old_raw))
                 except store.RemoteStop as e:
                     raise e.tag("presync", f"agora:{existing[0]}")     # C-59: not "unreadable, update anyway"
