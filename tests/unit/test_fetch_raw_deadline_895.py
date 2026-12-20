@@ -1,0 +1,73 @@
+import _guard  # noqa: F401
+
+import pytest
+
+from agora import cli, deadline, store
+from test_cli import env, run  # noqa: F401
+
+
+def tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()} if root.exists() else {}
+
+
+@pytest.mark.parametrize('action', ['merge', 'continue', 'edit'])
+@pytest.mark.parametrize('duration', [2.0, 0.5])
+def test_fetch_raw_deadline(env, capsys, monkeypatch, tmp_path, action, duration):
+    monkeypatch.setenv('AGORA_UPLOAD', 'inline')
+    code, source, err = run(capsys, 'import', 'session', '--external-session-id', 'ses_a', '--agent', 'opencode')
+    assert code == 0, err
+    if action == 'merge':
+        env.sessions['ses_b'] = ['other', 'answer']
+        code, other, err = run(capsys, 'import', 'session', '--external-session-id', 'ses_b', '--agent', 'opencode')
+        assert code == 0, err
+        code, merged, err = run(capsys, 'merge', 'session', source, other, '--agent', 'opencode')
+        assert code == 0, err
+        target = merged
+        args = ('merge', 'session', merged, source, '--agent', 'opencode')
+    elif action == 'continue':
+        target = source
+        env.speak = False
+        args = ('continue', 'session', source, '--agent', 'opencode', '--dir', str(tmp_path))
+    else:
+        target = source
+        args = ('edit', 'session', source, '--add-tag', 'test:deadline')
+    paths = store.Paths.from_env()
+    ulid = target.split(':')[1]
+    header = store.Index(paths).header(ulid)
+    (paths.mirror / ulid / store.raw_name(header['agora']['raw'])).unlink()
+    before = [tree(p) for p in (paths.mirror, paths.outbox, tmp_path / 'remote')]
+    clock = [0.0]
+    calls = []
+    monkeypatch.setattr(cli, '_remote_deadline', lambda: deadline.Deadline(1, clock=lambda: clock[0]))
+    real = store._communicate
+
+    def communicate(cmd, limit):
+        result = real(cmd, limit)
+        if '--files-from' in cmd and f'gdrive:sessions/{ulid}' in cmd:
+            calls.append(ulid)
+            clock[0] += duration
+        return result
+
+    monkeypatch.setattr(store, '_communicate', communicate)
+    code, out, err = run(capsys, *args)
+    assert calls == [ulid]
+    assert '舊 raw 讀不到' not in err
+    assert '以本機版本繼續' not in err
+    assert '以本機索引繼續' not in err
+    if duration > 1:
+        # continue currently exits 2 at the child boundary; #896 will make it 11.
+        assert code != 0 if action == 'continue' else code == 11
+        assert '遠端期限用完' in err
+        assert not out
+        if action != 'continue':
+            assert 'agora-deadline' in err
+        assert [tree(p) for p in (paths.mirror, paths.outbox, tmp_path / 'remote')] == before
+    elif action == 'edit':
+        assert code == 0, err
+        assert 'test:deadline' in store.Index(paths).header(ulid)['tags']
+    elif action == 'merge':
+        assert code == 0, err
+        assert out.startswith('agora:')
+    else:
+        assert code == 0, err
+        assert not out and len(env.launched) == 1
