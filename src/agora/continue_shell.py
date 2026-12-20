@@ -10,6 +10,7 @@ Does not import cli, round_child, or start_child.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import math
 import os
@@ -263,18 +264,10 @@ def child_error(e: BaseException) -> dict:
             _STOP_CLI_ID: e.cli_id,
         }
     elif isinstance(e, store.RateLimited):
-        hold = e.hold
         err[_ERR_STOP] = {
             _STOP_CLI_OP: e.cli_op,
             _STOP_CLI_ID: e.cli_id,
-            _STOP_HOLD: {
-                _HOLD_NEXT_RETRY_AT: hold.next_retry_at,
-                _HOLD_RETRY_AFTER: hold.retry_after,
-                _HOLD_CONSECUTIVE: hold.consecutive,
-                _HOLD_SCOPE: hold.scope,
-                _HOLD_WRITE_NOT_BEFORE: hold.write_not_before,
-                _HOLD_KIND: hold.kind,
-            },
+            _STOP_HOLD: dataclasses.asdict(e.hold),
         }
     return err
 
