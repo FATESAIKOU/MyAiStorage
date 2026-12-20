@@ -49,6 +49,11 @@ RCLONE_COPY_TIMEOUT = 1800.0
 RCLONE_COPY_COMMANDS = frozenset({"copy", "copyto", "move", "moveto"})
 
 SYNC_THROTTLE_S = 300
+#: #870: a due plain `search` hands its sync to a detached child only while the index is no older than
+#: this (seconds, strictly greater means "too old": the foreground does it, as before).
+BACKGROUND_MAX_AGE_S = 3600
+#: #870: at most one background sync attempt per this many seconds (mtime of <state>/bg-sync-attempt).
+BG_SYNC_RETRY_S = 60
 #: The words sync's offline line starts with; the interactive mode tells "offline" by them (#491).
 OFFLINE_NOTE = "連不上 Drive"
 #: #364: bulk downloads of changed session.md. At or above this many still-needed
@@ -4588,6 +4593,54 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
             index = Index(paths)         # what the round indexed before it was stopped is in
             index.offline_error = e
             return index
+
+
+def _spawn_background_sync(paths: Paths) -> bool:
+    """#870: start `python -m agora.sync_child --background`, detached; False when it cannot be started.
+
+    Same shape as `background.start`: env=None so the caller's AGORA_* settings reach the child, the
+    fds closed so a lock this process holds (a continue's) is not handed to a process that outlives it.
+    """
+    try:
+        (paths.state / "bg-sync-attempt").touch()
+        subprocess.Popen([sys.executable, "-m", "agora.sync_child", "--background"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True, env=None)
+    except OSError:
+        return False
+    return True
+
+
+def sync_or_defer(paths: Paths, say=warn) -> Index:
+    """`search`'s throttled sync (#870): a due round whose index is still fresh enough runs in the background.
+
+    The foreground does it as before when `AGORA_SYNC=inline`, when nothing is due, when there is no
+    index to answer from (never synced, or empty) and when the index is older than BACKGROUND_MAX_AGE_S.
+    Otherwise this call answers from the local index, a detached child does the round (holding
+    `inflight`, with its own deadline) and one line says how old the index is. Not for `--strict`,
+    `--no-sync` or the write commands: they do not come here.
+    """
+    if os.environ.get("AGORA_SYNC") == "inline" or not sync_due(paths):
+        return sync(paths, throttle=True)
+    age = sync_age(paths)
+    index = Index(paths)
+    if age is None or age > BACKGROUND_MAX_AGE_S or index.db.execute("SELECT 1 FROM sessions").fetchone() is None:
+        return sync(paths, throttle=True)
+    index_pending(paths, index, say)    # local only, as `sync` does first (#222): not lost by answering early
+    with inflight.hold(paths.state) as got:
+        if got == "busy":
+            say("另一個 agora 正在列 Drive，這次用本機索引")     # #873's line, no child
+            return index
+    try:
+        recent = time.time() - (paths.state / "bg-sync-attempt").stat().st_mtime < BG_SYNC_RETRY_S
+    except OSError:
+        recent = False
+    if recent:
+        return index
+    if not _spawn_background_sync(paths):
+        return sync(paths, throttle=True)
+    say(f"到期的同步改在背景進行，這次先用本機索引（上次同步在 {int(age // 60)} 分鐘前）")
+    return index
 
 
 def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, strict: bool,

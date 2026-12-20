@@ -175,6 +175,8 @@ def isolated_home(tmp_path, monkeypatch, request):
         # (change local-first-writes, design「測試開關」). Integration tests want the
         # real detached uploader, so they keep the default.
         monkeypatch.setenv("AGORA_UPLOAD", "inline")
+        # #870: a due plain `search` syncs in the foreground, so a unit test sees what Drive has when it returns.
+        monkeypatch.setenv("AGORA_SYNC", "inline")
         # A unit test that forgets its fake agent fails loudly instead of running the real one.
         monkeypatch.setenv("AGORA_OPENCODE_CMD", os.environ.get("AGORA_OPENCODE_CMD", "/nonexistent/opencode"))
         monkeypatch.setenv("AGORA_CLAUDE_CMD", os.environ.get("AGORA_CLAUDE_CMD", "/nonexistent/claude"))

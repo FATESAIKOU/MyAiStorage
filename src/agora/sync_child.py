@@ -2,6 +2,7 @@
 
 Started as `[sys.executable, "-m", "agora.sync_child"]` by `tui_sync`, never through
 `cli.main()`: it runs one throttled `store.sync` and says how it went on the last line.
+With `--background` (#870, started by `store.sync_or_defer`) the same round runs under a deadline.
 """
 
 from __future__ import annotations
@@ -10,9 +11,11 @@ import json
 import sys
 
 from agora import store
+from agora.deadline import Deadline
 
 RESULT = "AGORA-SYNC "          # last stdout line of a sync that returned: RESULT + JSON
 ERROR = "AGORA-SYNC-ERROR "     # last stdout line of a sync that raised: ERROR + one line
+BACKGROUND_SYNC_DEADLINE_S = 900     # #870 `--background`: what a plain `search` handed over may take (read at call time)
 
 
 def _line(msg: str) -> None:
@@ -20,7 +23,7 @@ def _line(msg: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # argv is not used (kept for later)
+    background = "--background" in (argv or [])    # #870: a due plain `search` started this one; same round, with a deadline
     paths = store.Paths.from_env()
     offline = False
 
@@ -31,7 +34,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with store.terminal_may_be_gone():
-            index = store.sync(paths, throttle=True, warn=warn)
+            index = store.sync(paths, throttle=True, warn=warn,
+                               deadline=Deadline(BACKGROUND_SYNC_DEADLINE_S) if background else None)
             offline = offline or index.offline_error is not None     # C-34 v2: a rate limit falls back too
     except KeyboardInterrupt:
         return 130
@@ -44,4 +48,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
