@@ -1954,8 +1954,8 @@ def read_entry(folder: Path) -> dict:
     return _entry_header(folder, _entry_bytes(folder))[0]
 
 
-def _push_session_md_only(drive: Drive, paths: Paths, folder: Path, ulid: str,
-                          listed: dict | None) -> None:
+def _push_session_md_only(drive: Drive, paths: Paths, ulid: str, listed: dict | None,
+                          data: bytes, digest: str) -> None:
     """A session with no raw (a merge): session.md alone, then Drive's own md5 decides.
 
     `listed` is the listing the caller already made (C-7, J-695-35): an unmanaged session is
@@ -1966,15 +1966,29 @@ def _push_session_md_only(drive: Drive, paths: Paths, folder: Path, ulid: str,
     there is nothing to send - and no copy, which is the bytes this push used to spend. The
     directed check after it is still made, on the same rule as before. With no listing there
     is no md5 to compare with, and session.md goes as it always did.
+
+    #800 C-800-14: `data` is the one read of the mirror's session.md and `digest` its md5.
+    What goes up is a copy of those bytes in a batch dir (as `_push_chunked` does), not the
+    mirror file read again, so a mirror replaced meanwhile cannot make Drive get bytes that
+    the check below does not compare with.
     """
     from agora import publish          # function-local: publish imports this module
-    digest = md5_file(folder / "session.md")
     with drive.stage("列表"):
         publish.refuse_mirror(drive, paths, ulid, digest, listed)   # #695 C-6, managed only
     if listed is None or listed.get("session.md") != digest:        # #810 C-8
-        with drive.stage("copy session.md"):
-            drive.upload(folder / "session.md", ulid, "session.md")
-        _fault("after-session-upload")
+        where = paths.state / f"pushbatch-{os.getpid()}"     # not `batch-*`: the uploader sweeps those
+        shutil.rmtree(where, ignore_errors=True)
+        try:
+            try:
+                where.mkdir(parents=True)
+                _write_file(where / "session.md", data)
+            except OSError as e:
+                raise StoreError(f"{ulid} 的 session.md 暫存寫不出去，不傳：{e}") from None
+            with drive.stage("copy session.md"):
+                drive.upload(where / "session.md", ulid, "session.md")
+            _fault("after-session-upload")
+        finally:
+            shutil.rmtree(where, ignore_errors=True)
     with drive.stage("確認列表"):
         remote = drive.list_one(ulid)
     if remote.get("session.md") != digest:
@@ -2081,7 +2095,7 @@ def push_mirror(drive: Drive, paths: Paths, ulid: str, header: dict,
         _push_chunked(drive, paths, folder, ulid, data, raw,
                       on_drive=listed if listed_is_directed else None)
     elif kind == "none":
-        _push_session_md_only(drive, paths, folder, ulid, listed)
+        _push_session_md_only(drive, paths, ulid, listed, data, hashlib.md5(data).hexdigest())
     else:
         raise StoreError(f"{ulid}：{LEGACY_RAW_MESSAGE}")      # never write the old layout back
 
