@@ -1,14 +1,88 @@
 import _guard
 
-"""Test-only pass-through SQLite VFS that can fail a selected xSync call."""
+"""Test-only pass-through SQLite VFS that can fail a selected xSync call.
+
+The VFS must be registered into the SQLite that the ``sqlite3`` module really uses. That is the
+system libsqlite3 for distro Pythons, but uv-managed CPython links SQLite statically into the
+interpreter (``_sqlite3`` is a builtin), so a registration through ``find_library('sqlite3')``
+lands in a different copy. We try each candidate library and keep the first one the ``sqlite3``
+module can actually see (checked by opening a URI with ``vfs=<name>``).
+"""
 import ctypes as c
 import ctypes.util
+import os
+import sqlite3
+import struct
+import sys
 
-lib = c.CDLL(ctypes.util.find_library('sqlite3'))
-lib.sqlite3_vfs_find.argtypes = [c.c_char_p]
-lib.sqlite3_vfs_find.restype = c.c_void_p
-lib.sqlite3_vfs_register.argtypes = [c.c_void_p, c.c_int]
-lib.sqlite3_vfs_register.restype = c.c_int
+_FUNCS = ('sqlite3_vfs_find', 'sqlite3_vfs_register')
+
+
+class _Lib:
+    def __init__(self, find, register):
+        self.sqlite3_vfs_find = c.CFUNCTYPE(c.c_void_p, c.c_char_p)(find)
+        self.sqlite3_vfs_register = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_int)(register)
+
+
+def _from_cdll(handle):
+    if not all(hasattr(handle, n) for n in _FUNCS):
+        return None
+    return _Lib(*(c.cast(getattr(handle, n), c.c_void_p).value for n in _FUNCS))
+
+
+def _elf_symbols(path, want):
+    """Read ``want`` symbol addresses from the .symtab of an ELF file (stripped files give {})."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    if data[:4] != b'\x7fELF' or data[4] != 2 or data[5] != 1:
+        return None, {}  # only 64-bit little-endian ELF
+    e_type, = struct.unpack_from('<H', data, 0x10)
+    shoff, = struct.unpack_from('<Q', data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 0x3A)
+    secs = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + k * shentsize) for k in range(shnum)]
+    shstr = secs[shstrndx][4]
+
+    def cstr(off):
+        return data[off:data.index(b'\0', off)]
+
+    found = {}
+    for name, typ, _flags, _addr, off, size, link, _info, _align, _ent in secs:
+        if cstr(shstr + name) != b'.symtab':
+            continue
+        strtab = secs[link][4]
+        for k in range(size // 24):
+            n, _i, _o, _shndx, value, _sz = struct.unpack_from('<IBBHQQ', data, off + k * 24)
+            nm = cstr(strtab + n).decode(errors='replace')
+            if nm in want:
+                found[nm] = value
+    return e_type, found
+
+
+def _from_interpreter():
+    """SQLite statically embedded in the running executable: take its entry points from .symtab."""
+    exe = os.path.realpath(sys.executable)
+    e_type, syms = _elf_symbols(exe, set(_FUNCS))
+    if e_type is None or len(syms) != len(_FUNCS):
+        return None
+    base = 0
+    if e_type != 2:  # PIE / shared object: add the load base from /proc/self/maps
+        for line in open('/proc/self/maps'):
+            parts = line.split()
+            if len(parts) >= 6 and os.path.realpath(parts[5]) == exe and parts[2] == '00000000':
+                base = int(parts[0].split('-')[0], 16)
+                break
+        else:
+            return None
+    return _Lib(*(base + syms[n] for n in _FUNCS))
+
+
+def _candidates():
+    found = ctypes.util.find_library('sqlite3')
+    if found:
+        yield lambda: _from_cdll(c.CDLL(found))
+    yield lambda: _from_cdll(c.CDLL(None))
+    yield _from_interpreter
+
 
 class Vfs(c.Structure):
     _fields_ = [('iVersion', c.c_int), ('szOsFile', c.c_int), ('mxPathname', c.c_int)] + [
@@ -32,16 +106,10 @@ _WRITE = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_longlong)
 
 class SyncFaultVfs:
     def __init__(self):
-        self.original_ptr = lib.sqlite3_vfs_find(None)
-        original = c.cast(self.original_ptr, c.POINTER(Vfs)).contents
-        self.vfs = Vfs.from_buffer_copy(original)
         self.name = b'pmo_test_sync_fault'
-        self.vfs.zName = c.cast(c.c_char_p(self.name), c.c_void_p).value
-        self._original_open = _OPEN(original.xOpen)
         self._open = _OPEN(self._open_file)
         self._sync = _SYNC(self._sync_file)
         self._write = _WRITE(self._write_file)
-        self.vfs.xOpen = c.cast(self._open, c.c_void_p).value
         self.methods = {}
         self.original_sync = {}
         self.original_write = {}
@@ -50,7 +118,34 @@ class SyncFaultVfs:
         self.count_writes = False
         self.fail_at = 0
         self.sync_count = 0
-        assert lib.sqlite3_vfs_register(c.byref(self.vfs), 0) == 0
+        self._register()
+
+    def _register(self):
+        tried = []
+        self._registered = []  # registered structs must outlive a rejected candidate's registry
+        for load in _candidates():
+            try:
+                lib = load()
+            except Exception as exc:  # unreadable/unsuitable candidate: try the next one
+                tried.append(repr(exc))
+                continue
+            if lib is None:
+                continue
+            self.original_ptr = lib.sqlite3_vfs_find(None)
+            original = c.cast(self.original_ptr, c.POINTER(Vfs)).contents
+            self.vfs = Vfs.from_buffer_copy(original)
+            self.vfs.zName = c.cast(c.c_char_p(self.name), c.c_void_p).value
+            self._original_open = _OPEN(original.xOpen)
+            self.vfs.xOpen = c.cast(self._open, c.c_void_p).value
+            self._registered.append(self.vfs)
+            assert lib.sqlite3_vfs_register(c.byref(self.vfs), 0) == 0
+            try:  # is this the SQLite the sqlite3 module uses?
+                sqlite3.connect('file::memory:?vfs=' + self.name.decode(), uri=True).close()
+                return
+            except sqlite3.OperationalError as exc:
+                tried.append(str(exc))
+        raise RuntimeError('cannot register the fault VFS into the SQLite used by the sqlite3 module: '
+                           + '; '.join(tried))
 
     def _open_file(self, _vfs, name, file_ptr, flags, out_flags):
         result = self._original_open(self.original_ptr, name, file_ptr, flags, out_flags)
