@@ -13,7 +13,9 @@ import ctypes.util
 import os
 import sqlite3
 import struct
+import subprocess
 import sys
+import tempfile
 
 _FUNCS = ('sqlite3_vfs_find', 'sqlite3_vfs_register')
 
@@ -31,7 +33,7 @@ def _from_cdll(handle):
 
 
 def _elf_symbols(path, want):
-    """Read ``want`` symbol addresses from the .symtab of an ELF file (stripped files give {})."""
+    """Read ``want`` symbol addresses from the .symtab/.dynsym of an ELF file (stripped files give {})."""
     with open(path, 'rb') as f:
         data = f.read()
     if data[:4] != b'\x7fELF' or data[4] != 2 or data[5] != 1:
@@ -47,7 +49,7 @@ def _elf_symbols(path, want):
 
     found = {}
     for name, typ, _flags, _addr, off, size, link, _info, _align, _ent in secs:
-        if cstr(shstr + name) != b'.symtab':
+        if cstr(shstr + name) not in (b'.symtab', b'.dynsym'):
             continue
         strtab = secs[link][4]
         for k in range(size // 24):
@@ -58,17 +60,16 @@ def _elf_symbols(path, want):
     return e_type, found
 
 
-def _from_interpreter():
-    """SQLite statically embedded in the running executable: take its entry points from .symtab."""
-    exe = os.path.realpath(sys.executable)
-    e_type, syms = _elf_symbols(exe, set(_FUNCS))
+def _from_mapped_elf(path):
+    """SQLite statically embedded in an ELF file the process has mapped: take its entry points from its symbols."""
+    e_type, syms = _elf_symbols(path, set(_FUNCS))
     if e_type is None or len(syms) != len(_FUNCS):
         return None
     base = 0
     if e_type != 2:  # PIE / shared object: add the load base from /proc/self/maps
         for line in open('/proc/self/maps'):
             parts = line.split()
-            if len(parts) >= 6 and os.path.realpath(parts[5]) == exe and parts[2] == '00000000':
+            if len(parts) >= 6 and os.path.realpath(parts[5]) == path and parts[2] == '00000000':
                 base = int(parts[0].split('-')[0], 16)
                 break
         else:
@@ -76,12 +77,57 @@ def _from_interpreter():
     return _Lib(*(base + syms[n] for n in _FUNCS))
 
 
+def _mapped_elf_files():
+    """The interpreter first, then every other file mapped executable (e.g. a shared libpython)."""
+    exe = os.path.realpath(sys.executable)
+    seen = [exe]
+    for line in open('/proc/self/maps'):
+        parts = line.split()
+        if len(parts) >= 6 and parts[5].startswith('/') and 'x' in parts[1]:
+            real = os.path.realpath(parts[5])
+            if real not in seen and os.path.isfile(real):
+                seen.append(real)
+    return seen
+
+
 def _candidates():
     found = ctypes.util.find_library('sqlite3')
     if found:
         yield lambda: _from_cdll(c.CDLL(found))
     yield lambda: _from_cdll(c.CDLL(None))
-    yield _from_interpreter
+    for path in _mapped_elf_files():
+        yield lambda path=path: _from_mapped_elf(path)
+
+
+def diagnostics():
+    """Where this interpreter's sqlite3 comes from, for skip reasons and failure messages."""
+    import _sqlite3
+    builtin = '_sqlite3' in sys.builtin_module_names
+    return ('python=%s version=%s sqlite_version=%s _sqlite3=%s libsqlite3=%s'
+            % (os.path.realpath(sys.executable), sys.version.split('\n')[0], sqlite3.sqlite_version,
+               'built-in (statically embedded)' if builtin else getattr(_sqlite3, '__file__', '?'),
+               ctypes.util.find_library('sqlite3')))
+
+
+def unavailable_reason():
+    """None when the fault VFS can be registered into this interpreter's SQLite, else why not (with diagnostics).
+
+    Probed in a child process so a failed probe leaves nothing registered in the test process.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    probe = 'import _sqlite_fault_vfs as m; m.SyncFaultVfs()'
+    # collection time is before the autouse isolation fixture; /tmp because _guard only accepts temp dirs there
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        env = {k: v for k, v in os.environ.items() if not k.startswith('XDG_') and k not in (
+            'CLAUDE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'CODEX_HOME')}
+        env.update(PYTHONPATH=os.pathsep.join([here, os.path.dirname(here)]), HOME=tmp, TMPDIR=tmp,
+                   AGORA_CONFIG=tmp, AGORA_CACHE_DIR=tmp, AGORA_STATE_DIR=tmp, AGORA_CODEX_HOME=tmp)
+        result = subprocess.run([sys.executable, '-c', probe], env=env, capture_output=True, text=True, timeout=60)
+    if result.returncode == 0:
+        return None
+    if '[tests]' in result.stderr:  # _guard refused the probe: a harness problem, not a missing capability
+        raise RuntimeError('SQLite probe refused by the test guard: ' + result.stderr.strip())
+    return (result.stderr.strip().splitlines() or ['probe failed'])[-1] + ' | ' + diagnostics()
 
 
 class Vfs(c.Structure):

@@ -1,7 +1,16 @@
 import _guard
 
+import os
+import sys
+
 import pytest
 from pmo.receive_queue import ReceiveQueue
+
+import _sqlite_fault_vfs
+
+_VFS_UNAVAILABLE = _sqlite_fault_vfs.unavailable_reason()
+_vfs_capable = pytest.mark.skipif(
+    _VFS_UNAVAILABLE is not None, reason='SQLite fault VFS cannot be registered: %s' % _VFS_UNAVAILABLE)
 
 
 def message(content='body', at='2026-01-01T00:00:00+00:00'):
@@ -312,6 +321,7 @@ def test_queue_state_write_faults_preserve_last_commit(tmp_path, operation):
 
 @pytest.mark.parametrize('operation', ['remote', 'local', 'stage', 'marker'])
 @pytest.mark.parametrize('failed_sync', [1, 2, 3])
+@_vfs_capable
 def test_sqlite_vfs_sync_failure_remains_atomic(tmp_path, failed_sync, operation):
     import os
     import subprocess
@@ -375,6 +385,7 @@ q.close()
 
 
 @pytest.mark.parametrize('operation', ['remote', 'local', 'stage', 'marker'])
+@_vfs_capable
 def test_sqlite_vfs_each_write_failure_remains_atomic(tmp_path, operation):
     import os
     import shutil
@@ -448,3 +459,18 @@ print(fault.write_count)
     for fail_at in range(1, count + 1):
         result = run(fail_at)
         assert result.returncode == 0, f'xWrite #{fail_at}/{count}: {result.stderr}'
+
+
+def test_sqlite_vfs_is_required_on_python_313_plus():
+    if sys.version_info >= (3, 13):
+        assert _VFS_UNAVAILABLE is None, 'the VFS tests must run on 3.13+: %s' % _VFS_UNAVAILABLE
+
+
+def test_sqlite_vfs_is_required_with_dynamic_libsqlite3():
+    if '_sqlite3' not in sys.builtin_module_names:
+        assert _VFS_UNAVAILABLE is None, 'dynamic libsqlite3 must be usable: %s' % _VFS_UNAVAILABLE
+
+
+def test_sqlite_vfs_strict_mode_forbids_skip():
+    if os.environ.get('PMO_REQUIRE_SQLITE_VFS') == '1':
+        assert _VFS_UNAVAILABLE is None, _VFS_UNAVAILABLE
