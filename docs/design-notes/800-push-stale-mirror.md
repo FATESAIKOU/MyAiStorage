@@ -254,6 +254,33 @@ X／Y／Z 比較見 v1.1（不重貼）。**保證敘述**：X 是「盡力的�
 
 **對本設計的結論**：G2／孿生切換**確實會**對單一 id 做 `agora push session <id>`，所以 #800 的 exit 7／8 **會被 MLP 看到**；兩者都落在 sidecar 既有的 `lease_*` 分類內，不需要 MLP 改碼就不會被當成未知錯誤（**未驗**實際重試行為與 `retryable`）。MLP 側若想區分「租約衝突」與「stale-base」，那是 MLP 的分類字串問題，建議 MLP PM 評估，**不是本單的前提**。
 
+### 3.9 孿生切換「回退」：先 strict sync、再 `push session <id>`，在 #800 守門下還會 exit 7 嗎？（PMO 追問；沒有新機制）
+
+**簡答**：**strict sync 完整成功之後**，對**這個 session**再 push，**不會**因 #800 守門回 7（M＝I＝R，走「同版 no-op」）；**仍會 7 的條件只有兩類**：(A) strict sync **沒有真的對齊**（逾時 exit 11、離線 13、限流 12，或該 session 沒被這輪處理），雲端又比本機新；(B) strict sync 之後、push 之前**別的寫者又發布了新版**（這種 7 是對的，要再 strict sync 一次）。另外兩個「不是 #800 的 7」要分清：managed 的租約／base 的 7／8（既有，#695）；以及 outbox 待送條目被 strict sync 順手送出時**蓋掉別人的新版（路徑 D，不是 7，是靜默覆蓋）**。
+
+**依據（`df7c9148`）**：
+- 回退用的 strict sync 是非節流的整輪同步：`search --strict` 走 `store.sync(paths, throttle=False, strict=True, strict_missing=True, …)`（`cli.py:630`）；`edit --expect-tags`（MLP 的 `set_tags`）自己也先做同樣的 strict 預檢（`cli.py:3449`，原樣 `index = store.sync(paths, throttle=False, kick=False, strict=True, strict_missing=True, deadline=_remote_deadline())`）。
+- `_sync_round` 對每個雲端有的 session：先 `kick_uploader`（`store.py:4653`）；在 outbox 的（`guard`）跳過（`store.py:4688` `if u in guard:`）；`before.get(u) == f["session.md"] and mirror 存在` → 視為已對齊、略過（`store.py:4696`）；否則下載並 `index.put(ulid, files.get("session.md"), hdr, body)`（`store.py:2099-2109`，`mirror_one`）——**所以成功處理過的 session：mirror＝I＝R**；本機比列表新（`_local_ahead`，`store.py:4526`、`4749`）則保留本機。
+- push 的守門只看 M、R（`listed`）與捕捉的 I（§3.1）。
+
+**逐格走判斷表（unmanaged；R＝push 當下雲端 `session.md` md5，M＝mirror，I＝索引）**：
+
+| # | strict sync 之後、push 之前的狀態 | 判斷（§3.1） | push 結果 |
+|---|---|---|---|
+| 1 | 對齊：M＝I＝R（成功處理過；含「列表沒變」「剛下載」） | M＝R | **exit 0，不重傳**（實測 R1、R3：strict→push 0；strict→CAS edit→push 0） |
+| 2 | M≠R、I＝R（strict 後使用者又手動編輯 mirror，雲端沒動） | I＝R 放行 | exit 0（合法編輯） |
+| 3 | **(A) strict sync 沒對齊**（exit 11／12／13，未處理到該 session）：M＝I＝舊版≠R | I≠R | **exit 7**（實測 R6：strict 被 2 s 期限切斷 exit 11，M＝I＝舊≠R，push→7）；對照 R2：完全沒 strict 也是 7 |
+| 4 | **(B) strict 之後別台又發布**：M＝I＝R_old≠R_new | I≠R | **exit 7**（實測 R4）；這是對的：回退不應蓋掉別台剛發布的新版；再 strict sync 一次就對齊 |
+| 5 | 兩邊都動：M≠I、R≠I（strict 沒覆蓋掉本機未送的編輯，且雲端又變） | I≠R | exit 7（分叉；備份＋pull） |
+| 6 | 該 session 在 strict 中被當成「未完成」（`index.drop`＋mirror 刪，raw 還沒齊） | — | **不是 7**：`本機沒有這個 Session，先 pull 或匯入`（`cache.py` `_push_mirrored`），一般失敗 |
+| 7 | 索引缺列（`norow`） | M≠R 時缺列→7 | 成功 strict 之後不會缺（`mirror_one` 會 `index.put`）；缺列只出現在索引被刪／重建後、且尚未 strict 到它 |
+| 8 | **outbox 有待送條目**（回退前本機已有未送編輯）：strict 的 `kick_uploader` 會**先送出它**（`store.py:4653`） | 不經 mirror 守門（outbox 路徑） | **不是 7**；實測 R5：本機 pending（M＝mine）＋他台 V2' → strict → 條目被送出，**雲端＝mine，V2' 被靜默蓋掉**、之後 push exit 0。這是**路徑 D（本單未覆蓋）**，不是 #800 的拒絕 |
+| 9 | managed（有租約） | 不經本守門 | 既有 #695：他人佔有 7、M≠R 或無法確認 8；與 #800 無關 |
+
+**回退流程的建議（只用既有行為，不新增機制；給 MLP PM 評估）**：(1) strict sync 的**退出碼要檢查**：非 0 就不要 push（case 3 就是這樣來的）；(2) strict 之後盡快 push，若仍 7（case 4），**再 strict 一次**再 push 一次（雲端確實有新版，不是守門誤拒）；(3) 若回退一開始就有本機未送條目（case 8），**先確認它該不該送**——strict 會順手送出並可能蓋掉他人版本（路徑 D，另單）。
+
+**測試方法與範圍（如實）**：假 rclone、隔離環境、前景（`AGORA_UPLOAD=inline`）、`timeout 110`；守門用**副本上的原型**（只加 unmanaged 的 I≠R→`stale-base`，晚讀索引），**不是 PR-2 的實作**；`m800/test_probe_800_rollback.py`、`m800/probe-rollback.txt` 保存了探針與原樣輸出（探針已從 worktree 移除，repo 沒有變動）。**未驗**：(a) MLP #2937 實際卡住的 7 是不是這幾格——也可能是 managed 的既有 7（case 9），我沒讀 #2937；(b) 真 Drive 的 strict 對齊時間與逾時機率；(c) MLP 回退在 strict 與 push 之間的實際間隔。
+
 ## 4. 契約（C-800-n）
 
 共同做法：`tests/unit`，`env` 假 rclone；「另一台」＝另一組 `AGORA_CACHE_DIR`／`AGORA_STATE_DIR`；本機 `store.sync(kick=False)`；整庫分支 `monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)`；呼叫數讀 `calls.log`。**每條涉及 session.md 內容的契約，無 raw（`kind none`）與 chunks 兩種 raw 都要測；CLI 分支要走真正的 `cache.push`／`cli.main`。**
