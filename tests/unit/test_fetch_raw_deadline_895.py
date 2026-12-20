@@ -126,3 +126,27 @@ def test_fetch_raw_deadline_factory_only_when_missing(env, capsys, monkeypatch):
     assert code == 11
     assert '遠端期限用完' in err
     assert 'agora-deadline' in err
+
+
+def test_ensure_raw_file_keeps_existing_deadline_without_calling_factory(env, capsys, monkeypatch):
+    monkeypatch.setenv('AGORA_UPLOAD', 'inline')
+    code, source, err = run(capsys, 'import', 'session', '--external-session-id', 'ses_a', '--agent', 'opencode')
+    assert code == 0, err
+    paths = store.Paths.from_env()
+    ulid = source.split(':')[1]
+    header = store.Index(paths).header(ulid)
+    raw_path = paths.mirror / ulid / store.raw_name(header['agora']['raw'])
+    raw_path.unlink(missing_ok=True)
+    assert not raw_path.exists()
+
+    existing = deadline.Deadline(30, clock=lambda: 0.0)
+    drive = store.Drive(paths, deadline=existing)
+    got = store.ensure_raw_file(
+        paths,
+        drive,
+        ulid,
+        header,
+        deadline_factory=lambda: pytest.fail('deadline_factory called when drive.deadline is already set'),
+    )
+    assert got == raw_path and got.is_file()
+    assert drive.deadline is existing
