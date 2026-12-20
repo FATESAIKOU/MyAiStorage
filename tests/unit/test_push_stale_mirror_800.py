@@ -383,8 +383,10 @@ def test_c800_4_c_index_errors_are_exit_8_not_norow(env, tmp_path, monkeypatch, 
     if case == "corrupt":
         db_path.write_bytes(b"not sqlite")
     elif case == "bad_version":
+        _set_index(paths, ulid, m_remote, "v1", kind=kind)
         con = sqlite3.connect(db_path)
         con.execute("PRAGMA user_version = 999")
+        con.commit()
         con.close()
     elif case == "missing_table":
         con = sqlite3.connect(db_path)
@@ -826,12 +828,20 @@ def test_c800_11_record_pushed_unit(env, monkeypatch, capsys, kind):
     assert not db_path.exists()
     capsys.readouterr()
 
-    # (d) bad version -> warns, False
+    # (d) bad version with full schema and matching row -> warns, False, does not write
+    _set_index(paths, ulid, m1, "v1", kind=kind)
     con = sqlite3.connect(db_path)
     con.execute("PRAGMA user_version = 999")
+    con.commit()
     con.close()
+    capsys.readouterr()
     assert store.record_pushed(paths, ulid, m1, m2, hdr_snap, "body") is False
     assert "版本不符" in capsys.readouterr().err
+    con = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
+    try:
+        assert con.execute("SELECT md5 FROM sessions WHERE ulid=?", (ulid,)).fetchone()[0] == m1
+    finally:
+        con.close()
 
     # (d) incomplete schema -> warns, False
     db_path.unlink()
@@ -1177,8 +1187,11 @@ def test_c800_17_a_overwrite_and_continuity(env, tmp_path, monkeypatch, capsys, 
 def test_c800_17_f_wording_in_message_and_readme():
     assert "新增的覆寫用法" in publish._UNKNOWN_MSG
     assert "既有語意" not in publish._UNKNOWN_MSG
+    assert "雲端的版本可以被覆蓋" in publish._UNKNOWN_MSG
+    assert "雲端沒有這個 session" not in publish._UNKNOWN_MSG
     readme = (Path(__file__).resolve().parent.parent.parent / "README.md").read_text(encoding="utf-8")
     assert "新增的覆寫用法" in readme
+    assert "雲端沒有這個 session" not in readme
 
 
 @pytest.mark.parametrize("kind", ["none", "chunks"])

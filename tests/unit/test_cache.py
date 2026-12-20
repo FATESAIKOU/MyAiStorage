@@ -574,21 +574,32 @@ def test_push_checks_the_md5_drive_reports(drive, monkeypatch):   # S2-7
     paths = store.Paths.from_env()
     ulid = _on_drive(paths)
     cache.pull(paths, [ulid], {})
+    # Edit only the mirror body so upload runs while index still matches Drive (v1).
+    md = paths.mirror / ulid / "session.md"
+    text = md.read_text(encoding="utf-8")
+    hdr, _ = store.h.split_document(text)
+    md.write_text(text + "local edit\n", encoding="utf-8")
     drive = store.Drive(paths)
+    orig_copy_batch = store._copy_batch
     orig_list_one = store.Drive.list_one
-    calls = 0
+    uploaded = False
+
+    def _fake_copy_batch(*a, **kw):
+        nonlocal uploaded
+        res = orig_copy_batch(*a, **kw)
+        uploaded = True
+        return res
 
     def _fake_list_one(self, one, **kw):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return orig_list_one(self, one, **kw)
-        return {"session.md": "0" * 32}
+        if uploaded:
+            return {"session.md": "0" * 32}
+        return orig_list_one(self, one, **kw)
 
+    monkeypatch.setattr(store, "_copy_batch", _fake_copy_batch)
     monkeypatch.setattr(store.Drive, "list_one", _fake_list_one)
     with pytest.raises(store.StoreError, match="md5 不符"):
-        store.push_mirror(drive, paths, ulid, store.h.split_document(
-            (paths.mirror / ulid / "session.md").read_text())[0])
+        store.push_mirror(drive, paths, ulid, hdr)
+    assert uploaded
 
 
 def test_pull_leaves_a_session_that_is_still_in_the_outbox_alone(drive, capsys):   # S2-7

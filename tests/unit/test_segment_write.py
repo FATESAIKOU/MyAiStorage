@@ -1010,11 +1010,14 @@ def test_push_mirror_takes_the_manifest_from_the_session_md_it_sends_not_from_th
     old_header = store.Index(paths).header(ulid)
     folder = store.stage(paths, _header("第二版", ulid=ulid), "## user\n第二版\n", data_of(2, tag=8),
                          update=True, kind="continue")
-    store.remember(paths, folder)                                  # the mirror now holds v2
+    # Put v2 into the mirror without calling remember(), so the index keeps v1 (matching Drive)
+    # and push_mirror runs through the normal stale-base guard without override="overwrite".
+    mirror = paths.mirror / ulid
+    store.copy_atomic(folder / "session.md", mirror / "session.md")
+    raw_name = store.raw_name(store.h.agora_of(store.read_entry(folder))["raw"])
+    store.copy_atomic(folder / raw_name, mirror / raw_name, utf8=True)
 
-    # #800: remember() already wrote v2 into index while Drive holds v1 (stale-base to the guard);
-    # this test checks one-read snapshot/manifest consistency, not stale refusal.
-    store.push_mirror(store.Drive(paths), paths, ulid, old_header, override="overwrite")
+    store.push_mirror(store.Drive(paths), paths, ulid, old_header)
 
     assert "第二版" in (_drive_folder(env, ulid) / "session.md").read_text(encoding="utf-8")
     _consistent(env)
