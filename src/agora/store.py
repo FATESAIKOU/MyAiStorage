@@ -5086,6 +5086,15 @@ def _join_segments(paths: Paths, ulid: str, raw: dict, segdir: Path) -> Path:
     return final
 
 
+def has_local_raw(paths: Paths, ulid: str, header: dict) -> bool:
+    """True when `ulid`'s current raw is already in the local mirror with matching md5."""
+    raw = h.agora_of(header).get("raw")
+    if raw is None or raw_kind(raw) == "legacy":
+        return False
+    local = paths.mirror / ulid / raw_name(raw)
+    return local.is_file() and md5_file(local) == raw.get("md5")
+
+
 def fetch_raw(paths: Paths, drive: Drive, ulid: str, header: dict, *, retry: bool = True) -> bytes:
     """Download a session's raw on demand and verify it against the header (bytes)."""
     return ensure_raw_file(paths, drive, ulid, header, retry=retry).read_bytes()

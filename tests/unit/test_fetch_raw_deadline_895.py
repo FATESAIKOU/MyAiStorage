@@ -71,3 +71,17 @@ def test_fetch_raw_deadline(env, capsys, monkeypatch, tmp_path, action, duration
     else:
         assert code == 0, err
         assert not out and len(env.launched) == 1
+
+
+def test_edit_local_raw_does_not_read_remote_deadline(env, capsys, monkeypatch):
+    monkeypatch.setenv('AGORA_UPLOAD', 'inline')
+    code, source, err = run(capsys, 'import', 'session', '--external-session-id', 'ses_a', '--agent', 'opencode')
+    assert code == 0, err
+    paths = store.Paths.from_env()
+    ulid = source.split(':')[1]
+    header = store.Index(paths).header(ulid)
+    store.ensure_raw_file(paths, store.Drive(paths), ulid, header)
+    monkeypatch.setenv('AGORA_REMOTE_DEADLINE_SECONDS', 'nope')
+    code, out, err = run(capsys, 'edit', 'session', source, '--add-tag', 'test:local-raw')
+    assert code == 0, err
+    assert 'test:local-raw' in store.Index(paths).header(ulid)['tags']
