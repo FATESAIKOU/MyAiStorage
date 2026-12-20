@@ -192,7 +192,7 @@ agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session
 
 升版不會自動改寫現存檔。含 `pr-link` 的舊對話首次以新版重新匯出時，閱讀版與先前保存的指紋可能改變一次，且相鄰訊息可能合併。twin 換版時，請在安全點以同一新版先正常重新匯出並確認已持久化，再重新取得準備指紋和 fork；準備、關閉與驗證期間都用同版，並停止舊版寫者寫入同一 session。若有未完成的寫入或同步狀態不明，應中止並重新準備，保留既有比較與租約檢查。
 
-`push session` 只傳指定 ID，不順帶排空其他 outbox；背景 uploader 仍處理全部。push 共用總期限，預設 240 秒，可用 `AGORA_PUSH_DEADLINE_SECONDS` 設定有限正秒數（最多 86400）；到期回 exit 11 並輸出階段及積壓。已確認的項目可能已完成，未經 md5 確認的保留待重試。
+`push session` 只傳指定 ID，不順帶排空其他 outbox；背景 uploader 仍處理全部。push 共用總期限，預設 240 秒，可用 `AGORA_PUSH_DEADLINE_SECONDS` 設定有限正秒數（最多 86400）；到期回 exit 11 並輸出階段及積壓。已確認的項目可能已完成，未經 md5 確認的保留待重試。對 unmanaged 的 mirror push，會先比對雲端 `session.md` md5 與本機索引：版本不同時 exit 7 並先備份到 `<state>/push-rejected/`（注意這不是 compare-and-swap，仍受 TOCTOU 與無序 md5 限制）；雲端 md5 不可用時 exit 8，只有已列在列表的項目可加 `--not-exist-upload` 略過檢查直接覆蓋（這是 #800 新增的覆寫用法；若本機索引缺列，覆寫後下一次不帶旗標的編輯仍會 exit 7，需備份＋pull）。
 
 ### push session --all（#874）
 
@@ -245,8 +245,8 @@ agora push session --all    # 把這台機器還沒送到 Drive 的全部推完�
 | 3 | 還在 outbox（背景上傳器起不來，或 `AGORA_UPLOAD=inline` 時這一輪沒送完） |
 | 4 | 這個 Session 正在接續中（同一台機器有另一個 `continue` 在寫回它）：說明之前先印一行 `agora-locked <agora id>`，呼叫方用它分辨（409）；`--fork` 不受影響 |
 | 5 | `continue` 的 agent 子行程死掉（`returncode != 0`，130／143／-2／-15 除外，見下）：寫回照做，stderr 印一行 `agora-agent-failed rc=<原碼>`；寫回成功回 5，寫回失敗回 3（同樣印那一行） |
-| 7 | 另一台持有租約，或寫入所依據的版本已不在（拒絕，不要自動重試）：stderr 印 `agora-lease-conflict <id>`（`occupied`／`lost`／`stale-base`） |
-| 8 | 租約或基底無法確認、不寫入；這筆還在本機（outbox 或 mirror），可重試的未知：stderr 印 `agora-lease-unverified <id>` |
+| 7 | 另一台持有租約，或寫入／unmanaged mirror push 所依據的雲端版本已不同（拒絕，不要自動重試；mirror push 會先備份到 `<state>/push-rejected/`）：stderr 印 `agora-lease-conflict <id>`（`occupied`／`lost`／`stale-base`） |
+| 8 | 租約、基底或雲端 `session.md` md5 無法確認、不寫入；這筆還在本機（outbox 或 mirror），可重試的未知（已列在列表的 unmanaged mirror push 若確認可覆蓋，可加 `--not-exist-upload` 作為 #800 新增的覆寫用法）：stderr 印 `agora-lease-unverified <id>` |
 | 11 | 遠端讀取或寫回前置檢查超過期限（#744）：stderr 第一個機器行 `agora-deadline <op> [<id>] budget_seconds=<N> elapsed_seconds=<N>`；期限由 `AGORA_REMOTE_DEADLINE_SECONDS`（預設 60，`show`／`show --remote`／`search --strict`／`lease inspect`，以及 `edit` CAS、`delete`、`continue` 最後寫回的 fail-closed 檢查）與 `AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS`（預設 15，`import`／`merge`／`continue`／`fork`／`edit` 的寫回前置刷新（只查這個 session，不列整庫），逾時不是 11：放棄刷新、用本機索引照常存 outbox）決定；逾時不寫入的命令（fail-closed）回 11；`import --session` 例外：逾時回 8，`agora-deadline import-session <id> …` 行照印 |
 | 13 | 遠端連不上（`show --remote`，或 `show` 本機沒有該 id 且同步離線）：`agora-remote-offline [<id>] rc=<n>` |
 | 14 | 遠端明確沒有這個 session（`show --remote`）：`agora-remote-miss <id>` |

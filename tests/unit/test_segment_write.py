@@ -1010,7 +1010,12 @@ def test_push_mirror_takes_the_manifest_from_the_session_md_it_sends_not_from_th
     old_header = store.Index(paths).header(ulid)
     folder = store.stage(paths, _header("第二版", ulid=ulid), "## user\n第二版\n", data_of(2, tag=8),
                          update=True, kind="continue")
-    store.remember(paths, folder)                                  # the mirror now holds v2
+    # Put v2 into the mirror without calling remember(), so the index keeps v1 (matching Drive)
+    # and push_mirror runs through the normal stale-base guard without override="overwrite".
+    mirror = paths.mirror / ulid
+    store.copy_atomic(folder / "session.md", mirror / "session.md")
+    raw_name = store.raw_name(store.h.agora_of(store.read_entry(folder))["raw"])
+    store.copy_atomic(folder / raw_name, mirror / raw_name, utf8=True)
 
     store.push_mirror(store.Drive(paths), paths, ulid, old_header)
 
@@ -1238,8 +1243,11 @@ def test_push_unreadable_post_check_is_not_success(env, monkeypatch):
     _look_answers_unreadable_after(monkeypatch, ulid, after=1)   # the pre-check looks, the post-check not
     mark = len(_log(env, "calls.log"))
 
+    # #800: Drive folder was removed (list_one rc=3 -> on_drive={}); use override="revive"
+    # (matching "Drive lost it: the push must send all of it") so this test still reaches
+    # and checks the unreadable post-check reply.
     with pytest.raises(store.StoreError) as info:
-        store.push_mirror(store.Drive(paths), paths, ulid, {})
+        store.push_mirror(store.Drive(paths), paths, ulid, {}, override="revive")
     assert UNREADABLE_SHAPE in str(info.value) and "md5 不符" not in str(info.value)
     sent = [c for c in _log(env, "calls.log")[mark:] if "copy" in c or "copyto" in c]
     assert sent, "the copies should have gone before the check"

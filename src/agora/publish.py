@@ -10,6 +10,26 @@ from __future__ import annotations
 
 from agora import lease, store
 
+#: Valid `override` modes for `refuse_mirror` / `push_mirror` (#800).
+OVERWRITE = "overwrite"
+REVIVE = "revive"
+
+_UNKNOWN_MSG = (
+    "雲端上沒有可用的 session.md md5（缺檔、缺 hash、列表不完整或查詢不到），"
+    "為免蓋掉雲端上其實存在的版本，這次不傳。暫時性的列表問題請稍後重試。"
+    "若你已自行確認雲端的版本可以被覆蓋、或願意承擔蓋掉雲端版本的風險，"
+    "可加 --not-exist-upload：對這個指令它會「略過本檢查、直接以本機版本覆蓋」"
+    "（這是 #800 新增的覆寫用法）。"
+)
+
+
+class _Refusal(lease.LeaseError):
+    """LeaseError carrying a human message for `cache.push` without changing `lease.py`."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        store.StoreError.__init__(self, message)
+
 #: The C-8 code of each ID refused in this process; `cli` maps it to exit 7/8 (foreground and inline).
 REFUSED: dict[str, str] = {}
 
@@ -97,12 +117,13 @@ def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict |
 
 
 def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5: str,
-                  listed: dict | None = None) -> None:
-    """C-6 for a mirror push: a managed session's mirror must be the version Drive has.
-
-    Raises LeaseError (a StoreError, so the existing failure paths keep working). An unmanaged
-    session, or one with no session on Drive, is the existing rules' business (no change).
-    """
+                  listed: dict | None = None, *,
+                  base: tuple | None = None,
+                  snapshot: bytes | None = None,
+                  override: str | None = None) -> None:
+    """C-6 for a mirror push, plus #800 stale-base / UNKNOWN guard for unmanaged sessions."""
+    if override not in (None, OVERWRITE, REVIVE):
+        raise ValueError(f"unknown override: {override!r}")
     errors: dict[str, lease.LeaseError] = {}
     try:
         managed, remote, code = lease.gate(drive, paths, [(ulid, listed)], errors=errors)[ulid]
@@ -115,6 +136,50 @@ def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5:
         REFUSED[ulid] = code
         # `from errors.get(ulid)`: a failed look stays the cause, so push can still say offline (#792)
         raise lease.LeaseError(code) from errors.get(ulid)
+    if managed or listed is None or override == OVERWRITE:
+        return
+
+    has_key = "session.md" in listed
+    remote_md5 = listed.get("session.md")
+    valid_hex = isinstance(remote_md5, str) and bool(store._HEX32.fullmatch(remote_md5))
+    if override == REVIVE:
+        if not has_key:
+            return
+        if not valid_hex:
+            REFUSED[ulid] = "unverified"
+            raise _Refusal("unverified", _UNKNOWN_MSG)
+    elif not valid_hex:
+        REFUSED[ulid] = "unverified"
+        raise _Refusal("unverified", _UNKNOWN_MSG)
+
+    if mirror_md5 == remote_md5:
+        return
+    if base is not None and base[0] == "row" and base[1] == remote_md5:
+        return
+    if base is not None and base[0] == "error":
+        REFUSED[ulid] = "unverified"
+        raise _Refusal("unverified", f"本機索引讀取失敗：{base[1]}") from (
+            base[1] if isinstance(base[1], BaseException) else None
+        )
+
+    ok, info = (
+        store._backup_rejected(paths, ulid, mirror_md5, snapshot)
+        if snapshot is not None
+        else (False, "沒有快照")
+    )
+    mirror_path = paths.mirror / ulid / "session.md"
+    if ok:
+        msg = (
+            f"雲端版本與這台上次記錄的不同，不覆寫；已另存一份到 {info}；"
+            f"pull／同步會用雲端版本覆蓋 {mirror_path}，請先確認備份再 agora pull session agora:{ulid}"
+        )
+    else:
+        msg = (
+            f"雲端版本與這台上次記錄的不同，不覆寫；沒有備份成功（原因：{info}）；"
+            f"pull／同步會覆蓋 {mirror_path}，請在 pull 之前先自己複製它"
+        )
+    REFUSED[ulid] = "stale-base"
+    raise _Refusal("stale-base", msg)
 
 
 def _seen_here(paths: store.Paths, ulid: str) -> bool:
