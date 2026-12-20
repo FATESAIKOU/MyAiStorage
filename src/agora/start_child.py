@@ -29,7 +29,7 @@ import json
 import os
 import sys
 
-from agora import cli, store
+from agora import cli, continue_shell, store
 
 
 def run(state: dict, paths: store.Paths | None = None) -> dict:
@@ -41,7 +41,7 @@ def run(state: dict, paths: store.Paths | None = None) -> dict:
     try:
         return cli._load_for_launch(paths or store.Paths.from_env(), state)
     except Exception as e:      # answered, the way a round answers its own failure
-        return {"err": {"kind": type(e).__name__, "text": str(e)}}
+        return {"err": continue_shell.child_error(e)}
 
 
 def main() -> int:

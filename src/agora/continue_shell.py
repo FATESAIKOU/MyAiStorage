@@ -18,6 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from agora import backoff
 from agora import header as h
 from agora import store
 from agora.agents.base import Agent, AgentError, env_seconds
@@ -212,16 +213,135 @@ def _start_payload(payload: dict) -> dict:
 _CHILD_ERRORS = {"InputError": InputError, "AgentError": AgentError,
                  "StoreError": store.StoreError, "HeaderError": h.HeaderError}
 
+#: Shared wire field names for `RemoteStop` inside `err` (#896, P-6).
+_ERR_KIND = "kind"
+_ERR_TEXT = "text"
+_ERR_STOP = "stop"
+_STOP_OP = "op"
+_STOP_BUDGET = "budget"
+_STOP_ELAPSED = "elapsed"
+_STOP_HOLDER = "holder"
+_STOP_CLI_OP = "cli_op"
+_STOP_CLI_ID = "cli_id"
+_STOP_HOLD = "hold"
+_HOLD_NEXT_RETRY_AT = "next_retry_at"
+_HOLD_RETRY_AFTER = "retry_after"
+_HOLD_CONSECUTIVE = "consecutive"
+_HOLD_SCOPE = "scope"
+_HOLD_WRITE_NOT_BEFORE = "write_not_before"
+_HOLD_KIND = "kind"
+_HOLD_KINDS = ("read", "write")
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_opt_str(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def child_error(e: BaseException) -> dict:
+    """Encode an exception caught by `agora.start_child` into the wire `err` dict."""
+    err: dict = {_ERR_KIND: type(e).__name__, _ERR_TEXT: str(e)}
+    if isinstance(e, store.DeadlineExceeded):
+        err[_ERR_STOP] = {
+            _STOP_OP: e.op,
+            _STOP_BUDGET: e.budget,
+            _STOP_ELAPSED: e.elapsed,
+            _STOP_HOLDER: e.holder,
+            _STOP_CLI_OP: e.cli_op,
+            _STOP_CLI_ID: e.cli_id,
+        }
+    elif isinstance(e, store.RateLimited):
+        hold = e.hold
+        err[_ERR_STOP] = {
+            _STOP_CLI_OP: e.cli_op,
+            _STOP_CLI_ID: e.cli_id,
+            _STOP_HOLD: {
+                _HOLD_NEXT_RETRY_AT: hold.next_retry_at,
+                _HOLD_RETRY_AFTER: hold.retry_after,
+                _HOLD_CONSECUTIVE: hold.consecutive,
+                _HOLD_SCOPE: hold.scope,
+                _HOLD_WRITE_NOT_BEFORE: hold.write_not_before,
+                _HOLD_KIND: hold.kind,
+            },
+        }
+    return err
+
+
+def _decode_remote_stop(kind: str | None, text: str, stop: object) -> store.RemoteStop | None:
+    """Rebuild a `RemoteStop` from a validated `stop` payload, or None to fall back."""
+    if not isinstance(stop, dict):
+        return None
+    if _STOP_CLI_OP not in stop or _STOP_CLI_ID not in stop:
+        return None
+    cli_op, cli_id = stop[_STOP_CLI_OP], stop[_STOP_CLI_ID]
+    if not (_is_opt_str(cli_op) and _is_opt_str(cli_id)):
+        return None
+    if kind == "DeadlineExceeded":
+        if not all(k in stop for k in (_STOP_OP, _STOP_BUDGET, _STOP_ELAPSED, _STOP_HOLDER)):
+            return None
+        op, budget, elapsed, holder = stop[_STOP_OP], stop[_STOP_BUDGET], stop[_STOP_ELAPSED], stop[_STOP_HOLDER]
+        if not (_is_opt_str(op) and _is_finite_number(budget) and _is_finite_number(elapsed) and _is_opt_str(holder)):
+            return None
+        exc: store.RemoteStop = store.DeadlineExceeded(text, op=op, budget=budget, elapsed=elapsed, holder=holder)
+    elif kind == "RateLimited":
+        hold_data = stop.get(_STOP_HOLD)
+        if not isinstance(hold_data, dict):
+            return None
+        if not all(k in hold_data for k in (_HOLD_NEXT_RETRY_AT, _HOLD_RETRY_AFTER, _HOLD_CONSECUTIVE,
+                                            _HOLD_SCOPE, _HOLD_WRITE_NOT_BEFORE, _HOLD_KIND)):
+            return None
+        next_retry_at = hold_data[_HOLD_NEXT_RETRY_AT]
+        retry_after = hold_data[_HOLD_RETRY_AFTER]
+        consecutive = hold_data[_HOLD_CONSECUTIVE]
+        scope = hold_data[_HOLD_SCOPE]
+        write_not_before = hold_data[_HOLD_WRITE_NOT_BEFORE]
+        hold_kind = hold_data[_HOLD_KIND]
+        if not (_is_finite_number(next_retry_at)
+                and _is_strict_int(retry_after)
+                and _is_strict_int(consecutive)
+                and isinstance(scope, str)
+                and (write_not_before is None or _is_finite_number(write_not_before))
+                and hold_kind in _HOLD_KINDS):
+            return None
+        exc = store.RateLimited(backoff.Hold(
+            next_retry_at=next_retry_at,
+            retry_after=retry_after,
+            consecutive=consecutive,
+            scope=scope,
+            write_not_before=write_not_before,
+            kind=hold_kind,
+        ))
+    else:
+        return None
+    if cli_op is not None or cli_id is not None:
+        exc.tag(cli_op, cli_id)
+    return exc
+
 
 def _raise_child_error(err: dict) -> None:
     """Raise what the load child caught, so the caller sees the same failure.
 
-    Anything not in `_CHILD_ERRORS` is rebuilt under its own name: that is all
-    the generic handler prints of an unexpected exception (`非預期的錯誤：Name: …`)."""
-    cls = _CHILD_ERRORS.get(err.get("kind"))
+    A `RemoteStop` carrying a valid `stop` object is rebuilt as itself so the
+    CLI answers exit 11/12 with its marker line (#896). Anything else - a
+    missing or malformed `stop`, or a class not in `_CHILD_ERRORS` - falls back
+    to the legacy behavior (`非預期的錯誤：Name: …`)."""
+    kind = err.get(_ERR_KIND)
+    text = err.get(_ERR_TEXT, "")
+    if _ERR_STOP in err:
+        stop_exc = _decode_remote_stop(kind, text, err[_ERR_STOP])
+        if stop_exc is not None:
+            raise stop_exc
+    cls = _CHILD_ERRORS.get(kind)
     if cls is None:
-        cls = type(err.get("kind") or "Exception", (Exception,), {})
-    raise cls(err.get("text", ""))
+        cls = type(kind or "Exception", (Exception,), {})
+    raise cls(text)
 
 
 #: The seven fields one round owes the outer shell; `_apply_diff` refuses a

@@ -55,12 +55,10 @@ def test_fetch_raw_deadline(env, capsys, monkeypatch, tmp_path, action, duration
     assert '以本機版本繼續' not in err
     assert '以本機索引繼續' not in err
     if duration > 1:
-        # continue currently exits 2 at the child boundary; #896 will make it 11.
-        assert code != 0 if action == 'continue' else code == 11
+        assert code == 11
         assert '遠端期限用完' in err
         assert not out
-        if action != 'continue':
-            assert 'agora-deadline' in err
+        assert 'agora-deadline' in err
         assert [tree(p) for p in (paths.mirror, paths.outbox, tmp_path / 'remote')] == before
     elif action == 'edit':
         assert code == 0, err
