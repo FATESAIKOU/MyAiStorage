@@ -1,6 +1,6 @@
 # 886：`Index()` 在多行程同時開啟／重建時偶發 `disk I/O error`——IOERR 改走持鎖路徑再看一次
 
-狀態：設計 v3（依 REPORT-886-rev2.md〔Haiku 5.5，第 2 次「要修」〕修 F-1～F-8；**這是第 2 次退回後的收斂版：不擴範圍**；PM 已定 J-886-1～4；非作者審查通過後直接實作，不再交 PMO）。基於 main bd5162a2 的讀碼與 #885 的實驗（`/home/worker/work/MyAiStorage-team/REPORT-885-arch.md`）。**本設計不靠負載、不靠牆鐘**：契約都是確定性測試；**`_to_wal` 迴圈的契約改在 `_connect` 層用連線代理注入**（F-1／F-2），其餘 hook 在方法層（`_connect`／`_ready`／`_tx`）。PMO 12-20 指示：任何重現加壓一律 `nice -n 19 taskset -c 0,1` 且帶 timeout；本版**沒有做任何加壓**。
+狀態：設計 v4（依 REPORT-886-rev3.md〔Haiku 5.5，第 3 次「要修」：M-1／M-2／L-1～L-4〕；**PM 判定範圍不變**：只管 `_setup` 階段的 IOERR 重做一次＋`_to_wal` 不吸收 IOERR；這版**只改文字與契約前提，不擴範圍、不新增機制**；PM 已定 J-886-1～4；實作 PR 的審查會再核對）。基於 main bd5162a2 的讀碼與 #885 的實驗（`/home/worker/work/MyAiStorage-team/REPORT-885-arch.md`）。**斷言不靠牆鐘、不靠負載**：契約都是確定性測試；**`_to_wal` 迴圈的契約在 `_connect` 層用連線代理注入**，其餘 hook 在方法層（`_connect`／`_ready`／`_tx`）。PMO 12-20 指示：任何重現加壓一律 `nice -n 19 taskset -c 0,1` 且帶 timeout；本版**沒有做任何加壓**。
 
 ## 0. 結論
 
@@ -107,7 +107,7 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 
 **最壞持鎖時間（分兩種情形；F-4）**：
 - **純 IOERR**（每條失敗語句立即丟 IOERR、沒有 BUSY 等待）：本設計＝兩次嘗試各自立即浮出，持鎖時間＝**兩次 `_connect`＋失敗語句，毫秒級**（審查者探針：2 次嘗試、0.001 s，fake 下）。對照 v1（保留 `_to_wal` 迴圈）：`_to_wal` 步驟約 **30 s**（上限 `INDEX_BUSY_MS`），加重做再約 30 s＝約 **60 s**（審查者副本：`INDEX_BUSY_MS` 縮成 300 ms 時 IOERR 嘗試 31 次；換算真實 30 s 約上千次）。**這是選項 A 相對 B 的主要理由。**
-- **混合（先 BUSY 等待、之後才 IOERR）**：第一次 `_setup` 的 `_to_wal` 可能先 BUSY 等到約 30 s 才成功，`_tx` 的 `BEGIN IMMEDIATE` 再等至多 `busy_timeout = INDEX_BUSY_MS`（30 s），然後某條語句丟 IOERR → 重做；第二次 `_setup` 又可能各等 30 s 才浮出 BUSY。**推論（未實測，需要精確安排 BUSY→IOERR 順序的 hook）：組合上界約 3×`INDEX_BUSY_MS`（≈90 s），不是「最多加倍」**。v1 也有同樣的上界，所以「相對 v1 較短」**只對純 IOERR 成立**；混合情形本設計與 v1 相同量級，**不更糟也不更好**。
+- **混合（先 BUSY 等待、之後才 IOERR）**：第一次 `_setup` 的 `_to_wal` 可能先 BUSY 等到約 30 s 才成功，`_tx` 的 `BEGIN IMMEDIATE` 再等至多 `busy_timeout = INDEX_BUSY_MS`（30 s），然後某條語句丟 IOERR → 重做；第二次 `_setup` 又可能各等 30 s 才浮出 BUSY。**推論（未實測，需要精確安排 BUSY→IOERR 順序的 hook）：四段相加——第一次 `_setup` 的 `_to_wal`（≤30 s，`:4110` 起每次呼叫各自 `deadline = now + INDEX_BUSY_MS`）＋`_tx` 的 `BEGIN IMMEDIATE`（≤30 s，沿用 `_to_wal` 結束時設的 `busy_timeout = INDEX_BUSY_MS`，`:4121`、`:4140`）＋重做後第二次 `_setup` 的 `_to_wal`（≤30 s）＋`_tx`（≤30 s）＝約 4×`INDEX_BUSY_MS`（≈120 s），不是「最多加倍」，v3 寫 3×（≈90 s）是少算一段**。v1 也有同樣的上界，所以「相對 v1 較短」**只對純 IOERR 成立**；混合情形本設計與 v1 相同量級，**不更糟也不更好**。
 - **非 IOERR 的既有上限不變**：每條連線 `busy_timeout = INDEX_BUSY_MS`，`_to_wal` 整個迴圈 ≤ `INDEX_BUSY_MS`；本改動不新增任何等待。
 - `flock` 等待者的等待**沒有上限**（既有，#872 以前就如此）；本改動**不新增**依賴，只在純 IOERR 時**縮短**持鎖時間。
 
@@ -120,7 +120,9 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 - **與 #872 的 lock**：同一把 `index.lock`、同一段 `with open(...)`；重試發生在**持鎖期間**，不放鎖再搶（沒有新的鎖順序、沒有死結面：重做前舊連線已關閉，不會握著 SQLite 寫鎖去等 flock——推論，審查者亦同）。
 
 ### 3.4 範圍外：`_setup` 回傳之後的 `rebuild_from_mirror` 與 `user_version` 寫入（F-5 的判斷）
-`__init__` 在 `_setup` 回傳之後還有兩段（`store.py:4062-4067`）：`if bumped: self.rebuild_from_mirror(paths)` 與 `with self._tx(): PRAGMA user_version = …`。它們在 `try/except` 之外、不經 `_setup`，IOERR 在那裡**仍原樣丟出**。**判斷：範圍外，不納入重試**。理由：(1) #885 的 9 份失敗簽名**沒有**這兩段；(2) 它們發生在**持鎖、且剛在新連線上完成 `_setup` 之後**——「連線在檔案被換之前開的」這個機制不適用（持鎖者沒有別人在換檔）；(3) 重做 rebuild 是昂貴且半填狀態的操作；#872 的 C-872-12 已規定「半填的索引不刪、`user_version` 最後才寫，下一次 `Index()` 會接著填」——**下一次開啟本來就是這兩段的重試**。設計文字（§0、§3.2）與 D-886-1 都寫「`_setup` 階段」，不寫「所有 IOERR」。若之後有證據顯示這兩段會出現同類 IOERR，另開一張單。
+`__init__` 在 `_setup` 回傳之後還有兩段（`store.py:4062-4067`）：`if bumped: self.rebuild_from_mirror(paths)` 與 `with self._tx(): PRAGMA user_version = …`。它們在 `try/except` 之外、不經 `_setup`，IOERR 在那裡**仍原樣丟出**。**判斷：範圍外，不納入重試；範圍不變。** 理由：(1) #885 的 9 份失敗簽名**沒有**這兩段；(2) 重做 rebuild 是昂貴且半填狀態的操作；#872 的 C-872-12 已規定「半填的索引不刪、`user_version` 最後才寫，下一次 `Index()` 會接著填」——**下一次開啟本來就是這兩段的重試**；(3) 本單的目標是 #885 實際看到的失敗點，不是「所有 IOERR」。
+
+**更正（REPORT-886-rev3 M-1；v3 的理由 (2)「剛在新連線上完成 `_setup`、連線過期機制不適用」是錯的，已撤回）**：`rebuild_from_mirror` **可能跑在快路徑留下的舊連線上**——v1 索引（`user_version` 不符）時，快路徑的 `_ready()` 回 False（不丟例外、不丟棄連線，`store.py:4032`），持鎖段的 `_setup` 因 `hasattr(self, "db")` 已成立而沿用它（`:4076`），`bumped=True` 後 `rebuild_from_mirror`（`:4065`）就在**同一條快路徑連線**上跑（審查者實跑：`PROBE3 rebuild IOERR: {'connect': 1, 'rebuild': 1, 'conn_at_rebuild': 1} outcome=raised SQLITE_IOERR`，原樣在 `/tmp/rev886c/probe3.log`）。也就是說它**與 `_setup` 一樣可能面對「連線是在檔案被換之前開的」這個機制**，這個限制**已知**；我**不**靠「連線新舊」把它排除。範圍外的理由只剩上面的 (1)(2)(3)。**建議**：維持範圍外；若之後有證據顯示 rebuild 或 `user_version` 段出現同類 IOERR，**另開一張 d**（做法會是把這兩段也包進同一個「IOERR 換新連線重做一次」的方法，但它要重跑 rebuild，需要先確認半填語意——不在本單）。**不為此增加本單的任何程式改動。** 設計文字（§0、§3.2）與 D-886-1 都寫「`_setup` 階段」，不寫「所有 IOERR」。
 
 ### 3.5 不採用的做法
 - **一律持鎖**：每次開索引都序列化，常見讀路徑變慢；PMO 明確不要。
@@ -130,20 +132,21 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 
 ## 4. 契約（C-886-n）：全部確定性，hook 固定在**方法層**
 
-共同做法（v3）：**`_to_wal` 迴圈只在 `_connect` 層用連線代理斷言**（C-886-2c／2d／5）；`_ready`／`_tx`／`_connect` 用方法層 hook（`monkeypatch.setattr(store.Index, …)`，wrapper 在「第 N 次呼叫」丟錯）。沿用 `tests/unit/test_index_autorebuild_872.py` 的夾具（`world`、`unlinks`、`rebuilds`、`fake_error`、`image`、`opened`、`check_ok`、`make_v1`、`garbage`）。**用 `monkeypatch.setattr(store.Index, "<方法>", wrapper)`，wrapper 在「第 N 次呼叫」丟 `fake_error(sqlite3.OperationalError, <code>, "SQLITE_IOERR…", "disk I/O error")`，其餘走真的實作；不在 SQL 層注入**（H-2 (c)：SQL 層注入的呼叫次數會依牆鐘變）。沒有執行緒競賽、沒有牆鐘、沒有外部負載；`fcntl.flock` 以包裝器計數或放在固定交錯點（仿 `test_c11_a_winner_that_finished_while_we_waited_is_not_deleted`，`:682`）。IOERR 碼用 `10`（plain）與擴充碼（266 READ、522 SHORT_READ、4618 SHMOPEN）參數化。
+共同做法（v3）：**`_to_wal` 迴圈只在 `_connect` 層用連線代理斷言**（C-886-2c／2d／5）；`_ready`／`_tx`／`_connect` 用方法層 hook（`monkeypatch.setattr(store.Index, …)`，wrapper 在「第 N 次呼叫」丟錯）。沿用 `tests/unit/test_index_autorebuild_872.py` 的夾具（`world`、`unlinks`、`rebuilds`、`fake_error`、`image`、`opened`、`check_ok`、`make_v1`、`garbage`）。**用 `monkeypatch.setattr(store.Index, "<方法>", wrapper)`，wrapper 在「第 N 次呼叫」丟 `fake_error(sqlite3.OperationalError, <code>, "SQLITE_IOERR…", "disk I/O error")`，其餘走真的實作；不在 SQL 層注入**（H-2 (c)：SQL 層注入的呼叫次數會依牆鐘變）。沒有執行緒競賽、沒有外部負載；**斷言不依牆鐘**（C-886-5 的「BUSY 持續」情形以縮短的 `INDEX_BUSY_MS`〔300 ms〕到期而結束，但斷言只看嘗試次數 > 2，不看時間）；`fcntl.flock` 以包裝器計數或放在固定交錯點（仿 `test_c11_a_winner_that_finished_while_we_waited_is_not_deleted`，`:682`）。IOERR 碼用 `10`（plain）與擴充碼（266 READ、522 SHORT_READ、4618 SHMOPEN）參數化。
 
 | # | 契約（輸入 → 輸出） | 轉紅點 |
 |---|---|---|
 | C-886-1 | **快路徑 IOERR 一次、健康索引**（`_ready` 第 1 次，或 `_connect` 第 1 次，丟 IOERR，其餘走真實作）→ `Index(paths)` **成功**；`fcntl.flock(…, LOCK_EX)` 在第一次失敗**之後**被呼叫**恰一次**；`_connect` 總計 **2**（快路徑 1＋持鎖段 `_setup` 1）；`rebuilds == []`、`unlinks` 無 `index.sqlite` 刪除、stderr 無「索引檔損壞」、`opened(paths) == world.ulids`、檔案映像不變 | 快路徑仍 `raise`→外洩；沒走持鎖路徑→flock 計數格紅；把 IOERR 當損壞→出現刪除或損壞行 |
 | C-886-2a | **持鎖段 `_ready` 只丟一次**（前提：`make_v1(world.db)`，快路徑的 `_ready` 回 False〔不丟例外〕所以進持鎖段；以 `Index._ready` 方法層 hook：第 **2** 次呼叫丟 IOERR，其餘真實）→ **成功**；`_ready` 共被呼叫 **3** 次（快路徑 1、持鎖段第一次嘗試 1、重做 1）；**`_connect` 總計 2**（快路徑 1；持鎖段**只有重做那 1 次**——快路徑的連線沒被丟棄，持鎖段第一次 `_setup` 沿用它，重做時才 `_drop_connection` 後重連）；結果是升版後完整索引（`check_ok`）、無損壞行、無刪除 | `_setup_again_on_ioerr` 不重做→外洩；重做沿用舊連線→`_connect` 總計 1（紅） |
 | C-886-2b | **持鎖段 DDL（`_tx`）只丟一次**（前提：v1 索引；`Index._tx` hook：第 1 次呼叫丟 IOERR）→ **成功**，`_connect` 總計 **2**（快路徑 1＋重做 1），同 2a 其餘斷言 | 同上 |
-| C-886-2c | **持鎖段 `_to_wal` 的 `PRAGMA journal_mode = WAL` 只丟一次 IOERR**（前提：v1 索引；**在 `_connect` 層注入**：`Index._connect` 包一層，真實 `_connect` 之後把 `self.db` 換成連線代理，代理的 `execute("PRAGMA journal_mode = WAL")` 前 N 次丟指定錯誤並**計次**，其餘委派真連線）→ **成功**；`PRAGMA journal_mode = WAL` **共 2 次嘗試**（每個 `_setup` 一次，**不是迴圈**）；`_connect` 總計 2；無損壞行、無刪除；**重做不刪存在的 db 的 `-wal`／`-shm`**（L-3：映像中它們在重做前後不被刪；只有 db 不存在時才清 stale） | **還原 `_to_wal` 的 IOERR 排除（m1）→嘗試次數遠大於 2（紅）**；重做亂刪 `-wal`／`-shm`→映像格紅 |
+| C-886-2c | **持鎖段 `_to_wal` 的 `PRAGMA journal_mode = WAL` 只丟一次 IOERR**（前提：v1 索引；**在 `_connect` 層注入**：`Index._connect` 包一層，真實 `_connect` 之後把 `self.db` 換成連線代理，代理的 `execute("PRAGMA journal_mode = WAL")` 前 N 次丟指定錯誤並**計次**，**其餘一律以 `__getattr__` 委派真連線**〔`execute` 其他語句、`close`、以及 `_tx` 例外路徑會讀的 `in_transaction` 等屬性——只有 `execute`／`close` 的代理會在 `_tx` 的 rollback 路徑把真錯誤換成 `AttributeError`，L-1〕）→ **成功**；`PRAGMA journal_mode = WAL` **共 2 次嘗試**（每個 `_setup` 一次，**不是迴圈**）；`_connect` 總計 2；無損壞行、無刪除；**重做不刪存在的 db 的 `-wal`／`-shm`**（L-3：映像中它們在重做前後不被刪；只有 db 不存在時才清 stale） | **還原 `_to_wal` 的 IOERR 排除（m1）→嘗試次數遠大於 2（紅）**；重做亂刪 `-wal`／`-shm`→映像格紅 |
 | C-886-2d | **「第二次仍失敗即原樣丟出」對照**（前提：2d(`_tx`、`_to_wal`、`_connect`) 用 v1 索引讓流程進持鎖段；`_ready` 用健康索引即可）：hook 在**持鎖段連續兩次**丟 IOERR → `Index(paths)` 丟出**那個例外物件**；**檔案映像不變、`rebuilds == []`、無刪除、stderr 空**；**呼叫次數上限**（總計）：`_ready` ＝ **3**（快路徑 1＋持鎖 2）、`_tx` ＝ **2**、`_connect`（hook 每次都丟）＝ **3**（快路徑 1＋持鎖第一次 1＋重做 1）、`PRAGMA journal_mode = WAL`（`_connect` 層代理）＝ **2**；無第三次 | 重試變迴圈→次數格紅；吞掉第二次→外洩格紅；第二次 IOERR 時刪檔→映像格紅 |
 | C-886-3 | **IOERR 持續（對照既有 C-872-9）**：(a) `_ready` hook 每次都丟（健康索引）：快路徑 **1**＋持鎖段 **2**＝**共 3 次**；丟出**同一個例外物件**（`raised.value is exc`）；映像不變、`rebuilds == []`、無刪除、stderr 空（即 C-872-9 的 `ioerr`＋`ready` 參數，**一字不改仍綠**）；(b) `_tx`／`_to_wal` 行為（前提：v1 索引，否則 `_ready` 回 True、這兩個方法根本不會被呼叫）：持鎖段各 **2 次**（C-872-9 的 `to_wal`／`ddl` 參數同樣不改仍綠）；(c) CLI：`cli.main(["search","session","--no-sync"])` 在持續 IOERR 下 **exit 1**、stderr 含 `disk I/O error`、索引檔位元組不變 | 迴圈→次數格紅；重試後吞掉 IOERR→外洩格紅；持續 IOERR 時刪檔→映像格紅；次數寫錯→格紅 |
 | C-886-4 | **IOERR 從不引發刪除**：(a) 快路徑 IOERR＋持鎖段兩次 IOERR→`unlinks` 為空；(b) 先 IOERR 再真的 CORRUPT（`garbage(world.db)` 之後第一次嘗試注入 IOERR，重做時暴露 NOTADB）→**一次**刪除、**一行**損壞說明、結果完整；(c) 損壞→刪除→重建的第二個 `_setup` 丟一次 IOERR→再看一次成功，**刪除仍只有一次**、損壞行仍只有一行 | IOERR 進損壞分支→(a) 紅（即審查者的 m3：3 個 C-872-9 參數也紅）；重試吃掉真損壞→(b) 紅；(c) 刪兩次→紅 |
-| C-886-5 | **`_to_wal` 的迴圈對 BUSY 仍重試、對 IOERR 不重試**（F-1／F-2：**不用**方法層 hook 斷言迴圈——方法層 hook 會整個取代 `_to_wal`，迴圈根本不執行）：用 C-886-2c 的 **`_connect` 層連線代理**，`PRAGMA journal_mode = WAL` 丟 **BUSY（code 5 `database is locked`）** 前 3 次、第 4 次起走真實作 → **成功**，嘗試次數 **> 2**（斷言只寫「多於 2」，不依牆鐘）；BUSY 持續（`monkeypatch.setattr(store, "INDEX_BUSY_MS", 300)` 縮短期限）→ 到期後丟出 BUSY，嘗試次數 **> 2**；對照：IOERR 持續→嘗試次數**恰 2**（2c／2d） | **還原 `_to_wal`（m1）→IOERR 次數紅；`_is_ioerr` 把 BUSY 算進去（m2）→BUSY 嘗試次數 2（`> 2` 紅）**；`_to_wal` 的 BUSY 重試被一併拿掉→BUSY 格紅 |
+| C-886-5 | **`_to_wal` 的迴圈對 BUSY 仍重試、對 IOERR 不重試**（F-1／F-2：**不用**方法層 hook 斷言迴圈——方法層 hook 會整個取代 `_to_wal`，迴圈根本不執行）：用 C-886-2c 的 **`_connect` 層連線代理（同樣要 `__getattr__` 委派其餘屬性與方法）**，`PRAGMA journal_mode = WAL` 丟 **BUSY（code 5 `database is locked`）** 前 3 次、第 4 次起走真實作 → **成功**，嘗試次數 **> 2**（斷言只寫「多於 2」，不依牆鐘）；BUSY 持續（`monkeypatch.setattr(store, "INDEX_BUSY_MS", 300)` 縮短期限）→ 到期後丟出 BUSY，嘗試次數 **> 2**；對照：IOERR 持續→嘗試次數**恰 2**（2c／2d） | **還原 `_to_wal`（m1）→IOERR 次數紅；`_is_ioerr` 把 BUSY 算進去（m2）→BUSY 嘗試次數 2（`> 2` 紅）**；`_to_wal` 的 BUSY 重試被一併拿掉→BUSY 格紅 |
 | C-886-6 | **固定交錯點的「勝者剛換檔」（取代負載）**：快路徑 `_ready` 第 1 次丟 IOERR；`fcntl.flock` 包裝器在第一次 `LOCK_EX` 之前把**勝者的好索引**（含只有勝者才有的 sentinel，仿 `put_sentinel`）換進來 → `Index(paths)` 看到勝者的索引（`opened == ulids | {sentinel}`、`st_ino` 等於勝者的）、**沒有刪除、沒有重建、沒有損壞行** | 快路徑不走持鎖路徑→看不到 sentinel；重試前自己刪檔→inode 格紅 |
-| C-886-7 | **c11 不改**（§5） | — |
+
+**範圍宣告（非契約，L-4）**：c11 與 C-872-9 **不改**（§5）。
 
 測試檔：`tests/unit/test_index_ioerr_886.py`（新；第一行 `import _guard`）。既有 `test_c9_errors_that_are_not_damage_are_raised_as_they_are` 的全部參數與 `test_c11_*` **不改**。
 
@@ -151,7 +154,7 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 **不調整，也不弱化。** c11 是「4 個真行程同時開壞索引、都要成功、只有一行損壞說明」的整體性契約，仍是正確的目標；它的偶發失敗是**症狀**。本設計之後：確定性契約（C-886-1～6）釘住**邏輯**；c11 仍可能在極高負載下偶發（§0-5、§2.4），若上線後仍有，處理方式是 J-886-2，而不是放寬 c11（降低並行數或加 retry decorator）。
 
 ## 6. 風險
-- **R-1 持續 IOERR 的持鎖時間**：**純 IOERR**：本設計（選項 A）兩次嘗試立即浮出，毫秒級；若採選項 B，`_to_wal` 步驟約 30 s、加重做約 60 s，且 `flock` 等待者無上限（既有）。**混合（先 BUSY 後 IOERR）**：推論約 3×`INDEX_BUSY_MS`（≈90 s），本設計與 v1／B 同量級，未實測（§3.2）。
+- **R-1 持續 IOERR 的持鎖時間**：**純 IOERR**：本設計（選項 A）兩次嘗試立即浮出，毫秒級；若採選項 B，`_to_wal` 步驟約 30 s、加重做約 60 s，且 `flock` 等待者無上限（既有）。**混合（先 BUSY 後 IOERR）**：推論約 4×`INDEX_BUSY_MS`（≈120 s），本設計與 v1／B 同量級，未實測（§3.2）。
 - **R-2 遮蓋真的 I/O 故障**：只多一次嘗試，持續錯誤仍 exit 1、訊息原樣；磁碟真的壞時多花一次 `_connect`＋`_setup`（毫秒級）。
 - **R-3 更多行程進持鎖段**：只在 IOERR 時；鎖本來就為了這個窗口（沒有新鎖）。
 - **R-4 效益未量化**（§2.4）：這是依邏輯與確定性測試的修補，不是量過的修補；J-886-2 保留後路。
@@ -170,7 +173,7 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 | J-886-5 | **（M-2／F-6）** IOERR 重試統一在 `_setup` 層、`_to_wal` 迴圈不再吸收 IOERR（選項 A，+2 行）？或選項 B（零行為改變，純 IOERR 持鎖約 60 s）？ | **A（我已確認接受：依據是推論，取捨與 trip-wire 寫在 §3.2）**；PM 若要零行為改變則改選 B，C-886-2c／2d／5 的次數與 R-1 跟著改 |
 
 ## 8. PR 切分與文件
-單一 PR：`store.py`（約 +14 行程式）、`tests/unit/test_index_ioerr_886.py`（約 190 行）。同一個 commit 在 `docs/architecture/decisions.md`：新增 D-886-1，並把 D-872-1 的 IOERR 一項**改為指向 D-886-1**；`overview.md` 不改（無新模組、介面、依賴方向）。
+單一 PR：`store.py`（約 +14 行程式）、`tests/unit/test_index_ioerr_886.py`（約 230 行，含 `_connect` 代理夾具）。同一個 commit 在 `docs/architecture/decisions.md`：新增 D-886-1，並把 D-872-1 的 IOERR 一項**改為指向 D-886-1**；`overview.md` 不改（無新模組、介面、依賴方向）。
 
 ## 9. 審查處理表（REPORT-886-rev.md，Haiku 5.5，對 c749e5f6）
 
@@ -195,10 +198,23 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 | F-1（高）`_to_wal` 改動沒有會轉紅的契約（C-886-2c／5 用方法層 hook 整個取代 `_to_wal`，迴圈不執行；還原 m1 後 #872 仍 66 passed） | **成立**（審查者探針：v2 IOERR 嘗試 2、BUSY 16；m1 IOERR 31；m2 BUSY 2） | 契約改在 **`_connect` 層連線代理**（C-886-2c／2d／5）：IOERR 持續→`PRAGMA journal_mode = WAL` 嘗試**恰 2 次**、BUSY→**> 2 次**（不依牆鐘）；轉紅點明寫「還原 m1／m2 轉紅」。探針檔（`/tmp/rev886b/test_probe_j8865.py`）僅供實作參考，**不收進 repo**；實作審查要實跑 m1／m2 轉紅 |
 | F-2（高）C-886-5 照字面不可能通過（方法層 hook 替換整個 `_to_wal`，第一次 BUSY 就浮出，不會有第 2、3 次呼叫） | **成立**（探針 `hook calls=1 outcome=raised SQLITE_BUSY`） | C-886-5 重寫為 `_connect` 層版本（BUSY 前 3 次→成功、嘗試 > 2；BUSY 持續＋縮短 `INDEX_BUSY_MS`→到期丟出、嘗試 > 2）；方法層 hook 不再用來斷言迴圈 |
 | F-3（中）C-886-2a／2c（與 2b）的 `_connect` 次數寫錯 | **成立**（探針 `counts={'connect': 2, 'ready': 3}`；快路徑的連線在 `_ready` 回 False 時沒被丟棄，持鎖段第一次 `_setup` 沿用它，只有重做那 1 次是持鎖段的 `_connect`） | 2a／2b／2c／C-886-1 一律寫「**`_connect` 總計 2（快路徑 1＋重做 1）**」；2a 另寫 `_ready` 共 3 次 |
-| F-4（中）最壞持鎖時間不完整 | **成立（推論）** | §3.2 分兩行：**純 IOERR（毫秒）**、**混合（推論 ≤ 約 3×`INDEX_BUSY_MS`，未實測）**；明寫「相對 v1 較短」只對純 IOERR 成立；`flock` 無上限照舊；§6 R-1 同步 |
+| F-4（中）最壞持鎖時間不完整 | **成立（推論）** | §3.2 分兩行：**純 IOERR（毫秒）**、**混合（推論 ≤ 約 4×`INDEX_BUSY_MS`（v3 寫 3×，v4 更正），未實測）**；明寫「相對 v1 較短」只對純 IOERR 成立；`flock` 無上限照舊；§6 R-1 同步 |
 | F-5（中，交架構師）「IOERR 的重試只在這一處」不完整（`rebuild_from_mirror` 與 `user_version` 寫入在 `try/except` 外） | **成立** | **判斷：範圍外**（§3.4）：#885 失敗簽名沒有這兩段；它們在持鎖、剛在新連線上完成 `_setup` 之後，「連線過期」機制不適用；重做 rebuild 昂貴且半填；C-872-12 已規定半填索引不刪、`user_version` 最後才寫，**下一次 `Index()` 本來就是它們的重試**。§0（新第 4 點）、§3.2、D-886-1 都改寫成「`_setup` 階段」，不寫「所有 IOERR」；不擴範圍 |
 | F-6（中，交架構師）J-886-5 選 A 的依據是推論 | **成立** | §3.2 末段與 J-886-5：**確認接受**並寫明依據是推論、取捨（對暫時性 IOERR 不再等 30 s）、三個理由、**trip-wire**（上線後 `_to_wal` 步驟 IOERR 仍偶發→J-886-2 的**有界**重試）；PM 若判斷風險大可改選 B |
 | F-7（低）C-886-3(b)、2d 前提沒寫 | **成立** | 前提寫入：`_tx`／`_to_wal` 的格要用 **v1 索引**（健康索引 `_ready` 回 True，這兩個方法不會被呼叫）；`_ready` 的總計 3 次含快路徑 1 次；2d 逐 hook 寫了總計次數上限（`_ready` 3、`_tx` 2、`_connect` 3、`journal_mode` 嘗試 2） |
 | F-8（nit）decisions.md 數字不一致（4～5／9 對 4＋1） | **成立** | §2.1 與 D-886-1 統一「快路徑 5／9、持鎖段 4／9」 |
 | 審查者實跑：v2 套用後 #872 66 passed；改壞 m3 轉紅（3 failed）、m1／m2／m4／m5 未轉紅 | 採為證據 | m1／m2→由 F-1／F-2 的 `_connect` 層契約補；m4／m5→由 2a／2b／2c 的次數斷言補（待實作）；m3 已有既有 C-872-9 與 C-886-4(a) |
 | 未驗（沿用）：真實 IOERR、混合最壞時間、rebuild／`user_version` 段 IOERR、3.45.1 以外版本、#885 原檔、C-886 測試尚未實作 | — | 設計仍標未驗；實作審查需實跑改壞（m1～m5）轉紅 |
+
+## 11. 審查處理表（REPORT-886-rev3.md，Haiku 5.5，對 2ee5fff9；第 3 次退回，PM 判定範圍不變）
+
+| 項 | 核對 | 處理（只改文字與契約前提） |
+|---|---|---|
+| M-1（交架構師）§3.4 範圍外理由 (2) 的前提錯（rebuild 可能跑在快路徑舊連線上） | **成立**（審查者實跑 `conn_at_rebuild=1`、rebuild IOERR 原樣丟出；與我 v3 的 F-3 回應「快路徑連線沒被丟棄、持鎖段沿用」自相矛盾） | §3.4 撤回理由 (2)，改寫更正段：rebuild **可能**跑在快路徑舊連線上、與 `_setup` 一樣可能面對「連線過期」，**已知限制，不靠連線新舊排除**；範圍外的理由只剩 (1) #885 沒有這個簽名、(2) rebuild 昂貴且半填、下一次 `Index()` 本來就是重試（C-872-12）、(3) 本單只管 #885 實際失敗點；**建議維持範圍外，若有證據另開 d**；不增加任何程式改動；D-886-1 的範圍句不含連線新舊的理由 |
+| M-2 混合情形算術錯（3× 應為 4×） | **成立**（四段：第一次 `_to_wal`＋`_tx`、第二次 `_to_wal`＋`_tx`，各 ≤ 30 s；`store.py:4110`、`4121`、`4140`） | §3.2 混合段改 **4×（≈120 s，推論、未實測）** 並列出四段；§6 R-1、§10 F-4 列、`decisions.md` D-886-1 同步；「與 v1 同量級、不更好也不更糟」結論不變（v1 同一路徑同樣 4×） |
+| L-1 連線代理契約沒寫明 `__getattr__` 委派 | **成立**（`_tx` 例外路徑讀 `self.db.in_transaction`，`store.py:4144`；只有 `execute`／`close` 的代理會把真錯誤換成 `AttributeError`） | C-886-2c 與 C-886-5 明寫「其餘一律以 `__getattr__` 委派真連線」並說明理由 |
+| L-2 §0 與 §8 測試行數不一致 | **成立** | 統一為約 230 行（含 `_connect` 代理夾具） |
+| L-3 標頭「沒有牆鐘」過度 | **成立** | 改寫為「斷言不依牆鐘；C-886-5 的 BUSY 持續情形以縮短的 `INDEX_BUSY_MS` 到期而結束」 |
+| L-4 C-886-7 不是契約 | **成立** | 移出契約表，改為表下的「範圍宣告（非契約）」 |
+| 確認審查的實跑：v3 程式改動下 #872 全檔 66 passed（141 s）；m1／m2 探針轉紅 | 採為正向證據 | 不動；實作 PR 仍要重跑 #872 全檔並實跑 m1～m5 |
+| 未驗（沿用） | — | 混合 4× 未實測；真實 IOERR；3.45.1 以外版本；C-886 測試尚未實作 |
