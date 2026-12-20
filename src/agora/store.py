@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -4956,7 +4956,8 @@ def _read_header(path: Path) -> dict:
 
 
 def ensure_raw_file(paths: Paths, drive: Drive, ulid: str, header: dict, *,
-                    retry: bool = True) -> Path:
+                    retry: bool = True,
+                    deadline_factory: Callable[[], Deadline] | None = None) -> Path:
     """The session's whole raw as a file in the mirror, fetched and verified on demand (E.2).
 
     1. A raw this version does not read (`legacy`: no or unknown layout, a corrupt
@@ -4981,6 +4982,8 @@ def ensure_raw_file(paths: Paths, drive: Drive, ulid: str, header: dict, *,
     local = paths.mirror / ulid / raw_name(raw)
     if local.is_file() and md5_file(local) == raw.get("md5"):
         return local
+    if drive.deadline is None and deadline_factory is not None:
+        drive.deadline = deadline_factory()
     return _ensure_segmented(paths, drive, ulid, raw, retry=retry)
 
 
@@ -5086,9 +5089,13 @@ def _join_segments(paths: Paths, ulid: str, raw: dict, segdir: Path) -> Path:
     return final
 
 
-def fetch_raw(paths: Paths, drive: Drive, ulid: str, header: dict, *, retry: bool = True) -> bytes:
+def fetch_raw(paths: Paths, drive: Drive, ulid: str, header: dict, *,
+              retry: bool = True,
+              deadline_factory: Callable[[], Deadline] | None = None) -> bytes:
     """Download a session's raw on demand and verify it against the header (bytes)."""
-    return ensure_raw_file(paths, drive, ulid, header, retry=retry).read_bytes()
+    return ensure_raw_file(
+        paths, drive, ulid, header, retry=retry, deadline_factory=deadline_factory
+    ).read_bytes()
 
 
 #: Under `paths.state`: where `read_raw_readonly` puts the segments it is checking (#826).

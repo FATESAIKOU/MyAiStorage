@@ -149,6 +149,13 @@ def _ulid_of(agora_id: str) -> str:
 # #744 PR-B: one deadline per command, one marker line when it runs out
 # ---------------------------------------------------------------------------
 
+def _fetch_raw(paths: store.Paths, ulid: str, header: dict) -> bytes:
+    """Fetch raw bytes, reading `_remote_deadline()` only when not already in the local mirror."""
+    return store.fetch_raw(
+        paths, store.Drive(paths), ulid, header, deadline_factory=_remote_deadline
+    )
+
+
 def _remote_deadline() -> dl.Deadline:
     """A fresh read deadline (`AGORA_REMOTE_DEADLINE_SECONDS`, default 60), C-2."""
     return dl.remote_from_env()
@@ -1230,7 +1237,7 @@ def cmd_merge(args, paths: store.Paths) -> int:
                "agent": (agora.get("source") or {}).get("agent") or agora.get("relation")}
         if agora.get("relation") == "merge":   # its sections are already written: reuse them, no AI
             _require_sections(agora_id, agora)
-            raw = store.fetch_raw(paths, store.Drive(paths), _ulid_of(agora_id), parent)
+            raw = _fetch_raw(paths, _ulid_of(agora_id), parent)
             try:
                 sec["parts"] = json.loads(raw)["sections"]
                 for part in sec["parts"]:
@@ -2748,7 +2755,7 @@ def _load_for_launch(paths: store.Paths, state: dict) -> dict:
         merge_turn = [("user", [MERGE_NOTE.format(by=agora["merge"].get("by")), *lines]),
                       ("assistant", [MERGE_READY])]
     else:
-        own = store.fetch_raw(paths, store.Drive(paths), _ulid_of(source_id), parent)
+        own = _fetch_raw(paths, _ulid_of(source_id), parent)
         parent_md5 = store.hashlib.md5(own).hexdigest()   # what we really continued from (C9)
         merge_turn = None
     base = fork_ops.build_fork_header(parent, source_id, parent_md5, updates) if fork else None   # F16
@@ -3479,7 +3486,7 @@ def cmd_edit(args, paths: store.Paths) -> int:
     _refuse_unreadable_raw(old)               # 3.15: before the raw is fetched
     # The raw is fetched before the lock (a Drive download must not hold it); the lock
     # re-checks it against the header it finds there (C-10 1, C-12).
-    prefetched = store.fetch_raw(paths, store.Drive(paths), ulid, old) if h.agora_of(old).get("raw") else None
+    prefetched = _fetch_raw(paths, ulid, old) if h.agora_of(old).get("raw") else None
 
     def edit_over(current: dict) -> dict:
         """What this edit writes over `current`: the latest header, read under the lock (C-10 3)."""
