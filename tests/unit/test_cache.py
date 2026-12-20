@@ -597,7 +597,7 @@ def test_push_checks_the_md5_drive_reports(drive, monkeypatch):   # S2-7
 
     monkeypatch.setattr(store, "_copy_batch", _fake_copy_batch)
     monkeypatch.setattr(store.Drive, "list_one", _fake_list_one)
-    with pytest.raises(store.StoreError, match="md5 不符"):
+    with pytest.raises(store.StoreError, match="的 session.md 在 Drive 上的 md5 不符"):
         store.push_mirror(drive, paths, ulid, hdr)
     assert uploaded
 
