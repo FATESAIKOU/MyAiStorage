@@ -461,10 +461,16 @@ print(fault.write_count)
         assert result.returncode == 0, f'xWrite #{fail_at}/{count}: {result.stderr}'
 
 
-def test_sqlite_vfs_skip_is_only_for_static_sqlite_without_symbols():
-    """The VFS tests may skip only where the capability really is absent; never on a dynamic or newer Python."""
-    if _VFS_UNAVAILABLE is None:
-        return
-    assert os.environ.get('PMO_REQUIRE_SQLITE_VFS') != '1', _VFS_UNAVAILABLE
-    assert _sqlite_fault_vfs.static_embedded(), 'dynamic libsqlite3 must be usable: ' + _VFS_UNAVAILABLE
-    assert sys.version_info < (3, 13), 'the VFS tests must run on 3.13+: ' + _VFS_UNAVAILABLE
+def test_sqlite_vfs_is_required_on_python_313_plus():
+    if sys.version_info >= (3, 13):
+        assert _VFS_UNAVAILABLE is None, 'the VFS tests must run on 3.13+: %s' % _VFS_UNAVAILABLE
+
+
+def test_sqlite_vfs_is_required_with_dynamic_libsqlite3():
+    if '_sqlite3' not in sys.builtin_module_names:
+        assert _VFS_UNAVAILABLE is None, 'dynamic libsqlite3 must be usable: %s' % _VFS_UNAVAILABLE
+
+
+def test_sqlite_vfs_strict_mode_forbids_skip():
+    if os.environ.get('PMO_REQUIRE_SQLITE_VFS') == '1':
+        assert _VFS_UNAVAILABLE is None, _VFS_UNAVAILABLE

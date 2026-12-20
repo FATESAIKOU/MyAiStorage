@@ -13,7 +13,9 @@ import ctypes.util
 import os
 import sqlite3
 import struct
+import subprocess
 import sys
+import tempfile
 
 _FUNCS = ('sqlite3_vfs_find', 'sqlite3_vfs_register')
 
@@ -107,25 +109,24 @@ def diagnostics():
                ctypes.util.find_library('sqlite3')))
 
 
-def static_embedded():
-    return '_sqlite3' in sys.builtin_module_names
-
-
 def unavailable_reason():
     """None when the fault VFS can be registered into this interpreter's SQLite, else why not (with diagnostics).
 
     Probed in a child process so a failed probe leaves nothing registered in the test process.
     """
-    import subprocess
     here = os.path.dirname(os.path.abspath(__file__))
-    import tempfile
     probe = 'import _sqlite_fault_vfs as m; m.SyncFaultVfs()'
-    with tempfile.TemporaryDirectory() as tmp:  # collection time is before the autouse isolation fixture
-        env = dict(os.environ, PYTHONPATH=os.pathsep.join([here, os.path.dirname(here)]), HOME=tmp, TMPDIR=tmp,
+    # collection time is before the autouse isolation fixture; /tmp because _guard only accepts temp dirs there
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        env = {k: v for k, v in os.environ.items() if not k.startswith('XDG_') and k not in (
+            'CLAUDE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'CODEX_HOME')}
+        env.update(PYTHONPATH=os.pathsep.join([here, os.path.dirname(here)]), HOME=tmp, TMPDIR=tmp,
                    AGORA_CONFIG=tmp, AGORA_CACHE_DIR=tmp, AGORA_STATE_DIR=tmp, AGORA_CODEX_HOME=tmp)
         result = subprocess.run([sys.executable, '-c', probe], env=env, capture_output=True, text=True, timeout=60)
     if result.returncode == 0:
         return None
+    if '[tests]' in result.stderr:  # _guard refused the probe: a harness problem, not a missing capability
+        raise RuntimeError('SQLite probe refused by the test guard: ' + result.stderr.strip())
     return (result.stderr.strip().splitlines() or ['probe failed'])[-1] + ' | ' + diagnostics()
 
 
