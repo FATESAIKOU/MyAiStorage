@@ -4019,6 +4019,12 @@ def _is_corrupt(e: sqlite3.DatabaseError) -> bool:
     return getattr(e, "sqlite_errorcode", None) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 
 
+def _is_ioerr(e: sqlite3.DatabaseError) -> bool:
+    """An I/O error (SQLITE_IOERR and its extended codes): the state at that moment, not the file (#886)."""
+    code = getattr(e, "sqlite_errorcode", None)
+    return code is not None and code & 0xFF == sqlite3.SQLITE_IOERR
+
+
 class Index:
     #: set by `sync` when the listing failed and it fell back to this local index (#744 C-7)
     offline_error: StoreError | None = None
@@ -4032,12 +4038,11 @@ class Index:
                 if self._ready():       # the common case writes nothing: no DDL, no lock
                     return
             except sqlite3.DatabaseError as e:
-                if not _is_corrupt(e):
+                if not (_is_corrupt(e) or _is_ioerr(e)):
                     raise
-                # only a reason to look under the lock; the file is judged (and deleted) there (#872)
-                if hasattr(self, "db"):
-                    self.db.close()
-                    del self.db
+                # only a reason to look under the lock; the file is judged (and deleted) there (#872);
+                # an I/O error is just as much "look again there" (#886)
+                self._drop_connection()
         # Setting up - and filling a new index from the mirror - is one step under the lock, and
         # `user_version` is written last: a second process either waits here or sees an index
         # that is not ready yet, never a half-filled one that looks done.
@@ -4045,7 +4050,7 @@ class Index:
             fcntl.flock(lock, fcntl.LOCK_EX)
             existed = path.exists()
             try:
-                bumped = self._setup(path)
+                bumped = self._setup_again_on_ioerr(path)
             except sqlite3.DatabaseError as e:
                 # A confirmed-corrupt file (CORRUPT / NOTADB, nothing else) is a cache: delete it
                 # and take the version-bump road. Re-probed under the lock, so a process that lost
@@ -4053,18 +4058,32 @@ class Index:
                 # fails again is raised as it is (#872).
                 if not (existed and _is_corrupt(e)):
                     raise
-                if hasattr(self, "db"):
-                    self.db.close()
-                    del self.db
+                self._drop_connection()
                 path.unlink()
                 warn(f"索引檔損壞（{e.sqlite_errorname}），已刪除並從 mirror 重建")
-                bumped = self._setup(path)
+                bumped = self._setup_again_on_ioerr(path)
             if bumped is None:      # another process finished while we waited
                 return
             if bumped:
                 self.rebuild_from_mirror(paths)
             with self._tx():
                 self.db.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+
+    def _drop_connection(self) -> None:
+        if hasattr(self, "db"):
+            self.db.close()
+            del self.db
+
+    def _setup_again_on_ioerr(self, path: Path) -> bool | None:
+        """`_setup`, once more on a new connection after an I/O error (#886): the one place that
+        retries one; a second error is raised as it is. Never a reason to delete (see `_is_corrupt`)."""
+        try:
+            return self._setup(path)
+        except sqlite3.DatabaseError as e:
+            if not _is_ioerr(e):
+                raise
+            self._drop_connection()
+            return self._setup(path)
 
     def _setup(self, path: Path) -> bool | None:
         """Everything under the lock before the rebuild; None: the index is ready, nothing to do."""
@@ -4114,8 +4133,8 @@ class Index:
             try:
                 self.db.execute("PRAGMA journal_mode = WAL")
                 break
-            except sqlite3.OperationalError:
-                if time.monotonic() >= deadline:
+            except sqlite3.OperationalError as e:
+                if _is_ioerr(e) or time.monotonic() >= deadline:     # an I/O error: `_setup_again_on_ioerr`
                     raise
                 time.sleep(0.02)
         self.db.execute(f"PRAGMA busy_timeout = {INDEX_BUSY_MS}")
