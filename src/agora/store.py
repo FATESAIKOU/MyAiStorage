@@ -80,6 +80,8 @@ class StoreError(RuntimeError):
     `returncode` is the rclone exit status when a run produced one: a caller that
     has to tell「資料夾不存在」(rc=3) from other failures reads it instead of
     parsing the message. It is None for errors that never got a process answer.
+    `rclone_returncode` carries the rclone exit status separately on errors that
+    report a failed download without setting `returncode`.
     """
 
     def __init__(self, message: str, *, returncode: int | None = None,
@@ -5388,7 +5390,7 @@ def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> by
     A refused `import --session` must leave the mirror alone: its next try takes the mirror's
     session.md as the base it was written over. So: the mirror's own raw if it is there and
     whole; otherwise the segments go to a temporary directory, are checked against the manifest
-    and joined in memory. A segment that is gone is a failure (StoreError, no newer manifest
+    and joined to a temporary file, then read back once. A segment that is gone is a failure (StoreError, no newer manifest
     is followed); the caller refuses and the next try starts again from the top.
     `StoreError.rclone_returncode` carries the rclone status of a failed download (not
     `returncode`, which `classify` reads); `StoreError.segments_gone` says the download
@@ -5436,13 +5438,11 @@ def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> by
                 with seg_path.open("rb") as src:
                     while chunk := src.read(1 << 20):
                         seg_md5.update(chunk)
-                if seg_md5.hexdigest() != md5:
-                    raise StoreError(f"{ulid} 的段 {name} 下載後 md5 不符，不拼半份")
-                with seg_path.open("rb") as src:
-                    while chunk := src.read(1 << 20):
                         out.write(chunk)
                         total_md5.update(chunk)
                         total_size += len(chunk)
+                if seg_md5.hexdigest() != md5:
+                    raise StoreError(f"{ulid} 的段 {name} 下載後 md5 不符，不拼半份")
         if total_md5.hexdigest() != raw.get("md5") or total_size != raw.get("size"):
             raise StoreError(f"{ulid} 的 raw 接起來 md5／大小和 header 不符，不讀")
         return joined.read_bytes()
