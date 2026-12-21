@@ -366,6 +366,7 @@ Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時�
 | `~/.config/agora/` | `rclone.conf`、`config.json` |
 | `~/.cache/agora/` | 鏡像與搜尋索引（含整份原始檔），刪掉也會重建 |
 | `~/.local/state/agora/` | `outbox/`（等著上傳的）、`trash-queue/`（等著移到 Drive 垃圾桶的）、`pending/`（接續中的）、`upload.log`（背景的記錄）、`rate-state.json`（被 Drive 限流的記錄，刪掉就是重設）、`outbox-errors.json`（outbox 裡每一筆最後一次上傳失敗的種類，只給 `agora outbox status` 看）、`*/.bad/`（讀不了的壞檔，每個指令都會提示）——**不要刪** |
+| `~/.local/state/agora/outbox-parked.json` | 被 `stale-base` 拒絕且內容未變、暫停自動重試的 outbox 條目（#880；條目重新 stage 或前景 `push` 會解除，刪掉就是恢復重試；不影響 `waiting_ulids` 與 `agora outbox status`） |
 
 **cache 目錄可搬移（穩定契約，#871）**：`AGORA_CACHE_DIR`（預設 `~/.cache/agora/`）整個目錄，在**沒有任何 agora 行程開著它**的時候，可以搬到別處或改名，新位置設成 `AGORA_CACHE_DIR` 就直接能用——不重建索引、不必重下載，第一次同步只補差異（同一版 agora；版本不同時索引會從鏡像重建，不連 Drive）。
 - **整個目錄一起搬**：`index.sqlite` 與它的 `index.sqlite-wal`、`index.sqlite-shm` 要一起（行程被 SIGKILL 時，已提交的列可能只在 `-wal` 裡；只搬 `index.sqlite` 會悄悄缺列，或整份被當成空的索引從鏡像重建），`download-staging/` 也要一起（第一次同步只下載差異靠它；沒帶，第一次大量同步就整庫重抓）。用同一個檔案系統的 `mv`／`rename` 最簡單；跨檔案系統就先複製到新位置旁邊，再 `rename`。

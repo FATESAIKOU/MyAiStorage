@@ -1795,6 +1795,32 @@ def _set_aside(paths: Paths) -> dict[str, Path]:
             if d.is_dir() and not (paths.outbox / d.name[len(".done-"):]).exists()}
 
 
+def parked_ulids(paths: Paths) -> set[str]:
+    """IDs parked after a `stale-base` refusal whose outbox entry is still unchanged (#880 §4.2).
+
+    Read-only and lock-free. A missing, corrupt or invalid file reads as empty (fail-open).
+    """
+    from agora import outbox_parked
+    status, parked = outbox_parked.read(paths.state)
+    if status != "ok" or not parked:
+        return set()
+    found: set[str] = set()
+    for ulid, row in parked.items():
+        md5, base, remote = row.get("md5"), row.get("base"), row.get("remote")
+        if not (outbox_parked.is_hex32(md5) and outbox_parked.is_hex32(base) and outbox_parked.is_hex32(remote)):
+            continue
+        folder = paths.outbox / ulid
+        if not folder.is_dir():
+            continue
+        cur_md5 = _outbox_session_md5(folder)
+        if cur_md5 is None or cur_md5 != md5:
+            continue
+        if update_base(folder) != base:
+            continue
+        found.add(ulid)
+    return found
+
+
 def waiting_ulids(paths: Paths) -> set[str]:
     """Everything not yet confirmed on Drive: the outbox, what was set aside, and F1 (K1).
 
@@ -3111,6 +3137,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
                      manifests: dict, updates: list[str], left: list[str],
                      say, notices, rec, unpaired: set[str],
                      *, snapshot: dict[str, tuple[str | None, str | None]] | None = None,
+                     park: "_ParkCollector | None" = None,
                      ) -> tuple[list[str], "_Listing | None", dict[str, str]]:
     """The two checks an update goes through before its copies (#787 C-4, C-13).
 
@@ -3190,8 +3217,12 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             if state == "orphans" and "lease.json" in look.files:
                 # #695 C-6: a lease in a folder with no session.md is not a deletion to
                 # rescue from; it is unverified until a directed look says what it is.
-                code = publish.refuse(drive, paths, [(ulid, look.files)], unpaired).get(ulid)
+                remotes = park.remotes if park is not None else None
+                code = publish.refuse(drive, paths, [(ulid, look.files)], unpaired,
+                                      snapshot=snapshot, remotes=remotes).get(ulid)
                 if code is not None:
+                    if park is not None:
+                        park.refused_now[ulid] = code
                     say(publish.REFUSAL_WORDS[code].format(ulid))
                     entries.pop(ulid, None)
                     if (paths.outbox / ulid).is_dir():
@@ -3245,8 +3276,12 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             if "lease.json" in (remote.get(ulid) or {}):
                 # #695 C-6: a lease in a folder with no session.md is not a deletion to rescue
                 # from; it is unverified until a directed look says what it is.
-                code = publish.refuse(drive, paths, [(ulid, remote.get(ulid))], unpaired).get(ulid)
+                remotes = park.remotes if park is not None else None
+                code = publish.refuse(drive, paths, [(ulid, remote.get(ulid))], unpaired,
+                                      snapshot=snapshot, remotes=remotes).get(ulid)
                 if code is not None:
+                    if park is not None:
+                        park.refused_now[ulid] = code
                     say(publish.REFUSAL_WORDS[code].format(ulid))
                     entries.pop(ulid, None)
                     if (paths.outbox / ulid).is_dir():
@@ -3296,7 +3331,11 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         # must also pass version_verdict (publish.refuse).
         checked = [(u, looks[u].files) for u in staying
                    if _folder_state(looks[u]) == "alive"]
-        for u, code in publish.refuse(drive, paths, checked, unpaired, snapshot=snapshot).items():
+        remotes = park.remotes if park is not None else None
+        for u, code in publish.refuse(drive, paths, checked, unpaired,
+                                      snapshot=snapshot, remotes=remotes).items():
+            if park is not None:
+                park.refused_now[u] = code
             say(publish.REFUSAL_WORDS[code].format(u))
             entries.pop(u, None)
             left.append(u)
@@ -3380,7 +3419,11 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             # must also pass version_verdict (publish.refuse).
             checked = [(u, again.get(u)) for u in updates
                        if u in entries and "session.md" in (again.get(u) or {})]
-            for u, code in publish.refuse(drive, paths, checked, unpaired, snapshot=snapshot).items():
+            remotes = park.remotes if park is not None else None
+            for u, code in publish.refuse(drive, paths, checked, unpaired,
+                                          snapshot=snapshot, remotes=remotes).items():
+                if park is not None:
+                    park.refused_now[u] = code
                 say(publish.REFUSAL_WORDS[code].format(u))
                 entries.pop(u)
                 left.append(u)
@@ -3484,7 +3527,64 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
     return updates, again, ids_before
 
 
-def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *, selected: set[str] | None = None) -> list[str]:
+_warned_parked = False      # one write-failure warning per process (#880 §4.2)
+
+
+class _ParkCollector:
+    """Explicit events of one `upload_batch` used to update `outbox-parked.json` in its `finally`."""
+
+    def __init__(self) -> None:
+        self.started_with: set[str] = set()
+        self.snapshot: dict[str, tuple[str | None, str | None]] = {}
+        self.remotes: dict[str, str | None] = {}
+        self.refused_now: dict[str, str] = {}
+
+
+def _flush_parked(paths: Paths, park: _ParkCollector, rec) -> None:
+    """#880 §4.2: update `outbox-parked.json` from this batch's explicit events only.
+
+    Never raises: a failure is one warning per process, and publishing stays as it is.
+    """
+    global _warned_parked
+    try:
+        from agora import outbox_parked
+        status, old = outbox_parked.read(paths.state)
+        terminal = rec.terminal()
+        folders = outbox_folders(paths)
+        remove = {
+            u for u in old
+            if u not in folders
+            or (u in park.started_with and (
+                u in terminal
+                or (u in park.refused_now and park.refused_now[u] != "stale-base")
+            ))
+        }
+        keep = {u: row for u, row in old.items() if u not in remove}
+        at: int | None = None
+        for u, code in park.refused_now.items():
+            if code != "stale-base":
+                continue
+            snap = park.snapshot.get(u)
+            if snap is None:
+                continue
+            md5, base = snap
+            remote = park.remotes.get(u)
+            if not (outbox_parked.is_hex32(md5) and outbox_parked.is_hex32(base) and outbox_parked.is_hex32(remote)):
+                continue
+            if at is None:
+                at = int(now())
+            keep[u] = {"md5": md5, "base": base, "remote": remote, "at": at}
+        if keep != old or status == "invalid":
+            outbox_parked.write(paths.state, keep)
+    except Exception as e:                      # noqa: BLE001 - a side channel must not break a publish
+        if not _warned_parked:
+            _warned_parked = True
+            warn(f"outbox 停放記錄寫不進 {outbox_parked.FILE}（不影響發佈）：{e}")
+
+
+def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *,
+                 selected: set[str] | None = None,
+                 exclude: set[str] | frozenset[str] | None = None) -> list[str]:
     """Send the whole outbox in a fixed number of rclone calls (spec「一批只連固定幾次 Drive」).
 
     raws first, then session.md: a reader tells a version is finished by its session.md,
@@ -3503,16 +3603,20 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *
     """
     from agora import publish_results   # function-local, like `publish`
     rec = publish_results.ResultRecorder(paths, background=notices)
+    park = _ParkCollector()
     try:
-        return _upload_batch(drive, paths, warn, notices, rec, selected)
+        return _upload_batch(drive, paths, warn, notices, rec, selected, park=park, exclude=exclude)
     except StoreError as e:
         rec.failed(e)          # #744 C-49: what stopped the round (a deadline or a rate limit comes out here)
         raise
     finally:
         rec.flush()
+        _flush_parked(paths, park, rec)
 
 
-def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected: set[str] | None = None) -> list[str]:
+def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected: set[str] | None = None,
+                  *, park: _ParkCollector | None = None,
+                  exclude: set[str] | frozenset[str] | None = None) -> list[str]:
     from agora import publish          # function-local: publish imports this module
     say = warn
     left = []
@@ -3521,8 +3625,10 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
     sent_bases = {}         # {ulid: the base the entry was read with} (#695 C-6, publish.rebase_waiting)
     unpaired = set()        # IDs whose marker changed while their documents were read (#695 C-6, J-31)
     manifests = {}          # {ulid: [segment dicts]} of every entry that has a raw
-    started_with = sorted(outbox_ulids(paths, selected))
+    started_with = sorted(outbox_ulids(paths, selected) - (exclude or set()))
     rec.begin(started_with)        # #729: the IDs this round owes a result line
+    if park is not None:
+        park.started_with = set(started_with)
     for ulid in started_with:
         drive.check_deadline("本機處理")
         folder = paths.outbox / ulid
@@ -3557,9 +3663,11 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
     # the round keeps the two whole listings `main` made. The confirmation counts its own
     # entries and may take the other branch (C-2/C-11) - the two are counted separately.
     snapshot = {u: (entries[u][0], sent_bases[u]) for u in updates}
+    if park is not None:
+        park.snapshot = snapshot
     updates, again, ids_before = _prepare_updates(drive, paths, entries, documents, manifests,
                                                  updates, left, say, notices, rec, unpaired,
-                                                 snapshot=snapshot)
+                                                 snapshot=snapshot, park=park)
 
     # What Drive already has of each entry's segments (only an update was listed above): the
     # rest is cut from the entry's whole raw into this round's batch dir. Segments are
@@ -3992,13 +4100,15 @@ def _put_back(done: Path, folder: Path) -> None:
             shutil.rmtree(done, ignore_errors=True)
 
 
-def push_outbox(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *, selected: set[str] | None = None) -> list[str]:
+def push_outbox(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *,
+                selected: set[str] | None = None,
+                exclude: set[str] | frozenset[str] | None = None) -> list[str]:
     """Send the outbox in one batch; return the ULIDs still waiting (they stay).
 
     `warn` is where the per-entry failures go when a caller wants its own sink -
     the interactive mode's waiting window, which does not see our stderr (review L5).
     """
-    return upload_batch(drive, paths, warn=warn, notices=notices, selected=selected)
+    return upload_batch(drive, paths, warn=warn, notices=notices, selected=selected, exclude=exclude)
 
 
 def bad_count(paths: Paths) -> int:
@@ -4580,7 +4690,7 @@ def kick_uploader(paths: Paths) -> str | None:
     (review P5). None when there was nothing to do.
     """
     from agora import background        # imported here: background imports this module
-    if waiting_ulids(paths) or queued_for_trash(paths):   # K1: set-aside ones too
+    if (waiting_ulids(paths) - parked_ulids(paths)) or queued_for_trash(paths):   # K1: set-aside ones too; #880: skip parked
         return background.start(paths)
     return None
 

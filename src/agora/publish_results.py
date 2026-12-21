@@ -137,6 +137,10 @@ class ResultRecorder:
     def sent(self, ulid: str) -> None:
         self._events[ulid] = ("sent", None)           # sent wins over anything else registered
 
+    def terminal(self) -> set[str]:
+        """IDs that reached a terminal state (`sent`, `quarantined`, `rescued`) in this batch (#880)."""
+        return {u for u, (result, _) in self._events.items() if result in ("sent", "quarantined", "rescued")}
+
     def failed(self, err: object) -> None:
         """#744 C-49: the batch was stopped or held back by `err`; anything but a `StoreError` (or None) is ignored.
 
@@ -186,7 +190,7 @@ class ResultRecorder:
             from agora import publish, store
             state, outbox = self.paths.state, self.paths.outbox
             status, old = outbox_errors.read(state)
-            left = {u for u, (result, _) in self._events.items() if result in ("sent", "quarantined", "rescued")}
+            left = self.terminal()
             refused = set(publish.REFUSED)                  # C-49: a lease refusal is said by the `refused` row, never by this file
             keep = {u: e for u, e in old.items() if u not in left and (outbox / u).is_dir()}
             if self._failure:
