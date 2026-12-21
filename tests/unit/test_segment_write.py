@@ -470,6 +470,10 @@ def test_cleanup_does_not_trust_a_record_that_no_longer_matches_drive(env):
     hdr, body = h.split_document((_drive_folder(env, ulid) / "session.md").read_text(encoding="utf-8"))
     (_drive_folder(env, ulid) / "session.md").write_text(h.dump_document(hdr, body + "\n別台寫的\n"), encoding="utf-8")
     _update(paths, env, ulid, data_of(2, tag=7))
+    # #880: make this update legally based on Drive's current session.md (not the recorded v1),
+    # so the test still exercises cleanup distrusting state/published/{ulid}.json.
+    store.mark_update(paths.outbox / ulid, "continue",
+                      md5((_drive_folder(env, ulid) / "session.md").read_bytes()))
 
     assert store.upload_batch(store.Drive(paths), paths) == []
 

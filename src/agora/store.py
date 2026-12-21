@@ -2183,7 +2183,8 @@ def mark_update(folder: Path, kind: str = "", base_md5: str | None = None) -> No
     the callers that decide afterwards.
 
     `base_md5` is the md5 of the Drive `session.md` this version was written over (#695
-    C-6); None means unknown. It only matters for a managed session (publish.py).
+    C-6); None means unknown. Used for stale-base checking on both managed and unmanaged
+    `.update` entries (publish.py, #880).
     """
     folder.mkdir(parents=True, exist_ok=True)
     _write_marker(folder, kind, base_md5)
@@ -3109,6 +3110,7 @@ def _sessions_verdict(drive: Drive) -> str:
 def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
                      manifests: dict, updates: list[str], left: list[str],
                      say, notices, rec, unpaired: set[str],
+                     *, snapshot: dict[str, tuple[str | None, str | None]] | None = None,
                      ) -> tuple[list[str], "_Listing | None", dict[str, str]]:
     """The two checks an update goes through before its copies (#787 C-4, C-13).
 
@@ -3289,12 +3291,12 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             looks = {u: _confirmation_look(drive, u) for u in staying}
         drive.check_deadline()
         again = _Listing()
-        # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
-        # version it was written over, and no other machine may hold its lease. Unmanaged
-        # sessions are not decided here (publish.refuse returns nothing for them).
+        # #695 C-6, #880: before any rescue, purge or copy, a managed update must have a valid
+        # lease and matching base, and an unmanaged update with a known base and valid remote md5
+        # must also pass version_verdict (publish.refuse).
         checked = [(u, looks[u].files) for u in staying
                    if _folder_state(looks[u]) == "alive"]
-        for u, code in publish.refuse(drive, paths, checked, unpaired).items():
+        for u, code in publish.refuse(drive, paths, checked, unpaired, snapshot=snapshot).items():
             say(publish.REFUSAL_WORDS[code].format(u))
             entries.pop(u, None)
             left.append(u)
@@ -3373,12 +3375,12 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             again = _listing_with_md5(drive)
             drive.check_deadline()
         if isinstance(again, dict):
-            # #695 C-6: before any rescue, purge or copy, a managed update must still be on the
-            # version it was written over, and no other machine may hold its lease. Unmanaged
-            # sessions are not decided here (publish.refuse returns nothing for them).
+            # #695 C-6, #880: before any rescue, purge or copy, a managed update must have a valid
+            # lease and matching base, and an unmanaged update with a known base and valid remote md5
+            # must also pass version_verdict (publish.refuse).
             checked = [(u, again.get(u)) for u in updates
                        if u in entries and "session.md" in (again.get(u) or {})]
-            for u, code in publish.refuse(drive, paths, checked, unpaired).items():
+            for u, code in publish.refuse(drive, paths, checked, unpaired, snapshot=snapshot).items():
                 say(publish.REFUSAL_WORDS[code].format(u))
                 entries.pop(u)
                 left.append(u)
@@ -3554,8 +3556,10 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
     # up to `DIRECTED_BATCH_MAX` of them are asked one directed look at a time, above it
     # the round keeps the two whole listings `main` made. The confirmation counts its own
     # entries and may take the other branch (C-2/C-11) - the two are counted separately.
+    snapshot = {u: (entries[u][0], sent_bases[u]) for u in updates}
     updates, again, ids_before = _prepare_updates(drive, paths, entries, documents, manifests,
-                                                 updates, left, say, notices, rec, unpaired)
+                                                 updates, left, say, notices, rec, unpaired,
+                                                 snapshot=snapshot)
 
     # What Drive already has of each entry's segments (only an update was listed above): the
     # rest is cut from the entry's whole raw into this round's batch dir. Segments are

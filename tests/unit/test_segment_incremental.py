@@ -437,6 +437,9 @@ def test_a_second_machines_whole_cut_after_a_regeneration_still_converges(env, p
     maina = main1 + _main(8, 7)
     _put(paths, ulid, maina + b"A", len(maina), lines=2, update=True,
          append_from=store.read_cursor(paths, ulid)["raw_stable"])
+    # #880 C-880-4: keep A's mirror/cursor on b1 while marking the update base unknown (matching B's
+    # own base=None), so this test still exercises segment convergence after B's regeneration.
+    store.mark_update(paths.outbox / ulid, "", None)
     monkeypatch.setenv("AGORA_STATE_DIR", str(paths.state))
     monkeypatch.setenv("AGORA_CACHE_DIR", str(paths.cache))
     assert store.upload_batch(store.Drive(paths), paths) == []

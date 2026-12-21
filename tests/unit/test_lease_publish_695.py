@@ -686,13 +686,23 @@ def test_a_managed_entry_that_changes_while_it_is_read_is_refused_with_8_and_kep
     assert (a.outbox / ulid).is_dir(), "the entry is kept"
 
 
-def test_an_unmanaged_entry_that_changes_while_it_is_read_publishes_as_on_main(world, tmp_path, monkeypatch):
-    """J-24: the same change on an unmanaged session is not refused: it goes up as main does."""
+def test_an_unmanaged_entry_that_changes_while_it_is_read_is_unverified_then_publishes(world, tmp_path, monkeypatch):
+    """Revised J-24 (#880 C-880-6): an unpaired unmanaged entry is unverified (8) and kept,
+    then publishes on the next round once no longer unpaired (with base == remote)."""
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})
     _edit(a, ulid, "不受管也照舊")
+    orig_base = store.update_base(a.outbox / ulid)
+    orig_entry_for_batch = store._entry_for_batch
+    before = _remote_session(world, ulid)
     _swap_marker_during_read(monkeypatch, ulid, "0" * 32)
+    left, refusals, said = _publish(a)
+    assert left == [ulid] and refusals == {ulid: "unverified"}, said
+    assert _remote_session(world, ulid) == before, "nothing was written"
+    assert (a.outbox / ulid).is_dir(), "the entry is kept"
+    monkeypatch.setattr(store, "_entry_for_batch", orig_entry_for_batch)
+    store.mark_update(a.outbox / ulid, store.update_kind(a.outbox / ulid), orig_base)
     left, refusals, said = _publish(a)
     assert left == [] and refusals == {}, said
     assert "不受管也照舊" in _remote_session(world, ulid).decode("utf-8")
