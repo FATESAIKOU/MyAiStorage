@@ -28,6 +28,8 @@ jobs:
         python: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # append-only 檢查要比對 origin/main（#893）
       - name: Install uv
         uses: astral-sh/setup-uv@v10.4.0
         with:
