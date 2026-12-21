@@ -5390,8 +5390,9 @@ def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> by
     A refused `import --session` must leave the mirror alone: its next try takes the mirror's
     session.md as the base it was written over. So: the mirror's own raw if it is there and
     whole; otherwise the segments go to a temporary directory, are checked against the manifest
-    and joined to a temporary file, then read back once. A segment that is gone is a failure (StoreError, no newer manifest
-    is followed); the caller refuses and the next try starts again from the top.
+    and joined to a temporary file, then read back once. A segment that is gone is a failure
+    (StoreError, no newer manifest is followed); the caller refuses and the next try starts
+    again from the top.
     `StoreError.rclone_returncode` carries the rclone status of a failed download (not
     `returncode`, which `classify` reads); `StoreError.segments_gone` says the download
     failed because Drive no longer has the segments - not an offline remote.
