@@ -69,7 +69,7 @@ def run(paths: store.Paths, *, deadline) -> Result:
     held, error = None, None
     try:
         held = cache.wait_upload_lock(paths, drive, deadline)
-        background.run(paths, deadline=deadline, lock=held)
+        background.run(paths, deadline=deadline, lock=held, include_parked=True)
     except store.RemoteStop:
         raise
     except store.StoreError as e:
