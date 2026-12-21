@@ -34,6 +34,7 @@
 | `show_remote.py`（#744） | 143 | `show session <id> --remote`（自 `cli.py` 抽出；不 import `cli`） |
 | `outbox_status.py`（#744 PR-D） | 271 | `agora outbox status [--json]`：純讀的 outbox 快照（不連網、不取鎖、不寫檔） |
 | `outbox_errors.py`（#744 PR-D，葉） | 77 | `outbox-errors.json` 格式的唯一定義（`read`／`write`；寫入者是上傳路徑的 `publish_results.ResultRecorder`） |
+| `outbox_parked.py`（#880 PR-3，葉，設計 v4、未實作） | 約 80 | `<state>/outbox-parked.json` 格式的唯一定義（`read`／`write`，比照 `outbox_errors`；寫入者是 `store.upload_batch`） |
 | `session_writeback.py`（#826，設計 v3、未實作） | 約 250～400 | `import --session` 的寫前判斷：`check_target`（接續紀錄、本機前提、基底快照、經 `lease.Leases.held` 的一次定向查）、`check_lineage`（來源關係、變少）、`recheck`（鎖內重比快照，O 剛送完時改基底）；回傳 `Target`（含寫入基底）或拒絕（code／exit／marker）；不匯出、不 stage、不上傳、不取鎖、不接手租約 |
 | `agents/base.py` | 334 | agent 介面（`Agent` Protocol、`Exported`、`Launch`、`AgentError`、`env_seconds`…） |
 | `agents/claude.py` | 1222 | Claude Code adapter：找檔、session 解析（turns／標題／`_Facts`）、一趟式匯出 `_stream_raw`、啟動、還原 |
@@ -117,6 +118,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 - **push 全推（#874，設計 v1.2，已實作，待合併）**：`agora push session --all`，stdout `{"remaining": n}`，結束碼 0／1／2／3／7／8／11／12／13／143（見設計 §3.3）；capability `cli.push_all_flag`；新模組 `drain`（`run`、`remaining`、`exit_after`）。
 - **push 期限（#777）**：環境變數 `AGORA_PUSH_DEADLINE_SECONDS`（前景 push 的總期限，預設 240 秒、最大 86400 秒，到期 exit 11）與 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS`（每次 rclone 呼叫的上限，有限正數；無效值 exit 1）。`agora capabilities` 的 version 是 12，公布 `push_deadline_env`、`rclone_call_timeout_env`。
 - **import 寫回既有 session（#826，設計 v3、未實作；D-69）**：`agora import session --external-session-id <E> --agent <a> --session <S>`；寫前拒絕（stdout 空、不寫、不新建）回 1（`agora-writeback-refused`＋JSON code）／4／7／8／14，寫後（stdout `agora:<S>`）回 0／3／7／8，沿用既有 marker；`store.stage` 多一個關鍵字 `base=`；`lease.Leases.held`、`publish.base_snapshot` 新公開；capability `cli.import_session_flag`。另案 `AGORA_LEASE_HOST`（capability `lease_host_env`／`lease_host_env_name`）。
+- **#880 outbox 更新的版本比對（設計 v4、未實作）**：`publish.version_verdict(local, remote, recorded) -> None | "stale-base"`（純函式；`refuse_mirror` 與 `refuse` 共用）；`publish.refuse(..., snapshot=None, remotes=None)` 兩個選用參數；PR-3：`store.parked_ulids(paths)`、`background.run(..., include_parked=False)`／`_waiting(paths, include_parked=False)`（`drain.run` 傳 `True`）。exit 碼、marker、JSON、`agora outbox status` 輸出不變。
 - **store**：`Paths`、`StoreError`、`Drive`（`folder_id`、`list_sessions` …）、`Index`、`stage`、`remember`、`index_pending`、`upload_batch`、`push_outbox`、`kick_uploader`、`hold_upload_lock`、`sync`。不變式見 decisions D-1～D-7。`Index` 的「雲端沒有」標記只有增量的 `add_missing(ulids)`／`unmark_missing(ulids)`（#600 起沒有 `mark_missing`，沒有清空整張 `cloud_missing` 的入口）；讀仍是 `cloud_has`、`missing_in_cloud`。`Drive.list_one(ulid, *, timeout=None)`。見下面「agora sync 的缺失確認」。（#602，PR #606）`seen_current(paths, index, ulid, drive=None, *, warn=warn) -> dict | None`、`Index.row(ulid)` 與唯讀的 `Drive.known_root() -> str | None`，見「agora continue 的開啟單查」。（#824，已實作，D-824-1～6）`refresh_one(paths, index, ulid, *, deadline=None) -> RefreshState`（寫回前對一個 session 做一次定向查，只在雲端較新時下載那一個 session.md；本機有未送出的寫入時不查、不建 `Drive`、不動 mirror）與 `local_write_pending(paths, ulid) -> bool`（`seen_current` 抽出的本機判斷，純重構）；`cli._presync(paths, ids)` 的職責改為對每個 id 呼叫 `refresh_one`、印說明行、把 `RemoteStop` 轉成 exit 11／12，不再呼叫 `store.sync`（`_sync_for` 仍給讀取類指令用）。
 - **continue 的子行程協議**（在 continue_shell）：stdin 送一份 JSON 狀態，stdout 回一份 JSON payload；round 的 payload 必含 `ROUND_DIFF_KEYS`；load 的錯誤用 `{"err": {"kind", "text"}}` 回報；RemoteStop（DeadlineExceeded／RateLimited）另帶可省略的 `stop` 物件（#896，`continue_shell.child_error` ↔ `_raise_child_error`）。
 
@@ -382,6 +384,10 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 ## #695 跨機 session 租約（設計提案）
 
 本人接受 best_effort，PM J-695-1～13 提議發布前定向檢查已有租約的 session；`upload_batch`／`push_mirror` 以函式內 import 接入 `lease.py`，沿用本機寫鎖和 outbox。受管更新比對既有 md5，無租約走既有路徑，離線依本機曾見記號分流。無原子保證；同身分重用、不同身分共用 outbox、租約釋放後舊 outbox 仍可覆寫，與 MLP 現行 C-5／C-26 不等價，接線前須協調。新 session 先租約未支援；完整契約、反例、測試與回退見 `docs/design-notes/695-cross-machine-lease.md`、D-62；尚未實作，待非作者審查。
+
+## #880 unmanaged outbox 更新的 stale-base 守門與停止重試（設計 v4，PR-1～PR-3）
+
+`publish.refuse` 對 unmanaged `.update` 條目以條目 `base_md5` 比對雲端 md5（共用 `publish.version_verdict`，不用索引）；被拒（`stale-base`）的條目停放在 `outbox-parked.json`，背景上傳器與 `kick_uploader` 不再重試，前景 `push`／`push --all` 重新評估。依賴：`publish → lease → store`（不變）；新葉 `outbox_parked`（只依賴標準庫），`store`、`background` 依賴它，無環。細節與決策見 `docs/design-notes/880-outbox-stale-base.md`、D-880-1。
 
 ## #738 session 記憶層 `memrecall`（已實作：PR-1～PR-3b、PR-4 技能；#833 索引範圍）
 
