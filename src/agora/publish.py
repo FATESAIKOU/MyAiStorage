@@ -116,6 +116,17 @@ def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict |
     return refused
 
 
+def version_verdict(local_md5: str | None, remote_md5: str, recorded: str | None) -> str | None:
+    """Return None to allow overwriting `remote_md5`, or "stale-base" to refuse (#880).
+
+    Shared by mirror push (#800) and outbox updates (#880). Callers must ensure `remote_md5` is
+    a valid 32-char lowercase hex md5, and handle unknown/corrupt base rules themselves.
+    """
+    if local_md5 == remote_md5 or recorded == remote_md5:
+        return None
+    return "stale-base"
+
+
 def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5: str,
                   listed: dict | None = None, *,
                   base: tuple | None = None,
@@ -152,9 +163,8 @@ def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5:
         REFUSED[ulid] = "unverified"
         raise _Refusal("unverified", _UNKNOWN_MSG)
 
-    if mirror_md5 == remote_md5:
-        return
-    if base is not None and base[0] == "row" and base[1] == remote_md5:
+    recorded = base[1] if (base is not None and base[0] == "row") else None
+    if version_verdict(mirror_md5, remote_md5, recorded) is None:
         return
     if base is not None and base[0] == "error":
         REFUSED[ulid] = "unverified"
