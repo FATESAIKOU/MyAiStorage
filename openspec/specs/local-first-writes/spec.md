@@ -125,18 +125,24 @@ import、continue、merge、edit MUST 在把 Session 存進本機（鏡像與 ou
 
 ### Requirement: 一批只連固定幾次 Drive
 
-背景上傳一批 Session 時，不論幾個，MUST 只用固定幾次 rclone：
+背景上傳一批 Session 時，MUST 只用固定幾次 rclone；**例外是「小批次」那兩支（任一階段要問 Drive 的筆數不超過 16）：確認 ≤16 筆時第 3 步 MUST 逐筆定向查詢；送出前（有更新時）≤16 筆時 MUST 逐筆定向查詢。這兩支的次數與筆數成線性，上界見下面「更新路徑」那一段（managed 的更新是 `3U＋N＋5`，U＝這一輪的更新筆數、N＝要確認的筆數、U ≤ N ≤ 16，最壞 69 次；unmanaged 是 `2U＋N＋5`，最壞 53 次）。這一輪要確認的 Session 不超過 16 筆時，第 3 步（確認）MUST 逐筆定向查詢；超過 16 筆時，MUST 一次整庫列檔**（2026-12-16 本人裁定：確認段的分岔）；送出前那一段只看這一輪的更新筆數：不超過 16 筆時 MUST 逐筆定向查詢（PR-3），超過 16 筆時 MUST 用 `main` 的兩次整庫列檔：
 
 1. 一次上傳這一輪要送的段：對每一個分段 Session，比對它的 manifest 與 listing，只把 Drive 還沒有的段（這一版新產生的、或要補回的基準段）**從本機的整份原始檔按 manifest 的 `size` 切進本輪的 batch dir**，一次 `copy --files-from` 送出；送出前 MUST 把這些檔案的 mtime 設成現在（寬限期看的是上傳時間，不是切出時間）。整份 raw MUST NOT 上傳；
 2. 段那一次成功之後，一次上傳全部的 `session.md`。段那一次沒有成功時，這一輪 MUST NOT 傳任何 `session.md`，整批留到下一輪；
-3. 一次列檔，驗 md5；分段的一併驗 manifest 裡的每一個段，並帶「這個 ULID 的資料夾 ID」，與送出前相同才算沒被刪（「被別台刪掉」的兩種證據）；**送出前取 ID 與確認用的 listing 若都沒有目錄 ID，MUST 各補一次 `lsjson gdrive:sessions --dirs-only`；送出前補不到 MUST NOT 送那一筆更新；確認時補不到 MUST NOT 當成成功（留在 outbox）**；判定「被別台刪掉」之前 MUST 先對那個 ULID 做一次定向查詢（只有明確的 directory-not-found 才算被刪；失敗或與 listing 矛盾 → 不確定，留在 outbox、不 purge、不另存，見上）；
+3. 確認並驗 md5：**這一輪要確認的 Session 不超過 16 筆時，MUST 逐筆定向查詢（`lsjson gdrive:sessions/<ULID>`，每筆一次）；超過 16 筆時，MUST 一次整庫列檔**；分段的一併驗 manifest 裡的每一個段，並帶「這個 ULID 的資料夾 ID」，與送出前相同才算沒被刪（「被別台刪掉」的兩種證據）；**送出前取 ID 只看這一輪的更新筆數、與第 3 步的確認筆數無關：更新不超過 16 筆時 MUST 用一次 `lsjson gdrive:sessions --dirs-only`；更新超過 16 筆時由送出前那兩次整庫列檔帶，沒有目錄 ID 時 MUST 補一次同樣的呼叫。確認時（有更新時）：逐筆那一支 MUST 用一次上述的 `--dirs-only` 取 `ids_after`；整庫那一支由那份 listing 帶，沒有目錄 ID 時 MUST 補一次同樣的呼叫。送出前補不到 MUST NOT 送那一筆更新；確認時補不到 MUST NOT 當成成功（留在 outbox）**；判定「被別台刪掉」之前 MUST 先對那個 ULID 做一次定向查詢（只有明確的 directory-not-found 才算被刪；失敗或與 listing 矛盾 → 不確定，留在 outbox、不 purge、不另存，見上）；
 4. 有「不在目前與前一版 manifest、且超過寬限期」的舊段時，再一次刪除（`session-sync`「舊段只刪被取代與過期的」）。Drive 上不再有新的整份 `raw-*`，所以沒有「刪掉被取代的舊 raw」這一步；舊 Session 的 `raw-*.json` 也不逐檔刪，它隨 `agora delete` 的整個資料夾 purge 進垃圾桶。
 
 這一批裡有更新既有 id 的項目時，前面 MAY 再多一次列檔（確認那些 id 還在 Drive 上，並取得它們的資料夾 ID；資料夾 ID 併進那幾次列檔，不算新的呼叫；只有 listing 沒帶目錄項時，送出前與確認各多一次 `--dirs-only`——更新路徑的 rclone 次數上限因此從 7 變 9，只有一邊缺是 8）。先段、後 `session.md` 的順序 MUST 保留，因為讀的一方靠 `session.md` 判斷一個版本寫完了。md5 不符的那幾個留在 outbox，其他的照常完成。
 
-#### Scenario: 匯入三個
+**逐筆那一支（任一階段要問的 Session 不超過 16 筆）的次數上界另計，而且與筆數成線性（小批次例外）**：2 次 copy（段、`session.md`；沒有段要送時 1 次）＋ 送出前的定向查詢（每一筆**更新** 2 次：存在檢查與 copy 前狀態；managed 的更新在 `publish.refuse` 的租約 gate 再 1 次 ⇒ 每筆 3 次）＋ 這一輪要確認的筆數 N（每筆一次）＋ 有更新時 2 次一層列表 ＋ 最多 1 次批次刪除；整庫列檔 0 次。**上限分 managed 與 unmanaged 兩種寫**：managed 的回合（本機看過租約，或 Drive 上有租約）是 `3U＋N＋5`（U ≤ N ≤ 16），最壞是 16 筆更新同時確認（U=N=16）的 **69** 次；unmanaged 的回合（每一筆 update 都沒有租約、也沒有 seen 記號）是 `2U＋N＋5`，U=N=16 是 **53** 次。租約那一次 look **就是**同一種定向查詢（同一個 `_directed_look`、同一種 `lsjson gdrive:sessions/<ULID>`），算在「定向查詢」這一項裡，不能說「不計入這個增量」——它不因這一支而新增，但 managed 的回合每一筆更新都在付。沒有 update 的新 session 批次是 `N＋3`（N ≤ 16，最多 19 次）。U=2、N=2 就是 12～13 次（managed）／10～11 次（unmanaged），已經超過上面那組「7／8／9」——**這一支不套用那組固定值**，這是 2026-12-16 為了避開 300 秒級整庫列檔所接受的例外；那組值只適用整庫那一支。**混合回合（更新不超過 16 筆、要確認的超過 16 筆）**：送出前走逐筆、確認走整庫，上限是 `3U＋6`（managed；2 次 copy ＋ 3U 次定向查詢：送出前 2U ＋ 租約 U ＋ 1 次一層列表 ＋ 1 次整庫列檔 ＋ 最多 1 次補查 ＋ 最多 1 次批次刪除；U ≤ 16 時最多 54 次。unmanaged 是 `2U＋6`，最多 38 次）。`push --not-exist-upload` 的整庫列檔與逐筆定向查詢照舊，不受這一支影響。
+
+#### Scenario: 匯入三個（不超過 16 筆）
 - **WHEN** 匯入三個 Session，背景上傳完成
-- **THEN** 背景上傳用了不超過 4 次 rclone
+- **THEN** 背景上傳用了 2 次 copy 與 3 次定向查詢（共 5 次 rclone），沒有整庫列檔；不得用一次整庫列檔代替（那正是這一支要避開的 300 秒級成本）
+
+#### Scenario: 匯入十七個（超過 16 筆，全部是新 Session）
+- **WHEN** 匯入十七個 Session（沒有更新既有的），背景上傳完成
+- **THEN** 背景上傳用了 2 次 copy 與 1 次整庫列檔（共 3 次 rclone），沒有逐筆定向查詢
 
 #### Scenario: 其中一個沒傳好
 - **WHEN** 一批三個裡，有一個的 `session.md` 在 Drive 上的 md5 不符
