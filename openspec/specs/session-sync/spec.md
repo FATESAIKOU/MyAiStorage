@@ -51,7 +51,7 @@
 - **WHEN** X 是 unmanaged、ULID 已列在列表、雲端版本較新或無法驗證，執行 `agora push session agora:X --not-exist-upload`
 - **THEN** 略過 stale／UNKNOWN 檢查、鏡像覆蓋雲端；上傳驗證成功後，索引有對應列時記成這一版、下一次不帶旗標的編輯可放行；索引缺列或讀出錯時不記，下一次不帶旗標的編輯會被拒（exit 7／8），需先備份＋`agora pull`
 
-備註（不是 MUST；#800 已知限制）：stale-base 守門是盡力的本地版本比對，不是 compare-and-swap。以下情形仍不保護：(1) 鏡像被還原成舊版而雲端沒變（與手動編輯不可分）；(2) 比對到上傳之間的競爭（Drive 沒有 compare-and-swap，unmanaged 沒有租約）；(3) 鏡像與索引的檔案交錯（remember 先寫鏡像後寫索引時中止）、相同 md5 的 ABA、索引庫被替換；(4) outbox 更新條目（continue、`import --session` 寫回、背景上傳器）對 unmanaged 的過期 `base_md5` 已由 #880 保護，見下面「unmanaged outbox 更新條目的 stale-base 守門與停放」及其已知限制（停放不設 TTL、`AGORA_UPLOAD=inline` 重送相同內容回 exit 0 等）；(5) 索引重建、缺列時只是偏保守地拒絕；(6) 拒絕之前若背景 `sync` 已用雲端版本覆蓋了鏡像，尚未讀到的本機編輯已不在，備份補救不了（既有行為）。
+備註（不是 MUST；#800 已知限制）：stale-base 守門是盡力的本地版本比對，不是 compare-and-swap。以下情形仍不保護：(1) 鏡像被還原成舊版而雲端沒變（與手動編輯不可分）；(2) 比對到上傳之間的競爭（Drive 沒有 compare-and-swap，unmanaged 沒有租約）；(3) 鏡像與索引的檔案交錯（remember 先寫鏡像後寫索引時中止）、相同 md5 的 ABA、索引庫被替換；(4) outbox 更新條目（continue、`import --session` 寫回、背景上傳器）對 unmanaged 的過期 `base_md5` 已部分由 #880 處理（`base_md5` 未知或雲端 md5 不可用時仍放行，見下面「unmanaged outbox 更新條目的 stale-base 守門與停放」及其已知限制）；(5) 索引重建、缺列時只是偏保守地拒絕；(6) 拒絕之前若背景 `sync` 已用雲端版本覆蓋了鏡像，尚未讀到的本機編輯已不在，備份補救不了（既有行為）。
 
 #### Scenario: 不傳多餘的檔
 - **WHEN** 本機的鏡像裡有舊的原始檔、`*.partial`、`.DS_Store`
@@ -84,7 +84,7 @@
 - **跳過自動重試**：`store.kick_uploader`、`background._waiting`（預設 `include_parked=False`）與 `cli._periodic_write` 跳過停放條目；只剩停放條目時背景上傳器不跑任何一輪（零 Drive 呼叫）；混合其他條目時 `background.run` MUST 以獨立參數 `exclude` 排除停放條目（`selected` 維持 `None`，不影響名稱不合 `_ULID_NAME` 的壞資料夾隔離）；背景上傳結束與限流訊息的「剩下 N 筆」仍計入停放條目。
 - **解除與明確重送**：條目內容 md5 或 `base_md5` 改變（重新 `stage`）即自動解除；仍 `stale-base` 則以新快照重新停放。`agora push session <id>`（`cache.push` 以 `selected` 點名、不過濾停放）重新評估點名到的條目；`agora push session --all`（`drain.run` 傳 `include_parked=True`）重新評估全部條目。仍 `stale-base` 時 exit 7、列保留且 `at` 更新；雲端回到 base 後送出並移除列。
 - **窄 GC 移除**：`finally` 更新時 MUST 只移除 (1) `outbox_folders` 找不到的孤兒列，以及 (2) 在本輪 `started_with` 內且終態為 `sent`／`quarantined`／`rescued`（`ResultRecorder.terminal()`）或本輪被其他拒絕碼拒絕（`!= "stale-base"`）的列；不在 `started_with` 內、暫時失敗或 `RemoteStop` 中途例外而無終態事件的列 MUST 保留。
-- **不改既有輸出與保護**：`store.waiting_ulids`（`sync` guard 與提醒）、`agora outbox status` 的欄位與值、exit 碼、marker、JSON、`publish-results.jsonl`、`upload.log` 與 `outbox-errors.json` MUST 維持不變（停放條目在 `outbox status` 維持 `stage: lease-refused`、`last_error.kind: lease-conflict`）。
+- **不改既有輸出與保護**：`store.waiting_ulids`（`sync` guard 與提醒）、`agora outbox status` 的欄位與值、exit 碼、marker、JSON、`publish-results.jsonl`、`upload.log` 與 `outbox-errors.json` MUST 維持不變（在 `publish-results` 還留著該條目的拒絕列時，停放條目在 `outbox status` 維持 `stage: lease-refused`、`last_error.kind: lease-conflict`）。
 
 #### Scenario: unmanaged outbox 更新條目的 base 已過期
 - **WHEN** X 是 unmanaged，本機拉到 V1 後，別台把雲端 `session.md` 改成 V2'，本機經 `continue`、`import --session` 或背景上傳器送出 `base_md5` 為 V1 的 `.update` 條目
@@ -120,9 +120,9 @@
 
 #### Scenario: outbox status 與 waiting_ulids 不變
 - **WHEN** A 已停放且仍在 outbox
-- **THEN** `store.waiting_ulids` 仍含 A（`sync` 不覆蓋鏡像、提醒仍計數）；`agora outbox status --json` 欄位與停放前相同，A 維持 `stage: "lease-refused"`、`last_error.kind: "lease-conflict"`
+- **THEN** `store.waiting_ulids` 仍含 A（`sync` 不覆蓋鏡像、提醒仍計數）；`agora outbox status --json` 欄位與停放前相同，在 `publish-results` 還留著 A 的拒絕列時，A 維持 `stage: "lease-refused"`、`last_error.kind: "lease-conflict"`
 
-備註（不是 MUST；#880 已知限制）：(1) `base_md5` 是 `stage` 當下鏡像的 md5，不是這次編輯實際讀過的內容：若 `sync` 先把鏡像更新到新版才 `stage`，`base_md5` 會等於雲端而放行（只保護上次 `sync` 到發布之間的窗口）；(2) `base_md5` 未知（舊格式／毀損標記／這台沒拉過）與雲端 md5 非合法 hex 維持放行；(3) 最後一次列表／快照與上傳複製之間仍有 TOCTOU（Drive 沒有 compare-and-swap）；(4) 手動編輯鏡像後又走 outbox 更新可能因 `base_md5` 不等於雲端而被偏保守拒絕；(5) 拒絕後採保留 outbox（A 案），目前沒有現成的 rebase／丟棄指令，停放期間需從 `agora outbox status`（`lease-refused`）查看或手動另存後移除；(6) unmanaged 的 `unpaired` 改為 `unverified` 擋一輪（偏保守，下一輪重試、不停放）；(7) `outbox-parked.json` 不設 TTL：雲端自行回到 base 時需靠重新 `stage` 或前景 `push` 才送出，狀態目錄重建時停放檔清空、退回重試行為而不丟資料；(8) `AGORA_UPLOAD=inline` 對已停放條目重新 `stage` 出相同 md5 與 `base_md5` 時，列仍符合停放、`background.start` 回 `FINISHED`、前景 exit 0 且不印 marker，但條目仍在 outbox、`agora outbox status` 仍是 `lease-refused`（設計 §8-9、J-880-7；要當場 exit 7 需用 `agora push session <id>`）；(9) 條目改了又改回相同 md5 與 `base_md5` 時仍算停放，需靠前景 `push` 重新評估；(10) 外部自動化對「靜默覆蓋變成 exit 7」的重試行為未在本次文件同步驗證。
+備註（不是 MUST；#880 已知限制）：(1) `base_md5` 是 `stage` 當下鏡像的 md5，不是這次編輯實際讀過的內容：若 `sync` 先把鏡像更新到新版才 `stage`，`base_md5` 會等於雲端而放行（只保護上次 `sync` 到發布之間的窗口）；(2) `base_md5` 未知（舊格式／毀損標記／這台沒拉過）與雲端 md5 非合法 hex 維持放行；(3) 最後一次列表／快照與上傳複製之間仍有 TOCTOU（Drive 沒有 compare-and-swap）；(4) 手動編輯鏡像後又走 outbox 更新可能因 `base_md5` 不等於雲端而被偏保守拒絕；(5) 拒絕後採保留 outbox（A 案），目前沒有現成的 rebase／丟棄指令，停放期間需從 `agora outbox status`（`lease-refused`）查看或手動另存後移除；(6) unmanaged 的 `unpaired` 改為 `unverified` 擋一輪（偏保守，下一輪重試、不停放）；(7) `outbox-parked.json` 不設 TTL：雲端自行回到 base 時需靠重新 `stage` 或前景 `push` 才送出，狀態目錄重建時停放檔清空、退回重試行為而不丟資料；(8) `AGORA_UPLOAD=inline` 對已停放條目重新 `stage` 出相同 md5 與 `base_md5` 時，列仍符合停放、`background.start` 回 `FINISHED`、前景 exit 0 且不印 marker，但條目仍在 outbox、`agora outbox status` 仍是 `lease-refused`（設計 §8-9、J-880-7；要當場 exit 7 需用 `agora push session <id>`）；(9) 條目改了又改回相同 md5 與 `base_md5` 時仍算停放，需靠前景 `push` 重新評估；(10) 外部自動化對「靜默覆蓋變成 exit 7」的重試行為未在本次文件同步驗證；(11) `outbox status` 只讀 `publish-results.jsonl` 與單一代轉檔 `.1`（`roll_if_large` 只保留一代），停放條目不在後續輪次的 `started_with` 內、不再補寫拒絕列，多次轉檔後該列會消失，狀態可能退回 `staged`／`unknown`（由讀碼推得，未實跑）；(12) 其他直接呼叫 `background.start` 的地方（例如 `cli.py` 的 `outbox_count` 判斷、`_uploaded` 與 `_wait_target_settled`）不經 `kick_uploader`，只剩停放條目時可能多啟動一次背景程序，但該輪對停放條目零 Drive 呼叫。
 
 ### Requirement: 雲端沒有的 Session 保留在本機並標記
 同步時，**只有在這次列檔完整成功**時，本機有、列檔沒有、而且不在 outbox、也不是**正在接續中**（`pending/<ULID>.json` 的鎖有人拿著；只是留下來、沒有人拿鎖的記錄不算）的 Session，經直接查詢確認雲端沒有後 MUST 被標成「雲端沒有」，鏡像與索引 MUST 保留。列檔失敗、離線或 Drive 上沒有 `sessions/` 時，MUST NOT 新增或清除任何標記。雲端又出現時，下一次同步 MUST 清除標記。還在 outbox 的 MUST 顯示為「未上傳」，不算雲端沒有。已標記但本輪不再是候選（進了 outbox、正在接續或在刪除佇列）的 Session MUST 在任何直接查詢之前清除標記；已標記且仍是候選的 MUST NOT 重問。

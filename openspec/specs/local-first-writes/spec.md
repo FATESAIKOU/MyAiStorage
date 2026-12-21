@@ -26,7 +26,7 @@ import、continue、merge、edit MUST 在把 Session 存進本機（鏡像與 ou
 - 指令開頭的同步遇到正在跑的上傳時，MUST 跳過 outbox，交給正在跑的那一個，提醒的說法是「背景上傳中，N 筆」，不是「沒上傳成功」；
 - `push session <id>…` MUST 等到它給的那幾個 Session 都離開 outbox、Drive 上的 md5 也對了才結束：有上傳在跑時就等（不設逾時，每 10 秒在 stderr 說一次還在等，Ctrl-C 可以中斷），沒有的話自己送。
 
-背景程序開始之後才存進 outbox 的 Session，MUST 在它結束前一併傳完，或由它結束時接著啟動的下一輪傳完，不能留到「下一個指令」。背景上傳失敗時，Session MUST 留在 outbox。下一個會連 Drive 的指令 MUST **啟動背景**再試，而不是在前景上傳，並提醒還有幾個沒上傳（例外：被 `stale-base` 拒絕且條目未變而停放的項目不再由背景自動重試，見 `session-sync`「unmanaged outbox 更新條目的 stale-base 守門與停放」）。只有 `push` 在前景送。
+背景程序開始之後才存進 outbox 的 Session，MUST 在它結束前一併傳完，或由它結束時接著啟動的下一輪傳完，不能留到「下一個指令」。背景上傳失敗時，Session MUST 留在 outbox。下一個會連 Drive 的指令 MUST **啟動背景**再試，而不是在前景上傳，並提醒還有幾個沒上傳（例外：被 `stale-base` 拒絕且條目未變而停放的項目不再由背景自動重試；停放條目由 `agora push session <id>`／`push --all` 重新評估，見 `session-sync`「unmanaged outbox 更新條目的 stale-base 守門與停放」）。只有 `push` 在前景送。
 
 寫回既有 id 之前的雲端檢查（continue 開始前與結束時、edit 存檔前）照 `session-sync` 的規定，仍然在前景做。
 
