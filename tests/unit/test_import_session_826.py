@@ -828,6 +828,20 @@ def test_t1_a_whole_raw_md5_that_does_not_match_the_header_is_8(w, monkeypatch):
     _scratch_is_empty(w)
 
 
+def test_t1_a_whole_raw_whose_joined_size_does_not_match_the_header_is_refused(w):
+    hdr = _no_mirror_raw(w)                 # the header's md5 is the joined content's md5: only the size is off
+
+    def sizes_off(raw):                     # the manifest sums to `raw["size"]`, so `_manifest_ok` still holds
+        raw["segments"][0]["size"] += 1
+        raw["size"] += 1
+
+    before = tree(w.paths.mirror)
+    with pytest.raises(store.StoreError, match="接起來 md5／大小"):
+        store.read_raw_readonly(w.paths, store.Drive(w.paths), w.S, _tampered(hdr, sizes_off))
+    assert tree(w.paths.mirror) == before
+    _scratch_is_empty(w)
+
+
 @pytest.mark.parametrize("bad", ["../x", "ABS", "sub/seg-0001-0001-aaaaaaaaaaaa.part", "session.md", ".hidden"])
 @pytest.mark.parametrize("layer", ["raw-kind-gate", "name-check-at-the-read"])
 def test_t2_an_illegal_segment_name_is_refused_before_any_file_is_read(w, monkeypatch, bad, layer):

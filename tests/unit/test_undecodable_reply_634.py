@@ -164,7 +164,7 @@ def test_t3_c3_rc3_with_undecodable_stderr_is_a_failed_look_not_gone(env, tmp_pa
     _reply_bytes(tmp_path, monkeypatch, b"", match=f"lsjson gdrive:sessions/{ulid}", err=b"\xff", rc=3)
     drive = store.Drive(store.Paths.from_env())
     look = store._directed_look(drive, ulid)
-    assert look.there is None and store._folder_state(look) == "failed"
+    assert look.there is None and store.folder_state(look) == "failed"
     assert look.error is not None and look.error.returncode is None
     assert str(look.error) == MSG and "directory not found" not in str(look.error)
     with pytest.raises(store.StoreError) as got:
@@ -179,14 +179,14 @@ def test_t4_c2_a_readable_failure_is_still_gone_and_keeps_its_rc(env, tmp_path, 
     _reply_bytes(tmp_path, monkeypatch, b"", match=f"lsjson gdrive:sessions/{gone}",
                  err=b"error listing: directory not found", rc=3)
     look = store._directed_look(store.Drive(store.Paths.from_env()), gone)
-    assert store._folder_state(look) == "gone"
+    assert store.folder_state(look) == "gone"
     assert look.error is not None and look.error.returncode == 3
 
     other = "01GXX0000000000000000RC1OK"
     _reply_bytes(tmp_path, monkeypatch, b"", match=f"lsjson gdrive:sessions/{other}",
                  err=b"boom", rc=1, name="rclone-bytes-rc1")
     look = store._directed_look(store.Drive(store.Paths.from_env()), other)
-    assert store._folder_state(look) == "failed"
+    assert store.folder_state(look) == "failed"
     assert look.error is not None and look.error.returncode == 1
 
 

@@ -112,13 +112,13 @@ def test_list_one_config_errors_are_not_unreadable_output():
 @pytest.mark.parametrize("output", UNREADABLE, ids=[repr(o)[:40] for o in UNREADABLE])
 def test_directed_look_unreadable_is_failed(monkeypatch, output):
     look = store._directed_look(_drive_with_output(monkeypatch, output), "01ABC")
-    assert store._folder_state(look) == "failed"
+    assert store.folder_state(look) == "failed"
     assert look.there is None
 
 
 def test_directed_look_empty_output_is_empty_not_failed(monkeypatch):
     look = store._directed_look(_drive_with_output(monkeypatch, ""), "01ABC")
-    assert store._folder_state(look) == "empty"
+    assert store.folder_state(look) == "empty"
 
 
 # --- C-6: one unreadable look does not stall the sync round -------------------------------------

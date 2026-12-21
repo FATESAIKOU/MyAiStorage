@@ -1040,9 +1040,7 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                 f"agora:{existing[0]}；不會原地更新它，也不會分支。要重新匯入成新的 Session 請用 "
                 f"agora import … --as-new；舊的留著（閱讀版可讀）或自己 delete")
         unchanged = (h.agora_of(old).get("raw") or {}).get("md5") == new_md5
-        tagged = dict(old)
-        h.add_tags_to_header(tagged, add_tags)
-        if unchanged and not updates and tagged == old:
+        if session_writeback.is_noop(old, exported, updates, add_tags):
             print(f"agora:{existing[0]}")
             return 0
         if unchanged or not _branched(index, existing[0]):

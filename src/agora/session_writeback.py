@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from typing import Literal
 
 from agora import header as h
 from agora import lease, publish, store
@@ -36,7 +37,7 @@ class Refusal:
     its marker line (`agora-deadline` / `agora-rate-limited`, `remote_exit`'s).
     """
     exit: int
-    kind: str
+    kind: Literal["writeback", "lease", "remote-miss", "locked"]
     code: str | None
     message: str
     offline_rc: int | None = None
