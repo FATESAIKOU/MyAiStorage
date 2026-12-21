@@ -29,13 +29,29 @@
 
 ### Requirement: push 只寫回該寫的檔案
 
-`agora push session <agora id>…` MUST 先送出 outbox，再把每個給的、雲端還在的 Session 的 `session.md` 與它的原始檔寫回 Drive，同名覆蓋。**分段儲存的 Session，原始檔是 `agora.raw.segments` 列出的每一個段**：本機缺的段 MUST 用本機的整份原始檔按 manifest 的 `size` 切出來再傳；MUST NOT 上傳不在這份 manifest 裡的分段、MUST NOT 上傳整份 raw。**本機沒有整份原始檔、而且 Drive 上缺段時 MUST 拒絕這一個（exit 非 0），MUST NOT 只傳 `session.md` 讓 manifest 指到不存在的段。** 從鏡像送出時，Drive 上多出來的檔不刪；從 outbox 送出時（批次上傳），依「舊段只刪被取代與過期」規則該清的 `seg-*` 會被刪掉，其餘多出來的檔仍然不刪。本機沒有那個原始檔、但 Drive 上已經有完整的原始檔（或完整的段）時，只傳 `session.md`；Drive 上不完整時拒絕這一個。舊的原始檔、下載到一半的檔、以 `.` 開頭的檔 MUST NOT 被上傳。不是 `chunks/1` 的 Session MUST 拒絕 push 它的 raw（只傳 `session.md` 也不行：那會讓 manifest 不存在），並說明沒有原地轉存、要重匯請用 `agora import … --as-new`。
+`agora push session <agora id>…` MUST 先送出 outbox，再把每個給的、雲端還在的 Session 的 `session.md` 與它的原始檔寫回 Drive，同名覆蓋（**例外：unmanaged 的 Session，雲端 `session.md` 的 md5 與本機鏡像不同、而且不等於本機索引上次記錄的版本時 MUST NOT 覆寫**，見下面「unmanaged 的 stale-base 守門」）。**分段儲存的 Session，原始檔是 `agora.raw.segments` 列出的每一個段**：本機缺的段 MUST 用本機的整份原始檔按 manifest 的 `size` 切出來再傳；MUST NOT 上傳不在這份 manifest 裡的分段、MUST NOT 上傳整份 raw。**本機沒有整份原始檔、而且 Drive 上缺段時 MUST 拒絕這一個（exit 非 0），MUST NOT 只傳 `session.md` 讓 manifest 指到不存在的段。** 從鏡像送出時，Drive 上多出來的檔不刪；從 outbox 送出時（批次上傳），依「舊段只刪被取代與過期」規則該清的 `seg-*` 會被刪掉，其餘多出來的檔仍然不刪。本機沒有那個原始檔、但 Drive 上已經有完整的原始檔（或完整的段）時，只傳 `session.md`；Drive 上不完整時拒絕這一個。舊的原始檔、下載到一半的檔、以 `.` 開頭的檔 MUST NOT 被上傳。不是 `chunks/1` 的 Session MUST 拒絕 push 它的 raw（只傳 `session.md` 也不行：那會讓 manifest 不存在），並說明沒有原地轉存、要重匯請用 `agora import … --as-new`。
+
+**unmanaged 的 stale-base 守門（#800）：** 對 unmanaged（沒有 `lease.json`）Session 的 `agora push session <id>`（鏡像 push），MUST 先比對雲端 `session.md` 的 md5：雲端 md5 與鏡像相同、或等於本機索引上次記錄的版本時放行；雲端 md5 與鏡像不同、也不等於索引記錄（含索引缺列）時 MUST 拒絕這一個（exit 7，`code: stale-base`），拒絕當下 MUST 先把守門用的快照備份到 `<state>/push-rejected/` 再請使用者 `agora pull`（備份寫入失敗不改變 exit 碼，仍是 7，但訊息要說明沒有備份）；雲端 md5 不可用（缺檔、缺 hash、列表不完整、查詢不到），或雲端 md5 與鏡像不同、而索引讀出錯（檔存在但開不了、busy、損毀、schema 不符）時 MUST 拒絕這一個（exit 8，`code: unverified`），不上傳。managed Session 照租約規則，不走這個比對。`--not-exist-upload` 對 unmanaged、ULID 已列在列表的鏡像 push 另有「略過本檢查、直接覆蓋」的語意：使用者承擔蓋掉雲端版本的風險（含雲端其實有較新或有效的 `session.md`）；對空資料夾與「ULID 不在列表」，旗標仍只走既有的復活規則。多個 id 同輪被拒時 exit 8 優先於 7。
 
 `agora push session --all`（#874）是唯一不給 id 的 push：MUST 在期限內等上傳鎖、把本機 outbox 與待移垃圾桶的佇列全部送完；stdout MUST 恰好一行 `{"remaining": n}`（`n` 含 outbox、佇列、中斷的接續與 `.bad`；數不出來是 `null`），結束碼 MUST 滿足「0 若且唯若 `remaining` 是 0」（輸入錯的 exit 1 除外）。細節見 README 的「push session --all」。
 
 #### Scenario: 覆蓋雲端的版本
-- **WHEN** 本機改過某個 Session 的 `session.md`，執行 `agora push session agora:X`
+- **WHEN** 本機改過某個 Session 的 `session.md`（雲端自本機上次記錄後沒有變），執行 `agora push session agora:X`
 - **THEN** Drive 上的 `session.md` 變成本機的版本
+
+#### Scenario: unmanaged 的雲端版本較新
+- **WHEN** X 是 unmanaged，別台已把雲端 `session.md` 改成新版（md5 不同於鏡像與索引記錄），本機執行 `agora push session agora:X`
+- **THEN** exit 7（`stale-base`）、雲端不動、鏡像已備份到 `<state>/push-rejected/`，並提示先 `agora pull`
+
+#### Scenario: unmanaged 的雲端 md5 不可用
+- **WHEN** X 是 unmanaged，雲端 `session.md` 缺檔或列表沒有它的 md5（或雲端 md5 與鏡像不同、且本機索引檔存在但讀不出來；雲端 md5 與鏡像相同時索引錯誤不產生新拒絕），執行 `agora push session agora:X`
+- **THEN** exit 8（`unverified`）、不上傳
+
+#### Scenario: 旗標明確覆寫
+- **WHEN** X 是 unmanaged、ULID 已列在列表、雲端版本較新或無法驗證，執行 `agora push session agora:X --not-exist-upload`
+- **THEN** 略過 stale／UNKNOWN 檢查、鏡像覆蓋雲端；上傳驗證成功後，索引有對應列時記成這一版、下一次不帶旗標的編輯可放行；索引缺列或讀出錯時不記，下一次不帶旗標的編輯會被拒（exit 7／8），需先備份＋`agora pull`
+
+備註（不是 MUST；#800 已知限制）：stale-base 守門是盡力的本地版本比對，不是 compare-and-swap。以下情形仍不保護：(1) 鏡像被還原成舊版而雲端沒變（與手動編輯不可分）；(2) 比對到上傳之間的競爭（Drive 沒有 compare-and-swap，unmanaged 沒有租約）；(3) 鏡像與索引的檔案交錯（remember 先寫鏡像後寫索引時中止）、相同 md5 的 ABA、索引庫被替換；(4) outbox 更新條目（continue、`import --session` 寫回、背景上傳器）對 unmanaged 的過期 `base_md5`（另單追蹤）；(5) 索引重建、缺列時只是偏保守地拒絕；(6) 拒絕之前若背景 `sync` 已用雲端版本覆蓋了鏡像，尚未讀到的本機編輯已不在，備份補救不了（既有行為）。
 
 #### Scenario: 不傳多餘的檔
 - **WHEN** 本機的鏡像裡有舊的原始檔、`*.partial`、`.DS_Store`
