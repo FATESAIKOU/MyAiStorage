@@ -3546,8 +3546,8 @@ def _flush_parked(paths: Paths, park: _ParkCollector, rec) -> None:
     Never raises: a failure is one warning per process, and publishing stays as it is.
     """
     global _warned_parked
+    from agora import outbox_parked
     try:
-        from agora import outbox_parked
         status, old = outbox_parked.read(paths.state)
         terminal = rec.terminal()
         folders = outbox_folders(paths)
@@ -3576,7 +3576,7 @@ def _flush_parked(paths: Paths, park: _ParkCollector, rec) -> None:
             keep[u] = {"md5": md5, "base": base, "remote": remote, "at": at}
         if keep != old or status == "invalid":
             outbox_parked.write(paths.state, keep)
-    except Exception as e:                      # noqa: BLE001 - a side channel must not break a publish
+    except (OSError, ValueError) as e:
         if not _warned_parked:
             _warned_parked = True
             warn(f"outbox 停放記錄寫不進 {outbox_parked.FILE}（不影響發佈）：{e}")
@@ -4108,7 +4108,8 @@ def push_outbox(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *,
     `warn` is where the per-entry failures go when a caller wants its own sink -
     the interactive mode's waiting window, which does not see our stderr (review L5).
     """
-    return upload_batch(drive, paths, warn=warn, notices=notices, selected=selected, exclude=exclude)
+    kw = {"exclude": exclude} if exclude else {}
+    return upload_batch(drive, paths, warn=warn, notices=notices, selected=selected, **kw)
 
 
 def bad_count(paths: Paths) -> int:

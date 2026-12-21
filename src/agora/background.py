@@ -91,18 +91,7 @@ def uploader_owner(paths: store.Paths) -> str | None:
     return found[0] if found else None
 
 
-def _waiting(paths: store.Paths, include_parked: bool = False) -> set[tuple[str, str | None]]:
-    """What is left, as versions: each entry with the md5 of what we would send.
-
-    Comparing ULIDs is not enough (review P2): a session edited while we were sending it
-    stays in the outbox under the same ULID, so "the same set as last time" would read
-    as "it is failing, stop" and leave this round's version to the next command, which
-    the spec does not allow.
-
-    `include_parked=False` (#880 §4.2) leaves out entries parked after `stale-base` so the
-    background uploader does not spin or call Drive for them; `drain.run` (`push --all`)
-    passes `True` to re-evaluate everything.
-    """
+def _waiting_versions(paths: store.Paths, include_parked: bool) -> set[tuple[str, str | None]]:
     versions = set()
     # `waiting_ulids`, not `outbox_ulids`: a crash between `stage`'s two renames leaves the
     # newest complete version in `.tmp-` with no entry, and that is still not on Drive
@@ -118,6 +107,21 @@ def _waiting(paths: store.Paths, include_parked: bool = False) -> set[tuple[str,
     return versions | {(ulid, "trash") for ulid in store.queued_for_trash(paths)}
 
 
+def _waiting(paths: store.Paths, include_parked: bool = False) -> set[tuple[str, str | None]]:
+    """What is left, as versions: each entry with the md5 of what we would send.
+
+    Comparing ULIDs is not enough (review P2): a session edited while we were sending it
+    stays in the outbox under the same ULID, so "the same set as last time" would read
+    as "it is failing, stop" and leave this round's version to the next command, which
+    the spec does not allow.
+
+    `include_parked=False` (#880 §4.2) leaves out entries parked after `stale-base` so the
+    background uploader does not spin or call Drive for them; `drain.run` (`push --all`)
+    passes `True` to re-evaluate everything.
+    """
+    return _waiting_versions(paths, include_parked)
+
+
 def _until(hold) -> str:
     # What the uploader waits for next is a write, whatever kind of call the batch was stopped on (C-75).
     return backoff.utc_stamp(hold.at("write"))
@@ -131,7 +135,7 @@ def _stop_if_limited(paths: store.Paths, hold=None) -> bool:
     hold = hold or store.rate_hold(paths, "write")
     if hold is None:
         return False
-    print(f"[agora] 遠端限流中，到 {_until(hold)} 再試；剩下 {len(_waiting(paths, include_parked=True))} 筆留在 outbox",
+    print(f"[agora] 遠端限流中，到 {_until(hold)} 再試；剩下 {len(_waiting_versions(paths, True))} 筆留在 outbox",
           file=sys.stderr, flush=True)
     return True
 
@@ -216,14 +220,15 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
                 publish_results.roll_if_large(paths)
             store.restore_done(paths)   # E3: what a crashed uploader left, now that it is ours
             seen = None
-            while (waiting := _waiting(paths, include_parked=include_parked)) and waiting != seen:
+            while (waiting := _waiting(paths, include_parked=True) if include_parked else _waiting(paths)) and waiting != seen:
                 seen = waiting  # nothing new since the last round: it is failing, stop
                 if limited := _stop_if_limited(paths):   # C-54: asked before and after each call to Drive,
                     break                                #   so a window that opens mid-run ends the run
                 drive = store.Drive(paths, deadline=deadline)
                 try:
                     exclude = None if include_parked else store.parked_ulids(paths)
-                    store.push_outbox(drive, paths, notices=notices, exclude=exclude)   # outbox first, then
+                    kw = {"exclude": exclude} if exclude else {}
+                    store.push_outbox(drive, paths, notices=notices, **kw)   # outbox first, then
                     if limited := _stop_if_limited(paths):
                         break
                     process_trash_queue(paths, drive)   # the trash queue
@@ -235,12 +240,12 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
         finally:
             _clear_owner(lock)
             lock.close()      # closing the file is what lets the flock go
-        left = _waiting(paths, include_parked=include_parked)
+        left = _waiting(paths, include_parked=True) if include_parked else _waiting(paths)
         if limited or not left or left == seen:
             break               # empty, in a back-off window, or the same ones that just failed: leave them be
     # stderr, like every progress line: stdout carries the ids and nothing else
     if held:
-        print(f"[agora] 背景上傳結束，剩下 {len(_waiting(paths, include_parked=True))} 筆", file=sys.stderr, flush=True)
+        print(f"[agora] 背景上傳結束，剩下 {len(_waiting_versions(paths, True))} 筆", file=sys.stderr, flush=True)
     return 0
 
 

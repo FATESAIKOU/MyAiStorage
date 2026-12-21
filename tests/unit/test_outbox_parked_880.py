@@ -789,3 +789,33 @@ def test_end_message_counts_parked(world, tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "剩下 1 筆" in err, err
     assert "剩下 0 筆" not in err, err
+
+
+def test_periodic_write_ignores_parked_only_outbox(world, tmp_path, monkeypatch):
+    """#880 H-3: when only parked entries remain and uploader is idle, _periodic_write does not fail or restart."""
+    a, ulid, _folder, _v1, _v2prime = _setup_stale(world, tmp_path, monkeypatch)
+    assert store.upload_batch(store.Drive(a), a) == [ulid]
+    assert store.outbox_ulids(a) == {ulid}
+    assert store.parked_ulids(a) == {ulid}
+    assert not store.uploader_is_running(a)
+
+    target = f"agora:{ulid}"
+    record = {"agora_id": target, "agent": "opencode", "dir": str(tmp_path),
+              "agent_session_id": "ses_x", "parent": {"id": target, "raw_md5": "x"}}
+    run_obj = cli._Run(a, record)
+    payload = {
+        "err": None, "saved": None, "last_md5": None, "fingerprint": None,
+        "collect_failed": False, "wrote": False, "target": target,
+        "pending": None, "first_note": None,
+    }
+    monkeypatch.setattr(cli, "_round_child", lambda *_args, **_kw: payload)
+    started = []
+    monkeypatch.setattr(background, "start", lambda paths_, **_kw: started.append(paths_))
+
+    cli._periodic_write(run_obj, None)
+
+    assert run_obj.failures == 0
+    assert started == []
+    log = (a.state / cli.CONTINUE_LOG).read_text(encoding="utf-8")
+    assert "定期寫回：沒有新內容" in log, log
+    assert "上傳未完成" not in log, log

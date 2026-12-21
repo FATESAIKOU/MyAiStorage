@@ -2271,7 +2271,7 @@ def _periodic_write(run: "_Run", agent: Agent) -> None:
                     run.failures += 1
                     outcome = f"失敗（第 {run.failures} 次）：{err}"
                 elif saved is None:
-                    if store.outbox_ulids(run.paths) and not store.uploader_is_running(run.paths):
+                    if (store.outbox_ulids(run.paths) - store.parked_ulids(run.paths)) and not store.uploader_is_running(run.paths):
                         from agora import background
                         run.failures += 1
                         outcome = f"沒有新內容（上傳未完成，第 {run.failures} 次）"
