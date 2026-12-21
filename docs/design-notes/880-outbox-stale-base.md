@@ -1,6 +1,6 @@
 # 880：unmanaged session 的 outbox 更新條目，以過期 base 送出時不可蓋掉雲端較新版
 
-狀態：設計 v4（作者模式，架構師親寫；**只修 §4.2／PR-3**：依 REVIEW-880-3（google/gemini-helium-high：無高；PR-1／PR-2 已收斂；中×3、低×3 全在 §4.2）修訂；v3 的十項審查者已確認修好；處理表 §11.2（v2→v3）、§11.3（v3→v4））。作者模型：claude-sonnet-5-5。基於 main a6217a32 的讀碼；**未實跑、未連 Drive、未量測**。背景：`docs/design-notes/800-push-stale-mirror.md`；#695 J-695-24；D-800-1。
+狀態：設計 v5（v4 之上只改一點：§4.2「誰跳過」第 3 點與 C-880-17 的 `selected`→`exclude`，見 §11.4；以下是 v4 的說明）：作者模式，架構師親寫；**只修 §4.2／PR-3**：依 REVIEW-880-3（google/gemini-helium-high：無高；PR-1／PR-2 已收斂；中×3、低×3 全在 §4.2）修訂；v3 的十項審查者已確認修好；處理表 §11.2（v2→v3）、§11.3（v3→v4））。作者模型：claude-sonnet-5-5。基於 main a6217a32 的讀碼；**未實跑、未連 Drive、未量測**。背景：`docs/design-notes/800-push-stale-mirror.md`；#695 J-695-24；D-800-1。
 
 ## 0. 結論
 
@@ -130,7 +130,7 @@ PR-1／PR-2 只動 `publish.py`（`lease.py`、`cli.py` 不動；`store.py` 只�
 **誰跳過（高-1 修正：改成明確參數，不是隱含）**：`background.run(paths, *, notices=False, deadline=None, lock=None, include_parked=False)` 新增 `include_parked`，`background._waiting(paths, include_parked=False)` 同。預設（偵測 uploader、`kick_uploader`、`background.start`）跳過停放；**`drain.run`（`push session --all`，`drain.py:72`）傳 `include_parked=True`**，`run` 內的迴圈條件、`seen` 比對、`push_outbox` 都用「含停放」的集合，且不傳 `selected`。三處：
 1. `store.kick_uploader`：條件改成 `(waiting_ulids(paths) - parked_ulids(paths)) or queued_for_trash(paths)`。
 2. `background._waiting(paths, include_parked=False)`：不含停放時減去 `parked_ulids`，所以只剩停放條目時 `run` 不跑任何一輪、**零 Drive 呼叫**。`background.start` 的 inline 判斷 `FINISHED／FAILED` 用預設值（見 §8-9 的邊界）。
-3. `background.run`：`include_parked=False` 時 `store.push_outbox(..., selected=waiting_ulids(paths) - parked_ulids(paths))`（`upload_batch` 本來就支援 `selected`，`store.py:3485`、`3522`）；`True` 時不傳 `selected`（全部重新評估）。
+3. `background.run`：`include_parked=False` 時 `store.push_outbox(drive, paths, notices=notices, exclude=parked_ulids(paths))`，**`selected` 維持 `None`**；`True` 時 `exclude` 也是 `None`（全部重新評估）。**v5 更正（PR-3 實作時發現，PM 採納）**：v4 寫成 `selected=waiting_ulids − parked_ulids`，但 `selected` 的語意是「使用者點名的 id」，`outbox_ulids` 會對它套 `_ULID_NAME.fullmatch`（`store.py:1753`），非 `None` 時名稱不合的資料夾（例如既有 `test_cli.py::test_broken_local_files_do_not_brick_commands` 的壞名資料夾）不再被 `upload_batch` 看到、也就不再隔離到 `outbox/.bad`。改用獨立的 `exclude`：`push_outbox`／`upload_batch`／`_upload_batch` 各加 keyword-only 選用參數 `exclude: set[str] | frozenset[str] | None = None`，語意只有一句：`started_with = sorted(outbox_ulids(paths, selected) - (exclude or set()))`（`store.py:3625` 一行）；不動 `outbox_ulids`（純查詢），`exclude` 是減法、不做 `_ULID_NAME` 檢查、不影響壞名隔離、`.old-` 還原、`.done-`。`cache.push` 不傳 `exclude`。預設 `None`，既有呼叫端與測試不受影響（相容性擴充，不是 CLI 介面變更）。
 
 **不跳過（明確重送；早期版本對 `cache.push` 的敘述有誤，已更正，REVIEW-880-2 高-1）**：
 - `agora push session --all`：經 `drain.run`→`background.run(include_parked=True)`，重新評估所有條目；仍 stale → `REFUSED` 有碼 → `_lease_exit` 給 **exit 7**＋marker＋JSON（`cli.py:3694-3711`；README `:216` 的契約）；若本來不傳 `include_parked`，`run` 會零呼叫、`unsent` 仍非空，`exit_after` 回 **exit 3**，違反 README——這就是本參數存在的原因。
@@ -182,7 +182,7 @@ PR-1／PR-2 只動 `publish.py`（`lease.py`、`cli.py` 不動；`store.py` 只�
 | C-880-14 | **判斷用快照（§2.6，PR-2）**：條目被 `_upload_batch` 讀完（**包含 `sent_bases[ulid]` 的重讀與 `unpaired` 判斷之後**）、`_prepare_updates`／`publish.refuse` 之前，另一行程 `stage` 換掉條目（base 改成 R、md5 不同）→ 判斷仍用先讀的快照（base＝V1）→ 被拒（`stale-base`）、雲端仍是 V2'。**注入點（REVIEW-880-2 高-3，核對屬實：`store.py:3528-3534` 若在 `_entry_for_batch` 後立刻 stage，第 3531 行重讀會讀到 R≠`base_before` 而進 `unpaired`，結果是 `unverified`、突變不紅）**：`monkeypatch` 包住 `store._prepare_updates`（`store.py:3109`、呼叫在 `3557`），在呼叫原函式**之前**執行 `stage(..., base=<R>)` | 讓 `refuse` 忽略 `snapshot` 改讀磁碟 → `test_refuse_judges_the_snapshot_not_the_disk` 紅（會判新條目放行、上傳舊快照、雲端被蓋）；測試先斷言**未**命中 `unpaired`（`REFUSED[ulid] == "stale-base"` 而非 `unverified`）。managed 同形一個參數 |
 | C-880-15 | **停放（PR-3）**：unmanaged 或 managed 的條目被 `stale-base` 拒絕後，`<state>/outbox-parked.json` 有該 ULID 的列，**列的 `md5`／`base` 等於本輪快照**（測試：包住 `_prepare_updates` 在 `refuse` 之後、寫檔之前換掉條目，列仍是舊快照的 md5，`parked_ulids` 不含該 ULID——REVIEW-880-2 中-1）；`occupied`／`lost`／`unverified` 拒絕**不**寫列；檔案權限 `0o600` | 讓寫列重讀磁碟 → 並行 stage 那格紅；對所有碼都寫列 → `test_only_stale_base_is_parked` 紅；改成 `0o644` → `test_parked_file_is_0600` 紅。**另一格（REVIEW-880-3 低-2：經 `upload_batch` 時 `state` 一定已存在，拔掉 `mkdir` 不會轉紅）**：直接呼叫 `outbox_parked.write(tmp_path / "missing", rows)`，斷言父目錄被建出、檔案 `0o600`；拿掉 `mkdir` → `test_parked_write_creates_state_dir` 紅 |
 | C-880-16 | **只剩停放條目時不重起、不打 Drive**：`kick_uploader(paths)` 回 `None` 且 `background.start` 沒被呼叫（spy）；`background.run(paths)` 的假 rclone 呼叫數（`lsjson`、`upload/copy`）**全為 0** | 把 `kick_uploader` 的過濾拿掉 → `test_kick_uploader_skips_parked_only` 紅；把 `background._waiting` 的過濾拿掉 → `test_run_with_only_parked_makes_no_drive_calls` 紅 |
-| C-880-17 | **混合**：同一輪有停放的 A 與合法新條目 B：B 被送出；**A 沒有被列表／存在檢查**（假 rclone 的 lsjson 路徑不含 A；`upload_batch` 的 `selected` 不含 A）；**送出 B 之後 A 的列仍在、`parked_ulids=={A}`**（REVIEW-880-2 高-2）。另一格：前景 `cache.push([B])` 同樣不動 A 的列 | 拿掉 `background.run` 傳的 `selected` → `test_run_does_not_look_at_parked_when_sending_others` 紅；GC 寫成「本輪沒再被拒就移除」→ `test_sending_b_keeps_a_parked`（含 `cache.push([B])` 格）紅 |
+| C-880-17 | **混合**：同一輪有停放的 A 與合法新條目 B：B 被送出；**A 沒有被列表／存在檢查**（假 rclone 的 lsjson 路徑不含 A；`upload_batch` 的 `exclude` 含 A 且 `selected is None`；v5 由「`selected` 不含 A」更正）；**送出 B 之後 A 的列仍在、`parked_ulids=={A}`**（REVIEW-880-2 高-2）。另一格：前景 `cache.push([B])` 同樣不動 A 的列 | 拿掉 `background.run` 傳的 `exclude`（或拿掉 `started_with` 的減法）→ `test_run_does_not_look_at_parked_when_sending_others` 紅；GC 寫成「本輪沒再被拒就移除」→ `test_sending_b_keeps_a_parked`（含 `cache.push([B])` 格）紅 |
 | C-880-18 | **條目變了就解除**：停放後 `stage` 同 ULID 的新版本（md5 變）→ `parked_ulids` 為空、`kick_uploader` 重起；再被拒則以**新 md5** 重新停放。僅 base 變（md5 同）也解除 | 只用 ULID 當 key（不比 md5／base）→ `test_restaged_entry_is_retried_and_reparked[md5,base]` 紅 |
 | C-880-19 | **明確重送會重新評估**：(a) 前景 `agora push session <A>`（`cache.push`，`selected={A}`）；(b) **`agora push session --all`**（`drain.run`→`background.run(include_parked=True)`，REVIEW-880-2 高-1）。仍 stale → (a)(b) 都 **exit 7**＋marker＋JSON、列保留且 `at` 更新（測試以 `monkeypatch` 推進 `AGORA_NOW`／`store.now`，兩次 `push` 相隔至少 1 秒，斷言 `at` 變大，REVIEW-880-2 低-2）；雲端被改回 base（`FAKE_REMOTE` 還原）→ 送出、列被清、`parked_ulids` 為空；(c) `push session <B>`（沒點名 A）不動 A | `background.run` 無條件過濾停放（忽略 `include_parked`）→ `test_push_all_reevaluates_parked_entry` 紅（會 exit 3、無 marker）；讓 `cache.push` 套過濾 → (a) 紅 |
 | C-880-20 | **fail-open 與型別**：`outbox-parked.json` 缺、空、非 JSON、`v` 不符、`v` 是 `True`、超過 `MAX_BYTES`、列欄位型別錯（`md5`／`base`／`remote` 非 hex 或為 `null`、`at` 是 `bool`／NaN／負數）→ `parked_ulids` 回空集合、不拋例外；**特別是列 `{"md5": null, "base": null}` 搭配 `session.md` 讀不到（`_outbox_session_md5` 回 `None`）不得被判為停放**（`None == None`，REVIEW-880-2 中-3）；`write` 遇 `OSError`（例如 `state` 是檔案）→ 發佈不中斷、只警告一次 | `parked_ulids` 對壞檔拋例外、或不檢查 `v` 的 bool → 對應格紅；把 `None` 當合法 base → `test_none_row_is_never_parked` 紅；寫失敗上拋 → `test_parked_write_failure_is_one_warning` 紅 |
@@ -191,8 +191,9 @@ PR-1／PR-2 只動 `publish.py`（`lease.py`、`cli.py` 不動；`store.py` 只�
 | C-880-23 | **`refuse` 交出判斷用的 R（PR-2，§2.6）**：`publish.refuse(..., remotes={})` 之後，`remotes[ulid]` 等於判斷實際用的 remote：unmanaged＝`listed["session.md"]`；managed 且 `lease._look` 另做了 `_directed_look` 時＝那次查到的值（測試讓傳入的 `listed` 與定向查詢的 md5 不同，斷言取到後者）；不給 `remotes` 時所有既有呼叫與測試行為不變 | 讓 `refuse` 一律寫 `listed.get("session.md")` → managed 那格紅（`test_refuse_remotes_out_dict_is_the_value_used`）；漏掉 managed → 同測試紅 |
 | C-880-24 | **非法列不寫、不毒化（REVIEW-880-3 中-1）**：(a) managed 條目、雲端 `session.md` 缺 hash（`remote == ""`）、base 為合法 hex → `lease.base_check` 回 `stale-base`，**不寫列**、條目維持每指令重試；(b) 檔內已有停放列 A 時發生 (a)，A 的列**仍在、`parked_ulids` 仍含 A**；(c) `snapshot` 的 `md5` 或 `base` 非 hex／`None` → 不寫 | 不在寫入端驗 hex → (b) 紅（整檔被讀端判無效，A 失效）；`remote` 不驗 → (a) 紅（`test_illegal_row_is_not_written_and_does_not_poison`） |
 | C-880-25 | **不產生空檔、結束訊息誠實（REVIEW-880-3 低-1／低-3）**：檔缺且本輪無任何停放列需寫 → 不建 `outbox-parked.json`；新舊內容相同 → 不重寫（mtime 不變）；只剩停放條目時 `background.run` 的結束訊息是「剩下 1 筆」而不是「剩下 0 筆」 | 無條件寫檔 → `test_no_empty_parked_file` 紅；結束訊息改回預設 `_waiting` → `test_end_message_counts_parked` 紅 |
+| C-880-26 | **停放與壞名資料夾並存（v5，PR-3）**：outbox 有停放的 A 與名稱不合 `_ULID_NAME` 的壞資料夾（如 `01K6BADYAML000000000000000`）時，`background.run`（`include_parked=False`）仍把壞資料夾隔離到 `outbox/.bad/`，A 仍不被列表；`include_parked=False` 且無停放條目時行為與 PR-3 之前逐位元相同（既有 `test_cli.py::test_broken_local_files_do_not_brick_commands` 保持綠） | 改回 `selected=waiting−parked` → 本測試與 test_cli 那條同時紅；`exclude` 對壞名也生效（誤把 `outbox_ulids` 加了過濾）→ 本測試紅（`test_parked_and_broken_name_coexist`） |
 
-審查隊員的對照表就用 C-880-1…25。
+審查隊員的對照表就用 C-880-1…26。
 
 ## 7. PR 切分
 
@@ -284,3 +285,11 @@ PR-1／PR-2 只動 `publish.py`（`lease.py`、`cli.py` 不動；`store.py` 只�
 | 低-3 不建空檔、版本字樣 | **屬實**（`publish_results.py:196`；§0、§8、§10 殘留 v2） | 採：「新舊相同或檔缺且無列不寫」；字樣更新為 v4（歷史處理表中的 v1→v2、v2→v3 保留原樣）；C-880-25 |
 
 本輪是設計最後一輪修訂：PR-1／PR-2 自 v3 起無新發現；PR-3 的剩餘風險在實作（`finally` 內的事件收集），不在規格；若複審仍在 §4.2 出高級問題，維持 §11.2 的建議：拆成獨立工單。
+
+### 11.4 v4→v5（PR-3 實作回饋，PM 採納架構師的選項 B 最小版）
+
+| 項 | 處理 |
+|---|---|
+| 設計 §4.2 的 `selected = waiting − parked` 與既有 `test_cli.py::test_broken_local_files_do_not_brick_commands` 衝突（`outbox_ulids` 對非 `None` 的 `selected` 套 `_ULID_NAME` 過濾，壞名資料夾不再被隔離） | 設計瑕疵（把「使用者點名」與「排除」兩種語意混在 `selected`）。改為獨立的 `exclude` 參數（§4.2 第 3 點）；`selected` 在背景維持 `None`。未選選項 A（沒有停放時才傳 `None`）：它讓背景行為依停放狀態分兩條路，壞名資料夾的隔離時機因此依賴停放狀態 |
+| 其他副作用盤點（讀碼） | `_upload_batch` 內 `selected` 只有 `outbox_ulids(paths, selected)` 一個消費點；`.old-` 還原、`.done-`、`.tmp-`、隔離、lost／orphan 都與 `selected` 無關；唯一受影響的是名稱不合 `_ULID_NAME` 的資料夾 |
+| 契約 | C-880-16、22 不受影響；C-880-17 的斷言由「`selected` 不含 A」改為「`exclude` 含 A 且 `selected is None`」（Drive 呼叫斷言不變）；新增 C-880-26 |
