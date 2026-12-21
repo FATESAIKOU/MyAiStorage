@@ -176,6 +176,30 @@ def test_a_half_line_that_becomes_complete_is_only_a_new_tail(env, paths):
     assert _joined(env, ulid) == main2 + b"]"
 
 
+def test_plan_mode_falls_back_to_sealed_when_base_md5_mismatches():
+    ulid = h.new_ulid()
+    md5_a, md5_b = md5(b"a"), md5(b"b")
+    previous_raw = {
+        "layout": store.RAW_LAYOUT,
+        "md5": md5(b"prev"),
+        "size": 100,
+        "segments": [
+            {"file": f"seg-0000-0000-{md5_a[:12]}.part", "size": 60, "md5": md5_a},
+            {"file": f"seg-0000-0001-{md5_b[:12]}.part", "size": 40, "md5": md5_b},
+        ],
+    }
+    plan = {"seal_upto": 120, "append_from": 60, "cursor_ulid": ulid}
+    stored = {
+        "base_md5": previous_raw["md5"],
+        "raw_stable": 60,
+        "sealed_line_count": 1,
+        "sealed_md5": md5(b"a"),
+    }
+    assert store._plan_mode(plan, previous_raw, stored, ulid, size=150, chunk=64)["mode"] == "append"
+    mismatched = dict(stored, base_md5=md5(b"other"))
+    assert store._plan_mode(plan, previous_raw, mismatched, ulid, size=150, chunk=64)["mode"] == "sealed"
+
+
 # --- 3.6 / 3.7 / 3.21: the plan is checked, never trusted -----------------------------------------
 
 
