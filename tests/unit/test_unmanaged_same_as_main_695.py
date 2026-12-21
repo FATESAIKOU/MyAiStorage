@@ -95,8 +95,8 @@ def test_an_old_format_marker_on_an_unmanaged_session_publishes(world, tmp_path,
     assert "舊格式標記" in _remote(world, ulid)
 
 
-def test_a_stale_base_on_an_unmanaged_session_overwrites_as_on_main(world, tmp_path, monkeypatch):
-    """No lease and no mark: another machine's publish is not checked against (main overwrites)."""
+def test_a_stale_base_on_an_unmanaged_session_is_refused(world, tmp_path, monkeypatch):
+    """Revised J-695-24 (#880): an unmanaged update with a stale base is refused (exit 7)."""
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})
@@ -107,8 +107,9 @@ def test_a_stale_base_on_an_unmanaged_session_overwrites_as_on_main(world, tmp_p
     a = machine(tmp_path, "a", monkeypatch)
     _edit(a, ulid, "A 後")
     publish.REFUSED.clear()
-    assert store.upload_batch(store.Drive(a), a) == []
-    assert publish.REFUSED == {} and "A 後" in _remote(world, ulid)
+    assert store.upload_batch(store.Drive(a), a) == [ulid]
+    assert publish.REFUSED == {ulid: "stale-base"}
+    assert "B 先" in _remote(world, ulid) and "A 後" not in _remote(world, ulid)
 
 
 def test_an_update_over_a_session_never_pulled_publishes_as_on_main(world, tmp_path, monkeypatch):

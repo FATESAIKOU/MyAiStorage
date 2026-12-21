@@ -1,9 +1,11 @@
 """#695 publish side: which updates are managed, what they are checked against, what is refused.
 
-Only a **managed** session is checked (J-695-24): one with a `lease.json` on Drive or a
-`lease-seen` mark here (C-7). Every other session takes the existing path unchanged, so
-an ordinary publish, a mirror push of an edited mirror, or an update with an old-format
-marker behaves exactly as on main. `store.py` only calls in from here.
+A **managed** session has a `lease.json` on Drive or a `lease-seen` mark here (C-7), and is
+checked for both lease ownership and base version. Under revised J-695-24 (#880), an **unmanaged**
+`.update` entry in the outbox is also checked against its `base_md5` when both the entry's base
+and the remote `session.md` md5 are usable (valid 32-char lowercase hex); an ordinary new publish,
+an update with unknown base or unusable remote md5, and a mirror push of an edited mirror (which
+#800 guards via the index) keep their own paths. `store.py` only calls in from here.
 """
 
 from __future__ import annotations
@@ -83,14 +85,22 @@ def base_snapshot(paths: store.Paths, ulid: str) -> tuple[str | None, str | None
 
 
 def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | None]],
-           unpaired: set[str] = frozenset()) -> dict[str, str]:
-    """{ULID: code} of the updates that may not go up now (C-6). `items` are (ULID, listing).
+           unpaired: set[str] = frozenset(), *,
+           snapshot: dict[str, tuple[str | None, str | None]] | None = None,
+           remotes: dict[str, str | None] | None = None) -> dict[str, str]:
+    """{ULID: code} of the updates that may not go up now (C-6, #880). `items` are (ULID, listing).
 
-    Unmanaged sessions are never refused here. A managed one is refused when its lease is
-    not ours to publish under (7/8, from `lease.gate`), or when the version Drive has is not
-    the one it was written over (7 `stale-base`, or 8 when either base is unknown). A managed
-    session whose remote `session.md` already is our own version (a crashed round's copy) has
-    nothing to overwrite, and passes (J-695-28).
+    A managed session is refused when its lease is not ours to publish under (7/8, from
+    `lease.gate`), or when the version Drive has is not the one it was written over (7
+    `stale-base`, or 8 when either base is unknown). An unmanaged `.update` entry is refused
+    with `unverified` (8) when `unpaired`, and checked via `version_verdict` when its `base_md5`
+    is known and the remote `session.md` md5 is a valid 32-char lowercase hex (7 `stale-base`
+    otherwise); unknown base or unusable remote md5 still passes (#880). On either side, when
+    the remote `session.md` already is our own version (a crashed round's copy) it passes.
+
+    When `snapshot` is given (`{ulid: (entry_md5, base_md5)}`), judgement uses it instead of
+    re-reading disk (§2.6). When `remotes` is given, `remotes[ulid]` receives the `remote` md5
+    returned by `lease.gate` for each item (the value actually judged against).
     """
     refused: dict[str, str] = {}
     if not items:
@@ -100,17 +110,43 @@ def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict |
     except (OSError, ValueError):
         return {ulid: "unverified" for ulid, _ in items}
     for ulid, (managed, remote, code) in decided.items():
+        if remotes is not None:
+            remotes[ulid] = remote
         if code is None and managed and ulid in unpaired:
             # C-6 (J-31): the entry changed while its documents were read; the base cannot be
             # trusted, so a managed update is not guessed at: unverified (8), outbox kept.
             code = "unverified"
         elif code is None and managed:
-            if remote is not None and remote == store._outbox_session_md5(paths.outbox / ulid):
+            if snapshot is not None and ulid in snapshot:
+                entry_md5, recorded = snapshot[ulid]
+            else:
+                entry_md5 = store._outbox_session_md5(paths.outbox / ulid)
+                recorded = None
+            if remote is not None and remote == entry_md5:
                 continue
+            if snapshot is None or ulid not in snapshot:
+                recorded = store.update_base(paths.outbox / ulid)
             try:
-                lease.base_check(store.update_base(paths.outbox / ulid), remote)
+                lease.base_check(recorded, remote)
             except lease.LeaseError as e:
                 code = e.code
+        elif code is None and not managed:
+            if not store._is_update(paths.outbox / ulid):
+                continue
+            if ulid in unpaired:
+                code = "unverified"
+            else:
+                if snapshot is not None and ulid in snapshot:
+                    entry_md5, recorded = snapshot[ulid]
+                else:
+                    folder = paths.outbox / ulid
+                    entry_md5 = store._outbox_session_md5(folder)
+                    recorded = store.update_base(folder)
+                if recorded is None:
+                    continue
+                if not (isinstance(remote, str) and store._HEX32.fullmatch(remote)):
+                    continue
+                code = version_verdict(entry_md5, remote, recorded)
         if code is not None:
             refused[ulid] = REFUSED[ulid] = code
     return refused
