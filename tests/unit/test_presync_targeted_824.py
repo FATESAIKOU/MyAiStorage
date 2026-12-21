@@ -192,6 +192,11 @@ def test_c824_1_command_presync_makes_no_call(world, env, monkeypatch, tmp_path,
     paths = store.Paths.from_env()
     other_edit(monkeypatch, tmp_path, capsys, ulid)         # Drive moved on; still not asked
     _sit(sit, paths, ulid, continuing_lock)
+    if cmd == "fork" and sit in ("outbox", "done", "old"):
+        # #880: this test checks that presync makes no Drive call; keep the pending entry legally
+        # uploadable when fork runs inline upload afterwards (base == current Drive session.md).
+        folder = paths.outbox / (ulid if sit == "outbox" else f".{sit}-{ulid}")
+        store.mark_update(folder, "", store.md5_file(cloud_dir(env, ulid) / "session.md"))
     argv = {"fork": ("fork", "session", _id(ulid)), "edit": ("edit", "session", _id(ulid), "--add-tag", "t"),
             "merge": ("merge", "session", _id(ulid), "--agent", "claude")}[cmd]
     probe.stop = cmd != "fork"
