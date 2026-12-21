@@ -82,9 +82,11 @@ class StoreError(RuntimeError):
     parsing the message. It is None for errors that never got a process answer.
     """
 
-    def __init__(self, message: str, *, returncode: int | None = None):
+    def __init__(self, message: str, *, returncode: int | None = None,
+                 rclone_returncode: int | None = None):
         super().__init__(message)
         self.returncode = returncode
+        self.rclone_returncode = rclone_returncode
 
 
 class RemoteStop(StoreError):
@@ -2430,7 +2432,7 @@ def _confirmation_look(drive: Drive, ulid: str) -> _Look:
     return _look_at(drive, ulid, confirm_look_timeout())   # a bad value is a setting error too
 
 
-def _folder_state(look: _Look) -> str:
+def folder_state(look: _Look) -> str:
     """What one directed look says about a session folder (design B.5.7, 2.1).
 
     gone     rclone said the folder is not there (rc=3 / directory not found) - the
@@ -2449,8 +2451,6 @@ def _folder_state(look: _Look) -> str:
         return "empty"
     return "alive" if "session.md" in look.files else "orphans"
 
-
-folder_state = _folder_state       # public name for `lease.Leases.held` (#826 L-5)
 
 
 def local_write_pending(paths: Paths, ulid: str) -> bool:
@@ -2495,7 +2495,7 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
     if drive.known_root() is None:
         return None
     look = _directed_look(drive, ulid)
-    reason = {"failed": "查詢失敗或逾時", "gone": "不存在", "empty": "空資料夾", "orphans": "只剩孤兒檔"}.get(_folder_state(look))
+    reason = {"failed": "查詢失敗或逾時", "gone": "不存在", "empty": "空資料夾", "orphans": "只剩孤兒檔"}.get(folder_state(look))
     if reason is None and look.files.get("session.md") != before[0]:
         reason = "內容與本機不同"
     if reason is None:
@@ -2527,7 +2527,7 @@ def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline |
     current     Drive's session.md is the one we have
     updated     Drive's was newer: mirror and index now hold it
     unfinished  Drive's newer version is not whole yet (its raw is missing): nothing local moved
-    gone, orphans, empty  what the look found (`_folder_state`); nothing local moved
+    gone, orphans, empty  what the look found (`folder_state`); nothing local moved
     failed      no answer from the look, or the download was not the version the look saw
 
     A Drive failure is `failed`, never raised. `RemoteStop` goes up as it is; a bad
@@ -2545,7 +2545,7 @@ def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline |
     except (OSError, ValueError):
         return "failed"
     look = _directed_look(drive, ulid)
-    state = _folder_state(look)
+    state = folder_state(look)
     if state != "alive":
         return state
     md5 = look.files["session.md"]
@@ -2616,7 +2616,7 @@ def really_gone(drive: Drive, ulid: str, say) -> bool:
                         answers the StoreError above (#634 C-8).
     """
     look = _directed_look(drive, ulid)
-    state = _folder_state(look)
+    state = folder_state(look)
     if state == "failed":
         say(f"存在檢查 {ulid}：列表裡沒有，直接查也失敗（{look.error}），"
             f"當成看不到，留到下一輪")
@@ -2706,7 +2706,7 @@ def _recreated_by_us(drive: Drive, ulid: str, ours: set[str], say, blocked: list
     go away by itself: the folder is alive and holds files this round did not send (#173).
     """
     look = _directed_look(drive, ulid)
-    state = _folder_state(look)
+    state = folder_state(look)
     if state == "alive":
         # #695 C-6: a lease.json is not somebody else's data; another machine's lease in the
         # folder must not keep our own purged copy alive (both callers of this exclude it).
@@ -3127,7 +3127,7 @@ def _sessions_verdict(drive: Drive) -> str:
     "there"   it answers: the folder itself is the one that is gone (a deletion to rescue).
     "unknown" the look failed: not seeing is not seeing it gone (V6); the update waits.
     """
-    state = _folder_state(_directed_look(drive, ""))
+    state = folder_state(_directed_look(drive, ""))
     if state == "gone":
         return "gone"
     return "unknown" if state == "failed" else "there"
@@ -3192,12 +3192,12 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
 
     if directed:
         # Stage one (L7), one look per update: the three shapes a whole listing answered
-        # here are the five `_folder_state` answers, and none of them costs a second look.
+        # here are the five `folder_state` answers, and none of them costs a second look.
         gone: list[str] = []
         for ulid in updates:
             with drive.stage("列表"):
                 look = _confirmation_look(drive, ulid)
-            state = _folder_state(look)
+            state = folder_state(look)
             if state == "alive":
                 continue
             if state == "failed":
@@ -3330,7 +3330,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         # lease and matching base, and an unmanaged update with a known base and valid remote md5
         # must also pass version_verdict (publish.refuse).
         checked = [(u, looks[u].files) for u in staying
-                   if _folder_state(looks[u]) == "alive"]
+                   if folder_state(looks[u]) == "alive"]
         remotes = park.remotes if park is not None else None
         for u, code in publish.refuse(drive, paths, checked, unpaired,
                                       snapshot=snapshot, remotes=remotes).items():
@@ -3342,7 +3342,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         no_sessions = False
         for ulid in [u for u in staying if u in entries]:
             look = looks[ulid]
-            state = _folder_state(look)
+            state = folder_state(look)
             if state == "alive":
                 again[ulid] = look.files
                 if look.mtimes:
@@ -5205,7 +5205,7 @@ def delete_session(paths: Paths, drive: Drive, ulid: str, *, never_confirmed: bo
                              f"移到垃圾桶這一步先不做，留在佇列裡之後再試（本機若還有這個 Session 或 outbox 的版本，"
                              f"也不動）") from purge_error
         look = _directed_look(drive, ulid)
-        if _folder_state(look) != "gone":
+        if folder_state(look) != "gone":
             why = (f"直接查也失敗（{look.error}）" if look.there is None else "直接查還找得到它")
             raise StoreError(f"{ulid}：purge 失敗，列表裡沒有它，但{why}——列表可能漏了它，"
                              f"不能確定它已經沒有了；本機與 outbox 都先不動，之後再試") from purge_error
@@ -5423,15 +5423,26 @@ def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> by
                 failed = StoreError(f"{ulid} 的 raw 段已不在 Drive 上（被清掉了），不讀")
                 failed.segments_gone = True     # Drive answered: this is not an offline remote
             else:
-                failed = StoreError(f"{ulid} 的 raw 段下載失敗：{e}")
-                failed.rclone_returncode = e.returncode
+                failed = StoreError(f"{ulid} 的 raw 段下載失敗：{e}",
+                                    rclone_returncode=e.returncode)
             raise failed from None
-        data = bytearray()
-        for name, md5 in wanted:
-            piece = (segdir / name).read_bytes()
-            if hashlib.md5(piece).hexdigest() != md5:
-                raise StoreError(f"{ulid} 的段 {name} 下載後 md5 不符，不拼半份")
-            data += piece
-    if hashlib.md5(data).hexdigest() != raw.get("md5") or len(data) != raw.get("size"):
-        raise StoreError(f"{ulid} 的 raw 接起來 md5／大小和 header 不符，不讀")
-    return bytes(data)
+        joined = segdir / "joined"
+        total_md5 = hashlib.md5()
+        total_size = 0
+        with joined.open("wb") as out:
+            for name, md5 in wanted:
+                seg_path = segdir / name
+                seg_md5 = hashlib.md5()
+                with seg_path.open("rb") as src:
+                    while chunk := src.read(1 << 20):
+                        seg_md5.update(chunk)
+                if seg_md5.hexdigest() != md5:
+                    raise StoreError(f"{ulid} 的段 {name} 下載後 md5 不符，不拼半份")
+                with seg_path.open("rb") as src:
+                    while chunk := src.read(1 << 20):
+                        out.write(chunk)
+                        total_md5.update(chunk)
+                        total_size += len(chunk)
+        if total_md5.hexdigest() != raw.get("md5") or total_size != raw.get("size"):
+            raise StoreError(f"{ulid} 的 raw 接起來 md5／大小和 header 不符，不讀")
+        return joined.read_bytes()

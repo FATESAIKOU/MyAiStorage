@@ -548,7 +548,7 @@ def _fresh_drive(drive: store.Drive, count: int) -> None:
     # is not there (rc=3 / "directory not found") lets the revive through; a folder that answers,
     # an empty one or a look that fails does not.
     look = store._directed_look(drive, "")
-    if store._folder_state(look) != "gone":
+    if store.folder_state(look) != "gone":
         why = (f"直接查 sessions/ 也失敗（{look.error}）" if look.there is None
                else "直接查 sessions/ 還找得到它")
         rc = look.error.returncode if look.error is not None else None
