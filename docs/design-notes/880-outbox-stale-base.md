@@ -12,7 +12,7 @@
 4. **介面**：exit 碼、marker、JSON、訊息文字**一個字都不改**；**不需先回 PMO 改介面**。但有一個**行為變更要知會 PMO**：這些指令對 unmanaged 原本「靜默蓋掉」的情形，現在會 exit 7（§5）。
 5. **被拒條目停止重試（§4.2，PMO 條件）**：在 `<state>/outbox-parked.json` 記「被 `stale-base` 拒絕、且條目 md5＋base 仍相同」的條目；`kick_uploader`、`background` 的 `_waiting` 與送出集合都跳過它，**條目被重新 stage、或前景 `push` 會解除**。不改 `agora outbox status` 的輸出、不改 `waiting_ulids`（sync 保護與提醒不變），**不需先回 PMO**。
 6. **誠實的限制（§8）**：base 是「stage 當下 mirror 的 md5」，不是「這次編輯實際讀過的內容」；所以只保護 mirror 上次 sync 到發布之間的窗口。另外 A 案之下，被拒的條目**目前沒有現成指令可以收掉**（§4）。
-7. PR 切分：3 個（§7）。src 估計約 110 行，測試約 420 行（估計，未實作驗證）。
+7. PR 切分：3 個（§7）。src 估計約 110 行，測試約 420 行（設計時的估計，未與實作比對）。
 
 ## 1. 現況（讀碼）
 
@@ -76,7 +76,7 @@ PR-1／PR-2 只動 `publish.py`（`lease.py`、`cli.py` 不動；`store.py` 只�
 - O：兩個呼叫端共用同一個判斷，未來第三個來源（例如別的寫回路徑）加呼叫端、不改判斷。
 - L／I／D：沒有新型別或繼承；介面只有一個純函式。
 - 精簡（PR-1／PR-2）：不新增旗標、不新增環境變數、不新增 Drive 呼叫；只新增一個 `refuse` 的選用參數（§2.6）；PR-3 才新增一個狀態檔（§4.2）；重用 `lease.gate` 已回的 remote、`store.update_base`、`store._outbox_session_md5`、既有 REFUSAL_WORDS／REFUSED／exit 映射。略過項：自動 fork、合併、覆寫旗標、索引比對（§4、§2.2）。
-- 估計：PR-1 約 +25／−8 行；PR-2 約 +45 行；PR-3 約 +45 行；測試合計約 420 行（估計，未實作驗證）。
+- 估計：PR-1 約 +25／−8 行；PR-2 約 +45 行；PR-3 約 +45 行；測試合計約 420 行（設計時的估計，未與實作比對）。
 
 ### 2.6 `refuse` 改讀 `_upload_batch` 的快照（REVIEW-880 中-2，核對屬實；**採**）
 
@@ -127,14 +127,16 @@ PR-1／PR-2 只動 `publish.py`（`lease.py`、`cli.py` 不動；`store.py` 只�
 
 **判停放**（唯讀、不加鎖）：`store.parked_ulids(paths) -> set[str]`。檔缺、壞、`v` 不符、超過 `MAX_BYTES`、任何一列格式不合 → 整檔當空（fail-open＝今天行為；寫入端已先擋非法列，§上）。一列要算「停放」，必須**同時**滿足：(a) `md5`、`remote` 是 32 位小寫 hex `str`，`base` 是 32 位小寫 hex `str`（**不接受 `None`**；這樣 `None == None` 不可能誤判，REVIEW-880-2 中-3）；(b) `outbox/<ULID>/` 存在，`store._outbox_session_md5` 讀得到（不是 `None`）且等於 `md5`；(c) `store.update_base` 等於 `base`。**所以條目只要被重新 `stage`（內容 md5 變、或 base 變）就自動解除**；新條目被再試一次，仍 stale 就以新快照重新停放（base 會繼承，C-880-11）。**邊界（寫明）**：條目改了又**改回**同一個 md5＋base，仍算停放（雲端未回到 base 時答案本來就是 `stale-base`）；要重試靠前景 `push`（§8-10）。
 
-**結束訊息（REVIEW-880-3 低-1；決定：改印含停放的數字）**：`background.py:127`、`235` 的「剩下 N 筆」目前用 `_waiting(paths)`；停放條目預設被排除後，只剩停放條目時會印「剩下 0 筆」而條目其實還在 outbox。改為 `len(_waiting(paths, include_parked=True))`（只是記錄文字，沒有停放條目時數字與今天相同，既有測試不受影響；`upload.log` 的格式不變）。理由：不誠實的 0 比多傳一個參數的成本大。
+**結束訊息（REVIEW-880-3 低-1；決定：改印含停放的數字）**：`background.py` 的兩處「剩下 N 筆」（限流訊息與結束訊息；現行約 138、248 行）目前用 `_waiting(paths)`；停放條目預設被排除後，只剩停放條目時會印「剩下 0 筆」而條目其實還在 outbox。改為 `len(_waiting(paths, include_parked=True))`（只是記錄文字，沒有停放條目時數字與今天相同，既有測試不受影響；`upload.log` 的格式不變）。理由：不誠實的 0 比多傳一個參數的成本大。
 
-**誰跳過（高-1 修正：改成明確參數，不是隱含）**：`background.run(paths, *, notices=False, deadline=None, lock=None, include_parked=False)` 新增 `include_parked`，`background._waiting(paths, include_parked=False)` 同。預設（偵測 uploader、`kick_uploader`、`background.start`）跳過停放；**`drain.run`（`push session --all`，`drain.py:72`）傳 `include_parked=True`**，`run` 內的迴圈條件、`seen` 比對、`push_outbox` 都用「含停放」的集合，且不傳 `selected`。**通則（v6，PR-3 實作與審查的回饋；v4／v5 曾寫「只有這三處」，實證漏了 `cli._periodic_write`）**：凡是判斷「背景上傳器有沒有事可做」的地方都排除停放；凡是判斷「本機有沒有還沒確認上雲端的東西」的地方都**不**排除（`waiting_ulids` 及其呼叫點：sync guard、提醒文字、`cache` 的「正在刪除」判斷、`search` 的標記、`cli` 採用既有條目等）。已實作的第一類呼叫點：
+**誰跳過（高-1 修正：改成明確參數，不是隱含）**：`background.run(paths, *, notices=False, deadline=None, lock=None, include_parked=False)` 新增 `include_parked`，`background._waiting(paths, include_parked=False)` 同。預設（偵測 uploader、`kick_uploader`、`background.start`）跳過停放；**`drain.run`（`push session --all`，`drain.py:72`）傳 `include_parked=True`**，`run` 內的迴圈條件、`seen` 比對、`push_outbox` 都用「含停放」的集合，且不傳 `selected`。**通則（v6，PR-3 實作與審查的回饋；v4／v5 曾寫「只有這三處」，實證漏了 `cli._periodic_write`）**：凡是判斷「背景上傳器有沒有事可做」的地方都排除停放；凡是判斷「本機有沒有還沒確認上雲端的東西」的地方都**不**排除（`waiting_ulids` 及其呼叫點：sync guard、提醒文字、`cache` 的「正在刪除」判斷、`search` 的標記、`cli` 採用既有條目等）。已實作的第一類呼叫點（`kick_uploader`、`background._waiting`／`run`、`cli._periodic_write`）：
 
 1. `store.kick_uploader`：條件改成 `(waiting_ulids(paths) - parked_ulids(paths)) or queued_for_trash(paths)`。
 2. `background._waiting(paths, include_parked=False)`：不含停放時減去 `parked_ulids`，所以只剩停放條目時 `run` 不跑任何一輪、**零 Drive 呼叫**。`background.start` 的 inline 判斷 `FINISHED／FAILED` 用預設值（見 §8-9 的邊界）。
 3. `background.run`：`include_parked=False` 時 `store.push_outbox(drive, paths, notices=notices, exclude=parked_ulids(paths))`，**`selected` 維持 `None`**；`True` 時 `exclude` 也是 `None`（全部重新評估）。**v5 更正（PR-3 實作時發現，PM 採納）**：v4 寫成 `selected=waiting_ulids − parked_ulids`，但 `selected` 的語意是「使用者點名的 id」，`outbox_ulids` 會對它套 `_ULID_NAME.fullmatch`（`store.py:1753`），非 `None` 時名稱不合的資料夾（例如既有 `test_cli.py::test_broken_local_files_do_not_brick_commands` 的壞名資料夾）不再被 `upload_batch` 看到、也就不再隔離到 `outbox/.bad`。改用獨立的 `exclude`：`push_outbox`／`upload_batch`／`_upload_batch` 各加 keyword-only 選用參數 `exclude: set[str] | frozenset[str] | None = None`，語意只有一句：`started_with = sorted(outbox_ulids(paths, selected) - (exclude or set()))`（`store.py:3524` 一行）；不動 `outbox_ulids`（純查詢），`exclude` 是減法、不做 `_ULID_NAME` 檢查、不影響壞名隔離、`.old-` 還原、`.done-`。`cache.push` 不傳 `exclude`。預設 `None`，既有呼叫端與測試不受影響（相容性擴充，不是 CLI 介面變更）。
 4. `cli._periodic_write`（`cli.py` 約 2274）：「沒有新內容」時的上傳器存活檢查改為 `(store.outbox_ulids(paths) - store.parked_ulids(paths)) and not store.uploader_is_running(paths)`——停放條目背景上傳器不會再碰，不該被當成「上傳器該在跑卻沒在跑」的失敗（PR-3 審查 H-3 發現）。
+
+**已知限制（v6，PR-3 審查 中-1，決定改文件不改程式）**：`cli.py` 約 3402 行（`outbox_count`）與 `_wait_target_settled`（約 2539／2551 行）目前**沒有**排除停放條目，屬於第一類呼叫點卻未套用通則。後果：只剩停放條目時，`delete` 或結束寫回會多啟動一次背景上傳器、多等約 2 秒；該次 `_waiting` 為空、**零 Drive 呼叫、不掉資料**。因代價小而且再動 cli 會擴大 PR-3 已合的範圍，列為已知限制，不在本單處理；若日後要補，套同一個通則（`outbox_ulids − parked_ulids`）即可。
 
 **實作備註（PR-3）**：為相容既有測試對 `background._waiting` 與 `upload_batch` 的 monkeypatch／spy，預設路徑保持原呼叫形狀（`_waiting(paths)` 單參數；沒有停放時不傳 `exclude`）；`background._waiting` 因此拆成 `_waiting`（薄轉呼）與 `_waiting_versions(paths, include_parked)`，進度與結束訊息直接用後者（含停放的數字）。
 
