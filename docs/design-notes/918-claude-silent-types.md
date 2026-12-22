@@ -13,7 +13,7 @@
 
 - `_SILENT_TYPES`（`claude.py:41`）現有 11 個：`attachment`、`queue-operation`、`atis-latch`、`last-prompt`、`cost-state`、`mode`、`summary`、`meta`、`file-history`、`system`、`pr-link`。
 - 兩條匯出路徑共用它：串流 `_take_turn`（約 `:380-395`）與非串流 `_turns`（約 `:615-630`）；不在 `handlers`（`user`／`assistant`）也不在集合的頂層型別，輸出 `("user", [f"[skip {otype}]"])`——於是進了閱讀版與內容指紋。
-- Claude 實際寫的名字是 `file-history-snapshot`（不是 `file-history`），所以集合裡的 `file-history` 從來沒命中；`custom-title`、`agent-name`、`permission-mode`、`progress` 也不在集合。`claude.py:762-763` 的註解本來就說 `progress`／`custom-title` 是「session 檔尾端的簿記，不是使用者又說話」，`_asked_without_an_answer` 已把它們的 `[skip …]` 行丟掉。
+- Claude 實際寫的名字是 `file-history-snapshot`（不是 `file-history`），所以集合裡的 `file-history` 從來沒命中；`custom-title`、`agent-name`、`permission-mode`、`progress` 也不在集合。**改前**的 `claude.py:762-763` 註解（本單會改寫，見 §3.1）本來就說 `progress`／`custom-title` 是「session 檔尾端的簿記，不是使用者又說話」，`_asked_without_an_answer` 已把它們的 `[skip …]` 行丟掉。
 - `content_fingerprint` 是對**持久化 body** 即時算的 `sha256:`（#779 設計），header 版本、演算法、輸出格式都與本單無關。
 
 ## 2. 判準與歸類（工單做法 1、2）
@@ -27,7 +27,7 @@
 | `custom-title` | 靜默（新；**推論**） | 標題設定行。**本單只讓它不進閱讀版，不改標題取得規則**（標題仍由 `summary` 與第一個真 user turn 決定）；日後要吃它是另一單 |
 | `agent-name` | 靜默（新；**推論**） | 代理名設定行 |
 | `permission-mode` | 靜默（新；**推論**） | 權限模式設定行 |
-| `progress` | 靜默（新；**推論**） | `claude.py:762-763` 的註解已把它歸為尾端簿記；它可能內嵌工具／子代理的輸出，但那是工具執行遙測，與已靜默的 `tool_result` 同類，主線閱讀版本來就不渲染（只有頂層 `user`／`assistant` 進 `handlers`）。**沒有用真實資料驗證**；用合成 fixture（含一行帶 `message` 的 `progress`）鎖契約即可 |
+| `progress` | 靜默（新；**推論**） | **改前**的 `claude.py:762-763` 註解（本單會改寫，見 §3.1）已把它歸為尾端簿記；它可能內嵌工具／子代理的輸出，但那是工具執行遙測，與已靜默的 `tool_result` 同類，主線閱讀版本來就不渲染（只有頂層 `user`／`assistant` 進 `handlers`）。**沒有用真實資料驗證**；用合成 fixture（含一行帶 `message` 的 `progress`）鎖契約即可 |
 | `file-history` | 靜默（保留） | 既有名稱；刪掉只會讓舊版 Claude 寫的檔又變 `[skip file-history]`，沒有好處 |
 | 其餘既有 10 個 | 靜默（不變） | — |
 | 未知型別（`widget`、新版 Claude 新增的…） | **仍 `[skip X]`** | #779 C-5 的刻意設計：未知內容不被吞；有證據再逐個加（**推論**：新版 Claude 還會有新型別，例如標題、標籤類） |
@@ -84,7 +84,7 @@
 |---|---|---|---|
 | 1 | `test_import_session_826.py::test_c13_capabilities_say_import_session_and_nothing_else_changed`（`CAPS` 快照，約 `:1180-1192`、斷言約 `:1212`） | capabilities 多一個欄位 `fingerprint_reading_rev` | 在 `CAPS` 快照加 `"fingerprint_reading_rev": 2`（#874 加 `cli.push_all_flag` 就是這樣登記） |
 | 2 | `test_agent_claude.py::test_append_native_ignores_a_line_type_it_does_not_know`（約 `:550-561`；斷言 `("user", ["[skip progress]"]) in turns`） | `progress` 不再進 turns | 斷言改成「`[skip progress]` **不在** turns 裡，且 `append_native` 的結果仍等於 `turns(raw)＋FORK`」（意圖：fork 不能把簿記讀成使用者又說話）；原本要測「未知型別」的部分改用真正未知的型別（同檔已有 `zzwidget` 形狀，約 `:254`） |
-| 3 | `test_agent_claude_stream.py::test_the_new_export_is_head_bit_for_bit[silent-and-unknown-types]`（約 `:182-190`、`:364`；case 內含 `progress` 與 `custom-title` 行） | 與凍結參考版逐位元比對，而本單**刻意**讓這兩型別與參考版不同 | **保留這個 case**（不拿掉，否則丟掉對本單主題的覆蓋）；**兩邊都餵完整輸入**（`raw`、`raw_md5`、`raw_size`、`shape` 才會相同——`_observe` 比的是整個 dict，輸入少一行 raw 就不同；也與 C-918-2「raw 仍含那一行」一致），**只在比對前把參考版 turns 裡這 6 型的 `[skip X]` turn 扣掉**（REVIEW-918 第二輪高-1；審查者實測整個 `test_agent_claude_stream.py` 107 passed）：`ref = _observe(reference_claude, …, old=True)`；`ref["fields"]["turns"] = [t for t in ref["fields"]["turns"] if not (t[0] == "user" and len(t[1]) == 1 and t[1][0] in {f"[skip {n}]" for n in NEW_SILENT_918})]`；`assert got == ref`。`NEW_SILENT_918` 是測試裡一個具名常數（6 個新型別名），並以註解寫明這是 #918 的預期差異。**不採**「餵參考版的輸入刪掉那些行」（會讓 raw 與 shape 不同，實測仍紅）。其他 case（含 `[random-*]`）不動 |
+| 3 | `test_agent_claude_stream.py::test_the_new_export_is_head_bit_for_bit[silent-and-unknown-types]`（約 `:182-190`、`:364`；case 內含 `progress` 與 `custom-title` 行） | 與凍結參考版逐位元比對，而本單**刻意**讓這兩型別與參考版不同 | **保留這個 case**（不拿掉，否則丟掉對本單主題的覆蓋）；**兩邊都餵完整輸入**（`raw`、`raw_md5`、`raw_size`、`shape` 才會相同——`_observe` 比的是整個 dict，輸入少一行 raw 就不同；也與 C-918-2「raw 仍含那一行」一致），**只在比對前把參考版 turns 裡這 6 型的 `[skip X]` turn 扣掉**（REVIEW-918 第二輪高-1；審查者實測整個 `test_agent_claude_stream.py` **含守衛版** 107 passed、18 skipped；**不加守衛會 18 紅**）：`ref = _observe(reference_claude, …, old=True)`；**`if "fields" in ref:`**（匯出丟例外的 case——`bom-start` 與帶 `broken-line` 的 `random-*`——回的 dict 沒有 `fields`，不守衛會 `KeyError`）下再做 `ref["fields"]["turns"] = [t for t in ref["fields"]["turns"] if not (t[0] == "user" and len(t[1]) == 1 and t[1][0] in {f"[skip {n}]" for n in NEW_SILENT_918})]`；最後 `assert got == ref`。`NEW_SILENT_918` 是測試裡一個具名常數（6 個新型別名），並以註解寫明這是 #918 的預期差異。**不採**「餵參考版的輸入刪掉那些行」（會讓 raw 與 shape 不同，實測仍紅）。其他 case（含 `[random-*]`）不動 |
 | 4 | `test_mem_golden.py`（約 `:293`；斷言 `any("[skip progress]" in line …)`） | `progress` 不再進 turns | 斷言改成「沒有任何 turn 含 `[skip progress]`」 |
 | 5 | `test_mem_golden.py::test_golden_pipeline`、`::test_the_round_child_stages_the_same_golden_bytes`（約 `:324`、`:389`；`GOLDEN_MD5_SESSION_MD`，約 `:65`） | golden fixture 含 `progress`，`session.md` 的 body 少了 `[skip progress]` 行，**golden md5 會變**（`raw` 的兩個 md5 不動，與 C-918-2 一致） | 換成新值，**並且這是「**需本人簽核**」的改動**：該檔自己在約 `:54-58` 寫「Changing these values means changing the pipeline's output - only with the owner's sign-off」並記錄上一次簽核。**PMO 已裁定本單；PM 在實作 PR 向 PMO 一併請求 golden 值變更的本人簽核，簽核前不得 merge**。同時更新該處註解：寫明「#918 起 body 少了 `[skip …]` 行」的理由，讓下一個人分得清這是刻意而非漂移 |
 
@@ -92,11 +92,10 @@
 
 另：只有既有測試時，**拿掉 `file-history-snapshot`（就是本單事故的型別）仍全綠**（審查者實測）；所以實作 PR 的新測試檔（C-918-1 的參數化）**不能省**，那才是核心修正的轉紅點。
 
-
 - 紀律（#880 的教訓）：實作前先對全套 grep `_SILENT_TYPES`、`[skip `、`capabilities` 的 version 釘死處（含 `_version_guard`）；完成前跑大組。
 
 ## 6. 範圍與切分
-一個 d 級 PR：`claude.py`（集合＋註解）、`fingerprint.py`（兩處）、新測試檔 `tests/unit/test_claude_fingerprint_918.py`、**4 個既有測試檔的修改（§5.1：`test_import_session_826.py`、`test_agent_claude.py`、`test_agent_claude_stream.py`、`test_mem_golden.py`；golden 值需本人簽核）**、README 的 capabilities 說明（若有列欄位）一行、PR 說明附歸類表。估計 src 約 +10 行，測試約 200 行加既有測試的小修（設計時的估計，未與實作比對）。**順手可改（非必要）**：`docs/design.md` 約 `:382` 以行號指 `_SILENT_TYPES`（`claude.py:43-46`），行號在改前改後都會漂，**要動就照 `decisions.md` 開頭的規矩改成符號名 `claude._SILENT_TYPES`，不要只改數字**（該檔不在架構師的 commit 路徑，由實作 PR 決定）。
+一個 d 級 PR：`claude.py`（集合＋註解＋`_asked_without_an_answer` 的 docstring〔只改字、不改行為〕）、`fingerprint.py`（兩處）、新測試檔 `tests/unit/test_claude_fingerprint_918.py`、**4 個既有測試檔的修改（§5.1：`test_import_session_826.py`、`test_agent_claude.py`、`test_agent_claude_stream.py`、`test_mem_golden.py`；golden 值需本人簽核）**、README 的 capabilities 說明（若有列欄位）一行、PR 說明附歸類表。估計 src 約 +10 行，測試約 200 行加既有測試的小修（設計時的估計，未與實作比對）。**順手可改（非必要）**：`docs/design.md` 約 `:382` 以行號指 `_SILENT_TYPES`（`claude.py:43-46`），行號在改前改後都會漂，**要動就照 `decisions.md` 開頭的規矩改成符號名 `claude._SILENT_TYPES`，不要只改數字**（該檔不在架構師的 commit 路徑，由實作 PR 決定）。
 
 ## 7. 已知限制
 1. 新版 Claude 新增的頂層型別（推論：會有）仍會讓指紋變動、twin 再退回，直到有人加進集合；本單不預防。閉集合測試（C-918-12）與 `fingerprint_reading_rev`（§4）只是讓「加進去」有紀律、可偵測，不是自動吞未知。
