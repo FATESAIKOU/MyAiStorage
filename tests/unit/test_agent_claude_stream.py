@@ -46,6 +46,15 @@ REPO = Path(__file__).resolve().parents[2]
 HEAD_COMMIT = "985afd7"
 
 SID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+#: #918: line types this reader now treats as silent bookkeeping, which the frozen
+#: reference still turns into `[skip X]`. Named here so the bit-for-bit test can
+#: drop exactly those turns from the reference's side and nothing else.
+NEW_SILENT_918 = frozenset({
+    "file-history-snapshot", "file-history-delta", "custom-title",
+    "agent-name", "permission-mode", "progress",
+})
+
 CWD = "/golden/b1a"
 STAMP = "2026-10-20T00:00:00.000Z"
 
@@ -361,7 +370,18 @@ def test_the_new_export_is_head_bit_for_bit(case, reference_claude, tmp_path):
         dest = sidecar / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    assert _observe(C, path, sidecar, old=False) == _observe(reference_claude, path, sidecar, old=True)
+    got = _observe(C, path, sidecar, old=False)
+    ref = _observe(reference_claude, path, sidecar, old=True)
+    # #918: the reader now knows these line types, so their `[skip X]` turns are the
+    # one expected difference from the frozen reference. Both sides get the whole
+    # input (the raw and the shape must still match); only those turns come off.
+    # `fields` is missing when the export raised, and those cases must not be touched.
+    if "fields" in ref:
+        ref["fields"]["turns"] = [
+            turn for turn in ref["fields"]["turns"]
+            if not (turn[0] == "user" and len(turn[1]) == 1
+                    and turn[1][0] in {f"[skip {name}]" for name in NEW_SILENT_918})]
+    assert got == ref
 
 
 @pytest.mark.parametrize("case", CASES, ids=[case.name for case in CASES])

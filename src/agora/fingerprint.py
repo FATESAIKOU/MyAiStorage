@@ -19,12 +19,13 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 19,                      # #874 push --all (18: #744 PR-D outbox status; 17: C1d backoff_env gains the upload yield; 16: C1c rate_limited_exit_code; 15: PR-C0 backoff_*; 14: #826 import --session write-back; 13: #826 PR-H lease_host_env; 12: #792 push machine-readable stderr)
+        "version": 20,                      # #918 silent-type set rev below (19: #874 push --all; 18: #744 PR-D outbox status; 17: C1d backoff_env gains the upload yield; 16: C1c rate_limited_exit_code; 15: PR-C0 backoff_*; 14: #826 import --session write-back; 13: #826 PR-H lease_host_env; 12: #792 push machine-readable stderr)
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
         "max_ttl": 3600,
         "fingerprint_stable": True,
+        "fingerprint_reading_rev": 2,        # #918: 1 = #779's `_SILENT_TYPES`; 2 = +6 bookkeeping types; absent = older. Which set *this* agora reads, not which wrote the body
         "live_fork_no_spawn": True,
         "set_tags_atomic_cas": True,
         "lease_owner_env": True,                    # #728

@@ -548,17 +548,22 @@ def test_an_old_unanswered_tool_call_is_not_this_session_s_business(claude_env):
 
 
 def test_append_native_ignores_a_line_type_it_does_not_know(claude_env):
-    """A real session file ends with bookkeeping this version has never heard of
-    (`progress`, `custom-title`). `_turns` calls those `[skip …]`, and the cross-agent
-    path drops them before deciding - so a fork must not read them as the user asking
-    something again after the agent already answered."""
+    """A real session file ends with bookkeeping (`progress`, `custom-title`; since #918
+    the reader knows those and they produce no turn at all). A type it has never heard
+    of (`zzwidget`) still becomes `[skip …]`, and the cross-agent path drops those
+    before deciding - so a fork must not read either kind as the user asking something
+    again after the agent already answered."""
     raw = repacked(C.ADAPTER.export(SID).raw, [], drop="b4444444-2222-4333-8444-555555555555")
     raw = C._pack_raw(main_lines(raw) + [
         '{"type": "progress", "sessionId": "s", "uuid": "p1", "parentUuid": "u9"}',
         '{"type": "custom-title", "sessionId": "s", "title": "ZZ"}',
+        '{"type": "zzwidget", "sessionId": "s", "uuid": "w1", "parentUuid": "u9"}',
     ], {})
-    assert ("user", ["[skip progress]"]) in C.ADAPTER.turns(raw)
-    assert C.ADAPTER.turns(C.ADAPTER.append_native(raw, FORK)) == C.ADAPTER.turns(raw) + FORK
+    turns = C.ADAPTER.turns(raw)
+    assert ("user", ["[skip progress]"]) not in turns          # #918: bookkeeping, silent
+    assert ("user", ["[skip custom-title]"]) not in turns
+    assert ("user", ["[skip zzwidget]"]) in turns              # unknown, still marked
+    assert C.ADAPTER.turns(C.ADAPTER.append_native(raw, FORK)) == turns + FORK
 
 
 def test_append_native_stands_in_when_the_last_turn_only_thought_about_it(claude_env):
