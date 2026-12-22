@@ -1,12 +1,29 @@
 """One guard for "no test pins the capabilities `version` to a number" (#826 C-13 / PR-H C-H3).
 
-Two PRs bump the version in either order, so a test may say `>=` and never `== <n>`. Used by
-`test_import_session_826.py` and `test_lease_host_826.py`; both carry sample lines that look like
-pins. Those lines are one string literal each, ending in a `# guard-sample` comment, and only they
-are skipped: a marked line that holds anything else (an `assert`, an assignment, a dict compare) is
-scanned like every other line, and each file tests the guard on its own samples.
+Two PRs bump the version in either order, so a test may say `>=` and never `== <n>`. The text is
+parsed with `ast` (#915), so a pin is an `ast.Compare` node that holds however the source is laid
+out: a pin split over lines (inside parentheses) counts like a one-line one, which the old string
+scan missed. A pin is a comparison of the capabilities `version` with a literal number (`==`, `is`,
+`in (n, ...)`, a whole-dict `== {"version": n, ...}`), directly or through a name bound from it.
+
+`version_pins` answers "does this text pin a `version` at all". `pinned_in_tests` reports only the
+pins that read the *capabilities* payload, so a test pinning another `version` (a log cache, a
+state file) is not mistaken for one: a `["capabilities"]` step in the chain, an HTTP response body
+(`r.json()`), `capabilities_payload()`, a name bound from one of those, or a conventionally named
+`caps`. The old code instead skipped every file that did not contain the word `capabilities`,
+which missed a pin in a file that reads the payload some other way (#915).
+
+A file that does not parse is scanned line by line with the old regex, so a broken file still
+gets a coarse look instead of passing silently (or crashing the guard); that fallback keeps the
+word `capabilities` as its gate, since a regex has no other way to tell the payloads apart.
+
+Used by `test_import_session_826.py` and `test_lease_host_826.py`; both carry sample lines that
+look like pins. Those lines are one string literal each, ending in a `# guard-sample` comment, and
+only they are skipped: a marked line that holds anything else (an `assert`, an assignment, a dict
+compare) is scanned like every other line, and each file tests the guard on its own samples.
 """
 
+import ast
 import re
 from pathlib import Path
 
@@ -35,12 +52,12 @@ def _compared(target: str) -> list[re.Pattern]:
 
 _DIRECT = _compared(_KEY)
 
+#: Names conventionally holding the capabilities payload: `caps["version"]`.
+_CAPS_NAMES = frozenset({"caps", "capabilities"})
 
-def version_pins(text: str) -> list[int]:
-    """Line numbers (a string-literal line ending in `# guard-sample` is skipped) that compare a capabilities `version` to a literal number: directly
-    (`caps["version"] == 12`, `caps.get("version") is 12`, `... in (12,)`, `12 == caps["version"]`),
-    through a variable bound from it (`v = caps.get("version")` ... `assert v == 12`), or as a
-    whole dict (`caps == {"version": 12, ...}`, one line)."""
+
+def _line_pins(text: str) -> list[int]:
+    """The old string scan, kept for text that does not parse (a string-literal `# guard-sample` line is skipped)."""
     lines = [("" if _SAMPLE_LINE.match(line) else line) for line in text.splitlines()]
     names = {m.group(1) for line in lines if (m := _BIND.search(line))}
     by_name = [p for n in names for p in _compared(rf"\b{re.escape(n)}\b")]
@@ -48,13 +65,144 @@ def version_pins(text: str) -> list[int]:
             if any(p.search(line) for p in _DIRECT + _DICT + by_name)]
 
 
+def _string(node: ast.expr, value: str) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value == value
+
+
+def _number(node: ast.expr) -> bool:
+    """A literal number (`12`, `12.0`); `True` is an `int` too and is not one."""
+    return (isinstance(node, ast.Constant) and isinstance(node.value, (int, float))
+            and not isinstance(node.value, bool))
+
+
+def _numbers(node: ast.expr) -> bool:
+    """A literal number, or a tuple/list/set holding one: `in (12,)`, `in [12, 13]`."""
+    if _number(node):
+        return True
+    return isinstance(node, (ast.Tuple, ast.List, ast.Set)) and any(_number(e) for e in node.elts)
+
+
+def _version_of(node: ast.expr) -> ast.expr | None:
+    """The object a `version` is read from: `x["version"]`, `x.get("version"[, default])`."""
+    if isinstance(node, ast.Subscript):
+        return node.value if _string(node.slice, "version") else None
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and node.args and _string(node.args[0], "version")):
+        return node.func.value
+    return None
+
+
+def _dict_pins_version(node: ast.expr) -> bool:
+    """`{"version": 12, ...}` compared as a whole."""
+    return isinstance(node, ast.Dict) and any(
+        _string(key, "version") and _number(value) for key, value in zip(node.keys, node.values))
+
+
+def _capabilities(node: ast.expr, scoped: set[str]) -> bool:
+    """Does `node` (what a `version` is read from) hold the capabilities payload?"""
+    while True:
+        if isinstance(node, ast.Subscript):                    # `payload["capabilities"]`
+            if _string(node.slice, "capabilities"):
+                return True
+            node = node.value
+        elif isinstance(node, ast.Call):                      # `r.json()`, `capabilities_payload()`
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name == "json" or "capabilit" in name:
+                return True
+            node = func.value if isinstance(func, ast.Attribute) else func
+        elif isinstance(node, ast.Name):
+            return node.id in scoped or node.id in _CAPS_NAMES
+        else:
+            return False
+
+
+def _bound_names(tree: ast.AST) -> list[tuple[str, ast.expr]]:
+    """`(name, object)` for every `<name> = <a version read>`."""
+    bound = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            obj = _version_of(node.value)
+            if obj is None:
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            bound += [(t.id, obj) for t in targets if isinstance(t, ast.Name)]
+    return bound
+
+
+def _pins(text: str) -> list[tuple[int, bool]] | None:
+    """`(line, reads the capabilities payload)` for every pin, or None when the text does not parse."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    bound = _bound_names(tree)
+    names = {name for name, _ in bound}
+    scoped: set[str] = set()
+    changed = True
+    while changed:                                            # a name bound from a bound name
+        changed = False
+        for name, obj in bound:
+            if name not in scoped and _capabilities(obj, scoped):
+                scoped.add(name)
+                changed = True
+
+    def is_version(node: ast.expr) -> bool:
+        return _version_of(node) is not None or (isinstance(node, ast.Name) and node.id in names)
+
+    def is_scoped(node: ast.expr) -> bool:
+        obj = _version_of(node)
+        if obj is not None:
+            return _capabilities(obj, scoped)
+        return isinstance(node, ast.Name) and node.id in scoped
+
+    found: dict[int, bool] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        chain = [node.left] + list(node.comparators)
+        for i, op in enumerate(node.ops):
+            left, right = chain[i], chain[i + 1]
+            pinned = scoped_pin = False
+            if isinstance(op, (ast.Eq, ast.Is)):
+                if is_version(left) and _number(right):
+                    pinned, scoped_pin = True, is_scoped(left)
+                elif is_version(right) and _number(left):
+                    pinned, scoped_pin = True, is_scoped(right)
+                elif isinstance(op, ast.Eq) and _dict_pins_version(left):
+                    pinned, scoped_pin = True, is_scoped(right)
+                elif isinstance(op, ast.Eq) and _dict_pins_version(right):
+                    pinned, scoped_pin = True, is_scoped(left)
+            elif isinstance(op, ast.In) and is_version(left) and _numbers(right):
+                pinned, scoped_pin = True, is_scoped(left)
+            if pinned:
+                found[node.lineno] = found.get(node.lineno, False) or scoped_pin
+    return sorted(found.items())
+
+
+def version_pins(text: str) -> list[int]:
+    """Line numbers (a string-literal line ending in `# guard-sample` is skipped) that compare a `version` to a literal number: directly
+    (`caps["version"] == 12`, `caps.get("version") is 12`, `... in (12,)`, `12 == caps["version"]`),
+    through a variable bound from it (`v = caps.get("version")` ... `assert v == 12`), or as a
+    whole dict (`caps == {"version": 12, ...}`), however many lines that takes. Text that does not
+    parse falls back to the line scan."""
+    pins = _pins(text)
+    if pins is None:
+        return _line_pins(text)
+    return [line for line, _ in pins]
+
+
 def pinned_in_tests(tests_dir: Path) -> list[str]:
-    """`<file>:<line>` for every pin in the test tree (only the string-literal lines marked `# guard-sample` left out)."""
+    """`<file>:<line>` for every pin on the capabilities `version` in the test tree (only the string-literal lines marked `# guard-sample` left out)."""
     found = []
     for path in sorted(tests_dir.rglob("*.py")):
         if path.name == GUARD_MODULE:
             continue
         text = path.read_text(encoding="utf-8")
-        if "capabilities" in text:
-            found += [f"{path.name}:{n}" for n in version_pins(text)]
+        pins = _pins(text)
+        if pins is None:
+            if "capabilities" in text:
+                found += [f"{path.name}:{line}" for line in _line_pins(text)]
+            continue
+        found += [f"{path.name}:{line}" for line, scoped in pins if scoped]
     return found
