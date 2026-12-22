@@ -188,7 +188,7 @@ agora show session agora:01K6… --raw
 agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session.md（不同步、不寫本機；逾時 11、連不上 13、遠端沒有 14）
 ```
 
-**內容指紋：** `agora show session <id> --fingerprint` 與 `agora search session --json --fingerprint` 對已持久化閱讀版 body 的原始 UTF-8 位元組計算 `sha256:`；換行字元也會影響結果。這不是完整上下文的完整性證明：閱讀版不含 tool result 或 thinking，未知事件仍可能產生 `[skip …]` 並改變指紋。Claude 的 `pr-link` 中繼資料保留在 raw，新的閱讀版不包含它；使用者真正輸入的 `[skip pr-link]` 仍是內容。
+**內容指紋：** `agora show session <id> --fingerprint` 與 `agora search session --json --fingerprint` 對已持久化閱讀版 body 的原始 UTF-8 位元組計算 `sha256:`；換行字元也會影響結果。這不是完整上下文的完整性證明：閱讀版不含 tool result 或 thinking，未知事件仍可能產生 `[skip …]` 並改變指紋。Claude 的 `pr-link` 與 #918 的 6 個中繼型別（`file-history-snapshot`、`file-history-delta`、`custom-title`、`agent-name`、`permission-mode`、`progress`）保留在 raw，新的閱讀版不包含它們；使用者真正輸入的 `[skip pr-link]`（或這些型別名的 `[skip …]`）仍是內容。
 
 升版不會自動改寫現存檔。含 `pr-link` 的舊對話首次以新版重新匯出時，閱讀版與先前保存的指紋可能改變一次，且相鄰訊息可能合併。twin 換版時，請在安全點以同一新版先正常重新匯出並確認已持久化，再重新取得準備指紋和 fork；準備、關閉與驗證期間都用同版，並停止舊版寫者寫入同一 session。若有未完成的寫入或同步狀態不明，應中止並重新準備，保留既有比較與租約檢查。
 
