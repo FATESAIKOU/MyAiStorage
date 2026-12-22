@@ -8,6 +8,7 @@ instead of the user's real sessions (design.md section 7).
 from __future__ import annotations
 
 import _guard  # noqa: F401  (T8: refuse to run at all outside an isolated pytest)
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -188,3 +189,35 @@ def isolated_home(tmp_path, monkeypatch, request):
         # wants its own path sets it on top.
         monkeypatch.setenv("AGORA_AGY_HOME", str(tmp_path / "agy-home"))
     return home
+
+
+@pytest.fixture(autouse=True)
+def index_connections_are_closed():
+    """#823: a `store.Index` this test opened is closed when the test ends.
+
+    A sqlite connection to `cache/index.sqlite` is cyclic garbage: dropping the
+    `Index` leaves its descriptors (the file, -wal, -shm) open until a full
+    `gc.collect()`, not until the last reference goes. One `tests/unit` run is one
+    process with twelve thousand tests and two or three `Index` each, so the count
+    climbs for the whole run; at 1024 descriptors `select()` refuses the number at
+    all (that is how the C-28 helper in test_memrecall_pr3b.py failed, #818/#823).
+    Closing what this test opened keeps it flat, and the object is finished with
+    by then: fixtures set up after this one tear down before it.
+    """
+    from agora import store as agora_store
+
+    original = agora_store.Index.__init__
+    opened: list[agora_store.Index] = []
+
+    def tracking_init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        opened.append(self)     # held so it cannot be collected before teardown: `db` is what is closed
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(agora_store.Index, "__init__", tracking_init)
+        try:
+            yield
+        finally:
+            for index in opened:
+                with contextlib.suppress(Exception):
+                    index._drop_connection()
