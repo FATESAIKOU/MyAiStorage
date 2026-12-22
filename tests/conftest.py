@@ -203,6 +203,11 @@ def index_connections_are_closed():
     all (that is how the C-28 helper in test_memrecall_pr3b.py failed, #818/#823).
     Closing what this test opened keeps it flat, and the object is finished with
     by then: fixtures set up after this one tear down before it.
+
+    Not covered: an `Index()` whose constructor raises is not recorded (it is only
+    recorded once the constructor returns), so its descriptors are left to the gc.
+    Recording it before the call was tried and breaks tests that make the
+    constructor fail on purpose (test_index_ioerr_886), so it stays as it is (#823).
     """
     from agora import store as agora_store
 
