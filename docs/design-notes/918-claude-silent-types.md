@@ -1,12 +1,12 @@
 # 918：Claude 匯出的靜默型別補全（`file-history-snapshot` 等）與指紋閘門
 
-狀態：設計 v1（作者模式，架構師親寫；待非作者審查）。作者模型：claude-sonnet-5-5。基於 origin/main 526e1eb7 的 `src/agora/agents/claude.py`、`src/agora/fingerprint.py`、`docs/design-notes/779-silent-metadata-fingerprint.md` 與 `tests/unit/test_claude_fingerprint_779.py` 的讀碼。**未實跑、未讀任何真實 session 的內容**；`file-history-delta` 與 `progress` 的內容形狀是依格式知識的推論（標「推論」處）。背景：#918（MLP#3098：PM 關閉補寫的 `file-history-snapshot` 讓 S 的內容指紋變動，twin 切換 `s_changed_after_close` 退回）；前案 #779（只加 `pr-link`）、#827。
+狀態：設計 v1（作者模式，架構師親寫；待非作者審查；PMO 已裁定同意 §4 的閘門，`progress` 與其餘 5 型別一起納入）。作者模型：claude-sonnet-5-5。基於 origin/main 526e1eb7 的 `src/agora/agents/claude.py`、`src/agora/fingerprint.py`、`docs/design-notes/779-silent-metadata-fingerprint.md` 與 `tests/unit/test_claude_fingerprint_779.py` 的讀碼。**未實跑、未讀任何真實 session 的內容**；`file-history-delta` 與 `progress` 的內容形狀是依格式知識的推論（標「推論」處）。背景：#918（MLP#3098：PM 關閉補寫的 `file-history-snapshot` 讓 S 的內容指紋變動，twin 切換 `s_changed_after_close` 退回）；前案 #779（只加 `pr-link`）、#827。
 
 ## 0. 結論
 
 1. 一個 d 級 PR：`_SILENT_TYPES` 加 6 個頂層型別（`file-history-snapshot`、`file-history-delta`、`custom-title`、`agent-name`、`permission-mode`、`progress`），**保留** `file-history`；比對是 `frozenset` 的精確成員，不做前綴。
 2. 舊 session 的**已存 body** 一個位元不動；**重新匯出**後指紋變一次、之後穩定。可接受，前提同 #779：twin 的準備、關閉、驗證用同一版匯出者。
-3. **（待 PMO 同意，§4）** 加可機器判讀的閘門：`capabilities.version` 19→20＋整數欄位 `fingerprint_reading_rev: 2`。這是對外介面的增量新增（MLP 是消費者），**需 PMO 同意才實作**；不同意則 §4 與 C-918-11 整段拿掉，其餘不變。
+3. 加可機器判讀的閘門（§4）：`capabilities.version` 19→20＋整數欄位 `fingerprint_reading_rev: 2`。這是對外介面的增量新增（MLP 是消費者），**PMO 已裁定同意**。
 4. 不可放寬：真主線 `user`／`assistant` 與 `tool_use` 摘要仍進指紋；未知頂層型別仍是 `[skip X]`；`tool_result`／`thinking` 區塊維持原樣靜默；使用者原文 `[skip …]` 仍是內容。
 
 ## 1. 現況（讀碼）
@@ -47,7 +47,7 @@
 - 混版風險同 #779：新舊匯出者對同一 session 產生的 body 不同；twin 的準備、關閉、驗證必須用同一版匯出者（先以新版完成一次正常匯出並持久化，再取準備指紋）。**本單的好處**：修好之後，PM 關閉補寫 `file-history-snapshot` 不再動 S 的指紋。
 - 租約管控的 `base_md5` 是檔案校驗，與內容指紋無關；舊 body→新 body 的更新仍照原規則 stale-base（#779 C-9）。
 
-## 4. 閘門：`fingerprint_reading_rev`（**待 PMO 同意**）
+## 4. 閘門：`fingerprint_reading_rev`（PMO 已裁定同意）
 
 #779 選「協調換版、不加 capability」；這是第二次因同類原因退回，MLP 已在用 `'pr-link' in claude._SILENT_TYPES` 這種讀私有常數的暫代，每加一個型別就多一個暫代。最小的正式做法：
 - `fingerprint.CAPABILITIES_PAYLOAD["capabilities"]["fingerprint_reading_rev"] = 2`（整數；1＝#779 的 `pr-link` 靜默；2＝本單的集合；欄位不存在＝更早）。
@@ -56,7 +56,7 @@
 - twin 的判斷：`caps.get("fingerprint_reading_rev", 0) >= 2` 才用這個 agora 做準備與驗證。
 - **不採**：新 CLI 旗標；改 `fingerprint_stable` 的語意（它是「同一 body 的指紋穩定」，與「匯出者的靜默集合版本」是兩件事，混用會讓既有消費者誤判）。
 - 維護規則（寫進 D-918-1）：每次改 `_SILENT_TYPES` 都必須 +1 `fingerprint_reading_rev`，並由 C-918-12 的閉集合測試強制。
-- **若 PMO 不同意**：拿掉本節與 C-918-11；退路是「只靠協調換版＋MLP 檢查整組新型別」（我不建議：脆弱、要讀私有常數）。**這是對外介面新增，PMO 同意前不得實作。**
+- PMO 裁定：同意加 `fingerprint_reading_rev: 2` 與 `capabilities.version` 19→20；twin 端以 `caps.get("fingerprint_reading_rev", 0) >= 2` 判斷。
 
 ## 5. 契約（C-918-n；每條可測、可轉紅）
 
@@ -72,13 +72,13 @@
 - **C-918-8**：同一 raw（含 6 個新型別、相鄰角色、未知型別與未知區塊）分別經串流與非串流，body 相等（延伸 #779 C-5）。**轉紅**：只改其中一條路 → 紅。
 - **C-918-9**：舊 body（含 `[skip progress]` 等行）的位元組以同一 sha256 規則算出的值與改前相同（不遷移、不執行重新匯出就不改檔）；同一 raw 重新匯出後 body 少了那些行、指紋不同於舊 body，且再匯出一次不變。**轉紅**：在計算指紋時做「刪 `[skip` 行」的 B 方案、或讓匯出結果隨時間變動 → 紅。
 - **C-918-10**：`_asked_without_an_answer`：以這些型別收尾的 session，最後一個真 turn 是 assistant→False；是未回答的 user 問題→True（行為與改前相同）。**轉紅**：把靜默型別當成 user 發言 → 紅。
-- **C-918-11（待 PMO 同意）**：`agora capabilities` 輸出的 `capabilities.version == 20` 且 `fingerprint_reading_rev == 2`，其餘欄位（`fingerprint_stable`、`schema_version`）與改前相同。**轉紅**：忘記升號或欄位值錯 → 紅。
+- **C-918-11**：`agora capabilities` 輸出的 `capabilities.version == 20` 且 `fingerprint_reading_rev == 2`，其餘欄位（`fingerprint_stable`、`schema_version`）與改前相同。**轉紅**：忘記升號或欄位值錯 → 紅。
 - **C-918-12**：`claude._SILENT_TYPES` 等於測試裡寫死的閉集合（原 11 個＋6 個新的）。**轉紅**：加一個沒登記的名字或拿掉一個 → 紅；改集合必須同時改這個測試（與 §4 的 rev）。
 - 既有 `test_claude_fingerprint_779.py` 全部不改、保持綠（它 `monkeypatch` 的 `_SILENT_TYPES - {'pr-link'}` 反事實仍成立）。
 - 紀律（#880 的教訓）：實作前先對全套 grep `_SILENT_TYPES`、`[skip `、`capabilities` 的 version 釘死處（含 `_version_guard`）；完成前跑大組。
 
 ## 6. 範圍與切分
-一個 d 級 PR：`claude.py`（集合＋註解）、`fingerprint.py`（兩處，**待 PMO**）、新測試檔、README 的 capabilities 說明（若有列欄位）一行、PR 說明附歸類表。估計 src 約 +10 行，測試約 200 行（設計時的估計，未與實作比對）。
+一個 d 級 PR：`claude.py`（集合＋註解）、`fingerprint.py`（兩處）、新測試檔、README 的 capabilities 說明（若有列欄位）一行、PR 說明附歸類表。估計 src 約 +10 行，測試約 200 行（設計時的估計，未與實作比對）。
 
 ## 7. 已知限制
 1. 新版 Claude 新增的頂層型別（推論：會有）仍會讓指紋變動、twin 再退回，直到有人加進集合；本單不預防。閉集合測試（C-918-12）與 `fingerprint_reading_rev`（§4）只是讓「加進去」有紀律、可偵測，不是自動吞未知。
@@ -89,9 +89,9 @@
 ## 8. 未決
 | 編號 | 誰決定 | 內容 |
 |---|---|---|
-| J-918-1 | PMO | §4 的 `fingerprint_reading_rev`＋version 20 要不要做（建議做；對外介面新增） |
-| J-918-2 | PM | `progress` 先照建議納入；若要更保守，可先加其餘 5 個、`progress` 另案 |
+| J-918-1 | PMO | **已決**：同意 `fingerprint_reading_rev: 2`＋version 20 |
+| J-918-2 | PMO／PM | **已決**：`progress` 與其餘 5 型別一起納入 |
 | J-918-3 | PM | 換版安全點與 twin 重新準備的協調（同 #779） |
 
 ## 9. 建議的更新文字
-`docs/architecture/decisions.md` 新增 D-918-1（本 PR 同步）。`overview.md` 不需要改（沒有新模組、新依賴邊；公開介面的 `fingerprint_reading_rev` 待 PMO 同意、實作合併後再補一行）。
+`docs/architecture/decisions.md` 新增 D-918-1（本 PR 同步）。`overview.md` 不需要改（沒有新模組、新依賴邊；公開介面的 `fingerprint_reading_rev` 在實作合併後再補一行）。
