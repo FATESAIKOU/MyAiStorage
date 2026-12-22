@@ -7,24 +7,27 @@ scan missed. A pin is a comparison of the capabilities `version` with a literal 
 `in (n, ...)`, a whole-dict `== {"version": n, ...}` with the payload on either side), directly or
 through a name bound from it or from the payload itself (`payload = capabilities_payload()`).
 
-`version_pins` answers "does this text pin a `version` at all". `pinned_in_tests` reports only the
-pins that read the *capabilities* payload, so a test pinning another `version` (a log cache, a
-state file) is not mistaken for one: a `["capabilities"]` step in the chain, an HTTP response body
-(`r.json()`), `capabilities_payload()`, a name bound from one of those, or a conventionally named
-`caps`. The old code instead skipped every file that did not contain the word `capabilities`,
-which missed a pin in a file that reads the payload some other way (#915).
+`version_pins` answers "does this text pin a `version` at all" (the line scan plus the parsed scan).
+`pinned_in_tests` reads the whole tree: a file that says `capabilities` is reported on every pin;
+any other file only on a pin that reads the *capabilities* payload (a `["capabilities"]` step in the
+chain, an HTTP response body (`r.json()`), `capabilities_payload()`, a name bound from one of those,
+or a conventionally named `caps`), so a test pinning another `version` (a log cache, a state file)
+is not mistaken for one. The old code skipped every file that did not contain the word
+`capabilities`, which missed a pin in a file that reads the payload some other way (#915).
 
 A file that does not parse is scanned line by line with the old regex, so a broken file still
 gets a coarse look instead of passing silently (or crashing the guard); that fallback keeps the
 word `capabilities` as its gate, since a regex has no other way to tell the payloads apart.
 
-Used by `test_import_session_826.py` and `test_lease_host_826.py`; both carry sample lines that
-look like pins, written as one string literal each. The parsed scan reads code, not the text inside
-a string literal: a sample is data there, so it is never a pin and needs no mark (a docstring or a
-`parametrize` entry quoting a pin is data too). The `# guard-sample` mark is what the line-by-line
-fallback skips, and it skips that line only: a marked line that holds anything else (an `assert`, an
-assignment, a dict compare) is scanned like every other line. Each file tests the guard on its own
-samples.
+A file that says `capabilities` gets both scans: the line scan (the old rule) and the parsed scan with
+no scope gate, so a pin the parsed scan sees through any name or response body is caught even where
+the file never reads `["capabilities"]`. The parsed scan never reads a string literal's text, so a
+pin written inside a string (a sample, a `python -c` program) is caught only by the line scan, and
+only in a file that says `capabilities`. The `# guard-sample` mark skips a line of the line scan,
+and only that line: a marked line that holds anything else (an `assert`, an assignment, a dict
+compare) is scanned like every other line. Used by `test_import_session_826.py` and
+`test_lease_host_826.py`; both carry sample lines that look like pins, written as one string literal
+each, and each file tests the guard on its own samples.
 """
 
 import ast
@@ -61,7 +64,7 @@ _CAPS_NAMES = frozenset({"caps", "capabilities"})
 
 
 def _line_pins(text: str) -> list[int]:
-    """The old string scan, kept for text that does not parse (a string-literal `# guard-sample` line is skipped)."""
+    """The old string scan: run on every text that says `capabilities`, and on text that does not parse."""
     lines = [("" if _SAMPLE_LINE.match(line) else line) for line in text.splitlines()]
     names = {m.group(1) for line in lines if (m := _BIND.search(line))}
     by_name = [p for n in names for p in _compared(rf"\b{re.escape(n)}\b")]
@@ -182,29 +185,29 @@ def _pins(text: str) -> list[tuple[int, bool]] | None:
 
 
 def version_pins(text: str) -> list[int]:
-    """Line numbers (a string-literal line ending in `# guard-sample` is skipped) that compare a `version` to a literal number: directly
-    (`caps["version"] == 12`, `caps.get("version") is 12`, `... in (12,)`, `12 == caps["version"]`),
-    through a variable bound from it (`v = caps.get("version")` ... `assert v == 12`), or as a
-    whole dict (`caps == {"version": 12, ...}`), however many lines that takes. Text that does not
-    parse falls back to the line scan."""
+    """Line numbers that compare a `version` to a literal number: directly (`caps["version"] == 12`,
+    `caps.get("version") is 12`, `... in (12,)`, `12 == caps["version"]`), through a variable bound
+    from it (`v = caps.get("version")` ... `assert v == 12`), or as a whole dict
+    (`caps == {"version": 12, ...}`), however many lines that takes. The line scan runs on every
+    text (a string-literal line ending in `# guard-sample` is skipped); the parsed scan adds the
+    pins it sees, with no scope gate. Text that does not parse gets the line scan only."""
     pins = _pins(text)
     if pins is None:
         return _line_pins(text)
-    return [line for line, _ in pins]
+    return sorted(set(_line_pins(text)) | {line for line, _ in pins})
 
 
 def pinned_in_tests(tests_dir: Path) -> list[str]:
-    """`<file>:<line>` for every pin on the capabilities `version` in the test tree (a string literal's text is data, not a pin; the line
-    scan for a file that does not parse skips a string-literal line marked `# guard-sample`)."""
+    """`<file>:<line>` for every pin in the test tree. A file that says `capabilities` is reported on
+    every pin (`version_pins`); any other file only on a pin that reads the capabilities payload
+    (scoped). A file that does not parse is read by the line scan, and only when it says `capabilities`."""
     found = []
     for path in sorted(tests_dir.rglob("*.py")):
         if path.name == GUARD_MODULE:
             continue
         text = path.read_text(encoding="utf-8")
-        pins = _pins(text)
-        if pins is None:
-            if "capabilities" in text:
-                found += [f"{path.name}:{line}" for line in _line_pins(text)]
+        if "capabilities" in text:
+            found += [f"{path.name}:{line}" for line in version_pins(text)]
             continue
-        found += [f"{path.name}:{line}" for line, scoped in pins if scoped]
+        found += [f"{path.name}:{line}" for line, scoped in (_pins(text) or []) if scoped]
     return found
