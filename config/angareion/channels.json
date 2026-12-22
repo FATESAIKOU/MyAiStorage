@@ -110,7 +110,13 @@
     },
     "team-myaientry-w1": {
       "backend": "aicompany-channel",
-      "issue": 32
+      "issue": 70,
+      "retired": [
+        {
+          "issue": 32,
+          "until": "2026-12-22T19:00:51Z"
+        }
+      ]
     },
     "team-myaistorage-m1": {
       "backend": "aicompany-channel",
