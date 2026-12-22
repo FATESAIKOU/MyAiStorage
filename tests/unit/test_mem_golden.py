@@ -62,7 +62,11 @@ GOLDEN_MD5_OUTBOX_RAW = "d245594ea2e89f733749fa1dc4252622"
 # value named one machine and went red wherever (or whenever) the host name differed. The golden
 # run now pins the host to GOLDEN_HOST in this process and in the round child (pin_hostname), and
 # the value below is the pinned run's. Nothing else in the header or the raw changed.
-GOLDEN_MD5_SESSION_MD = "50e8bee480a5e918dd6b5077f6d0200e"
+# #918: the reading version no longer emits `[skip progress]` (and the other bookkeeping types)
+# for the golden session's `progress` lines, so `session.md`'s body is shorter and this md5 moved.
+# That is the intended output change of #918, not drift: the two raw md5s above are untouched.
+# **需本人簽核** - like every value in this block, it may only move with the owner's sign-off.
+GOLDEN_MD5_SESSION_MD = "d6de88676da5874fc9a1a00f144b4c60"
 GOLDEN_HOST = "golden-host"
 
 
@@ -290,7 +294,8 @@ def test_golden_pipeline(golden_env, capsys):
     assert exported.message_count == 1 + 14 * 3 + 1      # head + exchanges + compact summary
     turns = agent.turns(exported.raw)
     assert turns[0][0] == "user" and turns[0][1][0].startswith("把這批模組")
-    assert any("[skip progress]" in line for _role, lines in turns for line in lines)
+    # #918: `progress` is silent bookkeeping now, so no turn may carry its marker.
+    assert not any("[skip progress]" in line for _role, lines in turns for line in lines)
     body = reading(agent, exported.raw)
     assert reading_of(agent, exported) == body           # the carried arm must match raw's own turns() (中1)
 

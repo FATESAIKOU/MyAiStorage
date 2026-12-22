@@ -38,9 +38,28 @@ TITLE_MAX = 60
 
 # Top-level line types that exist but carry nothing for the reading version
 # (test-plan 0.1: known-but-skipped types produce no output at all).
+#
+# Criterion (#918, design 918-claude-silent-types §2): the reading version never
+# takes any text out of a line of this type - it only reads the messages of
+# top-level `user`/`assistant` lines and the `tool_use` summary lines. Any type
+# outside the `user`/`assistant` handlers meets that by construction, so the real
+# basis for listing one here is the type name plus what Claude's format is known to
+# write in it. Membership is an exact-name test: no prefixes, no substrings, so a
+# near miss (`file-history-snapshots`, `progress2`, `Progress`) is still unknown and
+# still shows up as `[skip X]`. An unknown type is never silently swallowed (#779
+# C-5): a new Claude type changes the fingerprint until someone adds it here on
+# evidence.
+#
+# #918 added the six bookkeeping types Claude actually writes (`file-history-snapshot`
+# is the one that made a closed session's fingerprint move, MLP#3098); `file-history`
+# is kept because older Claude builds wrote that name. Changing this set means
+# bumping `fingerprint.CAPABILITIES_PAYLOAD`'s `fingerprint_reading_rev` (see
+# tests/unit/test_claude_fingerprint_918.py for the set <-> rev table).
 _SILENT_TYPES = frozenset({
     "attachment", "queue-operation", "atis-latch", "last-prompt",
     "cost-state", "mode", "summary", "meta", "file-history", "system", "pr-link",
+    "file-history-snapshot", "file-history-delta", "custom-title", "agent-name",
+    "permission-mode", "progress",
 })
 # Content-block types inside user/assistant messages, same rule.
 _SILENT_BLOCKS = frozenset({"tool_result", "thinking", "redacted_thinking"})
@@ -759,9 +778,11 @@ def _asked_without_an_answer(objs: list[dict]) -> bool:
     two adapters and the cross-agent path agreeing. Three shapes the reading version
     has already collapsed, all of which mean the same thing here:
 
-    - a line type `turns()` does not know becomes `[skip widget]` - the bookkeeping
-      a real session file ends with (`progress`, `custom-title`) lands this way, and
-      it is not the user speaking again;
+    - a line type `turns()` does not know becomes `[skip widget]` - bookkeeping a
+      newer Claude writes (or anything else nobody has taught `turns()` about yet)
+      lands this way, and it is not the user speaking again. The types we do know
+      (`progress`, `custom-title` since #918) are silent, so they produce no turn
+      at all and never reach this line;
     - a user line that only carries tool results says nothing, so an assistant that
       answered is still the last thing said;
     - an assistant line with only a thinking block is dropped entirely, so a run that
