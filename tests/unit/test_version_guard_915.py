@@ -7,7 +7,7 @@ import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve
 
 import pytest
 
-from _version_guard import pinned_in_tests, version_pins
+from _version_guard import SAMPLE_MARK, pinned_in_tests, version_pins
 
 PIN = 'assert caps["version"] == 12'
 
@@ -74,12 +74,26 @@ def test_a_pin_on_some_other_version_is_not_the_capabilities_one(tmp_path):
     assert pinned_in_tests(tmp_path) == []
 
 
-# ---- ④ the `# guard-sample` rule is unchanged ------------------------------------------------
+# ---- ④ the `# guard-sample` rule: the mark skips a line, never code --------------------------
 
 def test_a_string_literal_sample_line_is_exempt():
+    """Both paths: the indented sample does not parse (`IndentationError`), so it only ever meets the
+    line scan; a module-level one parses, where a string's text is data and not a pin either way."""
     for literal in (repr(PIN), repr(PIN) + ","):
-        assert version_pins(f"    {literal}  # guard-sample\n") == []
-        assert version_pins(f"    {literal}\n") == [1]  # no mark: scanned like any line
+        assert version_pins(f"{literal}  # guard-sample\n") == []       # parses
+        assert version_pins(f"    {literal}  # guard-sample\n") == []   # does not parse: the mark skips it
+
+
+def test_a_sample_string_in_a_file_that_parses_is_not_a_pin(tmp_path):
+    """The parsed scan reads code, not the text inside a string literal: a sample is data, marked or not."""
+    for name, mark in (("test_plain_samples.py", ""), ("test_marked_samples.py", "  " + SAMPLE_MARK)):
+        (tmp_path / name).write_text(f"S = [\n    {PIN!r},{mark}\n]\n", encoding="utf-8")
+    assert pinned_in_tests(tmp_path) == []
+
+
+def test_a_sample_line_without_the_mark_is_read_only_where_the_file_does_not_parse():
+    assert version_pins(f"S = [\n    {PIN!r}\n]\n") == []               # parses: a string's text is data
+    assert version_pins(f"    {PIN!r}\n") == [1]                        # does not parse: the line scan reads it
 
 
 def test_the_mark_after_real_code_exempts_nothing():
@@ -91,6 +105,27 @@ def test_a_marked_real_pin_in_a_file_is_reported(tmp_path):
     (tmp_path / "test_marked.py").write_text(
         f'{PIN}  # guard-sample\n', encoding="utf-8")
     assert pinned_in_tests(tmp_path) == ["test_marked.py:1"]
+
+
+# ---- ⑤ a payload bound to a name, and a whole-dict compare (review 1) ------------------------
+
+@pytest.mark.parametrize("source, line", [
+    ('payload = capabilities_payload()\nassert payload["version"] == 12', 2),
+    ('caps = get()\nassert caps == {"version": 12, "lease_v1": "best_effort"}', 2),
+    ('data = r.json()\nassert data["version"] == 12', 2),
+    ('data = r.json()\nassert data.get("version") == 12', 2),
+    ('assert resp.json() == {"version": 12, "x": 1}', 1),
+])
+def test_a_payload_read_into_a_name_is_reported_at_file_level(tmp_path, source, line):
+    """Reading the payload into a name first (or comparing the whole dict) is the old guard's catch too."""
+    (tmp_path / "test_bound.py").write_text(source + "\n", encoding="utf-8")
+    assert pinned_in_tests(tmp_path) == [f"test_bound.py:{line}"]
+
+
+def test_a_whole_dict_pin_on_some_other_payload_is_not_the_capabilities_one(tmp_path):
+    (tmp_path / "test_state.py").write_text(
+        'state = {}\nassert state == {"version": 1}\n', encoding="utf-8")
+    assert pinned_in_tests(tmp_path) == []
 
 
 # ---- the fallback: a file that does not parse is still looked at -----------------------------

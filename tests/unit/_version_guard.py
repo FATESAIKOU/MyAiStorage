@@ -4,7 +4,8 @@ Two PRs bump the version in either order, so a test may say `>=` and never `== <
 parsed with `ast` (#915), so a pin is an `ast.Compare` node that holds however the source is laid
 out: a pin split over lines (inside parentheses) counts like a one-line one, which the old string
 scan missed. A pin is a comparison of the capabilities `version` with a literal number (`==`, `is`,
-`in (n, ...)`, a whole-dict `== {"version": n, ...}`), directly or through a name bound from it.
+`in (n, ...)`, a whole-dict `== {"version": n, ...}` with the payload on either side), directly or
+through a name bound from it or from the payload itself (`payload = capabilities_payload()`).
 
 `version_pins` answers "does this text pin a `version` at all". `pinned_in_tests` reports only the
 pins that read the *capabilities* payload, so a test pinning another `version` (a log cache, a
@@ -18,9 +19,12 @@ gets a coarse look instead of passing silently (or crashing the guard); that fal
 word `capabilities` as its gate, since a regex has no other way to tell the payloads apart.
 
 Used by `test_import_session_826.py` and `test_lease_host_826.py`; both carry sample lines that
-look like pins. Those lines are one string literal each, ending in a `# guard-sample` comment, and
-only they are skipped: a marked line that holds anything else (an `assert`, an assignment, a dict
-compare) is scanned like every other line, and each file tests the guard on its own samples.
+look like pins, written as one string literal each. The parsed scan reads code, not the text inside
+a string literal: a sample is data there, so it is never a pin and needs no mark (a docstring or a
+`parametrize` entry quoting a pin is data too). The `# guard-sample` mark is what the line-by-line
+fallback skips, and it skips that line only: a marked line that holds anything else (an `assert`, an
+assignment, a dict compare) is scanned like every other line. Each file tests the guard on its own
+samples.
 """
 
 import ast
@@ -28,7 +32,7 @@ import re
 from pathlib import Path
 
 #: A line that is one string literal (and an optional comma) followed by this comment is a sample for the
-#: guard itself: the scan skips that line only. The same mark after real code exempts nothing.
+#: guard itself: the line scan skips that line only. The same mark after real code exempts nothing.
 SAMPLE_MARK = "# guard-sample"
 _SAMPLE_LINE = re.compile(
     rf"""^\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s*,?\s*{re.escape(SAMPLE_MARK)}\s*$""")
@@ -117,17 +121,13 @@ def _capabilities(node: ast.expr, scoped: set[str]) -> bool:
             return False
 
 
-def _bound_names(tree: ast.AST) -> list[tuple[str, ast.expr]]:
-    """`(name, object)` for every `<name> = <a version read>`."""
-    bound = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            obj = _version_of(node.value)
-            if obj is None:
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            bound += [(t.id, obj) for t in targets if isinstance(t, ast.Name)]
-    return bound
+def _assignments(tree: ast.AST) -> list[tuple[str, ast.expr]]:
+    """`(name, value)` for every `<name> = <value>` (a plain name on the left)."""
+    return [(t.id, node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Assign, ast.AnnAssign))
+            for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            if isinstance(t, ast.Name)]
 
 
 def _pins(text: str) -> list[tuple[int, bool]] | None:
@@ -136,14 +136,17 @@ def _pins(text: str) -> list[tuple[int, bool]] | None:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
         return None
-    bound = _bound_names(tree)
-    names = {name for name, _ in bound}
+    bound = _assignments(tree)
+    names = {name for name, value in bound if _version_of(value) is not None}
     scoped: set[str] = set()
     changed = True
     while changed:                                            # a name bound from a bound name
         changed = False
-        for name, obj in bound:
-            if name not in scoped and _capabilities(obj, scoped):
+        for name, value in bound:
+            if name in scoped:
+                continue
+            obj = _version_of(value)
+            if _capabilities(value if obj is None else obj, scoped):
                 scoped.add(name)
                 changed = True
 
@@ -152,9 +155,7 @@ def _pins(text: str) -> list[tuple[int, bool]] | None:
 
     def is_scoped(node: ast.expr) -> bool:
         obj = _version_of(node)
-        if obj is not None:
-            return _capabilities(obj, scoped)
-        return isinstance(node, ast.Name) and node.id in scoped
+        return _capabilities(node if obj is None else obj, scoped)
 
     found: dict[int, bool] = {}
     for node in ast.walk(tree):
@@ -170,9 +171,9 @@ def _pins(text: str) -> list[tuple[int, bool]] | None:
                 elif is_version(right) and _number(left):
                     pinned, scoped_pin = True, is_scoped(right)
                 elif isinstance(op, ast.Eq) and _dict_pins_version(left):
-                    pinned, scoped_pin = True, is_scoped(right)
+                    pinned, scoped_pin = True, _capabilities(right, scoped)
                 elif isinstance(op, ast.Eq) and _dict_pins_version(right):
-                    pinned, scoped_pin = True, is_scoped(left)
+                    pinned, scoped_pin = True, _capabilities(left, scoped)
             elif isinstance(op, ast.In) and is_version(left) and _numbers(right):
                 pinned, scoped_pin = True, is_scoped(left)
             if pinned:
@@ -193,7 +194,8 @@ def version_pins(text: str) -> list[int]:
 
 
 def pinned_in_tests(tests_dir: Path) -> list[str]:
-    """`<file>:<line>` for every pin on the capabilities `version` in the test tree (only the string-literal lines marked `# guard-sample` left out)."""
+    """`<file>:<line>` for every pin on the capabilities `version` in the test tree (a string literal's text is data, not a pin; the line
+    scan for a file that does not parse skips a string-literal line marked `# guard-sample`)."""
     found = []
     for path in sorted(tests_dir.rglob("*.py")):
         if path.name == GUARD_MODULE:
