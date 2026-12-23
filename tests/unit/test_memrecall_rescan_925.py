@@ -25,6 +25,8 @@ if sys.argv[1] == "--rules-rev":
         sys.exit(2)
     print(cfg["rev"]); sys.exit(0)
 text = open(sys.argv[1], encoding="utf-8").read()
+if cfg.get("role_down") and text.startswith("role:"):
+    sys.exit(2)
 hits = {n: len(re.findall(p, text)) for n, p in cfg["rules"].items()}
 hits = {n: c for n, c in hits.items() if c}
 if hits:
@@ -47,8 +49,8 @@ class Rules:
         self.cs = CredScan(world.state / "scratch", cmd=[sys.executable, str(script)])
         self.set(R1, {"bad": BAD})
 
-    def set(self, rev, rules):
-        self.path.write_text(json.dumps({"rev": rev, "rules": rules}), encoding="utf-8")
+    def set(self, rev, rules, **extra):
+        self.path.write_text(json.dumps({"rev": rev, "rules": rules, **extra}), encoding="utf-8")
 
     def run(self, **kw):
         return self.world.run(credscan=self.cs, **kw)
@@ -317,3 +319,71 @@ def test_c925_b2_another_rev_change_during_a_rescan_starts_it_over(world, rules)
     rules.run(max_show=20)
     assert world.node(ULID_A)["block_reason"] is None and world.node(ULID_B)["block_reason"] is None
     assert world.store.get_meta("credscan_rules_rev") == R3 and _pending(world) == []
+
+
+# --- third review round (#925 B2): roles of blocked nodes --------------------------
+
+BODY, ROLE = "BODYHIT", "BADROLE"
+
+
+@pytest.mark.parametrize("created_at", ["2026-01-01T00:00:00Z", None])
+def test_c925_b4_a_forced_rescan_drops_a_stored_role_that_the_new_rules_hit(world, rules, created_at):
+    rules.set(R1, {"body": BODY})
+    world.put(ULID_A, "plain\n", tags=[f"role:{ROLE}", "role:ok"])
+    rules.run()
+    world.put(ULID_A, f"{BODY}\n", tags=[f"role:{ROLE}", "role:ok"])
+    rules.run()
+    assert world.node(ULID_A)["block_reason"] == "body=1" and world.store.roles_of(ULID_A) == {ROLE, "ok"}
+    rules.set(R2, {"body": BODY, "role": ROLE})
+    world.put(ULID_A, f"{BODY}\n", tags=[f"role:{ROLE}", "role:ok"], created_at=created_at)
+    rules.run()
+    assert world.node(ULID_A)["block_reason"] is not None
+    assert world.store.roles_of(ULID_A) == {"ok"} and world.node(ULID_A)["role"] == "ok"
+
+
+def test_c925_b2_a_rule_rollback_forgets_the_done_list_of_the_abandoned_rescan(world, rules):
+    _blocked_world(world, rules, (ULID_A, ULID_B))
+    rules.set(R2, {"bad": BAD, "role": ROLE})
+    rules.run(max_show=1)                                      # A is done under R2, B still waits
+    assert _pending(world) == [ULID_B]
+    rules.set(R1, {"bad": BAD})                                # rolled back; A gains a role R1 allows
+    world.put(ULID_A, f"new {BAD} text\n", tags=[f"role:{ROLE}"])
+    rules.run(max_show=20)
+    assert world.store.roles_of(ULID_A) == {ROLE}
+    rules.set(R2, {"bad": BAD, "role": ROLE})
+    rules.run(max_show=20)
+    assert world.store.roles_of(ULID_A) == set() and world.node(ULID_A)["role"] is None
+    assert world.store.get_meta("credscan_rules_rev") == R2 and _pending(world) == []
+
+
+def test_c925_b2_a_first_sight_body_hit_stores_no_hitting_role(world, rules):
+    world.put(ULID_A, f"{BAD}\n", tags=[f"role:{BAD}ROLE", "role:ok"])
+    rules.run()
+    assert world.node(ULID_A)["block_reason"] == "bad=2"         # the body and the tag
+    assert world.store.roles_of(ULID_A) == {"ok"} and world.node(ULID_A)["role"] == "ok"
+
+
+@pytest.mark.parametrize("body", [f"{BAD}\n", "plain\n"], ids=["already-blocked", "blocked-by-the-tags"])
+def test_c925_b2_a_tags_only_change_stores_no_hitting_role_on_a_blocked_node(world, rules, body):
+    world.put(ULID_A, body, tags=["role:ok"])
+    rules.run()
+    world.put(ULID_A, body, tags=[f"role:{BAD}ROLE", "role:ok"])      # same content: no show
+    rules.run()
+    assert world.shows() == 1 and world.node(ULID_A)["block_reason"] is not None
+    assert world.store.roles_of(ULID_A) == {"ok"} and world.node(ULID_A)["role"] == "ok"
+
+
+def test_c925_b2_a_new_role_is_dropped_when_it_cannot_be_scanned(world, rules):
+    rules.set(R1, {"bad": BAD}, role_down=True)                # the whole-text scan works, the role scan fails
+    world.put(ULID_A, f"{BAD}\n", tags=["role:ok"])
+    rules.run()
+    assert world.node(ULID_A)["block_reason"] == "bad=1"
+    assert world.store.roles_of(ULID_A) == set() and world.node(ULID_A)["role"] is None
+
+
+def test_c925_b2_a_normal_round_keeps_a_stored_role_without_scanning_it_again(world, rules):
+    world.put(ULID_A, f"{BAD}\n", tags=["role:ok"])
+    rules.run()
+    rules.set(R1, {"bad": BAD}, role_down=True)                # no rev change: not a rescan
+    rules.run()
+    assert world.store.roles_of(ULID_A) == {"ok"}

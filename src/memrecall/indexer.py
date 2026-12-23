@@ -224,12 +224,18 @@ def _rescan_blocked(store, cli, credscan, by_ulid: dict, budget: int, rnd: int, 
     that got blocked meanwhile is rescanned too, and one that is out of the listing for a while is not
     done (it waits). `meta.credscan_rules_rev` moves to the new value only when nothing is left.
     Nodes whose rescan failed go last next time (`last_try_round`): they rotate, not hog the budget.
+    Back on the recorded rev (a rollback) the half-done rescan is forgotten.
     A deleted node that is still blocked is never done, so the rev does not move until it is purged
     (the only cost is one more `--rules-rev` call per round).
     """
     rev = getattr(credscan, "rules_rev", lambda: None)()      # a scanner double without it: unknown
-    if rev is None or rev == store.get_meta("credscan_rules_rev"):
-        return set()                                # unknown or unchanged: nothing to redo
+    if rev is None:
+        return set()                                # unknown: treated as unchanged
+    if rev == store.get_meta("credscan_rules_rev"):
+        if store.get_meta("blocked_rescan_rev") not in (None, rev):   # rolled back mid-rescan
+            store.set_meta("blocked_rescan_rev", rev)
+            store.set_meta("blocked_rescan_done", "[]")
+        return set()
     if store.get_meta("blocked_rescan_rev") != rev:
         store.set_meta("blocked_rescan_rev", rev)
         store.set_meta("blocked_rescan_done", "[]")
@@ -328,11 +334,11 @@ def _blocked_meta(roles: list[str]) -> dict:
     return {"title": None, "tags": "[]", "relation": None, "roles": roles}
 
 
-def _blocked_roles(store, credscan, ulid, roles) -> list[str]:
+def _blocked_roles(store, credscan, ulid, roles, rescan: bool = False) -> list[str]:
     """A blocked (or not yet scanned) node keeps each role (the E2 key, C-24) only if that role
-    value scans clean on its own; one already stored was scanned before it was stored. Scanner
-    failure drops it."""
-    kept, known = [], store.roles_of(ulid)
+    value scans clean on its own; one already stored was scanned before it was stored, except
+    on a forced `rescan`, where the rules may be newer than that scan. Scanner failure drops it."""
+    kept, known = [], set() if rescan else store.roles_of(ulid)
     for role in roles:
         if role in known:
             kept.append(role)
@@ -405,7 +411,7 @@ def _index_one(store, cli, credscan, ulid, row, t, result, force: bool = False) 
     created = str(created) if created is not None else None
     if roles and not created:
         store.upsert_node(ulid, state="unindexed", note="created_at_missing", created_at=None,
-                          roles=_blocked_roles(store, credscan, ulid, roles))   # nothing scanned yet
+                          roles=_blocked_roles(store, credscan, ulid, roles, force))   # body not scanned
         result.unindexed.append(ulid)
         return
     fields = dict(updated_at=None if row.get("in_outbox") else row.get("updated_at"),
@@ -435,7 +441,7 @@ def _index_one(store, cli, credscan, ulid, row, t, result, force: bool = False) 
         store.drop_refs(ulid)
         store.upsert_node(ulid, state="active", note=None, body_sha256=sha,
                           block_reason=_blocked_note(hits),
-                          **_blocked_meta(_blocked_roles(store, credscan, ulid, roles)), **fields)
+                          **_blocked_meta(_blocked_roles(store, credscan, ulid, roles, force)), **fields)
         result.blocked.append(ulid)
         return
     store.db.execute("BEGIN")
