@@ -35,6 +35,15 @@ IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 PROJECTS_ENV = "AGORA_CLAUDE_PROJECTS"
 
 _TOKEN = r"[A-Za-z0-9_-]"
+# #925: after a whole lowercase task/desk/disk/risk/mask (not glued to a letter or digit) a
+# `sk-` slug needs an upper+digit mix or a 20-char alphanumeric run to count; every other
+# `sk-` is matched as before. The {0,256} caps the lookaheads (no cap: quadratic on `task-`*N).
+_SK_W = r"(?<![^\W_])(?:ta|de|di|ri|ma)"
+_SK_KEY = (
+    rf"(?:(?<!{_SK_W})sk-{_TOKEN}{{20,}}"
+    rf"|(?<={_SK_W})sk-(?={_TOKEN}{{0,256}}?[A-Z])(?={_TOKEN}{{0,256}}?[0-9]){_TOKEN}{{20,}}"
+    rf"|(?<={_SK_W})sk-(?={_TOKEN}{{0,256}}?[A-Za-z0-9]{{20}}){_TOKEN}{{20,}})"
+)
 PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (name, re.compile(rx))
     for name, rx in (
@@ -44,7 +53,7 @@ PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("github-token", r"gh[pous]_[A-Za-z0-9]{30,}"),
         ("github-pat", r"github_pat_[A-Za-z0-9_]{30,}"),
         ("anthropic-key", rf"sk-ant-{_TOKEN}{{20,}}"),
-        ("sk-key", rf"sk-{_TOKEN}{{20,}}"),
+        ("sk-key", _SK_KEY),
         ("aws-access-key", r"AKIA[0-9A-Z]{16}"),
         ("slack-token", r"xox[bap]-[A-Za-z0-9-]{10,}"),
         ("google-api-key", rf"AIza{_TOKEN}{{35}}"),
