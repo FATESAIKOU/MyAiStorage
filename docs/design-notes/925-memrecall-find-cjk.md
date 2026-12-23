@@ -1,11 +1,11 @@
 # 925：`memrecall find` 對中文（CJK）查詢幾乎必 0 命中——查詢組法（A 段）與「節點有、全文沒有」的成因（B 段）
 
-狀態：設計 v1（作者模式，架構師親寫；待非作者審查）。作者模型：claude-sonnet-5-5。基於 origin/main bd225343 的讀碼與**假資料**重現（repo 公開：設計與測試只用假資料，不放真的查詢或 session 內容；證據檔在 repo 外 `MyAiStorage-team/` 的 `probe925/`）。背景：#925（G2 驗收；PMO 12-23 追加第二個原因）、#738 設計 `docs/design-notes/738-memrecall.md`、#833。
+狀態：設計 v2（作者模式，架構師親寫；依 REVIEW-926 修訂；PMO 已裁定 B1／J-925-3／J-925-4，見 §6）。作者模型：claude-sonnet-5-5。基於 origin/main bd225343 的讀碼與**假資料**重現（repo 公開：設計與測試只用假資料，不放真的查詢或 session 內容；證據檔在 repo 外 `MyAiStorage-team/` 的 `probe925/`）。背景：#925（G2 驗收；PMO 12-23 追加第二個原因）、#738 設計 `docs/design-notes/738-memrecall.md`、#833。
 
 ## 0. 結論（最前面）
 
 1. **A 段（CJK 查詢組法）不動介面**：參數、輸出欄位、JSON 鍵、exit 碼、`check_query` 都不變；純英文（無 CJK）查詢走**原本的** `match_expr`，行為逐位元不變。只改「含 CJK 的查詢怎麼組成 FTS5 表達式與怎麼篩」。
-2. **B 段的成因已由 C 台只讀證據確認（§8.1）：`agora.credscan` 的 `sk-key` 樣式沒有左邊界，被 `task-…`／`desk-…` 之類的詞誤中（假資料重現，§8.2），整份 session 內文被擋、不進 `chunks`／`chunks_fts`；節點與 neighbors 仍在，`status` 的「索引完整」只看 `unindexed==0`。** 修法：樣式加左邊界（PR-B1，不改介面）；已被擋的 session 回補需要 `agora.credscan --rules-rev` 新旗標（**需 PMO 裁定，J-925-4**）；讓 `find`／`status` 對 blocked 誠實需新增輸出（**需 PMO 裁定，J-925-3**）。
+2. **B 段的成因已由 C 台只讀證據確認（§8.1）：`agora.credscan` 的 `sk-key` 樣式沒有左邊界，被 `task-…`／`desk-…` 之類的詞誤中（假資料重現，§8.2），整份 session 內文被擋、不進 `chunks`／`chunks_fts`；節點與 neighbors 仍在，`status` 的「索引完整」只看 `unindexed==0`。** 修法：樣式改成「前面非英數字無條件命中；黏連時 body 含大寫＋數字、或含連續 ≥20 個英數字才命中」（PR-B1，不改介面；**PMO 已裁定方向，J-925-6**；不放寬黏連的真金鑰）；已被擋者回補用 `agora.credscan --rules-rev`（**PMO 已同意，J-925-4**）；`find`／`status` 對 blocked 誠實採 O-1（**PMO 已同意，J-925-3**）。
 3. **不在本單**：`status` 的 blocked 明細（列 session id＋固定原因碼）——PM 另開單。
 4. 兩段不互等，各一個 PR；A 段可以先做。
 
@@ -34,7 +34,7 @@
 
 ### 2.1 單位（unit）切分
 
-只對**含 CJK 字元**的空白分隔詞（term）改行為；不含 CJK 的 term 與純英文查詢完全照舊。
+**純英文查詢（沒有任何 CJK 字元）完全照舊**（原 `match_expr`）。**查詢含 CJK 時**（REVIEW-926 低-3，與 C-925-2／11 一致）：所有 ≥3 字元的單位都進 OR——含 CJK 的詞依下面規則切；**不含 CJK 的空白分隔詞若 ≥3 字元，整個詞（不再切分，`skill-effect` 仍是一個詞）當一個 FTS 單位**。
 
 - CJK 判定：Hiragana／Katakana（U+3040–30FF）、CJK Unified Ideographs 與 Ext-A（U+3400–4DBF、U+4E00–9FFF）、Hangul（U+AC00–D7AF）、CJK Compatibility Ideographs（U+F900–FAFF）。
 - 含 CJK 的 term 先以 `\w+` 取出連續的文字／數字 run（標點、全形符號、引號把 run 切開，所以**窗口不會跨過標點**）。對每個 run：
@@ -63,7 +63,7 @@ AND 對長句太嚴（一個字不同整句落空）；純 OR 對常見窗口太
 ### 2.3 2 字元中文詞
 
 - **有 FTS 單位時**（查詢裡還有 ≥3 字元的詞或窗口）：2 字詞**只當加分、不當條件**（命中就 `+0.5/n` 分）。理由：這是今天的行為（2 字詞被忽略），所以「英文詞＋幾個 2 字中文詞」不會因多問而變成 0 命中（假資料：`twin 切換 退回` 仍回含 `twin` 的 session，與現在相同）。
-- **只有 2 字詞時**（例如「停放 重試」）：用後備 `LIKE`（`instr(lower(text), lower(?))>0`）掃 `chunks` 表（非 FTS；`LIMIT CANDIDATE_CAP`），門檻同 `need(n)`（2 個詞＝都要出現）。**不新增索引**。成本：全表掃描，假資料 3 萬 chunk×約 800 字約 0.4 秒（`probe925/perf.py`，**合成資料、非真實分佈，未在真索引量測**）；索引小時可忽略。
+- **只有 2 字詞時**（例如「停放 重試」）：用後備 `LIKE`（`instr(lower(text), lower(?))>0`）掃 `chunks` 表（非 FTS），**`ORDER BY ulid DESC, seq LIMIT CANDIDATE_CAP`**（ULID 依時間排序＝新的優先；排序必須確定，否則超過上限時取到哪 500 筆不固定，REVIEW-926 低-4），門檻同 `need(n)`（2 個詞＝都要出現）。**不新增索引**。成本：全表掃描；作者在合成資料（3 萬 chunk×約 800 字）上量到約 0.4 秒（`probe925/perf.py`），**非真實分佈；審查者沒有重現這個數字，視為未驗**；索引小時可忽略。FTS 候選的 `ORDER BY` 同樣補成 `bm25, ulid, seq`（與現有 `fts_scored` 一致）。
 - **單獨一個 2 字詞**（例如「重試」）：`check_query` 的 `MIN_QUERY_CHARS = 3` 仍擋下（exit 2、同一句提示）。**MIN_QUERY_CHARS 的角色不變**：它擋「總長度不足」的輸入，不是 FTS 的限制；A 段不放寬它，因為放寬等於把某些查詢的 exit 碼由 2 變 0（介面行為變更）。這是 J-925-1，PM 可決定要不要另案放寬。
 
 ### 2.4 效能與上限
@@ -108,16 +108,18 @@ AND 對長句太嚴（一個字不同整句落空）；純 OR 對常見窗口太
 2. 候選以 bm25 取前 500 再篩：極常見窗口的查詢可能漏掉高覆蓋率但 bm25 低的 chunk（推論；假資料構造的 `common_chars` 例子會回很多筆，是合成資料的人為效果，未在真資料驗證）。
 3. 2 字詞的 `LIKE` 後備是全表掃描，大索引的成本未量測。
 4. 簡繁、全半形、同音字不處理。
-5. 以 3 字元窗口取樣上限 24：很長的查詢只取樣，可能漏掉尾段；這是刻意的成本上限。
+5. **候選上限造成的漏召回（REVIEW-926 低-4）**：匹配 chunk 超過 `CANDIDATE_CAP` 時，只看排序（FTS 為 bm25、LIKE 為最新優先）前 500 筆；其餘的永遠不會被篩，即使它們覆蓋率更高。這是刻意的成本上限，結果確定但不完整。
+6. 以 3 字元窗口取樣上限 24：很長的查詢只取樣，可能漏掉尾段；這是刻意的成本上限。
 
 ## 6. 風險與未決
 | 編號 | 誰決定 | 內容 |
 |---|---|---|
 | J-925-1 | PM | 單獨一個 2 字中文詞（`重試`）要不要放寬 `MIN_QUERY_CHARS`（會把這類查詢的 exit 碼由 2 變 0）。建議本單不做 |
 | J-925-2 | PM | `need(n)` 的 ½ 比例與 ≥2 的下限（我的建議；假資料驗證，真資料未驗；實作 PR 可用 PMO 同意的非私人樣本再校準） |
-| J-925-3 | **PMO** | **B 段的輸出誠實性是否要新增輸出（§8.5 O-0／O-1／O-2；建議 O-1）——對外介面變更，需 PMO 裁定** |
-| J-925-4 | **PMO** | `agora.credscan` 新增 `--rules-rev` 旗標以支援回補（§8.4）；不同意則退到「blocked 節點輪替重掃」 |
-| J-925-5 | 本人／PMO | 是否考慮「命中只遮蔽片段、其餘照索引」（§8.3 不採 (a)）；建議不採 |
+| J-925-3 | PMO | **已決**：採 O-1（blocked=0 輸出逐位元不變；提示只給筆數；JSON 加欄位前先查 sidecar、session-recall 技能等讀取端，列為 PR-B3 前置檢查） |
+| J-925-4 | PMO | **已決**：同意 `--rules-rev`（純新增、預設行為不變；重掃走完整金鑰檢查） |
+| J-925-5 | 本人／PMO | 是否採「命中只遮蔽片段、其餘照索引」（§8.3 不採 (a)）；建議不採 |
+| J-925-6 | PMO | **已裁定方向**：前面非英數字無條件命中；黏連時命中條件＝(a) 同時含大寫與數字，或 (b) 有連續 ≥20 個英數字（拿不準寧可多擋）。作者已核對一手資料（§8.3 表）：OpenAI（含固定標記）、OpenRouter（64 小寫 hex）、DeepSeek（32 小寫英數）都被 (a) 或 (b) 擋住；理論殘餘＝黏連且全由短段組成的 UUID 形 body，**未找到供應商使用此格式**。影響所有 `agora.credscan` 呼叫者（memrecall、封存掃描、手動使用者）。若實作時發現另一類會漏的真格式，PR-B1 先不合並回報 |
 
 ## 7. 與既有設計的關係
 #738 §3.3 的「title 不在 FTS」、§3.4 的角色樹、C-1～C-30 不動；#833 的索引範圍不動；本單不改索引格式、不要求重建索引。
@@ -145,40 +147,55 @@ current: false-positive samples                 current: true samples
 任何提到「長的 `task-…` 分支名／slug」的對話都會被整份擋下（一個命中＝`sk-key=1`，與 C 台的 `sk-key=1` 吻合）。
 
 ### 8.3 (2) 改成更精確的樣式（建議）
-- **採用**：左邊界 `(?<![A-Za-z0-9])`——與同檔 `secret-field` 樣式用的邊界同形：`sk-key` ＝ `(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}`。實測：上面 6 個誤中樣本全部不再命中；6 個真樣本（裸 key、Bearer、引號內 `sk-proj-…`、`KEY=`、括號內、被 `-` 緊接的 `x-sk-…`）全部仍命中。長度（≥20）與字元集不動：真實 key（`sk-`＋48 英數、`sk-proj-`／`sk-svcacct-` 等含 `_-` 的長字串）都遠超過 20。
-- **召回的代價（誠實）**：緊貼在英數字後面的 `sk-…`（例如 `xsk-…`、`task-…`）不再報；這正是要排除的形狀，真實 key 幾乎總是被空白、引號、`=`、`:` 或括號隔開。其他規則（`github-token`、`AKIA…`、`xox…`、`AIza…`）也沒有左邊界，但**沒有證據顯示它們誤中**，本單不動（精確度只在有證據時才調，召回優先）。
+- **採用（REVIEW-926 中-1；PMO J-925-6 裁定的方向）**：**前面不是英數字**→無條件命中（同現行）；**前面是英數字（黏連）**→body 滿足下面**任一**才命中：(a) 同時含大寫與數字；(b) 有一段**連續英數字（中間沒有 `-`、`_`）長度 ≥20**。
+  ```
+  (?:(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}
+     |sk-(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}
+     |sk-(?=[A-Za-z0-9_-]*?[A-Za-z0-9]{20})[A-Za-z0-9_-]{20,})
+  ```
+  理由：單純的左邊界（v1）會放掉黏在英數字後面的**真金鑰**（`Bearersk-…`、`tokenxsk-…`、字面 `\n` 後；JSON 內嵌 JSON 或非 JSON 行以純文字掃描時真實會發生），等於放寬金鑰過濾。一般 slug 用 `-` 分段，單段很少 ≥20 個英數字，所以 `task-…`／`desk-…` 之類仍放行（拿不準寧可多擋）。長度（≥20）與字元集不動。
+- **一手資料核對（各家 `sk-` 格式，REVIEW 與 PMO 要求；2026-12-23 查）**：
+  | 家 | 格式 | 黏連時被哪個條件擋住 |
+  |---|---|---|
+  | OpenAI 舊式 | `sk-`＋48 英數；所有 OpenAI 金鑰內含固定標記 `T3BlbkFJ`（大寫＋數字） | (a)，也 (b)（連續 48） |
+  | OpenAI `sk-proj-`／`sk-svcacct-`／`sk-admin-` | 前綴後約 120～160 字 base64url（`A-Za-z0-9_-`），同樣含 `T3BlbkFJ` | (a) |
+  | OpenRouter | `sk-or-v1-`＋**64 個小寫十六進位**（官方文件：共 73 字元） | (b)（連續 64 個英數字；全小寫所以 (a) 不成立） |
+  | DeepSeek | `sk-`＋32 個小寫英數（TruffleHog 的偵測式 `sk-[a-z0-9]{32}`；DeepSeek 官方文件未寫格式） | (b)（連續 32） |
+  | Anthropic | `sk-ant-…`（另有 `anthropic-key` 規則，無左邊界、本單不動） | 不受本規則影響 |
+  PMO 對「`sk-` 後接 32／64 個小寫 hex」的印象屬實（OpenRouter 64、DeepSeek 32），這兩類沒有大寫，只靠 (b) 擋；(b) 對它們成立（連續 ≥20）。來源：OpenRouter 認證文件與其 secret-format 文件、TruffleHog／Gitleaks 的偵測式（第三方整理，非供應商官方規格者已標註）。
+- **殘餘（誠實；列於 J-925-6）**：(i) **黏在英數字後、body 全由短段（每段 <20 個英數字、以 `-`／`_` 分隔）且沒有「大寫＋數字」組成的 `sk-…`** 會被放行——例如 UUID 形（8-4-4-4-12）的假想金鑰；**我沒有找到任何供應商使用這種 `sk-` 格式的一手資料**（只是理論上的缺口），所以不為它加規則，記在這裡；(ii) 仍會誤中的：前面是 `/`、空白等非英數字的 slug（`fix/sk-…`），與含大寫＋數字的英文 slug。其他規則- **殘餘取捨（誠實；列為 J-925-6，PMO 裁定）**：(a) **黏在英數字後面、body 全小寫（或全無數字）的 `sk-…`** 不再報——例如 `tokenxsk-<全小寫 40 字>`，這是放行 `task-<slug>` 的對價；真金鑰幾乎不會是全小寫，實務風險低但**不是零**；(b) 仍會誤中的：前面是 `/`、空白等非英數字的 slug（`fix/sk-…`），以及「大寫＋數字的英文 slug」，比現在少，不是零。其他規則（`github-token`、`AKIA…`、`xox…`、`AIza…`）也沒有左邊界，但**沒有證據顯示它們誤中**，本單不動（精確度只在有證據時才調，召回優先）。
 - **不採**（列出選項供 PMO）：(a) 命中時只遮蔽該片段、其餘文字照索引（改變 #738 的 fail-closed 模型：命中就整份不進索引，且周圍文字可能含未被樣式抓到的同一把 key 的其他片段）——需本人裁定；(b) 加熵／字元種類門檻（`_kinds`）——`sk-` 後面的 kebab-case 英文詞字元種類可能與真 key 重疊，增加維護面，留待有第二個誤中證據再說。
 - 影響範圍：`agora.credscan` 是單一定義，`memrecall` 與任何呼叫 `python -m agora.credscan` 的工具（含 12-21 的封存掃描）都受益；`PATTERNS` 條數不變（`test_credscan.py` 的「12 條」守門不動）。
 
 ### 8.4 (4) 已被擋的 session 怎麼回補
 現況（讀碼）：`_needs_show` 只看清單的 `content_fingerprint`／`updated_at`；blocked 節點的內容沒變就不會再 `show`，也就**不會重掃**；`_gate_meta` 的註解明說 blocked 節點「只有 body 變更才會釋放」。所以**只修樣式不會讓那 2 個 session 自己回來**。設計：
-- `agora.credscan` 新增唯讀旗標 `--rules-rev`：印一個整數（`PATTERNS` 規則集的版本；這次 +1），不掃檔、exit 0。**這是 `agora.credscan` 的新旗標＝介面新增，需 PMO 裁定（J-925-4）。**
-- `memrecall index` 每輪開頭取 `--rules-rev`（取不到＝視為沒變，不重掃、不報錯）；與 `meta.credscan_rules_rev` 不同時，把當時所有 blocked 節點的 ULID 寫進 `meta.blocked_rescan_pending`（JSON 清單，無 schema 變更）。之後每輪從清單取最多 `max_show` 個（沿用 #738 C-22 的每輪 `show` 預算），**強制重掃**（略過「內容沒變就不重做」的捷徑）：乾淨→寫 chunks、清 `block_reason`、補回標題／tags／relation；仍命中→維持 blocked（真憑證仍被擋）。清單清空才把 `meta.credscan_rules_rev` 設成新值，中斷後下一輪接著做。
-- 不需要重建索引、不動現場那份證據之外的任何東西；回補只發生在**下一次授權的 `memrecall index`**，不是現在。
-- 替代（零新旗標）：把 blocked 節點當成 `_choose_fetches` 的 failed 輪替成員，每輪保留 1 個 `show` 名額重掃一個——不需要版本旗標，代價是真憑證的 blocked session 會被永遠輪流重抓重掃（有界但不停）。若 PMO 不同意新旗標，退到這個。
+- `agora.credscan` 新增唯讀旗標 `--rules-rev`（**PMO 已同意：純新增、預設行為不變**）：印**規則集雜湊**（`sha256` 對每條 `PATTERNS` 的「名稱 NUL 樣式字串」依序串接，取前 12 個十六進位字元），不掃檔、exit 0。**版本由 `PATTERNS` 算出，不靠人工遞增**（REVIEW-926 低-5：人工 +1 容易忘，忘了就不回補而且不報錯）；另有**釘值測試**（C-925-B7）：改樣式而沒更新釘值時測試紅。
+- `memrecall index` 每輪開頭取 `--rules-rev`（取不到＝視為沒變，不重掃、不報錯）；與 `meta.credscan_rules_rev` 不同時，把當時所有 blocked 節點的 ULID 寫進 `meta.blocked_rescan_pending`（JSON 清單，無 schema 變更）。之後每輪從清單取最多 `max_show` 個（沿用 #738 C-22 的每輪 `show` 預算），**強制重掃**（略過「內容沒變就不重做」的捷徑）；**重掃走完整的金鑰檢查（同一份 `PATTERNS`，PMO 要求）**：乾淨→寫 chunks、清 `block_reason`、補回標題／tags／relation；仍命中→維持 blocked（真憑證仍被擋）。清單清空才把 `meta.credscan_rules_rev` 設成新值，中斷後下一輪接著做。
+- 不需要重建索引；回補只發生在**下一次授權的 `memrecall index`**，不是現在（C 台那份索引是現場證據，不可動）。
 
-### 8.5 (3) 擋下時要不要誠實告知（**介面，需 PMO 裁定；J-925-3**）
-現況：`status` 標頭「索引完整」只看 `unindexed_count`，`blocked_count` 另列一行；`find` 沒命中時印「沒有相關結果（索引可用，查詢沒有命中；這不是記憶層故障）」——對 blocked 的 session 這句話是誤導（相關內容可能在被擋的 session 裡）。選項：
-- **O-0（零介面變更）**：只修樣式與回補，不改輸出；使用者仍須自己看 `status` 的 `blocked_count`。缺點：樣式之外的真阻擋或回補前仍誤導。
-- **O-1（建議）**：`find`：`blocked_count > 0` 時文字輸出多一行 `blocked-not-indexed N（因疑似憑證未索引全文，結果可能不含它們；見 status）`，JSON 多一個 `blocked_count`；沒命中的那句改為不下「查詢沒有命中」的結論。`status`：`blocked_count > 0` 時標頭下多一行提示，**標頭字樣「索引完整」不改**（不破壞消費者）。N＝0 時所有輸出與改前逐位元相同。
-- O-2：`status` 標頭在 blocked>0 時改說「索引不完整」——會誤導消費者以為要重建，不建議。
-- blocked 明細（session id＋固定原因碼）**不在本單**（PM 另開單）。
+### 8.5 (3) 擋下時告知（PMO 已裁定採 O-1；J-925-3 已決）
+現況：`status` 標頭「索引完整」只看 `unindexed_count`，`blocked_count` 另列一行；`find` 沒命中時印「沒有相關結果（索引可用，查詢沒有命中；這不是記憶層故障）」——對 blocked 的 session 這句話是誤導。**O-1**：
+- `find`：`blocked_count > 0` 時文字輸出多一行 `blocked-not-indexed N（因疑似憑證未索引全文，結果可能不含它們；見 status）`（**只給筆數，不給 id、不給原因**），JSON 多一個 `blocked_count`；沒命中的那句在 N>0 時改為不下「查詢沒有命中」的結論。`status`：`blocked_count > 0` 時標頭下多一行提示，**標頭字樣「索引完整」不改**。**N＝0 時所有輸出與改前逐位元相同。**
+- **PR-B3 的前置檢查（PMO 要求）**：加 JSON 欄位之前，實作者先查現有讀取端——`sidecar` 對 `memrecall find --json` 的解析、`session-recall` 技能（`skills/session-recall/SKILL.md`）對輸出的使用——確認多一個頂層鍵、多一行文字不會壞（不是以「鍵集合完全相等」或逐行比對的方式讀）；結果寫進 PR 說明；查不到或會壞就停下回報 PMO。
+- blocked 明細（session id＋固定原因碼）**不在本單**：PMO 已決定另開單 #927。
 
 ### 8.6 契約（C-925-B1～B8；與 A 段不互等）
 測試用的假憑證一律在執行時拆字串組出（檔案不留完整樣式，AGENTS.md「測試資料」）。
 - **C-925-B1（誤中不再命中）**：上表 6 個誤中樣本 → `credscan.scan_text(...) == []`。**轉紅**：還原 `sk-key` 為無邊界 → 紅。
-- **C-925-B2（真樣本仍命中）**：上表 6 個真樣本（含 `x-sk-…`）→ `['sk-key']`；`sk-ant-…` 仍是 `anthropic-key`、不重複算 `sk-key`。**轉紅**：把邊界寫成 `(?<![A-Za-z0-9_-])`（連 `-` 也排除）→ `x-sk-…` 那列紅（鎖住「召回優先」的取捨）。
+- **C-925-B2（仍擋的矩陣；PMO 指定）**：假金鑰全部於執行時拆字串組出（檔案不留完整樣式）。(1) **黏連**四種前綴（`Bearer`、`tokenx`、`ABC`、字面 `\n`）× 四種格式（base62 48 字、**32 位小寫 hex**、`sk-proj-`＋含 `T3BlbkFJ` 的長 base64url、`sk-or-v1-`＋**64 位小寫 hex**）→ 16 格全部 `['sk-key']`；(2) **沒黏連**：上述四種格式（另加全小寫 48 字）各一 → 命中；(3) **前面是** `_`、`-`、`/`、`"`、換行、空白、`=`、`:` → 命中（含 `x-sk-…`）；`sk-ant-…` 仍是 `anthropic-key`、不重複算 `sk-key`。**轉紅**：改回純左邊界 → (1) 的黏連格紅；拿掉 (b)（連續 ≥20）→ 黏連的 hex32／or-v1 格紅；拿掉 (a) → 以 `-` 分段且含大寫＋數字的黏連構造樣本紅；把前置條件寫成 `(?<![A-Za-z0-9_-])` → (3) 的 `_`、`-` 格紅。
+- **C-925-B2b（放行＝寫明的取捨）**：`task-`／`desk-`／`disk-`／`risk-`／`mask-` 開頭的長 slug 與分支名（`fix/task-918-…`）→ `[]`；黏連且 body 全由短段（每段 <20 個英數字、用 `-` 分隔）、無「大寫＋數字」的假金鑰 → `[]`（**已知殘餘，J-925-6**）。**轉紅**：把 (b) 放寬成不要求連續（改成「含 ≥20 個英數字」）→ slug 樣本紅；本條鎖住取捨的另一端。
 - **C-925-B3（規則數不變）**：`len(credscan.PATTERNS) == 12`、既有 `test_credscan.py` 不改且保持綠。
+- **C-925-B9（新舊樣式比對；PMO 要求）**：一條測試，對 repo 現有測試語料（`git ls-files tests` 的文字檔，加上 B2／B2b 的假樣本集）各以**舊樣式**與**新樣式**掃一次，收集「舊擋、新放」的片段；斷言每個片段都屬於「**黏連（前面是英數字）且 body 無『大寫＋數字』且無連續 ≥20 個英數字**」這一類，否則紅；並把分類清單（每類的筆數與一句「為什麼安全」）輸出到 `-s` 下可見的報告，**貼在 PR**。作者以現況測得：除了設計文件自己舉的 6 個誤中範例外，現有語料沒有任何舊擋新放的片段。**轉紅**：新樣式放行一個黏連、有大寫＋數字的真樣本 → 紅。
 - **C-925-B4（索引端）**：含一個長 `task-…` slug 的假 session 經 `memrecall index` 後有 chunks、不是 blocked，`find` 命中其中的文字；含一把假 `sk-<隨機>` 的 session 仍 blocked、`chunks=0`。**轉紅**：改回舊樣式 → 第一個斷言紅。
 - **C-925-B5（回補）**：先以舊規則版本建立 blocked 節點（`credscan_rules_rev` 較小），再以新版跑 `index` → 誤判的節點被重掃、`block_reason` 清除、chunks 寫入、`find` 命中；真憑證節點重掃後仍 blocked。**轉紅**：略過重掃 → 第一個斷言紅。
 - **C-925-B6（有界與可續）**：blocked 節點數 > `max_show` 時，每輪最多重掃 `max_show` 個；`meta.blocked_rescan_pending` 隨進度縮短；全部完成才寫入新的 `credscan_rules_rev`；中途中斷（例外）後下一輪接著做、已完成的不重做。**轉紅**：一次重掃全部或忘記只在清空時更新版本 → 紅。
-- **C-925-B7（`--rules-rev`）**：`python -m agora.credscan --rules-rev` 印一個整數、exit 0、不要求檔案；memrecall 取不到時（旗標不存在或 exit≠0）視為沒變、不重掃、`index` 不失敗。**轉紅**：取不到時當成「變了」→ 每輪重掃 → 紅。
-- **C-925-B8（誠實輸出；僅在 PMO 選 O-1 時）**：N>0 → find 文字含 `blocked-not-indexed N`、JSON 含 `blocked_count`、`status` 多一行；N＝0 → 與改前逐位元相同；`neighbors` 不變。**轉紅**：N＝0 時也印 → 既有輸出測試紅。
+- **C-925-B7（`--rules-rev`）**：`python -m agora.credscan --rules-rev` 印 12 個十六進位字元、exit 0、不要求檔案；同一份規則多次執行相同；monkeypatch 改一條 `PATTERNS` → 值改變；**釘值測試**：測試裡寫死目前的值，改樣式而沒更新釘值 → 紅（PR-B1 改樣式時一併更新）；memrecall 取不到時（旗標不存在或 exit≠0）視為沒變、不重掃、`index` 不失敗。**轉紅**：取不到時當成「變了」→ 每輪重掃 → 紅；把版本改成固定字串 → 「monkeypatch 改樣式值會變」那條紅。
+- **C-925-B8（誠實輸出，O-1，PMO 已決）**：N>0 → find 文字含 `blocked-not-indexed N`、JSON 含 `blocked_count`、`status` 多一行；N＝0 → 與改前逐位元相同；`neighbors` 不變。**轉紅**：N＝0 時也印 → 既有輸出測試紅。**前置**：PR-B3 實作前先做 §8.5 的讀取端檢查。
 
 ### 8.7 PR 切分與不在範圍
-- **PR-B1**（樣式；不依賴 PMO 旗標裁定）：`credscan.py` 的 `sk-key` 左邊界＋B1～B3 測試＋`_RULE_LITERALS` 對照不變；估計 src +2、測試約 60 行。
-- **PR-B2**（回補＋索引端測試；**需 PMO 裁定 J-925-4**）：`--rules-rev`、`meta` 兩個鍵、`indexer` 的強制重掃分支、B4～B7；估計 src 約 +70、測試約 200 行（設計時的估計，未與實作比對）。
-- **PR-B3**（誠實輸出；**需 PMO 裁定 J-925-3**）：B8。
+- **PR-B1**（樣式；J-925-6 方向已由 PMO 裁定；**若實作時發現另一類會漏的真格式或 (b) 有問題，先不合、回報 PMO**；**PR 內文必須寫明：本改動影響所有 `agora.credscan` 呼叫者**，並貼 C-925-B9 的分類清單）：`credscan.py` 的 `sk-key` 混合樣式＋B1～B3（含 B2／B2b／B9）測試＋`_RULE_LITERALS` 對照不變；估計 src +3、測試約 100 行。
+- **PR-B2**（回補＋索引端測試；J-925-4 PMO 已同意）：`--rules-rev`（雜湊）、`meta` 兩個鍵、`indexer` 的強制重掃分支、B4～B7；估計 src 約 +70、測試約 200 行（設計時的估計，未與實作比對）。
+- **PR-B3**（誠實輸出，O-1；J-925-3 PMO 已決）：B8；**前置：§8.5 的讀取端檢查**。
 - **不在範圍**：`status` 的 blocked 明細；其他樣式的邊界；片段遮蔽；現場那份 C 台索引的任何重建或修改（B2 回補只發生在日後授權的 `memrecall index`）。
 
 ## 9. 建議的更新文字
