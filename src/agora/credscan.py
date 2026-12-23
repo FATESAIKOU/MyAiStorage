@@ -250,13 +250,25 @@ def claude_session_paths(session_id: str, projects: Path) -> list[Path]:
     return found
 
 
+def rules_rev() -> str:
+    """12 hex chars of sha256 over every `name NUL pattern string`, in order (#925): changes with the rules."""
+    h = hashlib.sha256()
+    for name, pat in PATTERNS:
+        h.update(name.encode("utf-8") + b"\0" + pat.pattern.encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
 def main(argv: list[str] | None = None, out=None) -> int:
     out = out or sys.stdout
     ap = argparse.ArgumentParser(prog="agora.credscan", description=__doc__.split("\n")[0])
     ap.add_argument("files", nargs="*", type=Path)
     ap.add_argument("--claude-session", metavar="ID")
     ap.add_argument("--claude-projects", type=Path, help=f"default: ${PROJECTS_ENV} or ~/.claude/projects")
+    ap.add_argument("--rules-rev", action="store_true", help="print the rule-set hash and exit")
     args = ap.parse_args(argv)
+    if args.rules_rev:
+        print(rules_rev(), file=out)
+        return 0
 
     paths = list(args.files)
     if args.claude_session:

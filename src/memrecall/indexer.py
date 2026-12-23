@@ -162,7 +162,8 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
 
     rnd = int(store.get_meta("round") or 0) + 1
     store.set_meta("round", str(rnd))
-    chosen = _choose_fetches(store, by_ulid, max_show, rnd)
+    used = _rescan_blocked(store, cli, credscan, by_ulid, max_show, t, result)
+    chosen = _choose_fetches(store, by_ulid, max_show - used, rnd) if max_show > used else set()
     for ulid, row in by_ulid.items():
         if row.get("missing_in_cloud") is True:
             continue
@@ -187,6 +188,37 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
     store.set_meta("last_run_ok", "1")
     store.commit_rebuild()
     return result
+
+
+def _rescan_blocked(store, cli, credscan, by_ulid: dict, max_show: int, t: int, result) -> int:
+    """#925 B2: when the scanner's rule set changed, force-rescan the blocked nodes, `max_show`
+    per round (the same show budget); returns the shows used. `meta.credscan_rules_rev` moves to
+    the new value only when the pending list is empty, so an interrupted run resumes."""
+    rev = getattr(credscan, "rules_rev", lambda: None)()      # a scanner double without it: unknown
+    if rev is None or rev == store.get_meta("credscan_rules_rev"):
+        return 0                                    # unknown or unchanged: nothing to redo
+    pending = json.loads(store.get_meta("blocked_rescan_pending") or "[]")
+    if not pending or store.get_meta("blocked_rescan_rev") != rev:
+        pending = sorted(u for u in store.all_ulids() if store.node(u)["block_reason"] is not None)
+        store.set_meta("blocked_rescan_rev", rev)
+    used, retry = 0, []
+    for ulid in pending:
+        node = store.node(ulid)
+        row = by_ulid.get(ulid)
+        if node is None or node["block_reason"] is None or row is None or row.get("missing_in_cloud") is True:
+            continue                                # released, gone or out of scope: nothing to redo
+        if used >= max_show:
+            retry.append(ulid)
+            continue
+        used += 1
+        _index_one(store, cli, credscan, ulid, row, t, result, force=True)
+        _refresh_title_refs(store, ulid)
+        if store.node(ulid)["state"] != "active":
+            retry.append(ulid)                      # show or scanner failed: again later
+    store.set_meta("blocked_rescan_pending", json.dumps(retry))
+    if not retry:
+        store.set_meta("credscan_rules_rev", rev)
+    return used
 
 
 def rebuild_edges(store: Store, now: int) -> None:
@@ -310,14 +342,14 @@ def _gate_meta(store, credscan, ulid, node, title, tags, relation, roles, result
             **_blocked_meta(_blocked_roles(store, credscan, ulid, roles))}
 
 
-def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
+def _index_one(store, cli, credscan, ulid, row, t, result, force: bool = False) -> None:
     tags = row.get("tags") if isinstance(row.get("tags"), list) else []
     roles = graph.roles_of(tags)
     relation = row.get("relation")
     node = store.node(ulid)
     title = row.get("title")
     # no title, tags or relation are written until they have passed the gate (C-D5)
-    if not _needs_show(node, row, roles):
+    if not force and not _needs_show(node, row, roles):
         # tags or title moved without a content change: no re-chunk
         store.upsert_node(ulid, **_gate_meta(store, credscan, ulid, node, title, tags, relation,
                                              roles, result))
@@ -346,7 +378,7 @@ def _index_one(store, cli, credscan, ulid, row, t, result) -> None:
         fields["created_at"] = created
 
     sha = body_sha256(body)
-    same = (node is not None and node["body_sha256"] == sha
+    same = (not force and node is not None and node["body_sha256"] == sha
             and (node["state"] in ("active", "deleted")
                  or (node["state"] == "unindexed" and node["note"] == DEFERRED_NOTE)))
     if same:
