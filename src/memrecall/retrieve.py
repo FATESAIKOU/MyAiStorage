@@ -77,6 +77,7 @@ class Found:
     from_missing: str | None = None    # a well-formed `--from` that is not in the index (it may lag)
     index_scope: str = "all"           # what the index covers (#833); not `all` means an empty result proves little
     blocked_count: int = 0             # sessions whose text is not indexed (#925); only `find` sets it
+    role_query: bool = False           # `find --scope role`; `blocked_count` is still for the whole index
 
 
 class Retriever(Protocol):
@@ -203,12 +204,18 @@ def scope_line(index_scope: str) -> str:
     return f"索引範圍：{index_scope}（範圍外的 session 不在索引裡；空結果不代表全庫沒有相關）"
 
 
-def blocked_line(n: int, more: str = "") -> str:
-    return f"blocked-not-indexed {n}（因疑似憑證未索引全文，結果可能不含它們{more}）"
+WHOLE_COUNT = "全索引計，不分範圍"      # said next to the blocked count when a range is in play
 
 
-def header_lines(incomplete: bool, index_scope: str = "all", blocked: int = 0) -> list[str]:
-    return (([INDEX_INCOMPLETE] if incomplete else []) + ([blocked_line(blocked, "；見 status")] if blocked else [])
+def blocked_line(n: int, ranged: bool, more: str = "") -> str:
+    note = f"{WHOLE_COUNT}；" if ranged else ""
+    return f"blocked-not-indexed {n}（{note}因疑似憑證未索引全文，結果可能不含它們{more}）"
+
+
+def header_lines(incomplete: bool, index_scope: str = "all", blocked: int = 0, role_query: bool = False) -> list[str]:
+    ranged = role_query or index_scope != "all"
+    return (([INDEX_INCOMPLETE] if incomplete else [])
+            + ([blocked_line(blocked, ranged, "；見 status")] if blocked else [])
             + ([scope_line(index_scope)] if index_scope != "all" else []) + [NOTICE])
 
 
@@ -217,11 +224,12 @@ def cut_line(n: int) -> str:
 
 
 def render_text(found: Found, *, what: str = "結果") -> str:
-    head = header_lines(found.incomplete, found.index_scope, found.blocked_count)
+    head = header_lines(found.incomplete, found.index_scope, found.blocked_count, found.role_query)
     tail = 1 + (found.index_scope != "all") + (found.blocked_count > 0)   # `from` goes before these
     out = head[:-tail] + ([from_missing_line(found.from_missing)] if found.from_missing else []) + head[-tail:]
     if not found.hits:
-        why = "但有 session 未索引全文，不能據此認定沒有相關" if found.blocked_count else "查詢沒有命中"
+        note = f"（{WHOLE_COUNT}）" if found.role_query or found.index_scope != "all" else ""
+        why = f"但有 session 未索引全文{note}，不能據此認定沒有相關" if found.blocked_count else "查詢沒有命中"
         out.append(f"沒有相關{what}（索引可用，{why}；這不是記憶層故障）")
     for n, hit in enumerate(found.hits, 1):
         out.extend(entry_lines(hit, n))
@@ -275,7 +283,9 @@ class FtsGraph:
                 covers = self.store.index_scope()[0]
                 if q.scope == "role" and covers != "all" and q.role not in scope_mod.parse_canonical(covers).roles:
                     raise ScopeExcluded(q.role, covers)
-                return replace(self._find(q), index_scope=covers, blocked_count=self.store.counts()["blocked"])
+                blocked = self.store.counts()["blocked"]
+                return replace(self._find(q, blocked), index_scope=covers, blocked_count=blocked,
+                               role_query=q.scope == "role")
         except sqlite3.Error as exc:
             raise StateDirError(f"index unusable: {type(exc).__name__}") from None
 
@@ -336,7 +346,7 @@ class FtsGraph:
                    why, _one_line(snippet, SNIPPET_CHARS), row["body_sha256"], blocked, score,
                    _hint(ulid))
 
-    def _find(self, q: Query) -> Found:
+    def _find(self, q: Query, blocked: int) -> Found:
         walk = self._walk()
         nodes = walk.nodes
         scope: set[str] | None = None
@@ -389,7 +399,7 @@ class FtsGraph:
                 score *= CONSOLIDATION_BOOST
             cands.append(self._hit(walk, ulid, why, score, snippet))
         cands.sort(key=lambda h: (-h.score, h.ulid))
-        return self._truncate(self._fold(cands)[: q.limit], q.max_tokens)
+        return self._truncate(self._fold(cands)[: q.limit], q, blocked)
 
     def _cjk_scored(self, units: Units) -> dict[str, tuple[float, str]]:
         """{ulid: (score, snippet)} for a query with CJK: candidates by OR over the units, kept when
@@ -441,13 +451,13 @@ class FtsGraph:
                 folded.append(replace(g[0], ulids=tuple(sorted(h.ulid for h in g))))
         return folded
 
-    def _truncate(self, hits: list[Hit], max_tokens: int) -> Found:
-        """Keep the best-first entries that fit `max_tokens` (header included). An entry that
+    def _truncate(self, hits: list[Hit], q: Query, blocked: int) -> Found:
+        """Keep the best-first entries that fit `q.max_tokens` (header included). An entry that
         does not fit with its snippet gets a shorter one; if it does not fit bare, it and the
         rest are cut (and counted)."""
         incomplete = self._incomplete()
-        head = header_lines(incomplete, self.store.index_scope()[0], self.store.counts()["blocked"])
-        budget = (max_tokens - tokens_of("\n".join(head))
+        head = header_lines(incomplete, self.store.index_scope()[0], blocked, q.scope == "role")
+        budget = (q.max_tokens - tokens_of("\n".join(head))
                   - tokens_of(cut_line(999)))
         kept: list[Hit] = []
         for i, hit in enumerate(hits):

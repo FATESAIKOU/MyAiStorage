@@ -8,6 +8,7 @@ import json
 import pytest
 
 from memrecall import cli, retrieve, store
+from memrecall.scope import parse_canonical
 from _memrecall_world import world  # noqa: F401
 
 
@@ -21,6 +22,11 @@ def secret() -> str:
 
 LINE = "blocked-not-indexed 2（因疑似憑證未索引全文，結果可能不含它們；見 status）"
 STATUS_LINE = "blocked-not-indexed 2（因疑似憑證未索引全文，結果可能不含它們）"
+SCOPED_LINE = "blocked-not-indexed 1（全索引計，不分範圍；因疑似憑證未索引全文，結果可能不含它們；見 status）"
+SCOPED_STATUS_LINE = "blocked-not-indexed 1（全索引計，不分範圍；因疑似憑證未索引全文，結果可能不含它們）"
+NO_HIT_BLOCKED = "沒有相關結果（索引可用，但有 session 未索引全文，不能據此認定沒有相關；這不是記憶層故障）"
+SCOPED_NO_HIT = ("沒有相關結果（索引可用，但有 session 未索引全文（全索引計，不分範圍），不能據此認定沒有相關；"
+                 "這不是記憶層故障）")
 NO_HIT = "沒有相關結果（索引可用，查詢沒有命中；這不是記憶層故障）"
 
 
@@ -113,7 +119,8 @@ def test_blocked_line_goes_before_the_scope_line(world, q):
     build(world, blocked=True)
     world.store.set_meta(store.SCOPE_META, f"ulid:{U(1)}")
     lines = q("find", "needle").splitlines()
-    assert lines[0] == LINE and lines[1].startswith("索引範圍：") and lines[2] == retrieve.NOTICE
+    assert lines[0].startswith("blocked-not-indexed 2（全索引計，不分範圍；")
+    assert lines[1].startswith("索引範圍：") and lines[2] == retrieve.NOTICE
 
 
 def test_blocked_status_has_one_more_line_under_the_header(world, q):
@@ -128,11 +135,55 @@ def test_blocked_neighbors_is_unchanged(world, q):
     assert q("neighbors", U(1), "--json") == doc([result(world, U(2), "T2", why, "second body")])
 
 
-def test_blocked_line_counts_against_max_tokens(world, q):
+@pytest.mark.parametrize("extra", [(), ("--scope", "role", "--role", "r1")])
+def test_blocked_line_counts_against_max_tokens(world, q, extra):
     for n in range(1, 9):
-        world.put(U(n), f"needle {n} " + "word " * 120 + "\n", title=f"title {n}")
+        world.put(U(n), f"needle {n} " + "word " * 120 + "\n", title=f"title {n}", tags=("role:r1",))
     world.put(U(20), f"{secret()}\n")
     world.run()
     for budget in range(200, 601):
-        out = q("find", "needle", "--limit", "8", "--max-tokens", str(budget))
+        out = q("find", "needle", *extra, "--limit", "8", "--max-tokens", str(budget))
         assert out.startswith("blocked-not-indexed 1（") and retrieve.tokens_of(out) <= budget, budget
+
+
+def test_blocked_in_a_scoped_index_says_the_count_ignores_the_range(world, q):
+    world.put(U(1), "needle alpha\n", title="T1", tags=("role:r1",))
+    world.put(U(8), f"{secret()}\n", tags=("role:r1",))
+    world.run(scope=parse_canonical("role:r1"))
+    world.store.set_meta(store.SCOPE_META, "role:r1")      # the CLI records it when it opens the store
+    head = f"{SCOPED_LINE}\n{retrieve.scope_line('role:r1')}\n{retrieve.NOTICE}\n"
+    for extra in ((), ("--scope", "role", "--role", "r1")):
+        assert q("find", "zzz-nothing", *extra) == f"{head}{SCOPED_NO_HIT}\n"
+        assert q("find", "needle", *extra).startswith(f"{head}1. {U(1)} ")
+        assert json.loads(q("find", "zzz-nothing", *extra, "--json"))["blocked_count"] == 1
+    assert q("status").splitlines()[1] == SCOPED_STATUS_LINE
+
+
+def test_blocked_find_by_role_on_a_whole_index_says_the_count_ignores_the_range(world, q):
+    world.put(U(1), "needle alpha\n", title="T1", tags=("role:r1",))
+    world.put(U(8), f"{secret()}\n")
+    world.run()
+    head = f"{SCOPED_LINE}\n{retrieve.NOTICE}\n"
+    role = ("--scope", "role", "--role", "r2")
+    assert q("find", "zzz-nothing", *role) == f"{head}{SCOPED_NO_HIT}\n"
+    assert q("find", "needle", "--scope", "role", "--role", "r1").startswith(f"{head}1. {U(1)} ")
+    assert json.loads(q("find", "zzz-nothing", *role, "--json"))["blocked_count"] == 1
+    assert "全索引計" not in q("find", "zzz-nothing") + q("find", "needle") + q("status")
+
+
+def test_nothing_blocked_find_by_role_is_unchanged(world, q):
+    world.put(U(1), "needle alpha\n", title="T1", tags=("role:r1",))
+    world.run()
+    assert q("find", "zzz-nothing", "--scope", "role", "--role", "r1") == f"{retrieve.NOTICE}\n{NO_HIT}\n"
+
+
+def test_a_deleted_session_that_was_blocked_is_not_counted(world, q):
+    build(world, blocked=True)
+    world.drop(U(9))
+    world.run()
+    gone = world.node(U(9))
+    assert gone["state"] == "deleted" and gone["block_reason"] is not None
+    assert q("find", "needle").startswith("blocked-not-indexed 1（")
+    assert json.loads(q("find", "needle", "--json"))["blocked_count"] == 1
+    status = q("status").splitlines()
+    assert status[1].startswith("blocked-not-indexed 1（") and "blocked_count: 1" in status
