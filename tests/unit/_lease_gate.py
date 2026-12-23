@@ -127,10 +127,16 @@ class Gate:
         """The next unhandled ready file (optionally of one pid/subcommand)."""
         deadline = time.monotonic() + timeout
         while True:
+            unreadable = []
             for ready in sorted(self.path.glob("*.ready")):
                 if ready.name in self.handled:
                     continue
-                info = json.loads(ready.read_text(encoding="utf-8"))
+                text = ready.read_text(encoding="utf-8")
+                try:
+                    info = json.loads(text)
+                except json.JSONDecodeError:       # not ready yet; scan again
+                    unreadable.append(f"{ready.name} ({len(text)} chars)")
+                    continue
                 if pid is not None and pid not in (info["pid"], info.get("parent")):
                     continue
                 if cmd is not None and command(info) != cmd:
@@ -138,13 +144,27 @@ class Gate:
                 return ready, info
             if time.monotonic() > deadline:
                 seen = sorted(p.name for p in self.path.glob("*.ready"))
-                raise AssertionError(f"no ready for pid={pid} cmd={cmd}; saw {seen}")
+                raise AssertionError(f"no ready for pid={pid} cmd={cmd}; saw {seen}; "
+                                     f"unreadable {unreadable}")
             os.sched_yield()
 
-    def release(self, ready: Path, how: str = "go") -> None:
-        """Release one waiting call; `refresh` also updates that client's view first."""
+    def release(self, ready: Path, how: str = "go", timeout: float = 20) -> None:
+        """Release one waiting call; `refresh` also updates that client's view first.
+
+        A `refresh` returns only once that snapshot is taken, so a write released
+        afterwards cannot show up in it.
+        """
         assert how in ("go", "refresh")
         with ready.with_suffix(".fifo").open("w", encoding="utf-8") as stream:
             stream.write(how)
         self.handled.add(ready.name)
         self.releases += 1
+        if how != "refresh":
+            return
+        done = ready.with_suffix(".refreshed")
+        deadline = time.monotonic() + timeout
+        while not done.exists():
+            if time.monotonic() > deadline:
+                raise AssertionError(f"no {done.name} after {timeout}s: the child did not "
+                                     "finish refreshing its view")
+            os.sched_yield()
