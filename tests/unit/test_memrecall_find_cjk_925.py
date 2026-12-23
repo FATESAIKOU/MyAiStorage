@@ -134,10 +134,22 @@ def test_c10_higher_coverage_ranks_first_even_when_bm25_disagrees(world, q, monk
     rnd = random.Random(7)
     chars = [chr(c) for c in range(0x4E00, 0x4E00 + 3000)]
     run = "甲乙丙丁戊己庚辛壬癸子丑寅"                       # 11 windows
-    fill = {U(100 + i): "".join(rnd.choice(chars) for _ in range(300)) for i in range(400)}
-    long8 = run[:10] + "".join(rnd.choice(chars) for _ in range(300))     # 8/11 windows, long: worse bm25
-    short6 = run[:8] * 2                                                  # 6/11 windows, short: better bm25
+    fill = {U(100 + i): "".join(rnd.choice(chars) for _ in range(300)) for i in range(12)}
+    long8 = run[:10] + "".join(rnd.choice(chars) for _ in range(1500))     # 8/11 windows, long: worse bm25
+    short6 = run[:8] * 6                                                  # 6/11 windows, short: better bm25
     index(world, **fill, **{U(1): short6, U(2): long8})
+    assert found(q, run)[:2] == [U(2), U(1)]
+
+
+def test_c10b_same_coverage_better_bm25_first(world, q, monkeypatch):
+    monkeypatch.setenv("MEMRECALL_MAX_SHOW_PER_RUN", "1000")
+    rnd = random.Random(11)
+    chars = [chr(c) for c in range(0x4E00, 0x4E00 + 3000)]
+    run = "甲乙丙丁戊己庚辛壬癸子丑寅"                       # 11 windows
+    fill = {U(100 + i): "".join(rnd.choice(chars) for _ in range(300)) for i in range(12)}
+    long6 = run[:8] + "".join(rnd.choice(chars) for _ in range(300))      # 6/11 windows, long: worse bm25
+    short6 = run[:8] * 6                                                  # 6/11 windows, short: better bm25
+    index(world, **fill, **{U(1): long6, U(2): short6})
     assert found(q, run)[:2] == [U(2), U(1)]
 
 
@@ -199,6 +211,15 @@ def test_trailing_ascii_punctuation_does_not_break_a_word(world, q):
     index(world, **{U(1): "the fingerprint 欄位已經改了"})
     assert retrieve.query_units("fingerprint. 欄位").fts == ("fingerprint",)
     assert found(q, "fingerprint. 欄位") == found(q, "fingerprint 欄位") == [U(1)]
+
+
+def test_meaningful_symbols_are_not_stripped():
+    assert retrieve.query_units("C++ 欄位").fts == ("C++",)
+    assert retrieve.query_units("[1] 欄位").fts == ("[1]",)
+    assert retrieve.query_units("(v2) 欄位").fts == ("(v2)",)
+    assert retrieve.query_units("node.js 欄位").fts == ("node.js",)      # inner dots stay
+    assert retrieve.query_units("e.g. 欄位").fts == ("e.g",)             # edge dot goes; 3 chars is enough
+    assert retrieve.query_units("“fingerprint”， 欄位").fts == ("fingerprint",)
 
 
 def test_pure_punctuation_word_is_not_a_unit():

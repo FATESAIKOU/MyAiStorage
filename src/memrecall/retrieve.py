@@ -116,6 +116,9 @@ def match_expr(text: str) -> str:
     return " AND ".join(_quote(w) for w in words) if words else _quote(text.strip())
 
 
+# edge punctuation only: sentence marks and quotes; symbols that can be content (+ # / - _ and brackets) stay
+_EDGE_PUNCT = ".,;:!?。，；：！？\"'“”‘’"
+
 _CJK = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 
 
@@ -142,7 +145,7 @@ def query_units(text: str) -> Units:
     short: list[str] = []
     for term in text.split():
         if not _CJK.search(term):
-            word = re.sub(r"^\W+|\W+$", "", term)          # "fingerprint." is "fingerprint"; "???" is nothing
+            word = term.strip(_EDGE_PUNCT)                 # "fingerprint." is "fingerprint"; "???" is nothing; "C++", "[1]" stay
             if len(word) >= MIN_QUERY_CHARS:
                 fts.append(word)
             continue
@@ -395,7 +398,8 @@ class FtsGraph:
                 bonus = coverage(text, units.short) * 0.5 / n
                 x = max(0.0, -bm25)
                 # coverage first, bm25 only breaks ties: the bm25 part stays under 0.25/n, below one
-                # coverage step (a 2-char bonus is 0.5/n), however large -bm25 gets
+                # coverage step (1/n) or one 2-char bonus. Each 2-char term adds 0.5/n, so several of
+                # them can pass one coverage step (design 2.3), however large -bm25 gets
                 score = 1.0 + hits / n + bonus + x / (x + 1.0) * 0.25 / n
                 if ulid not in best or hits > best[ulid][0]:        # rows come best bm25 first
                     best[ulid] = (hits, score, text)
