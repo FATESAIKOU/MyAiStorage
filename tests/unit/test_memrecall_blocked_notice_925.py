@@ -213,3 +213,35 @@ def test_no_budget_is_ever_exceeded(world, q, request, incomplete, blocked, inde
                 if retrieve.tokens_of(out) > budget:
                     over.append((text, extra, budget, retrieve.tokens_of(out)))
     assert not over
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_every_entry_dropped_for_max_tokens_is_counted(world, q, monkeypatch, incomplete):
+    for n in range(1, 9):
+        world.put(U(n), f"needle {n} " + "word " * (3 * n) + "\n", title="t" * n)
+    if incomplete:
+        world.put(U(19), "needle unread\n", show_exit=1)
+    world.put(U(20), f"{secret()}\n")
+    world.run()
+    estimated = []                      # entries `_truncate` kept, before the convergence loop in `find`
+    truncate = retrieve.FtsGraph._truncate
+
+    def spy(self, *args):
+        found = truncate(self, *args)
+        estimated.append(len(found.hits))
+        return found
+    monkeypatch.setattr(retrieve.FtsGraph, "_truncate", spy)
+    args = ("find", "needle", "--limit", "8", "--max-tokens")
+    total = len(json.loads(q(*args, "100000", "--json"))["results"])
+    assert total == 8
+    fired = 0
+    for budget in range(200, 401):
+        out = q(*args, str(budget))
+        got = json.loads(q(*args, str(budget), "--json"))
+        assert got["incomplete"] == incomplete and got["blocked_count"] == 1, budget
+        shown = sum(line.split(" ")[1:2] == [U(n)] for line in out.splitlines() for n in range(1, 9))
+        omitted = [line for line in out.splitlines() if line.startswith("（因 --max-tokens")]
+        assert omitted == ([retrieve.cut_line(total - shown)] if shown < total else []), budget
+        assert (len(got["results"]), got["cut"]) == (shown, total - shown), budget
+        fired += shown < estimated[-1]
+    assert fired                        # otherwise this range no longer exercises the loop
