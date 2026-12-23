@@ -68,7 +68,12 @@ def _blocked_world(world, rules, ulids=(ULID_A,)):
 
 
 def _pending(world):
-    return json.loads(world.store.get_meta("blocked_rescan_pending") or "[]")
+    """Blocked nodes the rescan of the current rev has not handled yet (empty once the rev moved)."""
+    s = world.store
+    if s.get_meta("blocked_rescan_rev") in (None, s.get_meta("credscan_rules_rev")):
+        return []
+    done = set(json.loads(s.get_meta("blocked_rescan_done") or "[]"))
+    return sorted(u for u in s.all_ulids() if s.node(u)["block_reason"] is not None and u not in done)
 
 
 # --- C-925-B4 ---------------------------------------------------------------
@@ -190,3 +195,68 @@ def test_c925_b6_first_round_records_the_rev_without_a_rescan(world, rules):
     world.put(ULID_A, "plain\n")
     rules.run()
     assert world.store.get_meta("credscan_rules_rev") == R1 and world.shows() == 1
+
+
+# --- the rescan never starves the regular index (#925 B2 review, critical-1) -------
+
+def _indexed(world, ulid):
+    n = world.node(ulid)
+    return n is not None and n["state"] == "active" and n["indexed_at"] is not None
+
+
+def test_c925_b2_failing_rescan_does_not_starve_a_new_row_with_max_show_1(world, rules):
+    _blocked_world(world, rules)
+    rules.set(R2, {"bad": BAD})
+    world.put(ULID_A, f"notes {BAD} here\nsecond line\n", show_exit=9)    # A's show now fails for good
+    world.put(ULID_B, "fresh healthy text\n")
+    for _ in range(2):
+        rules.run(max_show=1)
+    assert _indexed(world, ULID_B)
+
+
+def test_c925_b2_failing_rescans_do_not_starve_a_new_row_with_max_show_20(world, rules):
+    ulids = [f"01JB{i:022d}" for i in range(20)]
+    _blocked_world(world, rules, ulids)
+    rules.set(R2, {"bad": BAD})
+    for u in ulids:
+        world.put(u, f"notes {BAD} here\nsecond line\n", show_exit=9)
+    world.put(ULID_B, "fresh healthy text\n")
+    for _ in range(2):
+        rules.run(max_show=20)
+    assert _indexed(world, ULID_B)
+
+
+def test_c925_b2_a_failing_blocked_node_does_not_starve_the_other_blocked_nodes(world, rules):
+    _blocked_world(world, rules, (ULID_A, ULID_B))
+    rules.set(R2, {})
+    world.put(ULID_A, f"notes {BAD} here\nsecond line\n", show_exit=9)
+    for _ in range(4):
+        rules.run(max_show=1)
+    assert world.node(ULID_B)["block_reason"] is None and world.store.chunk_texts(ULID_B)
+
+
+def test_c925_b2_a_blocked_node_that_left_the_listing_is_not_marked_done(world, rules):
+    _blocked_world(world, rules, (ULID_A, ULID_B))
+    rules.set(R2, {})
+    world.drop(ULID_A)                                         # briefly not in the listing
+    rules.run(max_show=20)
+    assert world.node(ULID_B)["block_reason"] is None
+    assert world.store.get_meta("credscan_rules_rev") == R1 and _pending(world) == [ULID_A]
+    world.put(ULID_A, f"notes {BAD} here\nsecond line\n", title="title 1", tags=["t:1"], relation="import")
+    rules.run(max_show=20)
+    assert world.node(ULID_A)["block_reason"] is None and world.store.chunk_texts(ULID_A)
+    assert world.store.get_meta("credscan_rules_rev") == R2
+
+
+def test_c925_b2_a_node_blocked_during_an_interrupted_rescan_is_rescanned_too(world, rules):
+    ulids = (ULID_A, ULID_B, ULID_C, "01JB00000000000000000000EE")
+    _blocked_world(world, rules, ulids)
+    rules.set(R2, {"bad": BAD})
+    rules.run(max_show=2)                                      # two of four handled: interrupted here
+    assert world.store.get_meta("credscan_rules_rev") == R1
+    d = "01JB00000000000000000000DD"
+    world.put(d, f"new {BAD} text\n")                        # blocked after the rescan began
+    for _ in range(4):
+        rules.run(max_show=2)
+    assert world.node(d)["block_reason"] == "bad=1" and world.shows(d) == 2
+    assert world.store.get_meta("credscan_rules_rev") == R2 and _pending(world) == []

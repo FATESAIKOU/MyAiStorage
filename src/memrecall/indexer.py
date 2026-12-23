@@ -162,8 +162,11 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
 
     rnd = int(store.get_meta("round") or 0) + 1
     store.set_meta("round", str(rnd))
-    used = _rescan_blocked(store, cli, credscan, by_ulid, max_show, t, result)
-    chosen = _choose_fetches(store, by_ulid, max_show - used, rnd) if max_show > used else set()
+    want = sum(1 for u, r in by_ulid.items() if r.get("missing_in_cloud") is not True and _needs_show(
+        store.node(u), r, graph.roles_of(r.get("tags") if isinstance(r.get("tags"), list) else [])))
+    budget, fetch_rnd = _rescan_budget(max_show, want, rnd)
+    used = _rescan_blocked(store, cli, credscan, by_ulid, budget, rnd, t, result)
+    chosen = _choose_fetches(store, by_ulid, max_show - used, fetch_rnd) if max_show > used else set()
     for ulid, row in by_ulid.items():
         if row.get("missing_in_cloud") is True:
             continue
@@ -190,34 +193,61 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
     return result
 
 
-def _rescan_blocked(store, cli, credscan, by_ulid: dict, max_show: int, t: int, result) -> int:
-    """#925 B2: when the scanner's rule set changed, force-rescan the blocked nodes, `max_show`
-    per round (the same show budget); returns the shows used. `meta.credscan_rules_rev` moves to
-    the new value only when the pending list is empty, so an interrupted run resumes."""
+def _rescan_budget(max_show: int, want: int, rnd: int) -> tuple[int, int]:
+    """(shows for the blocked rescan, `rnd` to hand to `_choose_fetches`) this round.
+
+    The budget is shared: the rescan never starves the regular index. With max_show >= 2 the rescan
+    keeps at least max(1, max_show // 2) shows and the regular rows (`want` = those that need a show)
+    at least the rest; a side that needs less hands its leftover over. With max_show == 1 the slot
+    alternates: the rescan on odd rounds, regular rows on even ones (so `_choose_fetches` sees
+    rnd // 2, which keeps its own healthy/failed alternation). A regular update is thus delayed by at
+    most ceil(N / rescan budget) rounds, N = blocked nodes left to rescan.
+    """
+    if max_show <= 0:
+        return 0, rnd
+    if max_show == 1:
+        return (1, rnd) if want == 0 else ((1 if rnd % 2 else 0), rnd // 2)
+    floor = max(1, max_show // 2)
+    return max_show - min(want, max_show - floor), rnd
+
+
+def _rescan_blocked(store, cli, credscan, by_ulid: dict, budget: int, rnd: int, t: int, result) -> int:
+    """#925 B2: when the scanner's rule set changed, force-rescan the blocked nodes, at most
+    `budget` per round; returns the shows used. Only blocked nodes are handled: a rule set that got
+    stricter does not sweep content already indexed (another ticket).
+
+    State: `meta.blocked_rescan_rev` is the rev being worked on and `meta.blocked_rescan_done` the
+    ULIDs already rescanned under it. Each round the todo is "all blocked nodes now - done", so a node
+    that got blocked meanwhile is rescanned too, and one that is out of the listing for a while is not
+    done (it waits). `meta.credscan_rules_rev` moves to the new value only when nothing is left.
+    Nodes whose rescan failed go last next time (`last_try_round`): they rotate, not hog the budget.
+    """
     rev = getattr(credscan, "rules_rev", lambda: None)()      # a scanner double without it: unknown
     if rev is None or rev == store.get_meta("credscan_rules_rev"):
         return 0                                    # unknown or unchanged: nothing to redo
-    pending = json.loads(store.get_meta("blocked_rescan_pending") or "[]")
-    if not pending or store.get_meta("blocked_rescan_rev") != rev:
-        pending = sorted(u for u in store.all_ulids() if store.node(u)["block_reason"] is not None)
+    if store.get_meta("blocked_rescan_rev") != rev:
         store.set_meta("blocked_rescan_rev", rev)
-    used, retry = 0, []
-    for ulid in pending:
-        node = store.node(ulid)
+        store.set_meta("blocked_rescan_done", "[]")
+    done = set(json.loads(store.get_meta("blocked_rescan_done") or "[]"))
+    todo = [(store.node(u)["last_try_round"] or 0, u) for u in store.all_ulids()
+            if u not in done and store.node(u)["block_reason"] is not None]
+    used = 0
+    for _, ulid in sorted(todo):
         row = by_ulid.get(ulid)
-        if node is None or node["block_reason"] is None or row is None or row.get("missing_in_cloud") is True:
-            continue                                # released, gone or out of scope: nothing to redo
-        if used >= max_show:
-            retry.append(ulid)
-            continue
+        if row is None or row.get("missing_in_cloud") is True:
+            continue                                # gone or out of scope: not done, waits
+        if used >= budget:
+            break
         used += 1
+        store.upsert_node(ulid, last_try_round=rnd)
         _index_one(store, cli, credscan, ulid, row, t, result, force=True)
         _refresh_title_refs(store, ulid)
-        if store.node(ulid)["state"] != "active":
-            retry.append(ulid)                      # show or scanner failed: again later
-    store.set_meta("blocked_rescan_pending", json.dumps(retry))
-    if not retry:
+        if store.node(ulid)["state"] == "active":
+            done.add(ulid)                          # a failed show or scan stays todo: again later
+    store.set_meta("blocked_rescan_done", json.dumps(sorted(done)))
+    if not any(u not in done and store.node(u)["block_reason"] is not None for u in store.all_ulids()):
         store.set_meta("credscan_rules_rev", rev)
+        store.set_meta("blocked_rescan_done", "[]")
     return used
 
 
