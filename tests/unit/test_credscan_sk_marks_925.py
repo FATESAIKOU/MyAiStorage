@@ -3,7 +3,8 @@
 `credscan._SK_MARKS` is a hand-kept literal (not computed at import: ~0.3 s per process, and the
 pattern text feeds `--rules-rev`). When Python's `unicodedata` gains marks this test goes red; then
 regenerate the literal with this script and paste its output over `_SK_MARKS` in credscan.py
-(also update the pinned rules revision if there is one):
+(also update the pinned rules revision if there is one). The CI matrix includes 3.14 (Unicode 16);
+when a Python upgrade brings new marks, regenerate with the newest version in the matrix:
 
     import unicodedata
     rs = []
@@ -39,7 +40,8 @@ def test_b2d_marks_class_covers_every_mark_and_format_code_point():
     assert not missing, (
         f"{len(missing)} mark/format code points not in credscan._SK_MARKS "
         f"(Python {_s.version.split()[0]}, Unicode {unicodedata.unidata_version}); first: {missing[:10]}. "
-        "Regenerate the literal with the script at the top of this file."
+        "Regenerate the literal with the script at the top of this file. The CI matrix includes 3.14 "
+        "(Unicode 16); when a Python upgrade brings new marks, regenerate with the newest version in the matrix."
     )
 
 
