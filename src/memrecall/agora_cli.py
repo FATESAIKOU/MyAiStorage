@@ -24,6 +24,7 @@ AGORA_CMD_ENV = "MEMRECALL_AGORA_CMD"
 LIST_ARGS = ("search", "session", "--json", "--fingerprint", "--no-sync")
 TIMEOUT_S = 120
 CREDSCAN_CMD_ENV = "MEMRECALL_CREDSCAN_CMD"
+_REV = re.compile(r"^[0-9a-f]{12}$")
 _HIT_LINE = re.compile(r"^  ([a-z0-9-]+): (\d+)$")
 _ISO_STAMP = re.compile(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
 
@@ -155,6 +156,15 @@ class CredScan:
             env = os.environ.get(CREDSCAN_CMD_ENV)
             cmd = _split_cmd(env) if env else [sys.executable, "-m", "agora.credscan"]
         self.cmd = list(cmd)
+
+    def rules_rev(self) -> str | None:
+        """The scanner's rule-set hash (`--rules-rev`); None when it cannot be had (= treat as unchanged)."""
+        try:
+            proc = subprocess.run([*self.cmd, "--rules-rev"], capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        out = proc.stdout.decode("utf-8", "replace").strip() if proc.returncode == 0 else ""
+        return out if _REV.match(out) else None
 
     def scan(self, text: str) -> dict[str, int]:
         """{pattern name: count}; empty = clean. Anything unusable raises Unavailable."""

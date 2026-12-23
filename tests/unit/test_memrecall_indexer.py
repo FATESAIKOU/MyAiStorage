@@ -435,7 +435,8 @@ def test_cd5_scanner_failure_fails_closed_as_unindexed(world):
 def test_cd5_scan_text_goes_through_a_file_under_the_state_dir_that_is_removed(world, tmp_path):
     seen = tmp_path / "seen.txt"
     probe = [sys.executable, "-c",
-             "import sys; open(sys.argv[1] + '.x', 'w'); open(%r, 'a').write(sys.argv[1] + '\\n')" % str(seen)]
+             "import sys\nif sys.argv[1] == '--rules-rev': sys.exit(2)\n"
+             "open(sys.argv[1] + '.x', 'w'); open(%r, 'a').write(sys.argv[1] + '\\n')" % str(seen)]
     world.put(ULID_A, "plain text\n")
     world.run(credscan=CredScan(world.state / "scratch", cmd=probe))
     path = seen.read_text().strip()
