@@ -8,6 +8,8 @@ reads: the store is opened read-only by the caller, nothing here calls agora or 
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
 from dataclasses import dataclass, field, replace
 from typing import Protocol, Sequence
@@ -25,6 +27,8 @@ DECAY = 0.5                        # per hop
 CONSOLIDATION_BOOST = 1.5          # `relation: merge` entries (kind:consolidation)
 KIND_CONSOLIDATION, KIND_SESSION, KIND_TICKET = "consolidation", "session", "ticket"
 EDGE_KINDS = (graph.DERIVE, graph.SUCCEEDS, graph.CITES, graph.TICKET)
+MAX_UNITS = 24                     # CJK queries: most FTS units (and 2-char terms) kept, sampled evenly
+CANDIDATE_CAP = 500                # CJK queries: candidate chunks looked at
 SHORT_QUERY_HINT = "查詢至少 3 字；較短的查詢請用 `agora search session --filter text~=…`"
 
 
@@ -108,9 +112,64 @@ def check_query(q: Query) -> None:
 def match_expr(text: str) -> str:
     """FTS5 MATCH for a trigram index: every word of 3+ characters as a quoted phrase, ANDed;
     when no word is that long ("ab cd"), the whole text as one phrase."""
-    quote = lambda s: '"' + s.replace('"', '""') + '"'  # noqa: E731
     words = [w for w in text.split() if len(w) >= MIN_QUERY_CHARS]
-    return " AND ".join(quote(w) for w in words) if words else quote(text.strip())
+    return " AND ".join(_quote(w) for w in words) if words else _quote(text.strip())
+
+
+_CJK = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+
+
+@dataclass(frozen=True)
+class Units:
+    fts: tuple[str, ...]               # 3-character units (CJK windows, whole non-CJK words): FTS candidates
+    short: tuple[str, ...]             # 2-character CJK terms: no FTS (trigram), bonus or LIKE fallback
+    has_cjk: bool
+
+
+def _sample(items: list[str], cap: int | None = None) -> tuple[str, ...]:
+    cap = MAX_UNITS if cap is None else cap
+    if len(items) <= cap:
+        return tuple(items)
+    return tuple(items[round(i * (len(items) - 1) / (cap - 1))] for i in range(cap))
+
+
+def query_units(text: str) -> Units:
+    """Split a query into FTS units. Without any CJK character the result is empty (the caller uses
+    `match_expr`); with one, every 3+ character unit counts (design 925 2.1)."""
+    if not _CJK.search(text):
+        return Units((), (), False)
+    fts: list[str] = []
+    short: list[str] = []
+    for term in text.split():
+        if not _CJK.search(term):
+            word = re.sub(r"^\W+|\W+$", "", term)          # "(fingerprint)." is "fingerprint"; "???" is nothing
+            if word and len(word) < MIN_QUERY_CHARS:
+                word = term                                # "C++", "[1]", "(v2)": stripping would lose them
+            if len(word) >= MIN_QUERY_CHARS:
+                fts.append(word)
+            continue
+        for run in re.findall(r"\w+", term):
+            if len(run) >= 3 and _CJK.search(run):
+                fts.extend(run[i:i + 3] for i in range(len(run) - 2))
+            elif len(run) == 2 and _CJK.search(run):
+                short.append(run)
+            elif len(run) >= MIN_QUERY_CHARS:
+                fts.append(run)
+    return Units(_sample(list(dict.fromkeys(fts))), _sample(list(dict.fromkeys(short))), True)
+
+
+def need(n: int) -> int:
+    """How many of `n` units a chunk must contain: all when n <= 2, else half (at least 2)."""
+    return n if n <= 2 else max(2, math.ceil(n / 2))
+
+
+def coverage(chunk: str, units: Sequence[str]) -> int:
+    low = chunk.casefold()
+    return sum(1 for u in units if u.casefold() in low)
+
+
+def _quote(s: str) -> str:
+    return '"' + s.replace('"', '""') + '"'
 
 
 def tokens_of(text: str) -> int:
@@ -279,9 +338,14 @@ class FtsGraph:
                                     [graph.Edge(s, d, graph.DERIVE) for s, d, _ in e1])
 
         seeds: dict[str, tuple[float, str, str | None]] = {}      # ulid -> (score, why, snippet)
-        for ulid, (bm25, text) in self.store.fts_scored(match_expr(q.text)).items():
+        units = query_units(q.text)
+        if units.fts or units.short:
+            scored = self._cjk_scored(units)
+        else:
+            scored = {u: (1.0 + max(0.0, -b), t) for u, (b, t) in self.store.fts_scored(match_expr(q.text)).items()}
+        for ulid, (score, text) in scored.items():
             if ulid in nodes and (scope is None or ulid in scope):
-                seeds[ulid] = (1.0 + max(0.0, -bm25), "fts", text)
+                seeds[ulid] = (score, "fts", text)
         for ulid in self.store.title_matches(q.text.strip()):    # titles are not in the FTS
             if ulid not in seeds and (scope is None or ulid in scope):
                 seeds[ulid] = (1.0, "title", None)
@@ -318,6 +382,33 @@ class FtsGraph:
             cands.append(self._hit(walk, ulid, why, score, snippet))
         cands.sort(key=lambda h: (-h.score, h.ulid))
         return self._truncate(self._fold(cands)[: q.limit], q.max_tokens)
+
+    def _cjk_scored(self, units: Units) -> dict[str, tuple[float, str]]:
+        """{ulid: (score, snippet)} for a query with CJK: candidates by OR over the units, kept when
+        enough units occur in the chunk (design 925 2.2-2.3); the chunk with most hits stands."""
+        best: dict[str, tuple[int, float, str]] = {}                # ulid -> (hits, score, text)
+        if units.fts:
+            n, req = len(units.fts), need(len(units.fts))
+            rows = self.store.fts_candidates(" OR ".join(_quote(u) for u in units.fts), CANDIDATE_CAP)
+            for ulid, _seq, text, bm25 in rows:
+                hits = coverage(text, units.fts)
+                if hits < req:
+                    continue
+                bonus = coverage(text, units.short) * 0.5 / n
+                x = max(0.0, -bm25)
+                # coverage first, bm25 only breaks ties: the bm25 part stays under 0.25/n, below one
+                # coverage step (1/n) or one 2-char bonus. Each 2-char term adds 0.5/n, so several of
+                # them can pass one coverage step (design 2.3), however large -bm25 gets
+                score = 1.0 + hits / n + bonus + x / (x + 1.0) * 0.25 / n
+                if ulid not in best or hits > best[ulid][0]:        # rows come best bm25 first
+                    best[ulid] = (hits, score, text)
+        else:
+            n, req = len(units.short), need(len(units.short))
+            for ulid, _seq, text in self.store.like_candidates(units.short, CANDIDATE_CAP, req):
+                hits = coverage(text, units.short)
+                if hits >= req and (ulid not in best or hits > best[ulid][0]):
+                    best[ulid] = (hits, 1.0 + hits / n, text)
+        return {u: (sc, t) for u, (_h, sc, t) in best.items()}
 
     @staticmethod
     def _fold(cands: list[Hit]) -> list[Hit]:

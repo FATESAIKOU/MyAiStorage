@@ -366,6 +366,20 @@ class Store:
             out.setdefault(r["ulid"], (r["s"], r["text"]))
         return out
 
+    def fts_candidates(self, match: str, cap: int) -> list[tuple[str, int, str, float]]:
+        """(ulid, seq, text, bm25) of the best `cap` chunks for an FTS5 MATCH expression."""
+        return [(r["ulid"], r["seq"], r["text"], r["s"]) for r in self.db.execute(
+            "SELECT ulid, seq, text, bm25(chunks_fts) AS s FROM chunks_fts WHERE chunks_fts MATCH ? "
+            "ORDER BY s, ulid, seq LIMIT ?", (match, cap))]
+
+    def like_candidates(self, terms: tuple[str, ...], cap: int, need: int = 1) -> list[tuple[str, int, str]]:
+        """(ulid, seq, text) of chunks holding at least `need` of `terms` as substrings (no FTS: for
+        terms under 3 characters); newest first (ULIDs sort by time), at most `cap`."""
+        hit = " + ".join("(instr(lower(text), lower(?)) > 0)" for _ in terms)
+        return [(r["ulid"], r["seq"], r["text"]) for r in self.db.execute(
+            f"SELECT ulid, seq, text FROM chunks WHERE {hit} >= ? ORDER BY ulid DESC, seq LIMIT ?",
+            (*terms, need, cap))]
+
     def title_matches(self, needle: str) -> list[str]:
         """Non-deleted nodes whose `nodes.title` contains `needle` (case-folded, ASCII)."""
         return [r["ulid"] for r in self.db.execute(
