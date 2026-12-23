@@ -112,9 +112,8 @@ def check_query(q: Query) -> None:
 def match_expr(text: str) -> str:
     """FTS5 MATCH for a trigram index: every word of 3+ characters as a quoted phrase, ANDed;
     when no word is that long ("ab cd"), the whole text as one phrase."""
-    quote = lambda s: '"' + s.replace('"', '""') + '"'  # noqa: E731
     words = [w for w in text.split() if len(w) >= MIN_QUERY_CHARS]
-    return " AND ".join(quote(w) for w in words) if words else quote(text.strip())
+    return " AND ".join(_quote(w) for w in words) if words else _quote(text.strip())
 
 
 _CJK = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
@@ -127,7 +126,8 @@ class Units:
     has_cjk: bool
 
 
-def _sample(items: list[str], cap: int = MAX_UNITS) -> tuple[str, ...]:
+def _sample(items: list[str], cap: int | None = None) -> tuple[str, ...]:
+    cap = MAX_UNITS if cap is None else cap
     if len(items) <= cap:
         return tuple(items)
     return tuple(items[round(i * (len(items) - 1) / (cap - 1))] for i in range(cap))
@@ -142,8 +142,9 @@ def query_units(text: str) -> Units:
     short: list[str] = []
     for term in text.split():
         if not _CJK.search(term):
-            if len(term) >= MIN_QUERY_CHARS:
-                fts.append(term)
+            word = re.sub(r"^\W+|\W+$", "", term)          # "fingerprint." is "fingerprint"; "???" is nothing
+            if len(word) >= MIN_QUERY_CHARS:
+                fts.append(word)
             continue
         for run in re.findall(r"\w+", term):
             if len(run) >= 3 and _CJK.search(run):
@@ -392,7 +393,10 @@ class FtsGraph:
                 if hits < req:
                     continue
                 bonus = coverage(text, units.short) * 0.5 / n
-                score = 1.0 + hits / n + bonus + max(0.0, -bm25)
+                x = max(0.0, -bm25)
+                # coverage first, bm25 only breaks ties: the bm25 part stays under 0.25/n, below one
+                # coverage step (a 2-char bonus is 0.5/n), however large -bm25 gets
+                score = 1.0 + hits / n + bonus + x / (x + 1.0) * 0.25 / n
                 if ulid not in best or hits > best[ulid][0]:        # rows come best bm25 first
                     best[ulid] = (hits, score, text)
         else:

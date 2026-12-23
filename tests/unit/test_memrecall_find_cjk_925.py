@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve().parent.parent)); import _guard  # noqa: E402,F401
 
 import json
+import random
 
 import pytest
 
@@ -128,10 +129,16 @@ def test_c9_quotes_and_fts_keywords_do_not_break_the_query(world, q):
 
 # --- C-925-10 ranking -----------------------------------------------------------------------
 
-def test_c10_higher_coverage_ranks_first(world, q):
+def test_c10_higher_coverage_ranks_first_even_when_bm25_disagrees(world, q, monkeypatch):
+    monkeypatch.setenv("MEMRECALL_MAX_SHOW_PER_RUN", "1000")
+    rnd = random.Random(7)
+    chars = [chr(c) for c in range(0x4E00, 0x4E00 + 3000)]
     run = "甲乙丙丁戊己庚辛壬癸子丑寅"                       # 11 windows
-    index(world, **{U(1): run[:8] * 3, U(2): run[:10] + " 補充文字 " * 20})   # 6/11 (bm25 better) vs 8/11
-    assert found(q, run) == [U(2), U(1)]
+    fill = {U(100 + i): "".join(rnd.choice(chars) for _ in range(300)) for i in range(400)}
+    long8 = run[:10] + "".join(rnd.choice(chars) for _ in range(300))     # 8/11 windows, long: worse bm25
+    short6 = run[:8] * 2                                                  # 6/11 windows, short: better bm25
+    index(world, **fill, **{U(1): short6, U(2): long8})
+    assert found(q, run)[:2] == [U(2), U(1)]
 
 
 # --- C-925-11 two-char terms are a bonus ----------------------------------------------------
@@ -184,3 +191,16 @@ def test_c14_interface_unchanged(world, q):
 def test_non_cjk_words_stay_whole_and_short_ascii_dropped():
     u = retrieve.query_units("skill-effect ab 重試改")
     assert u.fts == ("skill-effect", "重試改") and u.short == ()
+
+
+# --- punctuation stuck to non-CJK words -----------------------------------------------------
+
+def test_trailing_ascii_punctuation_does_not_break_a_word(world, q):
+    index(world, **{U(1): "the fingerprint 欄位已經改了"})
+    assert retrieve.query_units("fingerprint. 欄位").fts == ("fingerprint",)
+    assert found(q, "fingerprint. 欄位") == found(q, "fingerprint 欄位") == [U(1)]
+
+
+def test_pure_punctuation_word_is_not_a_unit():
+    assert retrieve.query_units("??? 欄位版本").fts == ("欄位版", "位版本")
+    assert retrieve.query_units("skill-effect, 重試改").fts == ("skill-effect", "重試改")
