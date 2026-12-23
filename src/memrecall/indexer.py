@@ -165,9 +165,11 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
     want = sum(1 for u, r in by_ulid.items() if r.get("missing_in_cloud") is not True and _needs_show(
         store.node(u), r, graph.roles_of(r.get("tags") if isinstance(r.get("tags"), list) else [])))
     budget, fetch_rnd = _rescan_budget(max_show, want, rnd)
-    used = _rescan_blocked(store, cli, credscan, by_ulid, budget, rnd, t, result)
-    chosen = _choose_fetches(store, by_ulid, max_show - used, fetch_rnd) if max_show > used else set()
-    for ulid, row in by_ulid.items():
+    shown = _rescan_blocked(store, cli, credscan, by_ulid, budget, rnd, t, result)
+    left = max_show - len(shown)
+    others = {u: r for u, r in by_ulid.items() if u not in shown}
+    chosen = _choose_fetches(store, others, left, fetch_rnd) if left > 0 else set()
+    for ulid, row in others.items():                # a rescanned row is done for this round
         if row.get("missing_in_cloud") is True:
             continue
         node = store.node(ulid)
@@ -211,34 +213,37 @@ def _rescan_budget(max_show: int, want: int, rnd: int) -> tuple[int, int]:
     return max_show - min(want, max_show - floor), rnd
 
 
-def _rescan_blocked(store, cli, credscan, by_ulid: dict, budget: int, rnd: int, t: int, result) -> int:
+def _rescan_blocked(store, cli, credscan, by_ulid: dict, budget: int, rnd: int, t: int, result) -> set[str]:
     """#925 B2: when the scanner's rule set changed, force-rescan the blocked nodes, at most
-    `budget` per round; returns the shows used. Only blocked nodes are handled: a rule set that got
-    stricter does not sweep content already indexed (another ticket).
+    `budget` per round; returns the ULIDs shown, which the regular index leaves alone
+    this round. Only blocked nodes are handled: a rule set that got stricter does not sweep content
+    already indexed (another ticket).
 
     State: `meta.blocked_rescan_rev` is the rev being worked on and `meta.blocked_rescan_done` the
     ULIDs already rescanned under it. Each round the todo is "all blocked nodes now - done", so a node
     that got blocked meanwhile is rescanned too, and one that is out of the listing for a while is not
     done (it waits). `meta.credscan_rules_rev` moves to the new value only when nothing is left.
     Nodes whose rescan failed go last next time (`last_try_round`): they rotate, not hog the budget.
+    A deleted node that is still blocked is never done, so the rev does not move until it is purged
+    (the only cost is one more `--rules-rev` call per round).
     """
     rev = getattr(credscan, "rules_rev", lambda: None)()      # a scanner double without it: unknown
     if rev is None or rev == store.get_meta("credscan_rules_rev"):
-        return 0                                    # unknown or unchanged: nothing to redo
+        return set()                                # unknown or unchanged: nothing to redo
     if store.get_meta("blocked_rescan_rev") != rev:
         store.set_meta("blocked_rescan_rev", rev)
         store.set_meta("blocked_rescan_done", "[]")
     done = set(json.loads(store.get_meta("blocked_rescan_done") or "[]"))
     todo = [(store.node(u)["last_try_round"] or 0, u) for u in store.all_ulids()
             if u not in done and store.node(u)["block_reason"] is not None]
-    used = 0
+    shown: set[str] = set()
     for _, ulid in sorted(todo):
         row = by_ulid.get(ulid)
         if row is None or row.get("missing_in_cloud") is True:
             continue                                # gone or out of scope: not done, waits
-        if used >= budget:
+        if len(shown) >= budget:
             break
-        used += 1
+        shown.add(ulid)
         store.upsert_node(ulid, last_try_round=rnd)
         _index_one(store, cli, credscan, ulid, row, t, result, force=True)
         _refresh_title_refs(store, ulid)
@@ -248,7 +253,7 @@ def _rescan_blocked(store, cli, credscan, by_ulid: dict, budget: int, rnd: int, 
     if not any(u not in done and store.node(u)["block_reason"] is not None for u in store.all_ulids()):
         store.set_meta("credscan_rules_rev", rev)
         store.set_meta("blocked_rescan_done", "[]")
-    return used
+    return shown
 
 
 def rebuild_edges(store: Store, now: int) -> None:
@@ -324,8 +329,9 @@ def _blocked_meta(roles: list[str]) -> dict:
 
 
 def _blocked_roles(store, credscan, ulid, roles) -> list[str]:
-    """A blocked node keeps each role (the E2 key, C-24) only if that role value scans clean on
-    its own; one already stored was scanned before it was stored. Scanner failure drops it."""
+    """A blocked (or not yet scanned) node keeps each role (the E2 key, C-24) only if that role
+    value scans clean on its own; one already stored was scanned before it was stored. Scanner
+    failure drops it."""
     kept, known = [], store.roles_of(ulid)
     for role in roles:
         if role in known:
@@ -398,7 +404,8 @@ def _index_one(store, cli, credscan, ulid, row, t, result, force: bool = False) 
     created = agora.get("created_at")
     created = str(created) if created is not None else None
     if roles and not created:
-        store.upsert_node(ulid, state="unindexed", note="created_at_missing", roles=roles, created_at=None)
+        store.upsert_node(ulid, state="unindexed", note="created_at_missing", created_at=None,
+                          roles=_blocked_roles(store, credscan, ulid, roles))   # nothing scanned yet
         result.unindexed.append(ulid)
         return
     fields = dict(updated_at=None if row.get("in_outbox") else row.get("updated_at"),

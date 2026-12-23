@@ -260,3 +260,60 @@ def test_c925_b2_a_node_blocked_during_an_interrupted_rescan_is_rescanned_too(wo
         rules.run(max_show=2)
     assert world.node(d)["block_reason"] == "bad=1" and world.shows(d) == 2
     assert world.store.get_meta("credscan_rules_rev") == R2 and _pending(world) == []
+
+
+# --- second review round (#925 B2) ------------------------------------------------
+
+R3 = "c" * 12
+
+
+@pytest.mark.parametrize("max_show", [2, 3, 4])
+def test_c925_b2_a_failed_blocked_node_is_shown_at_most_once_per_round(world, rules, max_show):
+    _blocked_world(world, rules)
+    rules.set(R2, {"bad": BAD})
+    world.put(ULID_A, f"notes {BAD} here\nsecond line\n", show_exit=9)
+    world.put(ULID_B, "fresh healthy text\n")
+    for i in range(4):
+        before = world.shows(ULID_A)
+        r = rules.run(max_show=max_show)
+        assert world.shows(ULID_A) - before <= 1
+        assert r.unindexed.count(ULID_A) == 1
+        if i >= 1:
+            assert _indexed(world, ULID_B)
+
+
+def test_c925_b2_a_rescanned_outbox_node_is_not_shown_again_or_deferred(world, rules):
+    _blocked_world(world, rules)
+    rules.set(R2, {})
+    world.put(ULID_A, "clean text\n", in_outbox=True)         # no list_fp is stored: it still "needs show"
+    r = rules.run(max_show=4)
+    assert world.shows(ULID_A) == 2 and r.deferred == 0 and r.unindexed == []
+    assert world.node(ULID_A)["state"] == "active" and world.store.chunk_texts(ULID_A)
+
+
+def test_c925_b2_a_forced_rescan_without_created_at_stores_no_hitting_role(world, rules):
+    _blocked_world(world, rules)
+    rules.set(R2, {"bad": BAD})
+    world.put(ULID_A, f"notes {BAD} here\nsecond line\n", tags=[f"role:{BAD}ROLE", "role:ok"],
+              created_at=None, fp=raw_fp("moved"))
+    rules.run()
+    assert world.node(ULID_A)["note"] == "created_at_missing"
+    assert world.store.roles_of(ULID_A) == {"ok"} and world.node(ULID_A)["role"] == "ok"
+
+
+def test_c925_b2_a_first_sight_without_created_at_stores_no_hitting_role(world, rules):
+    world.put(ULID_A, "plain\n", tags=[f"role:{BAD}ROLE", "role:ok"], created_at=None)
+    rules.run()
+    assert world.node(ULID_A)["note"] == "created_at_missing"
+    assert world.store.roles_of(ULID_A) == {"ok"} and world.node(ULID_A)["role"] == "ok"
+
+
+def test_c925_b2_another_rev_change_during_a_rescan_starts_it_over(world, rules):
+    _blocked_world(world, rules, (ULID_A, ULID_B))
+    rules.set(R2, {"bad": BAD})
+    rules.run(max_show=1)                                      # only A is handled under R2, still hitting
+    assert world.store.get_meta("blocked_rescan_done") == json.dumps([ULID_A]) and _pending(world) == [ULID_B]
+    rules.set(R3, {})
+    rules.run(max_show=20)
+    assert world.node(ULID_A)["block_reason"] is None and world.node(ULID_B)["block_reason"] is None
+    assert world.store.get_meta("credscan_rules_rev") == R3 and _pending(world) == []
