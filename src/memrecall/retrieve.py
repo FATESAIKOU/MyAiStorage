@@ -116,9 +116,6 @@ def match_expr(text: str) -> str:
     return " AND ".join(_quote(w) for w in words) if words else _quote(text.strip())
 
 
-# edge punctuation only: sentence marks and quotes; symbols that can be content (+ # / - _ and brackets) stay
-_EDGE_PUNCT = ".,;:!?。，；：！？\"'“”‘’"
-
 _CJK = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 
 
@@ -145,7 +142,9 @@ def query_units(text: str) -> Units:
     short: list[str] = []
     for term in text.split():
         if not _CJK.search(term):
-            word = term.strip(_EDGE_PUNCT)                 # "fingerprint." is "fingerprint"; "???" is nothing; "C++", "[1]" stay
+            word = re.sub(r"^\W+|\W+$", "", term)          # "(fingerprint)." is "fingerprint"; "???" is nothing
+            if word and len(word) < MIN_QUERY_CHARS:
+                word = term                                # "C++", "[1]", "(v2)": stripping would lose them
             if len(word) >= MIN_QUERY_CHARS:
                 fts.append(word)
             continue

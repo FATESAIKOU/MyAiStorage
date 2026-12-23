@@ -225,3 +225,26 @@ def test_meaningful_symbols_are_not_stripped():
 def test_pure_punctuation_word_is_not_a_unit():
     assert retrieve.query_units("??? 欄位版本").fts == ("欄位版", "位版本")
     assert retrieve.query_units("skill-effect, 重試改").fts == ("skill-effect", "重試改")
+
+
+@pytest.mark.parametrize("query", [
+    "(fingerprint) 欄位", "[fingerprint] 欄位", "(fingerprint). 欄位", "fingerprint… 欄位",
+    "「fingerprint」 欄位", "fingerprint） 欄位",
+])
+def test_wrapped_english_word_finds_the_same_chunk_as_the_bare_word(world, q, query):
+    index(world, **{U(1): "see fingerprint 欄位已經改了", U(2): "C++ 欄位與 [1] 項目"})
+    assert found(q, query) == found(q, "fingerprint 欄位") == [U(1)]
+
+
+def test_short_wrapped_term_keeps_its_brackets_in_find(world, q):
+    index(world, **{U(1): "see fingerprint 欄位已經改了", U(2): "C++ 欄位與 [1] 項目", U(3): "v2 欄位 notes", U(4): "(v2) 欄位"})
+    assert found(q, "(v2) 欄位") == [U(4)]
+    assert found(q, "C++ 欄位") == [U(2)]
+    assert found(q, "[1] 欄位") == [U(2)]
+
+
+def test_bracket_rule_units():
+    assert retrieve.query_units("(fingerprint) 欄位").fts == ("fingerprint",)
+    assert retrieve.query_units("fingerprint… 欄位").fts == ("fingerprint",)
+    assert retrieve.query_units("「fingerprint」 欄位").fts == ("fingerprint",)
+    assert retrieve.query_units("??? 欄位").fts == ()
