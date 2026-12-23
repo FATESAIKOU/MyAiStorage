@@ -92,8 +92,9 @@ it, and writes `<dir>/NNNNNN-<cmd>.ready` holding
 `{"argv": [...], "pid": ..., "now": ..., "identity": ...}` - the argv plus the parts of
 the child environment a two-process test has to see inherited. It then waits with
 `selectors` for up to 30 s for a release on the FIFO: `go` runs the call against the
-shared remote, `refresh` first refreshes the view below and then runs it. The test
-control directory is not snapshotted.
+shared remote, `refresh` first refreshes the view below, publishes
+`<dir>/NNNNNN-<cmd>.refreshed` and then runs it. Both markers are renamed into place.
+The test control directory is not snapshotted.
 
 FAKE_RCLONE_DELAY_MATCH=<text> with FAKE_RCLONE_DELAY_SECONDS=<n> (#744 PR-B): only a call
 whose arguments contain <text> (or any of several, comma-separated) sleeps <n> seconds (the whole word list is searched, like
@@ -330,6 +331,7 @@ cmd, params = rest[0], rest[1:]
 # Each call has its own FIFO; opening it read/write prevents a release from being
 # lost between publishing the ready marker and the controller opening the FIFO.
 view_root = None
+STAGING = ".gate-staging-"      # a gated upload's temp file
 if os.environ.get("FAKE_RCLONE_GATE"):
     import fcntl
     import selectors
@@ -348,13 +350,15 @@ if os.environ.get("FAKE_RCLONE_GATE"):
     os.mkfifo(fifo)
     fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
     try:
-        (gate / (stem + ".ready")).write_text(json.dumps({
+        partial = gate / (stem + ".ready.tmp")    # outside the reader's `*.ready` glob (#794)
+        partial.write_text(json.dumps({
             "argv": args,
             "pid": os.getpid(),
             "parent": os.getppid(),
             "now": os.environ.get("AGORA_NOW"),
             "identity": os.environ.get("ANGAREION_IDENTITY"),
         }), encoding="utf-8")
+        os.replace(partial, gate / (stem + ".ready"))
         selector = selectors.DefaultSelector()
         selector.register(fd, selectors.EVENT_READ)
         if not selector.select(30):
@@ -371,7 +375,13 @@ if os.environ.get("FAKE_RCLONE_GATE"):
         if release == "refresh":
             if view_root.exists():
                 shutil.rmtree(view_root)
-            shutil.copytree(remote, view_root)
+            # a gated write still staging its file must not break the snapshot (#794)
+            shutil.copytree(remote, view_root,
+                            ignore=shutil.ignore_patterns(STAGING + "*"))
+    if release == "refresh":                        # the controller waits for this (#794)
+        partial = gate / (stem + ".refreshed.tmp")
+        partial.touch()
+        os.replace(partial, gate / (stem + ".refreshed"))
 
 
 def resolve(target, *, read=False):
@@ -511,7 +521,7 @@ elif cmd == "copyto":
         time.sleep(600)
     if resolve(dst) is not None and os.environ.get("FAKE_RCLONE_GATE"):
         import tempfile
-        fd, tmp = tempfile.mkstemp(dir=dst_p.parent)
+        fd, tmp = tempfile.mkstemp(dir=dst_p.parent, prefix=STAGING)
         os.close(fd)
         try:
             shutil.copy2(src_p, tmp)
