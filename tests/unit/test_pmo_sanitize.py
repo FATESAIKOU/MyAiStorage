@@ -126,18 +126,54 @@ def test_the_pattern_lists_are_regexes_of_the_expected_shape():
     assert SECRET_FIELD.pattern
 
 
+# #925 起 credscan 的 sk-key 加了詞首例外與 sk-lf- 分支，pmo 刻意不跟：外送閘寧可多擋
+# （誤擋只是改措辭再送，漏擋是憑證離開本機）；pmo ⊇ credscan（#929）。
+_SK_KEY_PRE_925 = r"sk-[A-Za-z0-9_-]{20,}"
+
+
 def test_the_token_shapes_are_agora_credscans_patterns():
     """Architect 低-3: the shapes are a copy of `agora.credscan`; the copy is pinned.
 
     D-16 keeps `pmo` from importing `agora`, so the patterns are copied; a test
-    may import both sides, so a drift on either side shows up here.
+    may import both sides, so a drift on either side shows up here. The one
+    exception is sk-key: pmo keeps the pre-#925 (stricter) shape.
     """
     from agora.credscan import PATTERNS
 
     credscan = {name: pattern.pattern for name, pattern in PATTERNS}
-    assert sorted(pattern.pattern for pattern in TOKEN_SHAPES) == sorted(
-        pattern for name, pattern in credscan.items() if name != "secret-field"
+    pmo = sorted(pattern.pattern for pattern in TOKEN_SHAPES)
+    assert _SK_KEY_PRE_925 in pmo
+    pmo.remove(_SK_KEY_PRE_925)
+    assert pmo == sorted(
+        pattern for name, pattern in credscan.items() if name not in ("secret-field", "sk-key")
     )
+
+
+def _sk_samples() -> list[str]:
+    hexa = "0123456789abcdef"
+    uuid = "-".join(_run(n, hexa) for n in (8, 4, 4, 4, 12))
+    keys = [
+        "sk" + "-" + _run(24),
+        "sk" + "-lf-" + uuid,
+        "sk" + "-lf-" + uuid.upper(),
+        "sk" + "-or-v1-" + _run(64, hexa),
+        "sk" + "-" + _run(32, hexa),
+        "sk" + "-proj-" + _run(20) + "T3Blbk" + "FJ" + _run(20),
+    ]
+    prefixes = ["", "Bearer", "tokenx", "ABC", "task", "desk", "disk", "risk", "mask", "task-", "mask-"]
+    return [prefix + key for prefix in prefixes for key in keys]
+
+
+def test_pmo_token_shapes_catch_everything_credscans_sk_key_catches():
+    """pmo ⊇ credscan: whatever the new sk-key flags, the outbound gate flags too."""
+    from agora.credscan import PATTERNS
+
+    credscan_sk = dict(PATTERNS)["sk-key"]
+    samples = _sk_samples()
+    hits = [sample for sample in samples if credscan_sk.search(sample)]
+    assert len(hits) >= len(samples) // 2  # the check is not vacuous
+    for sample in hits:
+        assert has_credential_shape(sample), sample
 
 
 def test_the_secret_field_shape_matches_agora_credscans():
