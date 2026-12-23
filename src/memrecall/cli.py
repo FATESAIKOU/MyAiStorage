@@ -172,7 +172,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"memrecall: index unusable: {type(exc).__name__}: rerun memrecall index", file=sys.stderr)
             return EXIT_UNAVAILABLE
         incomplete = c["unindexed"] > 0
-        print(f"{store.INDEX_INCOMPLETE if incomplete else store.INDEX_COMPLETE}\n"
+        blocked = retrieve.blocked_line(c["blocked"]) + "\n" if c["blocked"] else ""
+        print(f"{store.INDEX_INCOMPLETE if incomplete else store.INDEX_COMPLETE}\n{blocked}"
               f"nodes: {c['nodes']}\nunindexed_count: {c['unindexed']}\n"
               f"blocked_count: {c['blocked']}\ndeleted_count: {c['deleted']}\n"
               f"last_run_at: {last_at or 'never'}\n"
