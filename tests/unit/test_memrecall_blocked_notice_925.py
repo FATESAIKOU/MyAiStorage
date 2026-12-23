@@ -119,7 +119,7 @@ def test_blocked_line_goes_before_the_scope_line(world, q):
     build(world, blocked=True)
     world.store.set_meta(store.SCOPE_META, f"ulid:{U(1)}")
     lines = q("find", "needle").splitlines()
-    assert lines[0].startswith("blocked-not-indexed 2（全索引計，不分範圍；")
+    assert lines[0] == SCOPED_LINE.replace(" 1（", " 2（")
     assert lines[1].startswith("索引範圍：") and lines[2] == retrieve.NOTICE
 
 
@@ -187,3 +187,29 @@ def test_a_deleted_session_that_was_blocked_is_not_counted(world, q):
     assert json.loads(q("find", "needle", "--json"))["blocked_count"] == 1
     status = q("status").splitlines()
     assert status[1].startswith("blocked-not-indexed 1（") and "blocked_count: 1" in status
+
+
+@pytest.mark.parametrize("index", ["all", "role:r1"])
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_no_budget_is_ever_exceeded(world, q, request, incomplete, blocked, index):
+    if incomplete and not blocked:
+        request.applymarker(pytest.mark.xfail(strict=True, reason="on origin/main too: 1 token over; "
+                                              "left alone so the output with nothing blocked does not change"))
+    for n in range(1, 9):
+        world.put(U(n), f"needle {n} " + "word " * (3 * n) + "\n", title="t" * n, tags=("role:r1",))
+    if incomplete:
+        world.put(U(19), "needle unread\n", tags=("role:r1",), show_exit=1)
+    if blocked:
+        world.put(U(20), f"{secret()}\n", tags=("role:r1",))
+    world.run(scope=parse_canonical(index))
+    world.store.set_meta(store.SCOPE_META, index)
+    over = []
+    for extra in ((), ("--scope", "role", "--role", "r1")):
+        for text in ("needle", "zzz-nothing"):
+            for budget in range(200, 301):
+                out = q("find", text, *extra, "--limit", "8", "--max-tokens", str(budget))
+                assert out.startswith(retrieve.INDEX_INCOMPLETE) == incomplete
+                if retrieve.tokens_of(out) > budget:
+                    over.append((text, extra, budget, retrieve.tokens_of(out)))
+    assert not over

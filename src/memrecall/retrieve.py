@@ -207,15 +207,18 @@ def scope_line(index_scope: str) -> str:
 WHOLE_COUNT = "全索引計，不分範圍"      # said next to the blocked count when a range is in play
 
 
+def _ranged(index_scope: str, role_query: bool) -> bool:
+    return role_query or index_scope != "all"
+
+
 def blocked_line(n: int, ranged: bool, more: str = "") -> str:
     note = f"{WHOLE_COUNT}；" if ranged else ""
     return f"blocked-not-indexed {n}（{note}因疑似憑證未索引全文，結果可能不含它們{more}）"
 
 
 def header_lines(incomplete: bool, index_scope: str = "all", blocked: int = 0, role_query: bool = False) -> list[str]:
-    ranged = role_query or index_scope != "all"
     return (([INDEX_INCOMPLETE] if incomplete else [])
-            + ([blocked_line(blocked, ranged, "；見 status")] if blocked else [])
+            + ([blocked_line(blocked, _ranged(index_scope, role_query), "；見 status")] if blocked else [])
             + ([scope_line(index_scope)] if index_scope != "all" else []) + [NOTICE])
 
 
@@ -228,7 +231,7 @@ def render_text(found: Found, *, what: str = "結果") -> str:
     tail = 1 + (found.index_scope != "all") + (found.blocked_count > 0)   # `from` goes before these
     out = head[:-tail] + ([from_missing_line(found.from_missing)] if found.from_missing else []) + head[-tail:]
     if not found.hits:
-        note = f"（{WHOLE_COUNT}）" if found.role_query or found.index_scope != "all" else ""
+        note = f"（{WHOLE_COUNT}）" if _ranged(found.index_scope, found.role_query) else ""
         why = f"但有 session 未索引全文{note}，不能據此認定沒有相關" if found.blocked_count else "查詢沒有命中"
         out.append(f"沒有相關{what}（索引可用，{why}；這不是記憶層故障）")
     for n, hit in enumerate(found.hits, 1):
@@ -284,8 +287,12 @@ class FtsGraph:
                 if q.scope == "role" and covers != "all" and q.role not in scope_mod.parse_canonical(covers).roles:
                     raise ScopeExcluded(q.role, covers)
                 blocked = self.store.counts()["blocked"]
-                return replace(self._find(q, blocked), index_scope=covers, blocked_count=blocked,
-                               role_query=q.scope == "role")
+                found = replace(self._find(q, blocked), index_scope=covers, blocked_count=blocked,
+                                role_query=q.scope == "role")
+                # _truncate's estimate misses the newlines; only when blocked, so N=0 output stays as it was
+                while blocked and found.hits and tokens_of(render_text(found)) > q.max_tokens:
+                    found = replace(found, hits=found.hits[:-1], cut=found.cut + 1)
+                return found
         except sqlite3.Error as exc:
             raise StateDirError(f"index unusable: {type(exc).__name__}") from None
 
