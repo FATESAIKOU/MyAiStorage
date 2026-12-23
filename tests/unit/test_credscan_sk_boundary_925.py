@@ -80,7 +80,13 @@ def test_b1_false_positive_slugs_not_flagged(text):
 
 # --- C-925-B2 ---------------------------------------------------------------
 
-GLUE = ["Bearer", "tokenx", "ABC", "\\n", "subta", "Ta", "Task", "中ta", "éta", "中ma"]
+# Glue before `ta`: ASCII, non-ASCII letters, combining marks (NFC/NFD), zero-width, format (Cf) chars.
+GLUE = [
+    "Bearer", "tokenx", "ABC", "\\n", "subta", "Ta", "Task", "中ta", "éta", "中ma",
+    "e\u0301ta", "\u200bta", "\u200dta", "\u200cta", "\u2060ta", "\ufeffta",
+    "\u00adta", "\u200eta", "\u202ata", "\u2061ta", "\u2066ta", "\u0600ta",
+    "\u0438\u0306ta", "\u0915\u093fta", "\U000e0041ta",
+]
 
 
 @pytest.mark.parametrize("fmt", FAKES)
@@ -163,10 +169,10 @@ def test_b2b_non_ascii_letter_before_word_still_blocks(glue):
     assert names(glue + SK + GAP_BODIES[0]) == ["sk-key"]
 
 
+# uuid and seg4 bodies are already covered by the B2 matrix; keep only the digit_seg body here.
 @pytest.mark.parametrize("glue", ["tokenx", "Bearer", ""])
-@pytest.mark.parametrize("i", range(3))
-def test_b2b_gap_bodies_block_elsewhere(glue, i):
-    assert names(glue + SK + GAP_BODIES[i]) == ["sk-key"]
+def test_b2b_gap_bodies_block_elsewhere(glue):
+    assert names(glue + SK + GAP_BODIES[2]) == ["sk-key"]
 
 
 def test_b2b_signal_beyond_256_window_is_not_seen():
@@ -175,6 +181,73 @@ def test_b2b_signal_beyond_256_window_is_not_seen():
 
 def test_b2b_signal_inside_window_blocks():
     assert names("ta" + SK + "ab-" * 20 + "Ab1Cd2Ef3Gh4") == ["sk-key"]
+
+
+# --- C-925-B2c: fourth branch, Langfuse `sk-lf-` + UUID -------------------------
+
+def _uuid(case: str = "lower") -> str:
+    u = "-".join(_rnd(_HEX, n) for n in (8, 4, 4, 4, 12))
+    return u.upper() if case == "upper" else u
+
+
+_LF = SK + "lf-"
+# The fourth branch alone; if the rule has no such branch, a never-matching stand-in (tests go red).
+_TAIL = credscan._SK_KEY.rsplit("|sk-lf-", 1)
+_FOURTH = re.compile("sk-lf-" + _TAIL[1][:-1] if len(_TAIL) == 2 else "(?!)")
+_WORDS = ["task", "desk", "disk", "risk", "mask"]
+
+
+@pytest.mark.parametrize("word", _WORDS)
+def test_b2c_langfuse_key_after_each_word_blocks(word):
+    assert names(word[:2] + SK + "lf-" + _uuid()) == ["sk-key"]
+
+
+@pytest.mark.parametrize("word", _WORDS)
+@pytest.mark.parametrize("case", ["upper", "mixed"])
+def test_b2c_langfuse_upper_and_mixed_hex_block(word, case):
+    u = _uuid("upper")
+    if case == "mixed":
+        u = "".join(c.lower() if i % 2 else c for i, c in enumerate(u))
+    assert names(word[:2] + SK + "lf-" + u) == ["sk-key"]
+    assert _FOURTH.search(SK + "lf-" + u)
+
+
+@pytest.mark.parametrize("pre", ["xta", "Ta", "中ta", "tokenx", "", " ", "= ", '"'])
+def test_b2c_langfuse_key_other_contexts_block(pre):
+    assert names(pre + _LF + _uuid()) == ["sk-key"]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "-".join(_rnd(_HEX, n) for n in (8, 4, 4, 4, 11)),  # one hex short
+        "-".join(_rnd(_HEX, n) for n in (8, 4, 4, 3, 13)),  # dash misplaced
+        "-".join(_rnd(_HEX, n) for n in (7, 4, 4, 4, 12)),  # first group short
+        "-".join(_rnd(_HEX, n) for n in (8, 4, 4, 4, 12))[:-1] + "g",  # non-hex
+        "".join(_rnd(_HEX, 32)),  # no dashes
+    ],
+)
+def test_b2c_fourth_branch_alone_rejects_malformed_uuid(tail):
+    assert _FOURTH.search(_LF + tail) is None
+
+
+def test_b2c_fourth_branch_has_no_end_boundary():
+    # an extra char after the UUID still counts (deliberate: an end anchor would let a glued key leak)
+    assert _FOURTH.search(_LF + _uuid() + "a")
+    assert names("ta" + _LF + _uuid() + "a") == ["sk-key"]
+
+
+@pytest.mark.parametrize("word", _WORDS)
+def test_b2c_word_glued_uuid_without_lf_is_released(word):
+    assert credscan.scan_text(word[:2] + SK + _uuid()) == []
+
+
+@pytest.mark.parametrize("word", _WORDS)
+def test_b2c_word_glued_uppercase_uuid_is_blocked_by_rule_a(word):
+    # known behaviour (fail-closed): upper + digit satisfies (a)
+    u = _uuid("upper")
+    assert re.search("[A-F]", u) and re.search("[0-9]", u)
+    assert names(word[:2] + SK + u) == ["sk-key"]
 
 
 # --- C-925-B3 ---------------------------------------------------------------
@@ -257,6 +330,7 @@ PATHOLOGICAL = [
     ("sk-a-x49999", SK + "a-" * 49999, 1),
     ("ask-Ab1 repeat", ("a" + SK + "Ab1") * (BIG // 7), 1),
     ("tsk-x25000", ("t" + SK) * 25000, 1),
+    ("sk-lf-x20000", (SK + "lf-") * 20000, 1),  # one token run; no full UUID, so branch 4 adds nothing
 ]
 
 
@@ -267,3 +341,15 @@ def test_b10_pathological_inputs_are_fast(label, text, hits):
     elapsed = time.perf_counter() - t0
     assert len(found) == hits
     assert elapsed < 2.0, f"{label}: {elapsed:.2f}s"
+
+
+def test_b10_one_megabyte_line_is_linear_and_slow_but_finite(capsys):
+    """Measurement note only, no 2 s gate (design B10): about 5-6 s per 1 MB of `task-` on the
+    author's copy, linear in the length (100 KB ~0.6 s). The 2 s gate above stays at 100 KB."""
+    text = "task-" * 200_000
+    t0 = time.perf_counter()
+    found = credscan.scan_text(text)
+    elapsed = time.perf_counter() - t0
+    with capsys.disabled():
+        print(f"\n[B10] 1 MB task- line: {elapsed:.2f}s (note: linear, not gated)")
+    assert found == []
