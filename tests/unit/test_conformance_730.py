@@ -16,6 +16,7 @@ import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -151,6 +152,22 @@ def is_remember_race(code: int, err: str) -> bool:
     return code in (1, 2) and "FileNotFoundError" in err and "/outbox/" in err
 
 
+#: the two exit-2 messages the current binary prints when the old binary has cleared or replaced its
+#: outbox entry (src/agora/store.py `_entry_bytes`: the OSError text; `_entry_header`: `缺少 raw-<md5[:12]>.json`)
+_OUTBOX_CLOBBER = re.compile(
+    r"\[agora\] (?:\[Errno 2\] No such file or directory: '[^'\n]*/outbox/[0-9A-HJKMNP-TV-Z]{26}/session\.md'"
+    r"|缺少 raw-[0-9a-f]{12}\.json)")
+
+
+def is_old_binary_clobber(code: int, err: str) -> bool:
+    """#819: the old binary has no write lock, so it can clear or replace the outbox entry that the current
+    binary is staging in. That is the known "old binary has no write lock" case: the current edit may then
+    not have been uploaded, but it fails loudly (exit 2 with one of these messages as the last line), not silently.
+    Only `test_old_and_current_binary_editing_at_once_stay_whole` uses this; `is_remember_race` is unchanged."""
+    lines = [line for line in err.splitlines() if line.strip()]
+    return code == 2 and bool(lines) and _OUTBOX_CLOBBER.fullmatch(lines[-1]) is not None
+
+
 #: Exit 3 = "saved in the outbox, the upload goes later": an inline uploader that finds another one
 #: holding the upload lock hands over to it. That is not a loss, so long as the drain below finds it.
 SENT_OR_QUEUED = (0, 3)
@@ -199,6 +216,30 @@ def test_two_cas_edits_from_the_same_base_exactly_one_wins(drive, tmp_path):
     assert _drive_header(drive, ulid)["tags"] == [winner]                 # the loser changed nothing
     if not raced:
         assert _header_on_disk(ulid)["tags"] == [winner]
+
+
+@pytest.mark.parametrize("code, err, want", [
+    # the two accepted outcomes: exit 2 and one of the two named messages, as the last line
+    (2, "[agora] [Errno 2] No such file or directory: '/x/outbox/01ARZ3NDEKTSV4RRFFQ69G5FAV/session.md'\n", True),
+    (2, "[agora] 缺少 raw-19ec8e391a1e.json\n", True),
+    (2, "some earlier line\n[agora] 缺少 raw-19ec8e391a1e.json\n", True),
+    # same message, other exit code: refused
+    (1, "[agora] [Errno 2] No such file or directory: '/x/outbox/01ARZ3NDEKTSV4RRFFQ69G5FAV/session.md'\n", False),
+    (1, "[agora] 缺少 raw-19ec8e391a1e.json\n", False),
+    (8, "[agora] 缺少 raw-19ec8e391a1e.json\n", False),
+    (0, "[agora] 缺少 raw-19ec8e391a1e.json\n", False),
+    # exit 2, but another message: refused
+    (2, "[agora] 缺少 raw-19ec8e391a1e.jsonx\n", False),
+    (2, "[agora] 缺少 raw-19EC8E391A1E.json\n", False),                     # the md5 prefix is lowercase hex
+    (2, "[agora] 缺少 session.md\n", False),
+    (2, "[agora] [Errno 2] No such file or directory: '/x/mirror/01ARZ3NDEKTSV4RRFFQ69G5FAV/session.md'\n", False),
+    (2, "[agora] [Errno 2] No such file or directory: '/x/outbox/short/session.md'\n", False),
+    (2, "[agora] 'utf-8' codec can't decode byte 0xe5 in position 3\n", False),
+    (2, "[agora] 缺少 raw-19ec8e391a1e.json\n[agora] 還有別的錯\n", False),  # the named message is not the last line
+    (2, "", False),
+])
+def test_old_binary_clobber_accepts_only_the_two_outbox_messages(code, err, want):
+    assert is_old_binary_clobber(code, err) is want
 
 
 def test_two_processes_importing_different_sessions_into_one_state_keep_both(drive, tmp_path):
@@ -301,7 +342,9 @@ def test_old_and_current_binary_editing_at_once_stay_whole(drive, tmp_path, old_
     with capsys.disabled():
         print(f"\nold+new concurrent edit: exits={[r[0] for r in results]} tags_on_drive={tags}")
     new = results[0]                      # the old binary may die on the shared outbox (any exit, printed above)
-    assert new[0] in SENT_OR_QUEUED or is_remember_race(new[0], new[2]), results
+    # #819: when the old binary clears the outbox entry under the current one (no lock on the old side), the
+    # current edit may not have been uploaded, but it exits 2 with a named message; that is accepted, nothing else
+    assert new[0] in SENT_OR_QUEUED or is_remember_race(new[0], new[2]) or is_old_binary_clobber(new[0], new[2]), results
     assert set(tags) <= {"new-side", "old-side"}, tags     # nothing foreign; one, both or (see below) neither
     for hdr in (_header_on_disk(ulid), _drive_header(drive, ulid)):
         h.validate(hdr)
