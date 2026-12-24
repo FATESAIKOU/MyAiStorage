@@ -1,7 +1,7 @@
 import _guard  # noqa: F401
 
 # #946: a local write that follows an unconfirmed upload of the same session is not refused as
-# `stale-base`. Contracts C-946-1..10 (and 2b) of docs/design-notes/946-stale-base-local-race.md.
+# `stale-base`. Contracts C-946-1..14 (and 2b) of docs/design-notes/946-stale-base-local-race.md.
 # Everything runs against the fake Drive (`tests/fakes/fake_rclone.py`) on one machine; the
 # crashes are real `os._exit(137)` runs of the CLI in a child process (AGORA_TEST_FAULT), and
 # the lock-held cases hold `edit-locks/<ULID>.lock` from the test itself with timeout 0.
