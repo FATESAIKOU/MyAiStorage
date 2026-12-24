@@ -44,6 +44,14 @@ def drive(tmp_path, monkeypatch):
     return root
 
 
+@pytest.fixture
+def list_style_bulk(monkeypatch):
+    """#835 M-1: the whole-tree copy now runs only above BULK_FILES_FROM_MAX. These tests are about
+    that copy, so they pin the maximum to 0 and keep testing it; the --files-from path is in
+    test_bulk_files_from_835.py."""
+    monkeypatch.setattr(store, "BULK_FILES_FROM_MAX", 0)
+
+
 def sessions_on(drive: Path) -> Path:
     return drive / "agora" / "sessions"
 
@@ -211,7 +219,7 @@ def test_below_the_threshold_one_files_from_copy_and_no_include(drive, monkeypat
 # --- C-2, C-13: at or above it, one list-style copy and no per-file fallback
 
 
-def test_at_the_threshold_one_list_style_copy_and_no_copyto(drive, monkeypatch):
+def test_at_the_threshold_one_list_style_copy_and_no_copyto(drive, monkeypatch, list_style_bulk):
     """C-2/C-13: 3 changed, threshold 2 -> one `copy --include ... --checksum ...`, no copyto."""
     paths = store.Paths.from_env()
     ulids = [session_on_drive(paths) for _ in range(3)]
@@ -240,7 +248,7 @@ def test_at_the_threshold_one_list_style_copy_and_no_copyto(drive, monkeypatch):
 # --- C-3′, G3: the mirror gets only `changed`, and only at the listed md5
 
 
-def test_only_changed_sessions_reach_the_mirror_while_the_shadow_has_them(drive, monkeypatch):
+def test_only_changed_sessions_reach_the_mirror_while_the_shadow_has_them(drive, monkeypatch, list_style_bulk):
     """C-3′: an unfinished session and one queued for the trash stay out of the mirror,
     while the list-style copy has their session.md in the shadow (G3, #119)."""
     paths = store.Paths.from_env()
@@ -269,7 +277,7 @@ def test_only_changed_sessions_reach_the_mirror_while_the_shadow_has_them(drive,
 # --- C-4′: the shadow lives on, and is not part of the mirror
 
 
-def test_the_shadow_stays_after_a_successful_bulk_download(drive, monkeypatch):
+def test_the_shadow_stays_after_a_successful_bulk_download(drive, monkeypatch, list_style_bulk):
     """C-4′ (first half): `<cache>/download-staging` keeps its files, and an index rebuilt
     from the mirror does not see them."""
     paths = store.Paths.from_env()
@@ -394,7 +402,7 @@ def test_a_local_write_failure_falls_back_to_the_per_file_copy(drive, monkeypatc
     assert set(ulids) <= set(store.Index(paths).known())
 
 
-def test_a_publish_failure_does_not_hide_the_download_failure(drive, monkeypatch, capsys):
+def test_a_publish_failure_does_not_hide_the_download_failure(drive, monkeypatch, capsys, list_style_bulk):
     """M1, C-5′: inside the failed-batch path the download's error is the one reported.
 
     Some files made it into the shadow before the copy died; writing one of them into
@@ -419,7 +427,7 @@ def test_a_publish_failure_does_not_hide_the_download_failure(drive, monkeypatch
     assert set(ulids) <= set(store.Index(paths).known())
 
 
-def test_a_failed_bulk_download_falls_back_to_one_copyto_per_session(drive, monkeypatch, capsys):
+def test_a_failed_bulk_download_falls_back_to_one_copyto_per_session(drive, monkeypatch, capsys, list_style_bulk):
     """C-5′: the message is unchanged, and every session still lands in mirror and index."""
     paths = store.Paths.from_env()
     ulids = [session_on_drive(paths) for _ in range(3)]
@@ -436,7 +444,7 @@ def test_a_failed_bulk_download_falls_back_to_one_copyto_per_session(drive, monk
         assert store.md5_file(mirror_file(paths, ulid)) == known[ulid]
 
 
-def test_a_partial_bulk_download_does_not_fetch_the_files_it_already_has(drive, monkeypatch, capsys):
+def test_a_partial_bulk_download_does_not_fetch_the_files_it_already_has(drive, monkeypatch, capsys, list_style_bulk):
     """C-5′: files whose md5 already matches are published from the shadow, not copied again."""
     paths = store.Paths.from_env()
     ulids = [session_on_drive(paths) for _ in range(3)]
@@ -559,7 +567,7 @@ def test_zero_and_one_changed_are_the_old_paths_and_the_threshold_is_a_constant(
 # --- C-11: resuming from the shadow
 
 
-def test_a_killed_bulk_download_resumes_instead_of_fetching_everything(drive, monkeypatch):
+def test_a_killed_bulk_download_resumes_instead_of_fetching_everything(drive, monkeypatch, list_style_bulk):
     """C-11: round 1 was killed after one file; round 2's list-style copy fetches the rest,
     and a later round that starts over finds everything already in the shadow."""
     paths = store.Paths.from_env()
@@ -641,7 +649,7 @@ def test_the_staging_lock_is_held_during_the_list_style_copy(drive, monkeypatch)
     assert seen.get("held") is True, "the list-style copy and its publishing run under the lock"
 
 
-def test_a_second_sync_waits_for_the_lock_before_its_list_style_copy(drive, monkeypatch):
+def test_a_second_sync_waits_for_the_lock_before_its_list_style_copy(drive, monkeypatch, list_style_bulk):
     """C-12: a sync that wants to bulk-download queues on the lock instead of copying too."""
     paths = store.Paths.from_env()
     for _ in range(3):

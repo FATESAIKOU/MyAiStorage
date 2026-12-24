@@ -80,7 +80,7 @@ REMOTE_SITES = collections.Counter({
     ("store.py", "refresh_one"): 1,                                            # #824 (C-824-5): the download's own re-raise
     ("cache.py", "pull"): 1, ("cache.py", "push"): 2, ("cache.py", "_fresh_drive"): 1,
     ("drain.py", "run"): 1,                                                    # #874: `push --all`'s pure re-raise in front of its error capture
-    ("cli.py", "_lost_in_cloud"): 1, ("cli.py", "cmd_search"): 1, ("cli.py", "_strict_lease"): 1,
+    ("cli.py", "_lost_in_cloud"): 1, ("cli.py", "_strict_lease"): 1,
     ("cli.py", "_resolve"): 1, ("cli.py", "recover_pending"): 1,
     ("lease.py", "inspect"): 1, ("background.py", "process_trash_queue"): 1,
     # C1c: ⑦-⑫ and ⑮⑯⑱ become the base (they print or map the kind they got), and the new ones
@@ -135,7 +135,7 @@ def _handlers() -> list[tuple[str, str, str, bool]]:
 
 def test_c70_the_table_covers_every_handler_and_none_is_missing():
     handlers = _handlers()
-    assert len(handlers) == 54 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())
+    assert len(handlers) == 53 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())  # #835 M-2: cmd_search's re-raise is gone
 
 
 def test_c70_every_converted_site_catches_the_base_and_every_other_site_is_unchanged():
@@ -150,9 +150,9 @@ def test_c70_the_counts_are_29_plus_the_new_pure_ones_and_the_own_handling_ones(
     handlers = _handlers()
     pure = [h for h in handlers if h[2] == "RemoteStop" and h[3]]
     own = [h for h in handlers if h[2] == "RemoteStop" and not h[3]]
-    assert len(pure) == 33, pure                          # the 29 of C1b, `fork_ops`, `migrate._listing`, #824's `refresh_one` and #874's `drain.run`
+    assert len(pure) == 32, pure                          # the 29 of C1b, `fork_ops`, `migrate._listing`, #824's `refresh_one` and #874's `drain.run`; #835 M-2 took cmd_search's out
     by_module = collections.Counter(m for m, *_ in pure)
-    assert by_module == {"store.py": 20, "cache.py": 4, "cli.py": 4, "lease.py": 1, "background.py": 1,
+    assert by_module == {"store.py": 20, "cache.py": 4, "cli.py": 3, "lease.py": 1, "background.py": 1,
                          "fork_ops.py": 1, "migrate.py": 1, "drain.py": 1}
     assert sorted((m, f) for m, f, *_ in own) == sorted([
         ("cli.py", "recover_pending"), ("store.py", "_confirm_missing"), ("store.py", "_sync_round"),
@@ -616,9 +616,9 @@ def _(c, stop):
     assert caught.value is stop                                      # out of budget is not "it is not gone" (False)
 
 
-@row("cli.cmd_search")
+@row("store._sync_round#1b (strict --json keeps the listing)")
 def _(c, stop):
-    c.mp.setattr(store, "sync", lambda paths, **kw: store.Index(paths))
+    # #835 M-2: cmd_search no longer lists; the round's own listing (`keep_listing`) raises here
     c.mp.setattr(store.Drive, "list_sessions_with_ids", boom(stop))
     args = cli.build_parser().parse_args(["search", "session", "--strict", "--json"])
     args.deadline = None
@@ -991,7 +991,7 @@ def test_c70_there_is_a_row_for_every_converted_site_and_every_kept_one():
     per_site = collections.Counter(_site_of(n) for n in ROWS if not n.startswith("kept:"))
     for site, clauses in REMOTE_SITES.items():
         assert per_site[site] >= 1, f"no row for {site}"
-    for site, rows in {("store.py", "_upload_batch"): 5, ("store.py", "_sync_round"): 3, ("store.py", "_prepare_updates"): 2,
+    for site, rows in {("store.py", "_upload_batch"): 5, ("store.py", "_sync_round"): 4, ("store.py", "_prepare_updates"): 2,
                        ("store.py", "delete_session"): 2, ("lease.py", "held"): 2, ("cache.py", "push"): 2}.items():
         assert per_site[site] == rows, site
     every = {_site_of(n) for n in ROWS}

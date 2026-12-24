@@ -62,6 +62,9 @@ OFFLINE_NOTE = "連不上 Drive"
 #: measurement); the staging copy is a fixed cost of a listing plus local md5s, so 10
 #: (about 6 s) is where they cross. Only speed depends on it, never the result.
 BULK_DOWNLOAD_MIN = 10
+#: #835 M-1: up to this many still-needed sessions go into the shadow by one `--files-from`
+#: copy of just those names; more (a cold start) keep the list-style copy of the whole tree.
+BULK_FILES_FROM_MAX = 2000
 #: Parallelism of that one list-style run (142 s against 245 s at the default 4).
 BULK_TRANSFERS = 16
 BULK_CHECKERS = 16
@@ -1000,7 +1003,8 @@ class Drive:
 
         The same one recursive listing without `--files-only`: the directory entries
         come back too, and (K.1, real Drive) they carry an `ID`. `.ids` has an entry
-        for every top-level folder that did. None if sessions/ is missing.
+        for every top-level folder that did. None if sessions/ is missing. `.taken_at`
+        is when the listing came back (#835 C-6: a lease read from it is as of then).
         """
         try:
             out = self._run("lsjson", "gdrive:sessions", "-R", "--fast-list", "--hash")
@@ -1009,6 +1013,7 @@ class Drive:
                 return None
             raise
         found = _Listing()
+        found.taken_at = now()
         with _reading_listing(out) as entries:
             for entry in entries:
                 parts = entry["Path"].split("/")
@@ -1095,9 +1100,10 @@ class Drive:
         """Fetch several session.md files without one rclone call per file.
 
         A few (`need` under BULK_DOWNLOAD_MIN) go through one `--files-from` run, as
-        before. Many go through one list-style `copy --include "*/session.md"` into
-        `paths.staging`, then only the files whose md5 equals the listing are copied
-        into the mirror (#364). The staging copy is kept: `--checksum` makes the next
+        before. Up to BULK_FILES_FROM_MAX go through one `--files-from` copy of just those
+        names into `paths.staging` (#835 M-1); more through one list-style
+        `copy --include "*/session.md"`. Then only the files whose md5 equals the listing
+        are copied into the mirror (#364). The staging copy is kept: `--checksum` makes the next
         run fetch only what is missing or changed there.
 
         `md5s` is `{ulid: md5 of that session.md in this listing}` - the same value the
@@ -1144,10 +1150,18 @@ class Drive:
         self.paths.staging.mkdir(parents=True, exist_ok=True)
         with _staging_lock(self.paths, deadline=self.deadline):
             try:
-                self._run("copy", "gdrive:sessions", str(self.paths.staging),
-                          "--include", "*/session.md", "--fast-list",
-                          "--checksum", "--transfers", str(BULK_TRANSFERS),
-                          "--checkers", str(BULK_CHECKERS))
+                if len(ulids) <= BULK_FILES_FROM_MAX:
+                    # #835 M-1: only what this round needs. The shadow lags behind the mirror after
+                    # small rounds, and a whole-tree copy would fetch every stale folder again.
+                    _with_files_from(self, [f"{u}/session.md" for u in ulids], self.paths.cache,
+                                     "copy", "gdrive:sessions", str(self.paths.staging),
+                                     "--no-traverse", "--checksum", "--transfers", str(BULK_TRANSFERS),
+                                     "--checkers", str(BULK_CHECKERS))
+                else:
+                    self._run("copy", "gdrive:sessions", str(self.paths.staging),
+                              "--include", "*/session.md", "--fast-list",
+                              "--checksum", "--transfers", str(BULK_TRANSFERS),
+                              "--checkers", str(BULK_CHECKERS))
             except StoreError:
                 try:
                     for ulid in ulids:       # C-5′: whatever the shadow already got right
@@ -2283,6 +2297,7 @@ class _Listing(dict):
         super().__init__()
         self.ids: dict[str, str] = {}
         self.mtimes: dict[str, dict[str, str]] = {}      # {ulid: {name: ModTime}}, for the cleanup grace
+        self.taken_at: float | None = None               # #835 C-6: when the listing came back
 
 
 def _ids_of(drive: Drive, listing: "_Listing", ulids, say) -> dict[str, str]:
@@ -4305,6 +4320,8 @@ def _backup_rejected(paths: Paths, ulid: str, mirror_md5: str, snapshot: bytes) 
 class Index:
     #: set by `sync` when the listing failed and it fell back to this local index (#744 C-7)
     offline_error: StoreError | None = None
+    #: set by `sync(keep_listing=True)`: the round's own listing, for a strict search's leases (#835 M-2)
+    listing: "_Listing | None" = None
 
     def __init__(self, paths: Paths):
         paths.cache.mkdir(parents=True, exist_ok=True)
@@ -4838,7 +4855,7 @@ def _local_ahead(paths: Paths, index: "Index", ulid: str, guard: set[str], befor
 
 def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
          kick: bool = True, strict: bool = False, strict_missing: bool = False,
-         warn=warn, deadline: Deadline | None = None) -> Index:
+         warn=warn, deadline: Deadline | None = None, keep_listing: bool = False) -> Index:
     """Start the uploader if anything is waiting, then pull the session.md files whose md5 changed.
 
     `kick=False` is for a command that is about to take an entry out of the outbox
@@ -4885,7 +4902,8 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
             return index
         try:
             return _sync_round(paths, drive, index, kick=kick, strict=strict,
-                               strict_missing=strict_missing, say=say, deadline=deadline)
+                               strict_missing=strict_missing, say=say, deadline=deadline,
+                               keep_listing=keep_listing)
         except RateLimited as e:
             if strict or strict_missing or deadline is not None or (drive is not None and drive.deadline is not None):
                 raise                    # C-34 v2: the one place a rate limit becomes "use the local index"
@@ -4944,7 +4962,8 @@ def sync_or_defer(paths: Paths, say=warn) -> Index:
 
 
 def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, strict: bool,
-                strict_missing: bool, say, deadline: Deadline | None) -> Index:
+                strict_missing: bool, say, deadline: Deadline | None,
+                keep_listing: bool = False) -> Index:
     stamp = paths.state / "last-sync"
     drive = drive or Drive(paths)
     if deadline is not None and drive.deadline is None:
@@ -4957,7 +4976,9 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
     before = index.known()
     guard = waiting_ulids(paths)
     try:
-        remote = drive.list_sessions()
+        # #835 M-2: a caller that reads leases from this round wants the listing with the Drive IDs
+        # (the same one `search --strict --json` made a second time); everyone else's call is unchanged
+        remote = drive.list_sessions_with_ids() if keep_listing else drive.list_sessions()
     except RemoteStop:
         raise                          # #744 C-5 (1): not "offline", no fallback to the local index
     except StoreError as e:
@@ -4966,6 +4987,8 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
             raise
         index.offline_error = e        # C-7: the caller can tell "done" from "fell back"
         return index
+    if keep_listing and remote is not None:
+        index.listing = remote
     if kick and (waiting := waiting_ulids(paths)):
         # L5 / review P5: "someone is uploading" while the lock is held; if nothing holds
         # it and the entries are still here, then nothing is trying and it is a failure.

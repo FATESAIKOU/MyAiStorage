@@ -107,6 +107,8 @@ pid there before it sleeps. FAKE_RCLONE_IGNORE_TERM=1 makes the call ignore SIGT
 FAKE_RCLONE_PARTIAL_HANG=<text>: a `copyto`/`copy` whose arguments contain <text> writes half
 of the file to its destination and then hangs (what a killed transfer leaves behind).
 FAKE_RCLONE_BULK_PARTIAL_HANG=1 makes FAKE_RCLONE_BULK_PARTIAL hang instead of exiting 1.
+FAKE_RCLONE_FILES_FROM_PARTIAL=<n>: a `copy --files-from` whose *source* is the remote copies
+only the first n listed names and then exits 1 (#835 C-2): a download killed halfway.
 
 FAKE_RCLONE_VIEW=<dir>: a per-client read view (#695). Reads (`lsjson`, and the source
 of a `copyto`) come from the view instead of the shared remote, so one client keeps
@@ -543,6 +545,13 @@ elif cmd == "copy" and "--files-from" in params:
             {"name": rel, "size": (src / rel).stat().st_size if (src / rel).exists() else None,
              "mtime": (src / rel).stat().st_mtime if (src / rel).exists() else None}
             for rel in listed]}) + "\n")
+    partial = int(os.environ.get("FAKE_RCLONE_FILES_FROM_PARTIAL") or 0)
+    if partial and resolve(params[0]) is not None and len(listed) > partial:
+        listed = listed[:partial]
+        for rel in listed:
+            make_dirs((dst / rel).parent)
+            shutil.copy2(src / rel, dst / rel)
+        fail(f"files-from copy stopped after {partial} files")
     for rel in listed:
         if not (src / rel).exists():
             if silent:
