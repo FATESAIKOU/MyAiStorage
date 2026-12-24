@@ -73,7 +73,7 @@
 - **拒絕（`stale-base`）**：三者皆不等於雲端 md5 時 MUST 拒絕（exit 7，`code: stale-base`）：條目留在 outbox、雲端不動；不備份到 `<state>/push-rejected/`、不寫 `lease-seen/`、不改鏡像或索引，也不新增 Drive 呼叫。非 `.update` 條目（新建 Session）不走此檢查。
 - **未知維持放行**：`base_md5` 未知（舊格式標記、毀損或版本／格式不符的 `.update` 標記、或這台沒拉過該 Session），或雲端 `session.md` 的 md5 不是合法 32 位小寫 hex（`None`、`""`、非 hex）時 MUST 維持放行。
 - **`unpaired`**：讀取期間 `.update` 標記被換掉（`ulid in unpaired`）的 unmanaged 更新條目 MUST 拒絕為 `unverified`（exit 8），條目留在 outbox、下一輪再試、MUST NOT 停放。
-- **送出紀錄與寫入鎖（#946）**：上傳器在複製 `session.md` 之前，MUST 持該 Session 的寫入鎖，在 `.update` 標記記下 `sent_md5`（要送的 md5），並在標記的 `base_md5` 仍是本輪讀到的值時把它改成當下觀察到的雲端 md5；拿不到鎖或標記寫不進時 MUST NOT 送該筆（條目留在 outbox、下一輪再試）。之後 `stage` 出的更新條目 MUST 繼承 `base_md5` 與 `sent_md5`。上傳後的確認與收尾 MUST 持同一把鎖，拿不到就留在 outbox。原地 re-`import` MUST 持同一把鎖並在鎖內重讀最新 header；鎖逾時，或原始紀錄已被別的寫入換掉時 MUST exit 4、不覆蓋。
+- **送出紀錄與寫入鎖（#946）**：上傳器在複製 `session.md` 之前，MUST 持該 Session 的寫入鎖，更新 `.update` 標記：本輪讀到的 `base_md5` 已知且標記裡仍是同一值時，MUST 記下 `sent_md5`（要送的 md5），並把 `base_md5` 改成當下觀察到的雲端 md5（不是合法 md5 就不改）；`base_md5` 未知或已被換掉時不動標記、照常送出。拿不到鎖或標記寫不進時 MUST NOT 送該筆（條目留在 outbox、下一輪再試）。之後 `stage` 出的更新條目 MUST 繼承 `base_md5` 與 `sent_md5`。上傳後的確認與收尾 MUST 持同一把鎖，拿不到就留在 outbox。原地 re-`import` MUST 持同一把鎖並在鎖內重讀最新 header；鎖逾時，或原始紀錄已被別的寫入換掉時 MUST exit 4、不覆蓋。
 - **判斷用快照**：`upload_batch` 在讀完條目、重讀 `sent_bases` 與完成 `unpaired` 判斷之後建立快照傳給 `publish.refuse`，MUST 以該快照判斷而不重讀磁碟。
 - **介面不變**：沿用既有 exit 碼（7／8）、stderr marker（`agora-lease-conflict`／`agora-lease-unverified`）、JSON 行與訊息文字；前景入口（`agora push session <id>`、`push session --all`、`cache.push`、`AGORA_UPLOAD=inline`）當場可見 exit 7／8；預設脫離模式下的 `continue`、`import --session`、`edit`、re-`import` 前景仍 exit 0，拒絕記錄在 `upload.log` 與 `publish-results.jsonl`，`agora outbox status` 顯示 `lease-refused`。
 

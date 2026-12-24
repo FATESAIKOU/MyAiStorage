@@ -62,7 +62,7 @@
 
 | 路徑 | 同窗口 | 本設計 |
 |---|---|---|
-| `edit`、`continue` 寫回、`import --session` | 是（已持鎖） | 由標記涵蓋 |
+| `edit`、`continue` 寫回、`import --session` | 是（已持鎖） | 由標記涵蓋；`import --session` 的 `session_writeback.check_target` 另外把「雲端＝最新條目的 `sent_md5`」當成可覆蓋（同 `publish.refuse`） |
 | 原地 re-`import` | 是，而且**沒持鎖**（`cli.py:1071`） | 加鎖＋鎖內重讀 |
 | `merge`、`fork`、新匯入、`_rescue_deleted` | 否（新 ID，非 `.update`） | 不改 |
 | 鏡像 push（#800） | 否（另一套 base） | 不改 |
@@ -90,6 +90,11 @@
 | C-946-8 | 原地 re-`import` 在該 session 鎖被占時 exit 4，outbox 與鏡像不變 | 持鎖、改來源後 `import`。紅：照樣寫入 |
 | C-946-9 | 原地 re-`import` 讀完舊 header 之後、取鎖之前完成一次 `edit --add-tag beta`：import 成功，新內容與 `beta` 都在 | 包住 `store.fetch_raw`，回傳前執行該 `edit`。紅：`beta` 不見 |
 | C-946-10 | 同一空檔別的寫入換了 raw：exit 4，不覆蓋那一版 | 同上，改為 `stage` 另一份 raw。紅：被覆蓋 |
+
+| C-946-11 | `import --session` 的目標檢查：雲端是未確認的上一版（＝`sent_md5`）時放行 | 直接呼叫 `check_target`。改壞「只比條目 md5」轉紅 |
+| C-946-12 | 同上，雲端是別台版本時仍 `stale-base` | 改壞「任何版本都放行」轉紅 |
+| C-946-13 | `mark_sending` 在標記的 base 已不是本輪讀到的值時不動標記 | 改壞「拿掉比對」轉紅 |
+| C-946-14 | `mark_sending` 寫標記保留 `kind` | 改壞「`kind` 寫空」轉紅 |
 
 另外：`test_two_processes_editing_one_session_lose_nothing` 原樣保留，**不接受 exit 7**（worktree 裡未 commit 的放寬整段丟掉）。沒有 `sent_md5` 的舊標記行為不變，由既有 #880／#695 測試守。
 

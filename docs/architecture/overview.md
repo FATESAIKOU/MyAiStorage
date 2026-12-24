@@ -66,7 +66,7 @@ tui             → cache, header, store, agents.agy；lazy: agents.base, cli（
 sync_child      → store                                                [#491 設計中；#870：`store` 以 `-m agora.sync_child` 起它，不 import（無環）]
 tui_sync        → （標準函式庫）                                       [#491 設計中；不得 import tui、textual、cli、store、sync_child]
 continue_shell  → header, store, errors, agents.base, backoff[#896]     [#341；不得 import cli／round_child／start_child]
-store           → errors（session 寫入鎖由 cas_edit 移入 store）      [#946 設計中]
+store           → errors（session 寫入鎖由 cas_edit 移入 store）      [#946]
 cli             → header, orphan_guard, private_tmp, store, agents.agy, agents.opencode, agents.base,
                   continue_shell[#341], errors[#341]
                   lazy: background, cache, migrate, tui, agents.claude, agents.agy_store
