@@ -157,6 +157,28 @@ def isolated_home(tmp_path, monkeypatch, request):
     # opencode finds its database through XDG_* too; never let a unit test reach it (OC11).
     for var in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR"):
         monkeypatch.delenv(var, raising=False)
+    # #952: timing and tuning knobs that change what a unit test sees when the outer shell sets
+    # them (test_sync_throttle fails with AGORA_SYNC_THROTTLE_SECONDS=600, and the review's table
+    # showed the others flip tests too): the sync throttle (#863), the stale-index warning (#611),
+    # the rclone retry and timeout budgets, the look timeouts, the raw chunk size and orphan grace,
+    # the write-back and push deadlines, the edit-lock and lease settle waits, the upload yield,
+    # the round, summarize and opencode timeouts, the folder name, the pinned clock (AGORA_NOW)
+    # and the opencode model. A test that wants one sets it again with monkeypatch.setenv.
+    # The list is mirrored in tests/unit/test_isolation_952.py; change both together.
+    for var in (
+        "AGORA_SYNC_THROTTLE_SECONDS", "AGORA_STALE_SYNC_MINUTES",
+        "AGORA_BACKOFF_BASE_SECONDS", "AGORA_BACKOFF_MAX_SECONDS",
+        "AGORA_RCLONE_RETRIES", "AGORA_RCLONE_LOW_LEVEL_RETRIES", "AGORA_RCLONE_CALL_TIMEOUT_SECONDS",
+        "AGORA_LOOK_TIMEOUT_SECONDS", "AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS",
+        "AGORA_MISSING_LOOKS", "AGORA_MISSING_LOOK_SECONDS", "AGORA_REMOTE_DEADLINE_SECONDS",
+        "AGORA_RAW_CHUNK", "AGORA_RAW_ORPHAN_GRACE",
+        "AGORA_WRITEBACK_SYNC_DEADLINE_SECONDS", "AGORA_PUSH_DEADLINE_SECONDS",
+        "AGORA_EDIT_LOCK_TIMEOUT", "AGORA_LEASE_SETTLE",
+        "AGORA_ORPHAN_GRACE", "AGORA_UPLOAD_YIELD_SECONDS",
+        "AGORA_ROUND_TIMEOUT", "AGORA_SUMMARIZE_TIMEOUT", "AGORA_OPENCODE_TIMEOUT",
+        "AGORA_FOLDER_NAME", "AGORA_NOW", "AGORA_OPENCODE_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
     # #826 PR-H: who a lease says we are (owner and host) comes from these two; an outer shell
     # (a sidecar-managed agent has them set) must not decide what a test sees. A test that
     # needs them sets them again with monkeypatch.setenv.
