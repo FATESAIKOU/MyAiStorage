@@ -34,7 +34,7 @@ import pytest
 from agora import cli, store
 from test_bulk_download import drive, copied_since, copies_mark, _header  # noqa: F401  (`drive` is a fixture)
 
-N = 14                  # at or above BULK_DOWNLOAD_MIN (10): the list-style copy, with a staging copy
+N = 14                  # at or above BULK_DOWNLOAD_MIN (10): the bulk path, with a staging copy
 K = 12                  # new on Drive after the move: still on the bulk path
 
 # A sync that stops dead while it is indexing: the first `after` rows are committed, then it
@@ -202,11 +202,12 @@ def test_renamed_cache_is_used_without_rebuild_and_syncs_only_the_difference(
     assert rebuilds == []
 
 
-def test_without_the_staging_copy_the_first_bulk_sync_copies_everything(
+def test_without_the_staging_copy_the_first_bulk_sync_copies_only_the_new(
         drive, tmp_path, monkeypatch, rebuilds):
-    """C-G4-1 control: leave `download-staging` behind and the K changes cost N + K copies.
+    """C-G4-1 control (#835 M-1): leave `download-staging` behind and the K changes still cost exactly K.
 
-    This is why the contract says the whole directory: it is what makes "exactly K" true.
+    The round asks only for the names it needs, and the N old ones are in the mirror already. Only a
+    round above BULK_FILES_FROM_MAX would copy the whole tree again without the staging copy.
     """
     paths = store.Paths.from_env()
     everything = {session_on_drive(paths, title=f"舊的 {i}") for i in range(N)}
@@ -219,7 +220,8 @@ def test_without_the_staging_copy_the_first_bulk_sync_copies_everything(
     copies = copies_mark(drive)
     index = store.sync(moved, kick=False)
 
-    assert sorted(copied_since(drive, copies)) == sorted(f"{u}/session.md" for u in added | everything)
+    assert sorted(copied_since(drive, copies)) == sorted(f"{u}/session.md" for u in added), \
+        "exactly the K changes: the N old ones are in the mirror, and the names-only copy asks for nothing else"
     assert set(index.known()) == everything | added
     assert rebuilds == []
 

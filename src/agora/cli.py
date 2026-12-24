@@ -635,6 +635,7 @@ def cmd_search(args, paths: store.Paths) -> int:
         raise InputError("--strict 要連 Drive 確認，不能和 --no-sync 一起用")
     if args.strict:     # #441: Drive 連不上／找不到 sessions/ 要明確失敗（exit 2），不退回本機索引、不走節流
         index = store.sync(paths, throttle=False, strict=True, strict_missing=True,
+                           keep_listing=args.json,       # #835 M-2: the leases read this round's listing
                            **_kw(deadline=getattr(args, "deadline", None)))
     else:
         index = store.Index(paths) if args.no_sync else store.sync_or_defer(paths)
@@ -647,14 +648,8 @@ def cmd_search(args, paths: store.Paths) -> int:
     said: set[tuple] = set()      # T7 F2: the same source gets at most one line
     drive = (store.Drive(paths, **_kw(deadline=getattr(args, "deadline", None)))
              if args.strict and args.json else None)
-    listing = None                # #695 C-9: the strict search's one recursive listing, read on demand
-    if drive is not None:
-        try:
-            listing = drive.list_sessions_with_ids()
-        except store.RemoteStop:
-            raise                 # #744 C-17: out of budget is an exit 11, not "lock_authority null"
-        except store.StoreError:
-            listing = None
+    # #695 C-9 / #835 M-2: the strict search's one recursive listing, the round's own (sync kept it)
+    listing = index.listing if drive is not None else None
     lines: list[str] = []         # #744 C-17: a strict search prints once every row is done, or not at all
     unchecked = 0                 # #695 C-9: rows past SEARCH_LEASE_LIMIT, said once at the end
     outbox = store.waiting_ulids(paths)
@@ -815,7 +810,8 @@ def _strict_lease(row: dict, ulid: str, drive: store.Drive, listing) -> None:
             row["lock_authority"] = None
             return
     row["lock_authority"] = "strict"
-    row["checked_at"] = lease.timestamp(store.now())
+    # #835 C-6: as of when the listing was taken, not when this row is printed
+    row["checked_at"] = lease.timestamp(getattr(listing, "taken_at", None) or store.now())
     if holder is not None and store.now() < lease.parse_time(holder["expires_at"]):
         details = dict(row["locked_by"] or {})
         details.update({"owner_id": holder["owner_id"], "host": holder["host"],

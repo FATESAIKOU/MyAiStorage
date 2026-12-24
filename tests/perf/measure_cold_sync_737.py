@@ -265,6 +265,8 @@ def classify(argv: str) -> str:
         return "list"
     if "copy" in words and "--include" in words:
         return "bulk"
+    if "copy" in words and "--files-from" in words and "gdrive:sessions" in words:
+        return "bulk"       # #835: the names-only batch, copied from the whole sessions folder
     if "copy" in words or "copyto" in words:
         return "files"
     return "other"
@@ -432,6 +434,19 @@ def rerun(world: World, args, clock: Clock) -> dict:
     return row
 
 
+def bulk_hang(n: int, half: int) -> tuple[str, dict[str, str]]:
+    """The fake's switches for a download of n sessions that hangs after `half` files (#835 C-6).
+
+    Up to BULK_FILES_FROM_MAX names go through one `--files-from` copy; more through the
+    list-style `--include` copy. Returns (the argument to delay, the switches that hang it).
+    """
+    from agora import store
+    if n <= store.BULK_FILES_FROM_MAX:
+        return "--files-from", {"FAKE_RCLONE_FILES_FROM_PARTIAL": str(half),
+                                "FAKE_RCLONE_FILES_FROM_PARTIAL_HANG": "1"}
+    return "--include", {"FAKE_RCLONE_BULK_PARTIAL": str(half), "FAKE_RCLONE_BULK_PARTIAL_HANG": "1"}
+
+
 def kill_scenarios(root: Path, args, clock: Clock, worlds: dict[int, World]) -> dict:
     n = args.kill_n
     world = worlds.setdefault(n, World(root, n))
@@ -441,6 +456,7 @@ def kill_scenarios(root: Path, args, clock: Clock, worlds: dict[int, World]) -> 
     half = n // 2
     dl = str(args.deadline)
     scenarios: dict[str, dict] = {}
+    needle, hang = bulk_hang(n, half)
 
     def killed_by_deadline(name: str, extra: dict[str, str]) -> None:
         wipe_local()
@@ -451,17 +467,16 @@ def kill_scenarios(root: Path, args, clock: Clock, worlds: dict[int, World]) -> 
         scenarios[name] = {"first": first, "rerun": second, "leftover_fake_rclone_killed": len(leftovers),
                            "rerun_from_scratch": second["files_copied"] >= n}
 
-    killed_by_deadline("deadline-bulk", {"FAKE_RCLONE_DELAY_MATCH": "--include",
+    killed_by_deadline("deadline-bulk", {"FAKE_RCLONE_DELAY_MATCH": needle,
                                          "FAKE_RCLONE_DELAY_SECONDS": str(args.deadline * 4)})
-    killed_by_deadline("deadline-partial", {"FAKE_RCLONE_BULK_PARTIAL": str(half), "FAKE_RCLONE_BULK_PARTIAL_HANG": "1"})
+    killed_by_deadline("deadline-partial", hang)
 
     # SIGTERM, no (practical) deadline: the one pid this script started.
     wipe_local()
     world.reset_logs()
     from agora.store import Paths
     staging = Paths.from_env().staging
-    proc = subprocess.Popen(CMD, env=child_env({DEADLINE_ENV: str(NO_DEADLINE_S), "FAKE_RCLONE_BULK_PARTIAL": str(half),
-                                                 "FAKE_RCLONE_BULK_PARTIAL_HANG": "1"}),
+    proc = subprocess.Popen(CMD, env=child_env({DEADLINE_ENV: str(NO_DEADLINE_S), **hang}),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(REPO),
                             stdin=subprocess.DEVNULL)
     pid = proc.pid
