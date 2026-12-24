@@ -98,7 +98,8 @@ def test_c918_3_silent_line_between_two_user_turns_merges_like_none(tmp_path):
 
 def test_c918_4_unknown_type_is_still_skipped_and_changes_hash(tmp_path):
     base = body(tmp_path, PREFIX)
-    for objects in (PREFIX + [{'type': 'widget'}],):
+    # #948: a bare unknown line is silent now; the `[skip]` case needs a message.
+    for objects in (PREFIX + [{'type': 'widget', 'message': {'role': 'user', 'content': 'x'}}],):
         streamed = body(tmp_path, objects)
         nonstream = body_from_raw(tmp_path, objects)
         assert '[skip widget]' in streamed and streamed == nonstream
@@ -109,8 +110,9 @@ def test_c918_4_unknown_type_is_still_skipped_and_changes_hash(tmp_path):
                                    'custom-titles', 'Progress'])
 def test_c918_5_near_miss_names_are_unknown(otype, tmp_path):
     base = body(tmp_path, PREFIX)
-    streamed = body(tmp_path, PREFIX + [{'type': otype}])
-    assert f'[skip {otype}]' in streamed and streamed == body_from_raw(tmp_path, PREFIX + [{'type': otype}])
+    line = {'type': otype, 'message': {'role': 'user', 'content': 'x'}}   # #948: needs a message
+    streamed = body(tmp_path, PREFIX + [line])
+    assert f'[skip {otype}]' in streamed and streamed == body_from_raw(tmp_path, PREFIX + [line])
     assert fp(streamed) != fp(base)
 
 
@@ -147,6 +149,7 @@ def test_c918_9_stored_body_is_untouched_and_reexport_is_stable(tmp_path, monkey
         + [msg('user', 'two'), msg('assistant', 'three')]
     with monkeypatch.context() as m:                     # the pre-#918 reader
         m.setattr(claude, '_SILENT_TYPES', OLD_SILENT)
+        m.setattr(claude, '_speaks', lambda o: True)   # #948: the old rule skipped every unknown line
         old = body(tmp_path, objs)
     assert old.count('[skip progress]') == 1 and old.count('[skip custom-title]') == 1
 
@@ -190,7 +193,7 @@ def test_c918_11_capabilities_carry_the_reading_rev(capsys):
     assert cli.main(['capabilities', '--json']) == 0
     data = json.loads(capsys.readouterr().out)
     caps = data['capabilities']
-    assert caps['fingerprint_reading_rev'] == 2          # the field itself is pinned
+    assert caps['fingerprint_reading_rev'] == 3          # the field itself is pinned
     assert caps['version'] >= 20                          # the version number never is
     assert caps['fingerprint_stable'] is True
     assert data['schema_version'] == 1
@@ -204,6 +207,7 @@ def test_c918_11_capabilities_carry_the_reading_rev(capsys):
 READING_REV = {
     1: OLD_SILENT,
     2: OLD_SILENT | frozenset(NEW_SILENT_918),
+    3: OLD_SILENT | frozenset(NEW_SILENT_918) | frozenset(('api-request', 'api-request-shape')),
 }
 
 

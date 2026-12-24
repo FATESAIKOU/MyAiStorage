@@ -190,6 +190,8 @@ agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session
 
 **內容指紋：** `agora show session <id> --fingerprint` 與 `agora search session --json --fingerprint` 對已持久化閱讀版 body 的原始 UTF-8 位元組計算 `sha256:`；換行字元也會影響結果。這不是完整上下文的完整性證明：閱讀版不含 tool result 或 thinking，未知事件仍可能產生 `[skip …]` 並改變指紋。Claude 的 `pr-link` 與 #918 的 6 個中繼型別（`file-history-snapshot`、`file-history-delta`、`custom-title`、`agent-name`、`permission-mode`、`progress`）保留在 raw，新的閱讀版不包含它們；使用者真正輸入的 `[skip pr-link]`（或這些型別名的 `[skip …]`）仍是內容。
 
+#948 起，Claude 頂層行的型別不認得、且沒有對話訊息（`message.role` 不是 user／assistant，而且 `message` 讀不出文字）時，閱讀版與指紋都不含它，匯出時 stderr 印一行型別名與次數；`api-request`、`api-request-shape` 也是中繼型別，即使帶訊息也不輸出。帶對話訊息的不認得型別仍輸出 `[skip …]` 並改變指紋。`api-request-blob` 不在靜默名單內，所以 #948 不保證解掉它造成的指紋變動（見 docs/design-notes/948-claude-unknown-types.md）。指紋的 `fingerprint_reading_rev` 由 2 升到 3。
+
 升版不會自動改寫現存檔。含 `pr-link` 的舊對話首次以新版重新匯出時，閱讀版與先前保存的指紋可能改變一次，且相鄰訊息可能合併。twin 換版時，請在安全點以同一新版先正常重新匯出並確認已持久化，再重新取得準備指紋和 fork；準備、關閉與驗證期間都用同版，並停止舊版寫者寫入同一 session。若有未完成的寫入或同步狀態不明，應中止並重新準備，保留既有比較與租約檢查。
 
 `push session` 只傳指定 ID，不順帶排空其他 outbox；背景 uploader 仍處理全部。push 共用總期限，預設 240 秒，可用 `AGORA_PUSH_DEADLINE_SECONDS` 設定有限正秒數（最多 86400）；到期回 exit 11 並輸出階段及積壓。已確認的項目可能已完成，未經 md5 確認的保留待重試。對 unmanaged 的 mirror push，會先比對雲端 `session.md` md5 與本機索引：版本不同時 exit 7 並先備份到 `<state>/push-rejected/`（注意這不是 compare-and-swap，仍受 TOCTOU 與無序 md5 限制）；雲端 md5 不可用時 exit 8，只有已列在列表的項目可加 `--not-exist-upload` 略過檢查直接覆蓋（這是 #800 新增的覆寫用法；若本機索引缺列，覆寫後下一次不帶旗標的編輯仍會 exit 7，需備份＋pull）。

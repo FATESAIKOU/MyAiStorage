@@ -22,6 +22,7 @@ import re
 import subprocess
 import uuid
 from array import array
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -46,21 +47,25 @@ TITLE_MAX = 60
 # basis for listing one here is the type name plus what Claude's format is known to
 # write in it. Membership is an exact-name test: no prefixes, no substrings, so a
 # near miss (`file-history-snapshots`, `progress2`, `Progress`) is still unknown and
-# still shows up as `[skip X]`. An unknown type is never silently swallowed (#779
-# C-5): a new Claude type changes the fingerprint until someone adds it here on
-# evidence.
+# still shows up as `[skip X]` when it carries a conversation message. An unknown
+# type with no conversation message (`_speaks`) is silent and counted for one stderr
+# warning per export (#948): a new Claude type that is only bookkeeping no longer
+# moves the fingerprint, but one that carries a message still does (#779 C-5).
 #
 # #918 added the six bookkeeping types Claude actually writes (`file-history-snapshot`
 # is the one that made a closed session's fingerprint move, MLP#3098); `file-history`
-# is kept because older Claude builds wrote that name. Changing this set means
-# bumping `fingerprint.CAPABILITIES_PAYLOAD`'s `fingerprint_reading_rev` (see
-# tests/unit/test_claude_fingerprint_918.py for the set <-> rev table).
+# is kept because older Claude builds wrote that name. #948 added the two
+# `api-request*` names that 2.1.296 writes as request bookkeeping (design §1). Changing
+# this set means bumping `fingerprint.CAPABILITIES_PAYLOAD`'s `fingerprint_reading_rev`
+# (see tests/unit/test_claude_fingerprint_918.py for the set <-> rev table).
 _SILENT_TYPES = frozenset({
     "attachment", "queue-operation", "atis-latch", "last-prompt",
     "cost-state", "mode", "summary", "meta", "file-history", "system", "pr-link",
     "file-history-snapshot", "file-history-delta", "custom-title", "agent-name",
-    "permission-mode", "progress",
+    "permission-mode", "progress", "api-request", "api-request-shape",
 })
+# A type name we are willing to print in the #948 warning; anything else prints as `?`.
+_TYPE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # Content-block types inside user/assistant messages, same rule.
 _SILENT_BLOCKS = frozenset({"tool_result", "thinking", "redacted_thinking"})
 # Local-command bookkeeping inside user lines (review CL2).
@@ -390,6 +395,7 @@ class _Facts:
     first_title: str | None = None  # first user text, used only when no summary matched
     message_count: int = 0
     turns: Turns = field(default_factory=list)
+    dropped: Counter = field(default_factory=Counter)  # #948: unknown types silenced, by name
 
     @property
     def title(self) -> str | None:
@@ -397,7 +403,25 @@ class _Facts:
         return self.summary if self.summary_seen else self.first_title
 
 
-def _take_turn(turns: Turns, o: dict) -> None:
+def _speaks(o: dict) -> bool:
+    """Whether a line of a type we do not know carries a conversation message (#948).
+
+    Such a line is shown as `[skip X]` and moves the fingerprint, as before. A line with
+    no usable message (no `message`, a blank one, or a non-user/assistant `role` without
+    text) is bookkeeping and stays silent.
+    """
+    if _user_lines(o) is not None:
+        return True
+    message = o.get("message")
+    return isinstance(message, dict) and message.get("role") in ("user", "assistant")
+
+
+def _type_name(otype: object) -> str:
+    """The type name as the #948 warning may print it; `?` for anything else."""
+    return otype if isinstance(otype, str) and _TYPE_NAME_RE.fullmatch(otype) else "?"
+
+
+def _take_turn(turns: Turns, o: dict, dropped: Counter | None = None) -> None:
     """The `_turns` mapping for one line, kept as the line goes by (P13)."""
     handlers = {"user": _user_lines, "assistant": _assistant_lines}
     otype = o.get("type")
@@ -409,8 +433,10 @@ def _take_turn(turns: Turns, o: dict) -> None:
             turns.append((otype, lines))
     elif otype in _SILENT_TYPES:
         return
-    else:
+    elif _speaks(o):
         turns.append(("user", [f"[skip {otype}]"]))
+    elif dropped is not None:
+        dropped[_type_name(otype)] += 1
 
 
 def _accumulate(facts: _Facts, o: dict) -> None:
@@ -433,7 +459,7 @@ def _accumulate(facts: _Facts, o: dict) -> None:
         facts.first_title = _title_of(o)
     if o.get("type") in ("user", "assistant") and not _is_noise(o):
         facts.message_count += 1
-    _take_turn(facts.turns, o)
+    _take_turn(facts.turns, o, facts.dropped)
 
 
 def _stream_raw(path: Path, sidecar: Path, out_path: Path, *,
@@ -552,6 +578,18 @@ def _stream_raw(path: Path, sidecar: Path, out_path: Path, *,
     return facts, packed
 
 
+def _warn_dropped(dropped: Counter, label: str) -> None:
+    """One stderr line per export for the unknown types silenced without a message (#948).
+
+    Names and counts only; nothing else from the line is printed. Not de-duplicated
+    across exports, so a periodic sync repeats it.
+    """
+    if not dropped:
+        return
+    names = ", ".join(f"{name}×{n}" for name, n in sorted(dropped.items()))
+    warn(f"警告：{label} 有 {sum(dropped.values())} 行不認得的頂層型別且沒有對話內容，已略過（{names}）")
+
+
 def _exported(session_id: str, path: Path, sidecar: Path, *,
               label: str = "session",
               capture: "Iterable[int] | bool" = ()) -> tuple[Exported, PackedRaw]:
@@ -563,6 +601,7 @@ def _exported(session_id: str, path: Path, sidecar: Path, *,
     except BaseException:
         tmpdir.cleanup()
         raise
+    _warn_dropped(facts.dropped, label)
     exported = Exported(
         session_id=session_id,
         raw_file=raw_path,
@@ -643,7 +682,7 @@ def _turns(objs: list[dict]) -> list[tuple[str, list[str]]]:
                 turns.append((otype, lines))
         elif otype in _SILENT_TYPES:
             continue
-        else:
+        elif _speaks(o):
             turns.append(("user", [f"[skip {otype}]"]))
     return turns
 
@@ -778,11 +817,12 @@ def _asked_without_an_answer(objs: list[dict]) -> bool:
     two adapters and the cross-agent path agreeing. Three shapes the reading version
     has already collapsed, all of which mean the same thing here:
 
-    - a line type `turns()` does not know becomes `[skip widget]` - bookkeeping a
-      newer Claude writes (or anything else nobody has taught `turns()` about yet)
-      lands this way, and it is not the user speaking again. The types we do know
-      (`progress`, `custom-title` since #918) are silent, so they produce no turn
-      at all and never reach this line;
+    - a line type `turns()` does not know becomes `[skip widget]` only when the line
+      carries a conversation message (#948). Bookkeeping a newer Claude writes
+      without one is silent and produces no turn at all. A `[skip widget]` that does
+      get through is not the user speaking again, and the filter below drops it; the types we do know
+      (`progress`, `custom-title` since #918, `api-request` since #948) are silent
+      and never reach this line;
     - a user line that only carries tool results says nothing, so an assistant that
       answered is still the last thing said;
     - an assistant line with only a thinking block is dropped entirely, so a run that
