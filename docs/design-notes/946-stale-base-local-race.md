@@ -28,7 +28,7 @@
 
 同時把 `base_md5` 設成雲端現值是必要的：A 送到未確認、B 疊上、B 那一輪記了標記但 copy 沒落地時，雲端仍是 A，而 `sent_md5` 已改成 B；少了它就認不出 A。
 
-**確認收尾持鎖**：`_upload_batch` 對每一筆從 `folder.rename(done)` 起到該筆結束（比對、`rebase_waiting`、刪 `.done-`），持同一把 session 寫入鎖。寫入端的「讀 base／sent → 換入」因此不會和確認交錯，`rebase_waiting` 也不會在寫入端兩次 rename 之間用 `mark_update` 的 `mkdir` 把資料夾建回來。拿不到鎖：不 rename、不算確認，該筆留在 outbox 並進 `left`；下一輪雲端＝`sent_md5`，照樣放行再確認。遠端呼叫（確認查詢、資料夾 ID、purge／另存分支）不在鎖內。
+**確認收尾持鎖**：`_upload_batch` 對每一筆從 `folder.rename(done)` 起到該筆結束（比對、`rebase_waiting`、刪 `.done-`），持同一把 session 寫入鎖。寫入端的「讀 base／sent → 換入」因此不會和確認段交錯（`_rescue_deleted`、`restore_done` 的改名不在此列，見 §8），`rebase_waiting` 也不會在寫入端兩次 rename 之間用 `mark_update` 的 `mkdir` 把資料夾建回來。拿不到鎖：不 rename、不算確認，該筆留在 outbox 並進 `left`；下一輪雲端＝`sent_md5`，照樣放行再確認。遠端呼叫（確認查詢、資料夾 ID、purge／另存分支）不在鎖內。
 
 別台寫的版本不等於 `base_md5` 也不等於 `sent_md5`，照舊拒絕；守門沒有放寬到別人的版本。
 
@@ -81,7 +81,7 @@
 |---|---|---|
 | C-946-1 | A 的 `session.md` 上雲後、確認前中斷，再 `edit`：exit 0，雲端有兩個 tag，outbox 空、無停放 | `AGORA_TEST_FAULT=after-session-upload` 後再 `edit`。紅：exit 7 |
 | C-946-2 | 寫入端讀完 base、尚未換入時跑一輪上傳：之後送出成功，不出現 `stale-base` | 持 `session_write_lock`，把 `publish.stage_base` 包成「讀完後呼叫 `push_outbox`」，再 drain。紅：B 被拒 |
-| C-946-2b | A 的 `session.md` 已上雲、確認之前寫入端取得鎖：這一輪不收尾（條目與標記不動、回傳值含它）；寫入端在鎖內 `stage` B 後，下一輪送出成功 | 包住 `store._copy_batch`，在 `session.md` copy 之後於同一測試取鎖（不需執行緒）。紅：條目已被移除；改壞「收尾不取鎖」或「`stage` 不繼承 `sent_md5`」也紅 |
+| C-946-2b | A 的 `session.md` 已上雲、確認之前寫入端取得鎖：這一輪不收尾（條目與標記不動、回傳值含它）；寫入端在鎖內 `stage` B 後，下一輪送出成功 | 包住 `store._copy_batch`，在 `session.md` copy 之後於同一測試取鎖、`stage` B，並持鎖到 `push_outbox` 返回（不需執行緒）；另斷言 B 的標記是 `base`＝舊版、`sent_md5`＝A。紅：條目已被移除；改壞「收尾不取鎖」或「`stage` 不繼承 `sent_md5`」也紅 |
 | C-946-3 | session 鎖被占或標記寫入丟 `OSError` 時，上傳器不送該筆：雲端不變、條目留著、**`push_outbox` 回傳值含該 ULID**、不進 `REFUSED`、不停放 | 持鎖呼叫 `push_outbox`；另一例讓 `.update` 的 `write_atomic` 丟錯。紅：照樣上傳 |
 | C-946-4 | copy 後、確認前中斷，標記含 `sent_md5`＝送出的 md5；之後 `stage` 繼承 `base_md5` 與 `sent_md5` | 同 C-946-1 的中斷，讀 `.update`，再不上傳地 `stage`。紅：沒有該鍵 |
 | C-946-5 | A 上雲未確認、B 那一輪的 copy 失敗，之後第三版仍能送出 | alpha 帶 fault；beta 那一輪讓 `session.md` 的 copy 丟錯（替身，不加 hook）；再 `edit` gamma。紅：exit 7；改壞「不更新 `base_md5`」也紅 |
@@ -117,5 +117,6 @@
 |---|---|
 | 主 spec `session-sync`「unmanaged outbox 更新條目的 stale-base 守門」寫「兩者皆不等於雲端 md5 MUST 拒絕」，要加第三個放行條件 `sent_md5`，並同步 managed 的 `base` 檢查。主 spec 不在架構師可改路徑 | PM |
 | 本單由「只改測試的 d」變成改寫入路徑與標記格式，層級是否維持 d | PM |
+| 確認收尾持鎖時要雜湊 raw：raw 大到雜湊超過鎖逾時（預設 10 秒，估計要數 GB，未量測）時，同一 session 的寫入會 exit 4，重跑即可 | 已知限制（PM 2026-12-24） |
 | 仍不保護：`session.md` 只傳了一半（雲端 md5 兩者皆非，照舊拒絕）；舊版 binary 混用；Drive 無 compare-and-swap | 已知限制 |
 | 不在本單：刪除後另存分支與 `restore_done` 動 outbox 資料夾仍不持 session 鎖（現況，讀碼推論） | PM 決定是否另開單 |
