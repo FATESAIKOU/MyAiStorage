@@ -1,6 +1,6 @@
 # 827：Claude 指紋邊界（未知頂層型別、tool_result、capability）
 
-狀態：架構師已核准（claude-sonnet-5-6，2026-12-24；§1、§2、§4、§5 由架構師改寫），待非作者審查。只寫設計，未改程式。作者模型：claude-haiku-5-5（effort 未知）。
+狀態：架構師已核准（claude-sonnet-5-6，2026-12-24；§1、§2、§4、§5 由架構師改寫），非作者審查通過（claude-sonnet-5-5），其低項措辭已修。只寫設計，未改程式。作者模型：claude-haiku-5-5（effort 未知）。
 前案：#779（`pr-link`，`docs/design-notes/779-silent-metadata-fingerprint.md`）、#918（6 個頂層型別與 `fingerprint_reading_rev`，`docs/design-notes/918-claude-silent-types.md`，已合併於 HEAD）。
 
 ## 0. 先校正前提
@@ -61,6 +61,7 @@ for name, n in c.most_common():
 
 - **新的工具呼叫會擋**：assistant 的 `tool_use` 產生 `[tool] <名稱> <參數摘要>` 行，進閱讀版與 hash；之後的 assistant 回覆文字也是。
 - **不會擋**：準備指紋時 `tool_use` 已在閱讀版裡，之後只補寫它的 `tool_result`（例如晚到的結果、或使用者對提問工具的回答），且沒有任何後續 assistant 文字或工具呼叫。
+- 同類、設計上就不進閱讀版的內容也不會擋：`thinking`／`redacted_thinking` 區塊（README 已說明），以及 `_SILENT_TYPES` 的行。本單只處理 `tool_result`。
 
 理由：
 
@@ -69,7 +70,7 @@ for name, n in c.most_common():
 
 **回覆 MLP#2663「新工具結果仍擋下」**（該單已關，由 PMO 轉 MLP）：
 
-> 新的工具呼叫與其後的回覆會改指紋、會擋下。唯一不擋的是：準備時已存在的工具呼叫，之後只補上結果、沒有任何後續回覆。agora 指紋不涵蓋工具結果內容（MAS#827）。若 MLP 認為這個情形必須擋，請另開單，說明實際情境。
+> 新的工具呼叫與其後的回覆文字會改指紋、會擋下。工具呼叫的結果不擋：準備時已存在的工具呼叫，之後只補上結果、沒有任何後續回覆文字或工具呼叫，指紋不變。agora 指紋不涵蓋工具結果內容，也不涵蓋 thinking 與簿記型別（MAS#827）。若 MLP 認為這個情形必須擋，請另開單，說明實際情境。
 
 **契約**：
 - C-827-4：`test_claude_fingerprint_779.py::test_c8_tool_result_changes_raw_not_reading` 保持綠色，直到有新設計取代它。
