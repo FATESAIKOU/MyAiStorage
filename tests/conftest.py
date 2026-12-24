@@ -157,6 +157,19 @@ def isolated_home(tmp_path, monkeypatch, request):
     # opencode finds its database through XDG_* too; never let a unit test reach it (OC11).
     for var in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR"):
         monkeypatch.delenv(var, raising=False)
+    # #952: timing and tuning knobs that change what a unit test sees when the outer shell sets
+    # them (test_sync_throttle fails with AGORA_SYNC_THROTTLE_SECONDS=600): the sync throttle
+    # (#863), the stale-index warning (#611), the rclone retry and timeout budgets, the look
+    # timeouts and the raw chunk size. A test that wants one sets it again with monkeypatch.setenv.
+    for var in (
+        "AGORA_SYNC_THROTTLE_SECONDS", "AGORA_STALE_SYNC_MINUTES",
+        "AGORA_BACKOFF_BASE_SECONDS", "AGORA_BACKOFF_MAX_SECONDS",
+        "AGORA_RCLONE_RETRIES", "AGORA_RCLONE_LOW_LEVEL_RETRIES", "AGORA_RCLONE_CALL_TIMEOUT_SECONDS",
+        "AGORA_LOOK_TIMEOUT_SECONDS", "AGORA_CONFIRM_LOOK_TIMEOUT_SECONDS",
+        "AGORA_MISSING_LOOKS", "AGORA_MISSING_LOOK_SECONDS", "AGORA_REMOTE_DEADLINE_SECONDS",
+        "AGORA_RAW_CHUNK",
+    ):
+        monkeypatch.delenv(var, raising=False)
     # #826 PR-H: who a lease says we are (owner and host) comes from these two; an outer shell
     # (a sidecar-managed agent has them set) must not decide what a test sees. A test that
     # needs them sets them again with monkeypatch.setenv.
