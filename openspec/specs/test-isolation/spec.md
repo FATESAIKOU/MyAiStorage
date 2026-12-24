@@ -34,3 +34,15 @@ import 任何測試模組或測試 helper 時，如果使用者真實的目錄�
 #### Scenario: 外部環境已有 CODEX_HOME
 - **WHEN** unit 或 integration 測試開始
 - **THEN** `AGORA_CODEX_HOME` 位於該測試的暫存目錄，且 `CODEX_HOME` 不在環境裡
+
+### Requirement: 單元測試不沿用外層的外部指令與目錄設定
+
+單元測試（沒有 `integration` 標記的測試）MUST 自己決定外部指令與目錄，不沿用外層 shell 的值：`AGORA_OPENCODE_CMD`、`AGORA_CLAUDE_CMD`、`AGORA_AGY_CMD`、`AGORA_RCLONE` MUST 被設成不存在的 `/nonexistent/...`，`AGORA_CLAUDE_PROJECTS` MUST 指到該測試的暫存目錄。整合測試不受此限，照外層設定。（#954）
+
+#### Scenario: 外層 shell 有設這些變數
+- **WHEN** 外層 shell 匯出 `AGORA_RCLONE` 指到真的 rclone，且 unit 測試開始
+- **THEN** `AGORA_RCLONE` 是 `/nonexistent/rclone`；另外三個指令與 `AGORA_CLAUDE_PROJECTS` 同樣不沿用外層值
+
+#### Scenario: CI 乾淨環境
+- **WHEN** 外層沒有這些變數，unit 測試開始
+- **THEN** 同上：四個指令與 `AGORA_CLAUDE_PROJECTS` 都由 `isolated_home` 設好，不會退回 PATH 上的 `rclone` 或 `~/.claude/projects`
