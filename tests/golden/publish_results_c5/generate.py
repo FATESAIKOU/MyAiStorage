@@ -174,6 +174,12 @@ CASES = {
 }
 
 
+def _state_tree(root: Path) -> dict:
+    """The state tree, without the per-session write-lock files (#946): the uploader takes the same
+    `edit-locks/<ULID>.lock` the writers take, and an empty lock file is not what the recorder owns."""
+    return {k: v for k, v in _tree(root, SKIP_STATE).items() if not k.startswith("edit-locks/")}
+
+
 def _tree(root: Path, skip=()) -> dict:
     out = {}
     if not root.exists():
@@ -220,7 +226,7 @@ def run_case(name: str, root: Path) -> dict:
             result = {
                 "return": ret, "exception": exc, "stderr": err.getvalue(),
                 "refused": dict(publish.REFUSED),
-                "outbox": _tree(paths.outbox), "state": _tree(paths.state, SKIP_STATE),
+                "outbox": _tree(paths.outbox), "state": _state_tree(paths.state),
                 "remote": _tree(_remote(paths)),
             }
         finally:

@@ -699,8 +699,8 @@ def test_lock_enolck_fails_immediately(env, monkeypatch):
     def fail(*args):
         calls.append(1)
         raise OSError(errno.ENOLCK, "no locks available")
-    monkeypatch.setattr(cas_edit.fcntl, "flock", fail)
-    monkeypatch.setattr(cas_edit.time, "sleep", lambda _: pytest.fail("must not retry ENOLCK"))
+    monkeypatch.setattr(store.fcntl, "flock", fail)          # the lock is store's since #946
+    monkeypatch.setattr(store.time, "sleep", lambda _: pytest.fail("must not retry ENOLCK"))
     with pytest.raises(store.StoreError, match=f"errno {errno.ENOLCK}"):
         with cas_edit.session_write_lock(store.Paths.from_env(), h.new_ulid(), timeout=10):
             pytest.fail("lock acquired")

@@ -69,10 +69,11 @@
 
 所有經 `upload_batch`／`publish.refuse` 送出的 unmanaged `.update` outbox 更新條目（`continue`、`import --session` 寫回、`edit`、re-`import`、背景上傳器，以及 `agora push session <id>`／`--all` 先送的 outbox；修訂 J-695-24，#880），MUST 先以「條目 `session.md` 的 md5、判斷實際使用的雲端 `session.md` md5、條目的 `base_md5`」共用 `publish.version_verdict` 比對（MUST NOT 用本機索引，因 `sync` 會把索引寫成雲端版本）：
 
-- **放行**：條目 `session.md` 的 md5 等於雲端 md5（上一輪崩潰已複製），或 `base_md5` 等於雲端 md5。
-- **拒絕（`stale-base`）**：兩者皆不等於雲端 md5 時 MUST 拒絕（exit 7，`code: stale-base`）：條目留在 outbox、雲端不動；不備份到 `<state>/push-rejected/`、不寫 `lease-seen/`、不改鏡像或索引，也不新增 Drive 呼叫。非 `.update` 條目（新建 Session）不走此檢查。
+- **放行**：條目 `session.md` 的 md5 等於雲端 md5（上一輪崩潰已複製），或 `base_md5` 等於雲端 md5，或標記的 `sent_md5` 等於雲端 md5（本機上一次送出但尚未確認的版本，#946；managed 的 base 檢查同樣放行）。
+- **拒絕（`stale-base`）**：三者皆不等於雲端 md5 時 MUST 拒絕（exit 7，`code: stale-base`）：條目留在 outbox、雲端不動；不備份到 `<state>/push-rejected/`、不寫 `lease-seen/`、不改鏡像或索引，也不新增 Drive 呼叫。非 `.update` 條目（新建 Session）不走此檢查。
 - **未知維持放行**：`base_md5` 未知（舊格式標記、毀損或版本／格式不符的 `.update` 標記、或這台沒拉過該 Session），或雲端 `session.md` 的 md5 不是合法 32 位小寫 hex（`None`、`""`、非 hex）時 MUST 維持放行。
 - **`unpaired`**：讀取期間 `.update` 標記被換掉（`ulid in unpaired`）的 unmanaged 更新條目 MUST 拒絕為 `unverified`（exit 8），條目留在 outbox、下一輪再試、MUST NOT 停放。
+- **送出紀錄與寫入鎖（#946）**：上傳器在複製 `session.md` 之前，MUST 持該 Session 的寫入鎖，更新 `.update` 標記：本輪讀到的 `base_md5` 已知且標記裡仍是同一值時，MUST 記下 `sent_md5`（要送的 md5），並把 `base_md5` 改成當下觀察到的雲端 md5（不是合法 md5 就不改）；`base_md5` 未知或已被換掉時不動標記、照常送出。拿不到鎖或標記寫不進時 MUST NOT 送該筆（條目留在 outbox、下一輪再試）。之後 `stage` 出的更新條目 MUST 繼承 `base_md5` 與 `sent_md5`。上傳後的確認與收尾 MUST 持同一把鎖，拿不到就留在 outbox。原地 re-`import` MUST 持同一把鎖並在鎖內重讀最新 header；鎖逾時，或原始紀錄已被別的寫入換掉時 MUST exit 4、不覆蓋。
 - **判斷用快照**：`upload_batch` 在讀完條目、重讀 `sent_bases` 與完成 `unpaired` 判斷之後建立快照傳給 `publish.refuse`，MUST 以該快照判斷而不重讀磁碟。
 - **介面不變**：沿用既有 exit 碼（7／8）、stderr marker（`agora-lease-conflict`／`agora-lease-unverified`）、JSON 行與訊息文字；前景入口（`agora push session <id>`、`push session --all`、`cache.push`、`AGORA_UPLOAD=inline`）當場可見 exit 7／8；預設脫離模式下的 `continue`、`import --session`、`edit`、re-`import` 前景仍 exit 0，拒絕記錄在 `upload.log` 與 `publish-results.jsonl`，`agora outbox status` 顯示 `lease-refused`。
 
@@ -89,6 +90,10 @@
 #### Scenario: unmanaged outbox 更新條目的 base 已過期
 - **WHEN** X 是 unmanaged，本機拉到 V1 後，別台把雲端 `session.md` 改成 V2'，本機經 `continue`、`import --session` 或背景上傳器送出 `base_md5` 為 V1 的 `.update` 條目
 - **THEN** 以 `stale-base` 拒絕（前景入口與 `AGORA_UPLOAD=inline` 為 exit 7、stderr 含 `agora-lease-conflict agora:X` 與 JSON `{"id": "agora:X", "code": "stale-base"}`）、雲端仍是 V2'、條目留在 outbox、不備份到 `<state>/push-rejected/`、不寫 `lease-seen/`、鏡像與索引不動
+
+#### Scenario: 上一版已上雲但未確認時再次編輯
+- **WHEN** 版本 A 的 `session.md` 已複製到雲端、確認前中斷，本機再 `edit` 出版本 B
+- **THEN** B 照常送出（exit 0）、不停放；若雲端這時是別台寫的另一版，仍以 `stale-base` 拒絕
 
 #### Scenario: unmanaged outbox 更新條目的 base 未知或雲端 md5 不可用
 - **WHEN** X 是 unmanaged，`.update` 條目的 `base_md5` 為 `None`（舊格式標記、毀損標記、這台沒拉過），或雲端 `session.md` md5 不是合法 32 位小寫 hex（`None`、`""`、非 hex）

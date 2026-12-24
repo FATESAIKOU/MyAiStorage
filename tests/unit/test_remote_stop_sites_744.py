@@ -222,6 +222,7 @@ REVIEWED_BROAD = collections.Counter({
     ("publish_results.py", "_flush_errors"): 1,               # PR-D C-49: the side channel never breaks an upload (one warning)
     ("outbox_status.py", "main"): 1,                          # PR-D C-50: any unexpected error is exit 2, no Drive call in the `try`
     ("store.py", "upload_batch"): 1,                          # PR-D C-49: registers the kind (`rec.failed(e)`) and re-raises
+    ("store.py", "_upload_batch"): 2,                         # #946: both `try`s are local-only (the marker, the lock, `publish.mark_sending`; no Drive call)
     ("show_remote.py", "cmd_show_remote"): 1, ("show_remote.py", "_show_remote"): 2,   # mapped by `classified`
     ("start_child.py", "run"): 1, ("sync_child.py", "main"): 1,
     ("store.py", "_communicate"): 2, ("store.py", "_stop_group"): 1, ("store.py", "stage"): 1,

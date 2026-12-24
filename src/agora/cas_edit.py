@@ -7,11 +7,7 @@ checks and the raw download come before it, the upload after it (design §1.2 3)
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import hashlib
-import os
-import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Iterator
@@ -23,14 +19,15 @@ from agora import store
 from agora.errors import InputError
 from agora.fork_ops import hit_test_hook
 
-LOCK_TIMEOUT_ENV = "AGORA_EDIT_LOCK_TIMEOUT"
-DEFAULT_LOCK_TIMEOUT = 10.0
-LOCK_POLL_S = 0.02
+# The lock itself lives in `store` since #946 (the uploader takes it too); these names stay here
+# for the writers, and the test hook that only writers fire is added on top.
+LOCK_TIMEOUT_ENV = store.LOCK_TIMEOUT_ENV
+DEFAULT_LOCK_TIMEOUT = store.DEFAULT_LOCK_TIMEOUT
+LOCK_POLL_S = store.LOCK_POLL_S
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 
-
-class EditLockTimeout(store.StoreError):
-    """The per-session write lock stayed held by someone else for the whole wait (C-10 2)."""
+EditLockTimeout = store.EditLockTimeout
+lock_timeout = store.lock_timeout
 
 
 class CasConflictError(Exception):
@@ -42,44 +39,12 @@ class CasConflictError(Exception):
         self.reason = reason
 
 
-def lock_timeout() -> float:
-    """Seconds to wait for the write lock: `AGORA_EDIT_LOCK_TIMEOUT`, default 10 (0 = try once)."""
-    raw = os.environ.get(LOCK_TIMEOUT_ENV, "").strip()
-    if not raw:
-        return DEFAULT_LOCK_TIMEOUT
-    try:
-        return max(float(raw), 0.0)
-    except ValueError:
-        raise InputError(f"{LOCK_TIMEOUT_ENV} 要是秒數（數字），現在是 {raw!r}") from None
-
-
 @contextmanager
 def session_write_lock(paths: store.Paths, ulid: str, *, timeout: float | None = None) -> Iterator[None]:
-    """Hold `edit-locks/<ulid>.lock` exclusively: one fixed inode, flock with a bounded wait."""
-    budget = lock_timeout() if timeout is None else timeout
-    lock_dir = paths.state / "edit-locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    lock = open(lock_dir / f"{ulid}.lock", "a+", encoding="utf-8")
-    try:
-        deadline = time.monotonic() + budget
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as e:
-                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    raise store.StoreError(f"寫入鎖失敗（errno {e.errno}）：{e}") from e
-                if time.monotonic() >= deadline:
-                    raise EditLockTimeout(
-                        f"agora:{ulid} 的寫入鎖被別的寫入占住超過 {budget:g} 秒，這次沒有寫入") from None
-                time.sleep(LOCK_POLL_S)
+    """`store.session_write_lock`, then the `edit_lock_held` test hook once it is taken."""
+    with store.session_write_lock(paths, ulid, timeout=timeout):
         hit_test_hook("edit_lock_held")
-        try:
-            yield
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-    finally:
-        lock.close()
+        yield
 
 
 def parse_expect_tags(text: str) -> list[str]:
