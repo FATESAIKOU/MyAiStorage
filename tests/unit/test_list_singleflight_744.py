@@ -198,10 +198,12 @@ def test_c57_success_or_failure_leaves_the_same_state_as_a_round_without_the_loc
 
 def test_c57_the_wrapper_keeps_the_public_signature_and_the_round_is_a_separate_function():
     params = inspect.signature(store.sync).parameters
-    assert list(params) == ["paths", "drive", "throttle", "kick", "strict", "strict_missing", "warn", "deadline"]
-    assert [p.kind.name for p in params.values()] == ["POSITIONAL_OR_KEYWORD"] * 2 + ["KEYWORD_ONLY"] * 6
+    assert list(params) == ["paths", "drive", "throttle", "kick", "strict", "strict_missing", "warn", "deadline",
+                            "keep_listing"]
+    assert [p.kind.name for p in params.values()] == ["POSITIONAL_OR_KEYWORD"] * 2 + ["KEYWORD_ONLY"] * 7
     rounds = inspect.signature(store._sync_round).parameters
-    assert list(rounds) == ["paths", "drive", "index", "kick", "strict", "strict_missing", "say", "deadline"]
+    assert list(rounds) == ["paths", "drive", "index", "kick", "strict", "strict_missing", "say", "deadline",
+                            "keep_listing"]
     tree_ = ast.parse((SRC / "store.py").read_text())
     top = {n.name: n for n in tree_.body if isinstance(n, ast.FunctionDef)}
     calls_in_sync = {ast.unparse(n.func) for n in ast.walk(top["sync"]) if isinstance(n, ast.Call)}

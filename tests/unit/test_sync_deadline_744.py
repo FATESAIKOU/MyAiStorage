@@ -6,6 +6,7 @@ import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve
 
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 
@@ -200,7 +201,10 @@ def test_c6_small_batch_hang_leaves_no_half_file(remote_with, env, monkeypatch):
     assert _snapshot_state() == before and not _last_sync().exists()
 
 
-def test_c6_bulk_publishes_only_verified_files_and_indexes_them(remote_with, env, monkeypatch):
+@pytest.mark.parametrize("names_only", [False, True], ids=["list-style", "files-from"])
+def test_c6_bulk_publishes_only_verified_files_and_indexes_them(remote_with, env, monkeypatch, tmp_path, names_only):
+    """Both bulk downloads (#835): the list-style copy (BULK_FILES_FROM_MAX=0) and the names-only
+    copy the default takes for this many sessions. Each one is hung halfway; the deadline stops it."""
     n = store.BULK_DOWNLOAD_MIN + 2
     ulids = remote_with(n)
     paths = store.Paths.from_env()
@@ -210,11 +214,20 @@ def test_c6_bulk_publishes_only_verified_files_and_indexes_them(remote_with, env
     seeded = _mirror(ulids[-1])
     seeded.parent.mkdir(parents=True, exist_ok=True)
     seeded.write_bytes((env / "agora" / "sessions" / ulids[-1] / "session.md").read_bytes())
-    monkeypatch.setenv("FAKE_RCLONE_BULK_PARTIAL", "4")
-    monkeypatch.setenv("FAKE_RCLONE_BULK_PARTIAL_HANG", "1")
+    if names_only:
+        monkeypatch.setenv("FAKE_RCLONE_FILES_FROM_PARTIAL", "4")
+        monkeypatch.setenv("FAKE_RCLONE_FILES_FROM_PARTIAL_HANG", "1")
+    else:
+        monkeypatch.setattr(store, "BULK_FILES_FROM_MAX", 0)
+        monkeypatch.setenv("FAKE_RCLONE_BULK_PARTIAL", "4")
+        monkeypatch.setenv("FAKE_RCLONE_BULK_PARTIAL_HANG", "1")
+    pid_file = tmp_path / "rclone.pid"
+    monkeypatch.setenv("FAKE_RCLONE_DELAY_PID", str(pid_file))
     before = _snapshot_state()
     with pytest.raises(store.DeadlineExceeded):
         _sync(dl.Deadline(2.0))
+    with pytest.raises(ProcessLookupError):              # the hung rclone was stopped by the deadline, not left running
+        os.kill(int(pid_file.read_text()), 0)
     landed = [u for u in ulids if _mirror(u).exists()]
     assert ulids[-1] in landed and 2 <= len(landed) <= 5
     drive_md5 = {u: hashlib.md5((env / "agora" / "sessions" / u / "session.md").read_bytes()).hexdigest()

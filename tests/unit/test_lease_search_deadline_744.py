@@ -111,14 +111,17 @@ def test_c17_search_strict_listing_timeout_is_11_not_2_and_stdout_empty(world, e
     assert len(marks) == 1 and marks[0].startswith("agora-deadline search-strict ") and DEADLINE_RE.match(marks[0])
 
 
-def test_c17_search_strict_second_listing_timeout_is_11_not_a_null_authority(world, env, monkeypatch, run):
-    """The sync's own listing comes back; the one `--json` reads the leases from hangs."""
+def test_c17_search_strict_json_listing_timeout_is_11_and_stdout_empty(world, env, monkeypatch, run):
+    """#835 C-9: `--json` reads the leases from the round's own listing; if that listing hangs, 11 and no document."""
     world(1, local=True)
-    slow(monkeypatch, LIST, 8, after=1)
-    budget(monkeypatch, 2)
+    slow(monkeypatch, LIST, 8)
+    budget(monkeypatch, 1)
+    t0 = time.monotonic()
     code, out, err = run("search", "session", "--strict", "--json")
+    assert time.monotonic() - t0 < 6
     assert code == cli.EXIT_DEADLINE and out == ""
-    assert len(marker_lines(err)) == 1
+    marks = marker_lines(err)
+    assert len(marks) == 1 and marks[0].startswith("agora-deadline search-strict ") and DEADLINE_RE.match(marks[0])
 
 
 def test_c17_search_strict_lease_read_timeout_prints_no_partial_json(world, env, monkeypatch, run):

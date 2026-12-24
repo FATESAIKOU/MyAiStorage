@@ -113,7 +113,8 @@ def test_fit_pctl_classify():
     assert m.pctl([1, 2, 3], 0.5) == 2 and m.pctl([1, 9], 0.5) == 5
     assert m.classify("lsjson -R --fast-list gdrive:sessions") == "list"
     assert m.classify("copy gdrive:sessions /x --include */session.md --checksum") == "bulk"
-    assert m.classify("copy gdrive:sessions /x --files-from /f") == "files"
+    assert m.classify("copy gdrive:sessions /x --files-from /f") == "bulk"          # #835: the names-only batch
+    assert m.classify("copy gdrive:sessions/a /x --files-from /f") == "files"       # one session's segments
     assert m.classify("copyto gdrive:sessions/a/b /x") == "files"
     assert m.classify("purge gdrive:sessions/a") == "other"
 

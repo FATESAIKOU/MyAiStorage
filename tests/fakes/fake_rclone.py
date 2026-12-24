@@ -109,6 +109,10 @@ of the file to its destination and then hangs (what a killed transfer leaves beh
 FAKE_RCLONE_BULK_PARTIAL_HANG=1 makes FAKE_RCLONE_BULK_PARTIAL hang instead of exiting 1.
 FAKE_RCLONE_FILES_FROM_PARTIAL=<n>: a `copy --files-from` whose *source* is the remote copies
 only the first n listed names and then exits 1 (#835 C-2): a download killed halfway.
+FAKE_RCLONE_FILES_FROM_PARTIAL_HANG=1 makes it hang instead of exiting 1 (#835 C-6), the
+names-only bulk download's counterpart of FAKE_RCLONE_BULK_PARTIAL_HANG.
+FAKE_RCLONE_BULK_PARTIAL_HANG and FAKE_RCLONE_FILES_FROM_PARTIAL_HANG write the hung call's
+pid to FAKE_RCLONE_DELAY_PID (if set) before they hang, so a test can check it was stopped.
 
 FAKE_RCLONE_VIEW=<dir>: a per-client read view (#695). Reads (`lsjson`, and the source
 of a `copyto`) come from the view instead of the shared remote, so one client keeps
@@ -386,6 +390,14 @@ if os.environ.get("FAKE_RCLONE_GATE"):
         os.replace(partial, gate / (stem + ".refreshed"))
 
 
+def _hang_here():
+    """A transfer that never ends: note this pid for the test (if it asked), then sleep."""
+    import time
+    if os.environ.get("FAKE_RCLONE_DELAY_PID"):
+        Path(os.environ["FAKE_RCLONE_DELAY_PID"]).write_text(str(os.getpid()))
+    time.sleep(600)
+
+
 def resolve(target, *, read=False):
     if not target.startswith("gdrive:"):
         return None
@@ -551,6 +563,8 @@ elif cmd == "copy" and "--files-from" in params:
         for rel in listed:
             make_dirs((dst / rel).parent)
             shutil.copy2(src / rel, dst / rel)
+        if os.environ.get("FAKE_RCLONE_FILES_FROM_PARTIAL_HANG"):      # #835 C-6: stops, but never exits
+            _hang_here()
         fail(f"files-from copy stopped after {partial} files")
     for rel in listed:
         if not (src / rel).exists():
@@ -607,8 +621,7 @@ elif (cmd == "copy" and len(positionals(params)) >= 2
         if limit and len(copied) >= limit:
             log_copies(src, copied)
             if os.environ.get("FAKE_RCLONE_BULK_PARTIAL_HANG"):    # #744: stops, but never exits
-                import time
-                time.sleep(600)
+                _hang_here()
             fail(f"bulk copy stopped after {limit} files")
         make_dirs(target.parent)
         shutil.copy2(path, target)

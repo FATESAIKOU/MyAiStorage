@@ -369,7 +369,7 @@ Drive 回「請求太多」（`rateLimitExceeded`、HTTP 429 這類字樣）時�
 | `~/.local/state/agora/outbox-parked.json` | 被 `stale-base` 拒絕且內容未變、暫停自動重試的 outbox 條目（#880；條目重新 stage 或前景 `push` 會解除，刪掉就是恢復重試；不影響 `waiting_ulids` 與 `agora outbox status`） |
 
 **cache 目錄可搬移（穩定契約，#871）**：`AGORA_CACHE_DIR`（預設 `~/.cache/agora/`）整個目錄，在**沒有任何 agora 行程開著它**的時候，可以搬到別處或改名，新位置設成 `AGORA_CACHE_DIR` 就直接能用——不重建索引、不必重下載，第一次同步只補差異（同一版 agora；版本不同時索引會從鏡像重建，不連 Drive）。
-- **整個目錄一起搬**：`index.sqlite` 與它的 `index.sqlite-wal`、`index.sqlite-shm` 要一起（行程被 SIGKILL 時，已提交的列可能只在 `-wal` 裡；只搬 `index.sqlite` 會悄悄缺列，或整份被當成空的索引從鏡像重建），`download-staging/` 也要一起（第一次同步只下載差異靠它；沒帶，第一次大量同步就整庫重抓）。用同一個檔案系統的 `mv`／`rename` 最簡單；跨檔案系統就先複製到新位置旁邊，再 `rename`。
+- **整個目錄一起搬**：`index.sqlite` 與它的 `index.sqlite-wal`、`index.sqlite-shm` 要一起（行程被 SIGKILL 時，已提交的列可能只在 `-wal` 裡；只搬 `index.sqlite` 會悄悄缺列，或整份被當成空的索引從鏡像重建），`download-staging/` 也要一起（它是 `--checksum` 比對用的影子；沒帶，要抓的超過 2000 份的那一輪就整庫重抓，2000 份以內只抓清單上的那幾份，#835）。用同一個檔案系統的 `mv`／`rename` 最簡單；跨檔案系統就先複製到新位置旁邊，再 `rename`。
 - **state 不必也不該一起搬**：`~/.local/state/agora/`（outbox、租約記號、`last-sync` 等）綁著舊環境的 agent 檔、行程與租約身分；新環境用空的 state。
 - **以後不得往 cache 的檔案內容（含索引）存絕對路徑或主機綁定的東西**（路徑、主機名、容器名、uid）；路徑綁定由 `tests/unit/test_cache_movable_871.py` 固定；主機名、容器名、uid 的綁定目前沒有測試守住。
 
