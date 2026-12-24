@@ -201,9 +201,18 @@ def isolated_home(tmp_path, monkeypatch, request):
         # #870: a due plain `search` syncs in the foreground, so a unit test sees what Drive has when it returns.
         monkeypatch.setenv("AGORA_SYNC", "inline")
         # A unit test that forgets its fake agent fails loudly instead of running the real one.
-        monkeypatch.setenv("AGORA_OPENCODE_CMD", os.environ.get("AGORA_OPENCODE_CMD", "/nonexistent/opencode"))
-        monkeypatch.setenv("AGORA_CLAUDE_CMD", os.environ.get("AGORA_CLAUDE_CMD", "/nonexistent/claude"))
-        monkeypatch.setenv("AGORA_AGY_CMD", os.environ.get("AGORA_AGY_CMD", "/nonexistent/agy"))
+        # #954: always set, never inherited - an outer shell's AGORA_*_CMD would otherwise be the
+        # real agent a unit test runs (the same rule as AGORA_AGY_HOME below). A test that wants
+        # its fake sets it again with monkeypatch.setenv.
+        monkeypatch.setenv("AGORA_OPENCODE_CMD", "/nonexistent/opencode")
+        monkeypatch.setenv("AGORA_CLAUDE_CMD", "/nonexistent/claude")
+        monkeypatch.setenv("AGORA_AGY_CMD", "/nonexistent/agy")
+        # #954: the rclone that Drive calls run, and the Claude projects folder the credscan reads.
+        # Unset, rclone falls back to whatever `rclone` is on PATH (the real Drive), and an outer
+        # AGORA_CLAUDE_PROJECTS would point the credscan at the real sessions, so a unit test that
+        # forgets its fake would reach them. Always set here, never inherited.
+        monkeypatch.setenv("AGORA_RCLONE", "/nonexistent/rclone")
+        monkeypatch.setenv("AGORA_CLAUDE_PROJECTS", str(tmp_path / "claude-projects"))
         # Belt and braces for agy (#26 PR2b review N8): a test that forgets the
         # agy_home fixture still writes under tmp_path, never the real
         # ~/.gemini/antigravity-cli. Always set, not inherited from the outer
