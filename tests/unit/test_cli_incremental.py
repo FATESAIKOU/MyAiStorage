@@ -8,7 +8,7 @@ import types
 
 import pytest
 
-from agora import cli, header as h, store
+from agora import cas_edit, cli, header as h, store
 from agora.agents import claude as C
 from test_agent_claude_increment import SID, Session
 from test_cli_more import paths, run
@@ -61,14 +61,17 @@ def test_import_will_not_update_or_branch_a_legacy_session_in_place(_env, home, 
     s = Session(home)
     s.turns(40)
     ulid = _import(capsys)[1].split(":")[1]
-    real = store.Index.header
+    real = cas_edit.read_latest
 
-    def legacy(self, u):
-        hdr = real(self, u)
-        if u == ulid:
+    def legacy(paths_, u):
+        # #946: the import reads the newest local header, not the index row, for its raw check.
+        found = real(paths_, u)
+        if u == ulid and found is not None:
+            hdr, body = found
             hdr["agora"]["raw"] = {"file": "raw-aaaaaaaaaaaa.json", "md5": "a" * 32, "size": 5}
-        return hdr
-    monkeypatch.setattr(store.Index, "header", legacy)
+            found = (hdr, body)
+        return found
+    monkeypatch.setattr(cas_edit, "read_latest", legacy)
     before = store.read_cursor(paths(), ulid)
     s.turns(5)
     code, out, err = _import(capsys)

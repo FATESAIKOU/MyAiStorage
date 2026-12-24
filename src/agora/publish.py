@@ -10,6 +10,8 @@ an update with unknown base or unusable remote md5, and a mirror push of an edit
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from agora import lease, store
 
 #: Valid `override` modes for `refuse_mirror` / `push_mirror` (#800).
@@ -86,7 +88,7 @@ def base_snapshot(paths: store.Paths, ulid: str) -> tuple[str | None, str | None
 
 def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | None]],
            unpaired: set[str] = frozenset(), *,
-           snapshot: dict[str, tuple[str | None, str | None]] | None = None,
+           snapshot: dict[str, tuple[str | None, str | None, str | None]] | None = None,
            remotes: dict[str, str | None] | None = None) -> dict[str, str]:
     """{ULID: code} of the updates that may not go up now (C-6, #880). `items` are (ULID, listing).
 
@@ -98,7 +100,10 @@ def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict |
     otherwise); unknown base or unusable remote md5 still passes (#880). On either side, when
     the remote `session.md` already is our own version (a crashed round's copy) it passes.
 
-    When `snapshot` is given (`{ulid: (entry_md5, base_md5)}`), judgement uses it instead of
+    #946: when the remote md5 is the entry's `sent_md5` (an upload put that version on Drive and
+    has not confirmed it yet), it passes too, on both branches.
+
+    When `snapshot` is given (`{ulid: (entry_md5, base_md5, sent_md5)}`), judgement uses it instead of
     re-reading disk (§2.6). When `remotes` is given, `remotes[ulid]` receives the `remote` md5
     returned by `lease.gate` for each item (the value actually judged against).
     """
@@ -118,11 +123,12 @@ def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict |
             code = "unverified"
         elif code is None and managed:
             if snapshot is not None and ulid in snapshot:
-                entry_md5, recorded = snapshot[ulid]
+                entry_md5, recorded, sent = snapshot[ulid]
             else:
                 entry_md5 = store._outbox_session_md5(paths.outbox / ulid)
                 recorded = None
-            if remote is not None and remote == entry_md5:
+                sent = store.update_sent(paths.outbox / ulid)
+            if remote is not None and remote in (entry_md5, sent):
                 continue
             if snapshot is None or ulid not in snapshot:
                 recorded = store.update_base(paths.outbox / ulid)
@@ -137,14 +143,17 @@ def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict |
                 code = "unverified"
             else:
                 if snapshot is not None and ulid in snapshot:
-                    entry_md5, recorded = snapshot[ulid]
+                    entry_md5, recorded, sent = snapshot[ulid]
                 else:
                     folder = paths.outbox / ulid
                     entry_md5 = store._outbox_session_md5(folder)
                     recorded = store.update_base(folder)
+                    sent = store.update_sent(folder)
                 if recorded is None:
                     continue
                 if not (isinstance(remote, str) and store._HEX32.fullmatch(remote)):
+                    continue
+                if remote == sent:
                     continue
                 code = version_verdict(entry_md5, remote, recorded)
         if code is not None:
@@ -242,6 +251,29 @@ def unverified_if_seen(paths: store.Paths, ulids: list[str]) -> None:
     for u in ulids:
         if _seen_here(paths, u):
             REFUSED[u] = "unverified"
+
+
+def mark_sending(folder: Path, read_base: str | None, sent_md5: str, remote: str | None) -> str | None:
+    """#946 C-946-1: the entry says what the uploader is about to put on Drive, before it does.
+
+    Called by the uploader under the session's write lock, after its checks and before
+    `session.md` is copied. `sent_md5` is the md5 of the bytes being sent. `base_md5` becomes
+    `remote`, the md5 this round judged Drive against (kept when that is not a valid md5), so
+    that once the copy lands, Drive's version is the base of this entry. It is written only
+    while the entry still carries `read_base` as its base: an entry staged over another base
+    is left alone.
+
+    Returns the base the entry carries after the call (None when it is not an update).
+    """
+    text = store._update_text(folder)
+    if text is None:
+        return None
+    kind, base = store._parse_update(text)
+    if read_base is None or base != read_base:
+        return base
+    new_base = remote if isinstance(remote, str) and store._HEX32.fullmatch(remote) else base
+    store.write_atomic(folder / store.UPDATE_MARK, store.marker_text(kind, new_base, sent_md5))
+    return new_base
 
 
 def rebase_waiting(folder, sent_base: str | None, sent_md5: str) -> None:

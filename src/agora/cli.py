@@ -888,6 +888,10 @@ def cmd_import(args, paths: store.Paths) -> int:
         except store.RemoteStop as e:   # C-59: the old raw could not be read; the rest of the batch goes on
             code = remote_exit.emit(e, "presync")
             print(f"[agora] {external_id} 匯入失敗：{e}", file=sys.stderr)
+        except LockedError as e:        # #946: this session is being written right now (or changed under us)
+            print(f"agora-locked {e.agora_id}", file=sys.stderr)
+            print(f"[agora] {external_id} 匯入失敗：{e}", file=sys.stderr)
+            code = EXIT_LOCKED
         except Exception as e:   # one bad id must not stop the batch (R2; review K5)
             print(f"[agora] {external_id} 匯入失敗：{e}", file=sys.stderr)
             code = EXIT_ERROR
@@ -1026,7 +1030,10 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
     new_md5 = exported.raw_digest()
     raw_src = exported.raw_source()
     if existing:
-        old = index.header(existing[0])
+        # #946: the comparisons below use the newest local header (outbox first), not the index's row;
+        # the write under the session's lock checks that it is still the one they were made against.
+        found = cas_edit.read_latest(paths, existing[0])
+        old = found[0] if found is not None else index.header(existing[0])
         if store.raw_kind(h.agora_of(old).get("raw")) != "chunks":
             # An ordinary import updates `existing[0]` in place, and for a session whose raw this
             # version does not read that would be an automatic upgrade - or a branch that makes
@@ -1065,10 +1072,27 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                         f"或先對這個 Session 做一次非 fork 的接續（`agora continue session agora:{existing[0]}"
                         " --agent opencode`，接續後會分支）再重新匯入，依分支規則另存成新的 Session。"
                         "（接續中要有至少一則新對話：沒有新內容就不會留下子版本，再重新匯入仍被拒。）")
-            hdr = h.apply_user_overlay(old, updates, add_tags=add_tags)
-            hdr["agora"]["source"] = _source(agent, exported)
-            hdr["agora"]["updated_at"] = h.now_iso()
-            return _emit(_save(paths, hdr, body, raw_src, update=True, plan=plan))
+            # #946: the write itself is under the session's lock, as `edit` and the write-back are. The
+            # newest header is read again there: an edit that landed while the old raw was fetched
+            # stays (its tags are the ones the overlay goes over), and a version whose raw changed
+            # since the comparison above is not overwritten.
+            ulid = existing[0]
+            try:
+                with cas_edit.session_write_lock(paths, ulid):
+                    latest = cas_edit.read_latest(paths, ulid)
+                    if latest is None:
+                        raise InputError(f"找不到 agora:{ulid}")
+                    current = latest[0]
+                    if (h.agora_of(current).get("raw") or {}).get("md5") != (h.agora_of(old).get("raw") or {}).get("md5"):
+                        raise LockedError(f"agora:{ulid}", f"agora:{ulid} 在這次匯入比對之後被別的寫入改過內容，"
+                                                           "沒有寫入；請重跑 import")
+                    hdr = h.apply_user_overlay(current, updates, add_tags=add_tags)
+                    hdr["agora"]["source"] = _source(agent, exported)
+                    hdr["agora"]["updated_at"] = h.now_iso()
+                    saved = _save(paths, hdr, body, raw_src, update=True, plan=plan, upload=False)
+            except cas_edit.EditLockTimeout:
+                raise LockedError(f"agora:{ulid}", f"agora:{ulid} 的寫鎖被別的寫入占住（寫鎖逾時），這次沒有寫入") from None
+            return _emit((saved[0], _uploaded(paths, ulid)))
         # Already continued or merged from: keep the old version and branch (S7).
         parents = [{"id": f"agora:{existing[0]}", "raw_md5": (h.agora_of(old).get("raw") or {}).get("md5")}]
         auto = _auto_header("import", parents, body, title=exported.title, exported=exported, agent=agent,

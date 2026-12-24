@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -40,6 +40,7 @@ from typing import Literal
 from agora import backoff, inflight, remote_words
 from agora import header as h
 from agora.deadline import Deadline
+from agora.errors import InputError
 
 # A slow listing should release the uploader lock; copying large raws gets more time.
 RCLONE_CALL_TIMEOUT_ENV = "AGORA_RCLONE_CALL_TIMEOUT_SECONDS"
@@ -1439,6 +1440,10 @@ def stage(paths: Paths, header: dict, body: str,
     `base` (#826): the base md5 to write into `.update`, when the caller has already verified
     one (`--session` write-back); left out, it is read from `publish.stage_base` as before.
 
+    `sent_md5` (#946) is not decided here: an update inherits the one the entry being replaced
+    carries (`update_sent`, its `.done-` included), with the base, so an upload that has put
+    the old version on Drive stays known while the new one waits.
+
     `update`／`kind` say what `mark_update` says, and are written into the folder that
     is about to go in, before the swap: the uploader reads the outbox whenever it likes,
     and a version that was in there for the moment between this call and a later
@@ -1452,6 +1457,8 @@ def stage(paths: Paths, header: dict, body: str,
     # The base is read before the mirror changes (#695 C-6), under the session's write lock.
     if base is BASE_UNSET:
         base = publish.stage_base(paths, ulid) if update else None
+    # #946: the md5 an upload has sent over the version this one replaces, read with its base.
+    sent = _inherited_sent(paths, ulid) if update else None
     paths.outbox.mkdir(parents=True, exist_ok=True)
     folder = paths.outbox / ulid
     tmp = paths.outbox / f".tmp-{ulid}"
@@ -1514,7 +1521,7 @@ def stage(paths: Paths, header: dict, body: str,
         if update:
             # The base goes with the kind, in one write (#695 C-7): the folder that is
             # about to go in, not the one that is there, and before the swap.
-            mark_update(tmp, kind, base)
+            mark_update(tmp, kind, base, sent_md5=sent)
         _fsync_dir(tmp)                    # the files and the names pointing at them
         # Swap in whole, so a crash never leaves an outbox entry without session.md
         # (C4): the old entry is renamed aside, the new one moved in, then the old removed (R6).
@@ -1556,6 +1563,12 @@ def stage(paths: Paths, header: dict, body: str,
             pass                            # the original failure is the one to report
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+
+
+def _inherited_sent(paths: Paths, ulid: str) -> str | None:
+    """`update_sent` of the newest entry of `ulid` (its `.done-` included), or None (#946)."""
+    found = outbox_folders(paths).get(ulid)
+    return None if found is None else update_sent(found)
 
 
 def outbox_count(paths: Paths) -> int:
@@ -2211,7 +2224,58 @@ def _parse_update(text: str) -> tuple[str, str | None]:
     return text.strip(), None
 
 
-def mark_update(folder: Path, kind: str = "", base_md5: str | None = None) -> None:
+#: The per-session write lock (#684 C-10 2), kept here since #946 so that the uploader takes the same
+#: lock the writers take. `cas_edit` re-exports these names and adds its test hook on top.
+LOCK_TIMEOUT_ENV = "AGORA_EDIT_LOCK_TIMEOUT"
+DEFAULT_LOCK_TIMEOUT = 10.0
+LOCK_POLL_S = 0.02
+
+
+class EditLockTimeout(StoreError):
+    """The per-session write lock stayed held by someone else for the whole wait (C-10 2)."""
+
+
+def lock_timeout() -> float:
+    """Seconds to wait for the write lock: `AGORA_EDIT_LOCK_TIMEOUT`, default 10 (0 = try once)."""
+    raw = os.environ.get(LOCK_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_LOCK_TIMEOUT
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        raise InputError(f"{LOCK_TIMEOUT_ENV} 要是秒數（數字），現在是 {raw!r}") from None
+
+
+@contextlib.contextmanager
+def session_write_lock(paths: Paths, ulid: str, *, timeout: float | None = None) -> Iterator[None]:
+    """Hold `edit-locks/<ulid>.lock` exclusively: one fixed inode, flock with a bounded wait."""
+    budget = lock_timeout() if timeout is None else timeout
+    lock_dir = paths.state / "edit-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock = open(lock_dir / f"{ulid}.lock", "a+", encoding="utf-8")
+    try:
+        deadline = time.monotonic() + budget
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise StoreError(f"寫入鎖失敗（errno {e.errno}）：{e}") from e
+                if time.monotonic() >= deadline:
+                    raise EditLockTimeout(
+                        f"agora:{ulid} 的寫入鎖被別的寫入占住超過 {budget:g} 秒，這次沒有寫入") from None
+                time.sleep(LOCK_POLL_S)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    finally:
+        lock.close()
+
+
+def mark_update(folder: Path, kind: str = "", base_md5: str | None = None, *,
+                sent_md5: str | None = None) -> None:
     """Say that this entry overwrites a session Drive already has, and what kind of write
     it is (`continue` for one; an edit is not a relation and keeps X's own).
 
@@ -2229,14 +2293,25 @@ def mark_update(folder: Path, kind: str = "", base_md5: str | None = None) -> No
     `base_md5` is the md5 of the Drive `session.md` this version was written over (#695
     C-6); None means unknown. Used for stale-base checking on both managed and unmanaged
     `.update` entries (publish.py, #880).
+
+    `sent_md5` (#946) is the md5 of a `session.md` the uploader has put on Drive for this
+    entry's base, before it is confirmed; None means none was sent.
     """
     folder.mkdir(parents=True, exist_ok=True)
-    _write_marker(folder, kind, base_md5)
+    _write_marker(folder, kind, base_md5, sent_md5)
 
 
-def _write_marker(folder: Path, kind: str, base_md5: str | None) -> None:
+def marker_text(kind: str, base_md5: str | None, sent_md5: str | None = None) -> str:
+    """The `.update` text. `sent_md5` is written only when there is one (#946), so an entry
+    without it reads exactly as before."""
     body = {"version": UPDATE_VERSION, "kind": kind, "base_md5": base_md5}
-    _write_file(folder / UPDATE_MARK, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+    if sent_md5 is not None:
+        body["sent_md5"] = sent_md5
+    return json.dumps(body, ensure_ascii=False)
+
+
+def _write_marker(folder: Path, kind: str, base_md5: str | None, sent_md5: str | None = None) -> None:
+    _write_file(folder / UPDATE_MARK, marker_text(kind, base_md5, sent_md5).encode("utf-8"))
 
 
 def _update_text(folder: Path) -> str | None:
@@ -2256,6 +2331,22 @@ def update_base(folder: Path) -> str | None:
     """The base md5 the entry was written over, or None: unknown, old format, or no marker."""
     text = _update_text(folder)
     return None if text is None else _parse_update(text)[1]
+
+
+def update_sent(folder: Path) -> str | None:
+    """The md5 an uploader put on Drive for this entry's base and has not yet confirmed (#946),
+    or None: none recorded, unreadable, or not a valid md5. Read with `_parse_update`'s rules."""
+    text = _update_text(folder)
+    if text is None or not text.lstrip().startswith("{"):
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("version") != UPDATE_VERSION:
+        return None
+    sent = data.get("sent_md5")
+    return sent if isinstance(sent, str) and _MD5.match(sent) else None
 
 
 def _is_update(folder: Path) -> bool:
@@ -3153,7 +3244,7 @@ def _sessions_verdict(drive: Drive) -> str:
 def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
                      manifests: dict, updates: list[str], left: list[str],
                      say, notices, rec, unpaired: set[str],
-                     *, snapshot: dict[str, tuple[str | None, str | None]] | None = None,
+                     *, snapshot: dict[str, tuple[str | None, str | None, str | None]] | None = None,
                      park: "_ParkCollector | None" = None,
                      ) -> tuple[list[str], "_Listing | None", dict[str, str]]:
     """The two checks an update goes through before its copies (#787 C-4, C-13).
@@ -3552,7 +3643,7 @@ class _ParkCollector:
 
     def __init__(self) -> None:
         self.started_with: set[str] = set()
-        self.snapshot: dict[str, tuple[str | None, str | None]] = {}
+        self.snapshot: dict[str, tuple[str | None, str | None, str | None]] = {}
         self.remotes: dict[str, str | None] = {}
         self.refused_now: dict[str, str] = {}
 
@@ -3584,7 +3675,7 @@ def _flush_parked(paths: Paths, park: _ParkCollector, rec) -> None:
             snap = park.snapshot.get(u)
             if snap is None:
                 continue
-            md5, base = snap
+            md5, base = snap[0], snap[1]
             remote = park.remotes.get(u)
             if not (outbox_parked.is_hex32(md5) and outbox_parked.is_hex32(base) and outbox_parked.is_hex32(remote)):
                 continue
@@ -3640,6 +3731,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
     entries = {}
     documents = {}          # the session.md bytes each entry's md5s were taken from
     sent_bases = {}         # {ulid: the base the entry was read with} (#695 C-6, publish.rebase_waiting)
+    sent_md5s = {}          # {ulid: the `sent_md5` the entry carried when it was read} (#946)
     unpaired = set()        # IDs whose marker changed while their documents were read (#695 C-6, J-31)
     manifests = {}          # {ulid: [segment dicts]} of every entry that has a raw
     started_with = sorted(outbox_ulids(paths, selected) - (exclude or set()))
@@ -3650,12 +3742,13 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         drive.check_deadline("本機處理")
         folder = paths.outbox / ulid
         try:
-            base_before = update_base(folder)
+            base_before, sent_before = update_base(folder), update_sent(folder)
             entries[ulid], documents[ulid] = _entry_for_batch(folder, drive=drive)
             raw_block = _raw_block(documents[ulid])
             sent_bases[ulid] = update_base(folder)     # read again after the documents (C-6 snapshot)
-            if sent_bases[ulid] != base_before:        # not one snapshot: the base is not known for this entry
-                unpaired.add(ulid)
+            sent_md5s[ulid] = update_sent(folder)
+            if sent_bases[ulid] != base_before or sent_md5s[ulid] != sent_before:   # not one snapshot
+                unpaired.add(ulid)                     # the base is not known for this entry
                 sent_bases[ulid] = None
         except (OSError, h.HeaderError):
             quarantine(folder, paths.outbox / ".bad", f"outbox 的 {ulid} 壞了")
@@ -3679,7 +3772,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
     # up to `DIRECTED_BATCH_MAX` of them are asked one directed look at a time, above it
     # the round keeps the two whole listings `main` made. The confirmation counts its own
     # entries and may take the other branch (C-2/C-11) - the two are counted separately.
-    snapshot = {u: (entries[u][0], sent_bases[u]) for u in updates}
+    snapshot = {u: (entries[u][0], sent_bases[u], sent_md5s[u]) for u in updates}
     if park is not None:
         park.snapshot = snapshot
     updates, again, ids_before = _prepare_updates(drive, paths, entries, documents, manifests,
@@ -3732,6 +3825,17 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 return sorted(set(entries) | set(left))
             say(f"本輪送出的段：{', '.join(sorted({r.split('/', 1)[0] for r in segment_files}))}")
             _fault("after-segment-upload")      # segments up, session.md not: the new ones are orphans
+        # #946 C-946-1: each entry says what it is about to put on Drive before session.md goes up,
+        # under the session's write lock. One that cannot say so (lock busy, marker not written)
+        # is not sent this round and is not a refusal: it stays, and the next round can send it.
+        for ulid in list(entries):
+            try:
+                sent_bases[ulid] = _mark_sending(paths, drive, ulid, entries[ulid][0],
+                                                 sent_bases.get(ulid), park)
+            except (StoreError, OSError) as e:
+                say(f"{ulid} 寫入鎖拿不到或標記寫不進去，這一筆這一輪不送，留在 outbox：{e}")
+                entries.pop(ulid)
+                left.append(ulid)
         # #130: session.md comes from the bytes read above, written where rclone reads
         # exactly that version. The segments an entry's manifest names are all on Drive
         # now - already there, or sent a moment ago - so its session.md may go.
@@ -3901,54 +4005,88 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             left.append(ulid)
             say(f"{ulid} 的段在 Drive 上缺或 md5 不符，留在 outbox 下一輪補回")
             continue
-        done = paths.outbox / f".done-{ulid}"
-        try:
-            folder.rename(done)                      # H1: compare what is *now* in there
-        except OSError:
-            left.append(ulid)                       # it may be gone, or a stage took it
-            say(f"{ulid} 這一輪沒能確認（可能是新版本取代了它），留在 outbox 下一輪再送")
-            continue
-        try:
-            now_md5, now_raw_name, now_raw = _entry_md5s(done, drive=drive)
-        except RemoteStop:                     # #777 M-1: out of budget while comparing - it goes back as it was
-            _put_back(done, folder)
-            raise
-        except (OSError, h.HeaderError) as e:        # R1: one bad entry is not the round's end
-            warn(f"{ulid} 驗證不了，留下一次再說：{e}")
-            _put_back(done, folder)
-            left.append(ulid)
-            continue
-        if now_md5 != sent_md5 or (sent_raw and now_raw != sent_raw):
-            if now_md5 != sent_md5 and _is_update(done):
-                # The version that replaced ours was staged over ours, which Drive now has
-                # (the listing above confirmed its md5): it is built on sent_md5 now.
-                publish.rebase_waiting(done, sent_bases.get(ulid), sent_md5)
-            _put_back(done, folder)              # a newer version: it stays for the next round
-            left.append(ulid)
-            if now_md5 != sent_md5:
+        with contextlib.ExitStack() as settling:
+            # #946 C-946-2b: the rename, the comparison and the bookkeeping after it run under the
+            # session's write lock, so a writer's stage cannot swap in between. Without the lock
+            # nothing is confirmed: the entry stays, and the next round can confirm it (its marker
+            # already says what Drive has).
+            try:
+                settling.enter_context(session_write_lock(paths, ulid, timeout=_lock_budget(drive)))
+            except (StoreError, OSError) as e:
+                left.append(ulid)
+                say(f"{ulid} 寫入鎖拿不到，這一輪不能確認，留在 outbox 下一輪再試：{e}")
+                continue
+            done = paths.outbox / f".done-{ulid}"
+            try:
+                folder.rename(done)                      # H1: compare what is *now* in there
+            except OSError:
+                left.append(ulid)                       # it may be gone, or a stage took it
+                say(f"{ulid} 這一輪沒能確認（可能是新版本取代了它），留在 outbox 下一輪再送")
+                continue
+            try:
+                now_md5, now_raw_name, now_raw = _entry_md5s(done, drive=drive)
+            except RemoteStop:                     # #777 M-1: out of budget while comparing - it goes back as it was
+                _put_back(done, folder)
+                raise
+            except (OSError, h.HeaderError) as e:        # R1: one bad entry is not the round's end
+                warn(f"{ulid} 驗證不了，留下一次再說：{e}")
+                _put_back(done, folder)
+                left.append(ulid)
+                continue
+            if now_md5 != sent_md5 or (sent_raw and now_raw != sent_raw):
+                if now_md5 != sent_md5 and _is_update(done):
+                    # The version that replaced ours was staged over ours, which Drive now has
+                    # (the listing above confirmed its md5): it is built on sent_md5 now.
+                    publish.rebase_waiting(done, sent_bases.get(ulid), sent_md5)
+                _put_back(done, folder)              # a newer version: it stays for the next round
+                left.append(ulid)
+                if now_md5 != sent_md5:
+                    say(f"{ulid} 上傳期間又有新版本，留在 outbox 下一輪再送")
+                else:
+                    say(f"{ulid} Drive 的 md5 與本機不符（session.md 或 raw），留在 outbox")
+                continue
+            if folder.exists():
+                # R1: the edit landed after we renamed our copy aside. What we sent is on
+                # Drive and confirmed, so the folder we compared can go; the outbox entry
+                # is a newer version, so this ULID is still waiting either way.
+                publish.rebase_waiting(folder, sent_bases.get(ulid), sent_md5)
+                shutil.rmtree(done, ignore_errors=True)
+                left.append(ulid)
                 say(f"{ulid} 上傳期間又有新版本，留在 outbox 下一輪再送")
-            else:
-                say(f"{ulid} Drive 的 md5 與本機不符（session.md 或 raw），留在 outbox")
-            continue
-        if folder.exists():
-            # R1: the edit landed after we renamed our copy aside. What we sent is on
-            # Drive and confirmed, so the folder we compared can go; the outbox entry
-            # is a newer version, so this ULID is still waiting either way.
-            publish.rebase_waiting(folder, sent_bases.get(ulid), sent_md5)
+                continue
+            rec.sent(ulid)                              # #729: confirmed - recorded before anything below can raise
             shutil.rmtree(done, ignore_errors=True)
-            left.append(ulid)
-            say(f"{ulid} 上傳期間又有新版本，留在 outbox 下一輪再送")
-            continue
-        rec.sent(ulid)                              # #729: confirmed - recorded before anything below can raise
-        shutil.rmtree(done, ignore_errors=True)
-        _forget_folder_record(paths, ulid)          # confirmed: the folder is the one we think
-        publish.REFUSED.pop(ulid, None)
-        if ulid in manifests:
-            confirmed.append((ulid, manifests[ulid], files))
+            _forget_folder_record(paths, ulid)          # confirmed: the folder is the one we think
+            publish.REFUSED.pop(ulid, None)
+            if ulid in manifests:
+                confirmed.append((ulid, manifests[ulid], files))
     _fault("after-confirm")        # confirmed and out of the outbox, nothing cleaned yet
     _clean_segments(drive, paths, confirmed, remote, again, say)
     drive.check_deadline("本機處理")
     return sorted(left)
+
+
+def _lock_budget(drive: Drive) -> float:
+    """How long the uploader waits for a session's write lock (#946): `lock_timeout()`, and never
+    longer than what the round has left of its deadline."""
+    budget = lock_timeout()
+    if drive.deadline is not None:
+        budget = min(budget, drive.deadline.remaining())
+    return budget
+
+
+def _mark_sending(paths: Paths, drive: Drive, ulid: str, sent_md5: str, read_base: str | None,
+                  park: _ParkCollector | None) -> str | None:
+    """#946: write what this round sends into the entry's marker, under the session's write lock.
+
+    The lock is held only for the write; the copy that follows is outside it, as it always was.
+    Raises StoreError or OSError when the lock is not got or the marker cannot be written: the
+    caller keeps the entry for the next round.
+    """
+    from agora import publish          # function-local: publish imports this module
+    remote = park.remotes.get(ulid) if park is not None else None
+    with session_write_lock(paths, ulid, timeout=_lock_budget(drive)):
+        return publish.mark_sending(paths.outbox / ulid, read_base, sent_md5, remote)
 
 
 def _adopt_entry(paths: Paths, ulid: str, entries: dict, documents: dict, manifests: dict,

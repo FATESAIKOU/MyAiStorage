@@ -62,7 +62,7 @@ def _marks(monkeypatch) -> list[str]:
     marked: list[str] = []
     real = store.mark_update
 
-    def spy(folder, kind="", base_md5=None):
+    def spy(folder, kind="", base_md5=None, *, sent_md5=None):
         # `kind` is the write's sort, added for G2: it only matters if the session is
         # gone by the time it is sent (a continue's rescue is a continue). The base
         # comes with it in the same write (#695 C-7, #719).
@@ -72,7 +72,7 @@ def _marks(monkeypatch) -> list[str]:
         if name.startswith(".tmp-"):
             name = name[len(".tmp-"):]
         marked.append(name)
-        return real(folder, kind, base_md5)
+        return real(folder, kind, base_md5, sent_md5=sent_md5)
     monkeypatch.setattr(store, "mark_update", spy)
     return marked
 

@@ -125,7 +125,11 @@ def check_target(paths: store.Paths, index: store.Index, ulid: str, drive: store
     if remote is None:
         return _unverified("Drive 的列表沒有 session.md 的 md5，沒有寫入")
     # The base, in this order (N-1): an entry that already is on Drive, then an unknown base, then B.
-    if outbox_md5 is not None and remote == outbox_md5:
+    # "On Drive" is the entry's own md5 or the md5 an uploader put on Drive for it (#946), since
+    # an uploader that has sent the entry and not yet confirmed it leaves the entry in place.
+    found = store.outbox_folders(paths).get(ulid)
+    sent_md5 = None if found is None else store.update_sent(found)
+    if remote in (outbox_md5, sent_md5):
         base = remote
     elif base_md5 is None:
         return _unverified("不知道這份本機版本是依據 Drive 的哪一版，沒有寫入")
