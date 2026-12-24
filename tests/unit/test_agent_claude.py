@@ -246,7 +246,7 @@ def test_turns_unknown_type_is_skipped_explicitly():
     raw = json.dumps({
         "format": C.FORMAT,
         "main": ['{"type": "user", "sessionId": "s", "message": "hi"}',
-                 '{"type": "zzwidget", "sessionId": "s"}',
+                 '{"type": "zzwidget", "sessionId": "s", "message": {"role": "user", "content": "x"}}',  # #948: needs a message
                  '{"type": "assistant", "sessionId": "s", "message": {"content": [{"text": "x"}]}}'],
         "aux": {},
     }).encode()
@@ -557,7 +557,7 @@ def test_append_native_ignores_a_line_type_it_does_not_know(claude_env):
     raw = C._pack_raw(main_lines(raw) + [
         '{"type": "progress", "sessionId": "s", "uuid": "p1", "parentUuid": "u9"}',
         '{"type": "custom-title", "sessionId": "s", "title": "ZZ"}',
-        '{"type": "zzwidget", "sessionId": "s", "uuid": "w1", "parentUuid": "u9"}',
+        '{"type": "zzwidget", "sessionId": "s", "uuid": "w1", "parentUuid": "u9", "message": {"role": "user", "content": "x"}}',
     ], {})
     turns = C.ADAPTER.turns(raw)
     assert ("user", ["[skip progress]"]) not in turns          # #918: bookkeeping, silent

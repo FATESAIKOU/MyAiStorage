@@ -64,6 +64,7 @@ def test_c4_existing_bytes_and_reexport_migration(tmp_path, monkeypatch):
     objs = [msg('user', 'one'), LINK, msg('user', 'two'), LINK, msg('assistant', 'three')]
     with monkeypatch.context() as m:
         m.setattr(claude, '_SILENT_TYPES', claude._SILENT_TYPES - {'pr-link'})
+        m.setattr(claude, '_speaks', lambda o: True)   # #948: the old rule skipped every unknown line
         old = body(tmp_path, objs)
     old_crlf = old.replace('\n', '\r\n')
     paths = store.Paths.from_env()
@@ -81,7 +82,7 @@ def test_c4_existing_bytes_and_reexport_migration(tmp_path, monkeypatch):
 
 
 def test_c5_stream_and_nonstream_unknowns(tmp_path):
-    objs = [msg('user', 'one'), LINK, msg('user', 'two'), {'type': 'mystery'},
+    objs = [msg('user', 'one'), LINK, msg('user', 'two'), {'type': 'mystery', 'message': {'role': 'user', 'content': 'x'}},
             msg('assistant', [{'type': 'text', 'text': 'answer'}, {'type': 'strange'}])]
     e = export(tmp_path, objs)
     result = reading_of(claude.ADAPTER, e)
@@ -94,6 +95,7 @@ def test_c6_reexport_before_preparing_fingerprint(tmp_path, monkeypatch):
     objs = [msg('user', 'hello'), LINK]
     with monkeypatch.context() as m:
         m.setattr(claude, '_SILENT_TYPES', claude._SILENT_TYPES - {'pr-link'})
+        m.setattr(claude, '_speaks', lambda o: True)   # #948: the old rule skipped every unknown line
         old = body(tmp_path, objs)
     prepared = body(tmp_path, objs)
     closed = body(tmp_path, objs + [LINK])
@@ -129,6 +131,7 @@ def test_c9_reexport_stale_base_rejected(world, tmp_path, monkeypatch):
     objs = [msg('user', 'hello'), LINK]
     with monkeypatch.context() as m:
         m.setattr(claude, '_SILENT_TYPES', claude._SILENT_TYPES - {'pr-link'})
+        m.setattr(claude, '_speaks', lambda o: True)   # #948: the old rule skipped every unknown line
         old = body(tmp_path, objs)
     new = body(tmp_path, objs)
     a = machine(tmp_path, 'a', monkeypatch)

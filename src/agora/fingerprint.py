@@ -25,7 +25,7 @@ CAPABILITIES_PAYLOAD = {
         "min_ttl": 600,
         "max_ttl": 3600,
         "fingerprint_stable": True,
-        "fingerprint_reading_rev": 2,        # #918: 1 = #779's `_SILENT_TYPES`; 2 = +6 bookkeeping types; absent = older. Which set *this* agora reads, not which wrote the body
+        "fingerprint_reading_rev": 3,        # #918: 1 = #779's `_SILENT_TYPES`; 2 = +6 bookkeeping types; 3 (#948) = +2 `api-request*`, and an unknown type without a message is silent. Absent = older. Which set *this* agora reads, not which wrote the body
         "live_fork_no_spawn": True,
         "set_tags_atomic_cas": True,
         "lease_owner_env": True,                    # #728

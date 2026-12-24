@@ -54,6 +54,10 @@ NEW_SILENT_918 = frozenset({
     "file-history-snapshot", "file-history-delta", "custom-title",
     "agent-name", "permission-mode", "progress",
 })
+#: #948: names this reader now silences when the line has no message. `7` and `None`
+#: are the fixture's typeless and non-string `type` lines, which the reference shows
+#: as `[skip 7]` and `[skip None]`.
+SILENCED_BY_948 = NEW_SILENT_918 | {"api-request", "api-request-shape", "zzwidget", "7", "None"}
 
 CWD = "/golden/b1a"
 STAMP = "2026-10-20T00:00:00.000Z"
@@ -376,11 +380,17 @@ def test_the_new_export_is_head_bit_for_bit(case, reference_claude, tmp_path):
     # one expected difference from the frozen reference. Both sides get the whole
     # input (the raw and the shape must still match); only those turns come off.
     # `fields` is missing when the export raised, and those cases must not be touched.
+    # #948: an unknown line with no conversation message is silent now too, and the
+    # export prints one warning line for it. No fixture line of an unknown type has a
+    # message (`_obj` never adds one), so every such `[skip X]` in the reference goes;
+    # the warning line comes off `got` only.
     if "fields" in ref:
         ref["fields"]["turns"] = [
             turn for turn in ref["fields"]["turns"]
             if not (turn[0] == "user" and len(turn[1]) == 1
-                    and turn[1][0] in {f"[skip {name}]" for name in NEW_SILENT_918})]
+                    and turn[1][0] in {f"[skip {name}]" for name in SILENCED_BY_948})]
+    got["stderr"] = "".join(line for line in got["stderr"].splitlines(True)
+                            if "不認得的頂層型別" not in line)
     assert got == ref
 
 
