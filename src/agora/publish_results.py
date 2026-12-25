@@ -188,15 +188,15 @@ class ResultRecorder:
         global _warned_errors
         try:
             from agora import publish, store
-            state, outbox = self.paths.state, self.paths.outbox
+            state = self.paths.state
             status, old = outbox_errors.read(state)
             left = self.terminal()
             refused = set(publish.REFUSED)                  # C-49: a lease refusal is said by the `refused` row, never by this file
-            keep = {u: e for u, e in old.items() if u not in left and (outbox / u).is_dir()}
+            keep = {u: e for u, e in old.items() if u not in left and store._outbox_pending(self.paths, u)}
             if self._failure:
                 at = int(store.now())
                 keep.update({u: {"kind": self._failure, "at": at}
-                             for u in self._ids if u not in left and u not in refused and (outbox / u).is_dir()})
+                             for u in self._ids if u not in left and u not in refused and store._outbox_pending(self.paths, u)})
             if keep != old or status == "invalid":          # a broken file is replaced, a missing one stays missing
                 outbox_errors.write(state, keep)
         except Exception as e:                                        # noqa: BLE001 - a side channel must not break a publish

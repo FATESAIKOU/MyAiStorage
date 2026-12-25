@@ -213,6 +213,7 @@ REVIEWED_BROAD = collections.Counter({
     ("cli.py", "_refuse_unreadable_raw"): 1, ("cli.py", "_last_raw"): 1, ("cli.py", "_collect_new"): 1,
     ("cli.py", "_periodic_write"): 2, ("cli.py", "cmd_show_local_only"): 2, ("cli.py", "_prepare_deadlines"): 1,
     ("cli.py", "_load_for_launch"): 1, ("cli.py", "cmd_continue"): 2, ("cli.py", "take_down"): 1,
+    ("cli.py", "_claim_rescue_entry"): 1,                     # #959: local-only (session_write_lock + folder.rename; no Drive call)
     ("continue_shell.py", "_start_child"): 1, ("fingerprint.py", "row_fingerprint"): 1,
     ("fork_ops.py", "read_consistent_snapshot"): 1,           # `require_usable_raw`: the local header check
     ("lease.py", "change"): 2,                                # C-74: `change` turns a limit after its write into `unverified`

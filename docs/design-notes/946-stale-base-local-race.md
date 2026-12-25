@@ -28,7 +28,7 @@
 
 同時把 `base_md5` 設成雲端現值是必要的：A 送到未確認、B 疊上、B 那一輪記了標記但 copy 沒落地時，雲端仍是 A，而 `sent_md5` 已改成 B；少了它就認不出 A。
 
-**確認收尾持鎖**：`_upload_batch` 對每一筆從 `folder.rename(done)` 起到該筆結束（比對、`rebase_waiting`、刪 `.done-`），持同一把 session 寫入鎖。寫入端的「讀 base／sent → 換入」因此不會和確認段交錯（`_rescue_deleted`、`restore_done` 的改名不在此列，見 §8），`rebase_waiting` 也不會在寫入端兩次 rename 之間用 `mark_update` 的 `mkdir` 把資料夾建回來。拿不到鎖：不 rename、不算確認，該筆留在 outbox 並進 `left`；下一輪雲端＝`sent_md5`，照樣放行再確認。遠端呼叫（確認查詢、資料夾 ID、purge／另存分支）不在鎖內。
+**確認收尾持鎖**：`_upload_batch` 對每一筆從 `folder.rename(done)` 起到該筆結束（比對、`rebase_waiting`、刪 `.done-`），持同一把 session 寫入鎖。寫入端的「讀 base／sent → 換入」因此不會和確認段交錯（`_rescue_deleted`、`restore_done` 及 CLI 的 `_claim_rescue_entry`／`_put_back` 改名已於 #953、#959 補上同一把鎖），`rebase_waiting` 也不會在寫入端兩次 rename 之間用 `mark_update` 的 `mkdir` 把資料夾建回來。拿不到鎖：不 rename、不算確認，該筆留在 outbox 並進 `left`；下一輪雲端＝`sent_md5`，照樣放行再確認。遠端呼叫（確認查詢、資料夾 ID、purge／另存分支）不在鎖內。
 
 別台寫的版本不等於 `base_md5` 也不等於 `sent_md5`，照舊拒絕；守門沒有放寬到別人的版本。
 
@@ -124,4 +124,4 @@
 | 本單由「只改測試的 d」變成改寫入路徑與標記格式，層級是否維持 d | PM |
 | 確認收尾持鎖時要雜湊 raw：raw 大到雜湊超過鎖逾時（預設 10 秒，估計要數 GB，未量測）時，同一 session 的寫入會 exit 4，重跑即可 | 已知限制（PM 2026-12-24） |
 | 仍不保護：`session.md` 只傳了一半（雲端 md5 兩者皆非，照舊拒絕）；舊版 binary 混用；Drive 無 compare-and-swap | 已知限制 |
-| 不在本單：刪除後另存分支與 `restore_done` 動 outbox 資料夾仍不持 session 鎖（現況，讀碼推論） | PM 決定是否另開單 |
+| 已於 #953／#959 處理：`_rescue_deleted`、`restore_done`（#953）及 CLI 的 `_claim_rescue_entry`／`_put_back`（#959）動 outbox 資料夾現已持 session 寫入鎖 | 已關閉 |

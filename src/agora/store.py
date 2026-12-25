@@ -4135,9 +4135,11 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
     outbox entry goes away with it (spec「只有自己驗過的版本離開 outbox」). Returns the
     new ULID, or None when even that failed - then X stays, so nothing is lost.
     """
+    budget = lock_timeout() if timeout is None else max(0.0, timeout)
+    end = time.monotonic() + budget
     done = paths.outbox / f".done-{ulid}"
     try:
-        with session_write_lock(paths, ulid, timeout=timeout):
+        with session_write_lock(paths, ulid, timeout=max(0.0, end - time.monotonic())):
             kind = update_kind(folder)   # read before the claim: the marker goes with the folder
             folder.rename(done)          # V1: claim it before reading, like H1 does - what we
     except (StoreError, OSError) as e:
@@ -4152,7 +4154,7 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
         raw = (done / name) if name else None      # the path: an 800 MB raw is not read into memory here
     except (OSError, h.HeaderError, StoreError) as e:
         say(f"{ulid} 雲端沒有，而且讀不出這筆（{e}）；留在 outbox 等你處理")
-        _put_back_locked(paths, ulid, done, folder, timeout=timeout)
+        _put_back_locked(paths, ulid, done, folder, timeout=max(0.0, end - time.monotonic()))
         return None
     index = Index(paths)
     agora = h.agora_of(hdr)
@@ -4186,7 +4188,7 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
         y = stage(paths, new_hdr, body, raw)
     except OSError as e:
         say(f"{ulid} 另存新 Session 失敗（{e}）；留在 outbox 等你處理")
-        _put_back_locked(paths, ulid, done, folder, timeout=timeout)
+        _put_back_locked(paths, ulid, done, folder, timeout=max(0.0, end - time.monotonic()))
         return None
     remember(paths, y)     # V2: Y is a session of this machine now - mirror and index,
                            # or it would only exist on Drive (P1 all over again)
