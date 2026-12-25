@@ -247,23 +247,21 @@ def _look(drive: store.Drive, paths: store.Paths, ulid: str,
 
 
 def gate(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | None]],
-         *, errors: dict[str, "LeaseError"] | None = None) -> dict:
-    """C-6/C-7 for several sessions at once: {ULID: (managed, session.md md5 now, code)}.
+         ) -> dict[str, tuple[bool, str | None, LeaseError | None]]:
+    """C-6/C-7 for several sessions at once: {ULID: (managed, session.md md5 now, refusal)}.
 
-    `code` is None or C-8's occupied/lost/unverified. Every lease that must be taken is taken
-    together: one settle for the whole batch, then each read back (J-695-26, C-6).
-    `errors`, when given, keeps the `LeaseError` a refusal came from (#792): its `__cause__`
-    is the failed look, so a caller can still tell an offline refusal from the others.
+    `refusal` is None on pass or a `LeaseError` whose `.code` is C-8's occupied/lost/unverified.
+    Every lease that must be taken is taken together: one settle for the whole batch, then each
+    read back (J-695-26, C-6). When `_look` fails, the original `LeaseError` is returned with its
+    `__cause__` intact (#792, #796), so a caller can still tell an offline refusal from the others.
     """
-    out: dict = {}
+    out: dict[str, tuple[bool, str | None, LeaseError | None]] = {}
     pending: list[str] = []
     for ulid, listed in items:
         try:
             managed, remote, take = _look(drive, paths, ulid, listed)
         except LeaseError as e:
-            out[ulid] = (True, None, e.code)
-            if errors is not None:
-                errors[ulid] = e
+            out[ulid] = (True, None, e)
             continue
         out[ulid] = (managed, remote, None)
         if take:
@@ -272,7 +270,8 @@ def gate(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict | N
         codes = Leases(drive).acquire_all(pending)
         for ulid in pending:
             managed, remote, _ = out[ulid]
-            out[ulid] = (managed, remote, codes[ulid])
+            code = codes[ulid]
+            out[ulid] = (managed, remote, None if code is None else LeaseError(code))
     return out
 
 
