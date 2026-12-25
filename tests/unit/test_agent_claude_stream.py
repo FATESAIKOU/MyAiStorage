@@ -559,15 +559,28 @@ def test_an_unhashable_type_is_silenced_like_unknown(tmp_path, capsys):
     assert "有 1 行不認得的頂層型別且沒有對話內容，已略過（?×1）" in err
 
 
-def test_a_post_parse_error_waits_for_a_later_syntax_error(tmp_path):
-    """The same precedence for the other post-parse errors: an unhashable `type`
-    would fail `_take_turn`, but HEAD's validation runs first, so the broken line
-    below it is what comes out."""
-    path = tmp_path / "session.jsonl"
-    path.write_text('{"type": []}\n{"type": "user", \n'
-                    + _user("ZZUSER 最後一行是好的"), encoding="utf-8")
+def test_a_post_parse_error_waits_for_a_later_syntax_error(tmp_path, monkeypatch):
+    """HEAD validates every line before processing parsed objects, so an error
+    raised by `_take_turn` waits for a later syntax error; if no syntax error
+    follows, that error is raised."""
+    class Boom(RuntimeError):
+        pass
+
+    def fail(*_args, **_kwargs):
+        raise Boom("boom")
+
+    monkeypatch.setattr(C, "_take_turn", fail)
+
+    with_syntax_error = tmp_path / "syntax.jsonl"
+    with_syntax_error.write_text('{"type": "user", "message": "hi"}\n{"type": "user", \n'
+                                 + _user("ZZUSER 最後一行是好的"), encoding="utf-8")
     with pytest.raises(AgentError, match=r"第 2 行解析失敗"):
-        C._exported(SID, path, path.parent / "session", label=path.name)
+        C._exported(SID, with_syntax_error, tmp_path / "syntax", label=with_syntax_error.name)
+
+    valid = tmp_path / "valid.jsonl"
+    valid.write_text('{"type": "user", "message": "hi"}\n', encoding="utf-8")
+    with pytest.raises(Boom, match="boom"):
+        C._exported(SID, valid, tmp_path / "valid", label=valid.name)
 
 
 def test_the_file_is_read_one_line_at_a_time(tmp_path, monkeypatch):

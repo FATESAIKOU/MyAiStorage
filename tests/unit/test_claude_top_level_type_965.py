@@ -37,9 +37,15 @@ def test_non_str_top_level_type_silent_dropped(tmp_path, capsys, bad_type):
 @pytest.mark.parametrize("bad_type", BAD_TYPES)
 def test_non_str_top_level_type_speaks(tmp_path, capsys, bad_type):
     obj = {"type": bad_type, "message": {"role": "user", "content": "hello"}}
-    expected = [("user", [f"[skip {bad_type}]"])]
+    is_container = isinstance(bad_type, (list, dict))
+    expected = [("user", ["[skip ?]" if is_container else f"[skip {bad_type}]"])]
 
     assert claude._speaks(obj) is True
-    assert claude._turns([obj]) == expected
-    assert _export_turns(tmp_path, [obj]) == expected
+    got_turns = claude._turns([obj])
+    got_export = _export_turns(tmp_path, [obj])
+    assert got_turns == expected
+    assert got_export == expected
+    if is_container:
+        assert str(bad_type) not in got_turns[0][1][0]
+        assert str(bad_type) not in got_export[0][1][0]
     assert capsys.readouterr().err == ""

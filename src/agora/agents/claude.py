@@ -434,7 +434,8 @@ def _take_turn(turns: Turns, o: dict, dropped: Counter | None = None) -> None:
     elif isinstance(otype, str) and otype in _SILENT_TYPES:
         return
     elif _speaks(o):
-        turns.append(("user", [f"[skip {otype}]"]))
+        shown = "?" if isinstance(otype, (list, dict)) else otype
+        turns.append(("user", [f"[skip {shown}]"]))
     elif dropped is not None:
         dropped[_type_name(otype)] += 1
 
@@ -683,7 +684,8 @@ def _turns(objs: list[dict]) -> list[tuple[str, list[str]]]:
         elif isinstance(otype, str) and otype in _SILENT_TYPES:
             continue
         elif _speaks(o):
-            turns.append(("user", [f"[skip {otype}]"]))
+            shown = "?" if isinstance(otype, (list, dict)) else otype
+            turns.append(("user", [f"[skip {shown}]"]))
     return turns
 
 
