@@ -210,7 +210,7 @@ def test_c4_update_states_without_whole_listing(env, monkeypatch, state):
         assert len(_flat(made)) == 2, f"ids_before 與 ids_after：{made}"
         assert "第二版" in (_drive_folder(env, ulid) / "session.md").read_text(encoding="utf-8")
     elif state == "no_session_md":
-        assert store.outbox_ulids(paths) != {ulid}
+        assert left == [] and store.outbox_ulids(paths) == set()
         assert any("孤兒" in s for s in said), said
         assert any("已被別台刪除" in s for s in said), said
         assert "session.md" not in _drive_names(env, ulid), "孤兒資料夾不該被補完復活"
@@ -330,3 +330,35 @@ def test_c12_pre_copy_look_lets_a_deadline_through(env, monkeypatch):
     results = _log(env, "state/publish-results.jsonl")
     assert any(row.get("id") == f"agora:{ulid}" and row.get("result") == "waiting"
                for row in results), results
+
+
+def test_822_managed_pre_copy_look_failure_exits_8_with_unverified_marker(env, monkeypatch, capsys):
+    """#822 低-1: when a managed update (with a seen mark) hits a failed pre-copy
+    (stage two) look, `publish.unverified_if_seen` marks it unverified so push reports
+    exit 8 and `agora-lease-unverified` instead of exit 2."""
+    from agora import cli, lease
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    seen = lease.seen_path(paths, ulid)
+    seen.parent.mkdir(parents=True, exist_ok=True)
+    seen.write_text("seen\n", encoding="utf-8")
+    publish.REFUSED.clear()
+    real_look = store._confirmation_look
+    calls: list[str] = []
+
+    def fail_on_stage_two(drive, looked_at):
+        calls.append(looked_at)
+        if len(calls) == 2:
+            return store._Look(there=None, files={}, error=store.StoreError("stage two boom"))
+        return real_look(drive, looked_at)
+
+    monkeypatch.setattr(store, "_confirmation_look", fail_on_stage_two)
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 8, f"預期 exit 8（unverified），實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" in err, err
+    assert len(calls) == 2, f"應在第二次 _confirmation_look（copy 前）失敗：{calls}"
+    assert publish.REFUSED.get(ulid) == "unverified", publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)

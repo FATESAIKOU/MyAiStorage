@@ -3487,6 +3487,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             if state == "failed":
                 # Same rule as the first check (#152): a failed look is not proof. It waits.
                 say(f"存在檢查 {ulid}：直接查失敗（{look.error}），當成看不到，留到下一輪")
+                publish.unverified_if_seen(paths, [ulid])
                 entries.pop(ulid, None)
                 if (paths.outbox / ulid).is_dir():
                     left.append(ulid)

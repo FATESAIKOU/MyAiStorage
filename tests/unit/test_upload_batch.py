@@ -1767,16 +1767,12 @@ def test_an_id_change_with_an_empty_directed_look_does_not_purge(env, monkeypatc
     ulid, _ = _update_with_old_raw(env, paths)
     trigger = _purge_after_raws(env, ulid)
     monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
-    real_look = store.Drive.list_one
-    looks: list[str] = []
+    class _EmptyDrive:
+        def list_one(self, _ulid, *, timeout=None):
+            return {}
 
-    def empty_after_the_confirmation(self, looked_at, **kw):
-        # C-2/C-13: calls 1 and 2 are the pre-copy checks, 3 is the confirmation; the
-        # empty answer stands for the *following* one (#164's `_recreated_by_us` re-check).
-        looks.append(looked_at)
-        return real_look(self, looked_at, **kw) if len(looks) <= 3 else {}
-
-    monkeypatch.setattr(store.Drive, "list_one", empty_after_the_confirmation)
+    monkeypatch.setattr(store, "_directed_look",
+                        lambda _drive, u: store._look_at(_EmptyDrive(), u, None))
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
@@ -1796,18 +1792,12 @@ def test_an_id_change_with_a_failed_directed_look_does_not_purge(env, monkeypatc
     ulid, _ = _update_with_old_raw(env, paths)
     trigger = _purge_after_raws(env, ulid)
     monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
-    real_look = store.Drive.list_one
-    looks: list[str] = []
+    class _FailingDrive:
+        def list_one(self, _ulid, *, timeout=None):
+            raise store.StoreError("injected failure")
 
-    def failed_after_the_confirmation(self, looked_at, **kw):
-        # C-2/C-13: calls 1-3 (the two pre-copy checks and the confirmation) must see the
-        # files; the injected failure is the `_recreated_by_us` re-check after the moved ID.
-        looks.append(looked_at)
-        if len(looks) <= 3:
-            return real_look(self, looked_at, **kw)
-        raise store.StoreError("injected failure")
-
-    monkeypatch.setattr(store.Drive, "list_one", failed_after_the_confirmation)
+    monkeypatch.setattr(store, "_directed_look",
+                        lambda _drive, u: store._look_at(_FailingDrive(), u, None))
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
@@ -1825,19 +1815,12 @@ def test_an_id_change_with_a_not_found_look_waits_for_the_next_round(env, monkey
     ulid, _ = _update_with_old_raw(env, paths)
     trigger = _purge_after_raws(env, ulid)
     monkeypatch.setenv("FAKE_RCLONE_PURGE_AFTER", str(trigger))
-    real_look = store.Drive.list_one
-    looks: list[str] = []
+    class _MissingDrive:
+        def list_one(self, _ulid, *, timeout=None):
+            raise store.StoreError("error listing: object not found", returncode=3)
 
-    def gone_after_the_confirmation(self, looked_at, **kw):
-        # C-2/C-13: calls 1-3 are the round's own; the rc=3 answer contradicts what the
-        # confirmation just saw at the `_recreated_by_us` re-check, which is the
-        # contradiction it says.
-        looks.append(looked_at)
-        if len(looks) <= 3:
-            return real_look(self, looked_at, **kw)
-        raise store.StoreError("error listing: object not found", returncode=3)
-
-    monkeypatch.setattr(store.Drive, "list_one", gone_after_the_confirmation)
+    monkeypatch.setattr(store, "_directed_look",
+                        lambda _drive, u: store._look_at(_MissingDrive(), u, None))
     said: list[str] = []
 
     left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
