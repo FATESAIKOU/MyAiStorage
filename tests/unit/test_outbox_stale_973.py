@@ -57,7 +57,7 @@ def test_c973_2_not_stale_at_or_below_threshold_and_negative_age(tmp_path, capsy
     assert "agora-outbox-stale" not in err
 
 
-@pytest.mark.parametrize("raw", ["", "0", "-1", "abc", "nan", "inf", "1.5"])
+@pytest.mark.parametrize("raw", ["", "0", "-1", "abc", "nan", "inf", "1.5", "9" * 5000])
 def test_c973_3_invalid_threshold_falls_back_to_3600(tmp_path, raw, capsys, monkeypatch):
     assert outbox_status.stale_threshold({outbox_status.STALE_SECONDS_ENV: raw}) == 3600
     assert outbox_status.stale_threshold({outbox_status.STALE_SECONDS_ENV: "60"}) == 60
@@ -104,6 +104,27 @@ def test_c973_4_outbox_status_json_stale_and_stderr_unchanged(tmp_path, capsys, 
     err2_lines = err2.splitlines()
     assert len(err2_lines) == 1
     assert err2_lines[0].startswith("agora-outbox-status ")
+
+    # Text mode: stale alert line appears before entry line, stderr stays 1 line
+    rc_txt = outbox_status.main(["status"])
+    out_txt, err_txt = capsys.readouterr()
+    assert rc_txt == 0
+    txt_lines = out_txt.splitlines()
+    alert_line = "[agora] 告警：outbox 最舊一筆（agora:01AAAAAAAAAAAAAAAAAAAAAAAA）已積壓 4000 秒（門檻 3600 秒，共 1 筆）"
+    alert_idx = txt_lines.index(alert_line)
+    entry_idx = next(i for i, line in enumerate(txt_lines) if line.startswith("agora:01AAAAAAAAAAAAAAAAAAAAAAAA "))
+    assert alert_idx < entry_idx
+    err_txt_lines = err_txt.splitlines()
+    assert len(err_txt_lines) == 1
+    assert err_txt_lines[0].startswith("agora-outbox-status ")
+
+    # Text mode: not stale has no alert line
+    (paths.outbox / "01AAAAAAAAAAAAAAAAAAAAAAAA" / store.OUTBOX_SINCE_FILE).write_text(f"{now - 100.0}\n", encoding="ascii")
+    rc_ok = outbox_status.main(["status"])
+    out_ok, err_ok = capsys.readouterr()
+    assert rc_ok == 0
+    assert "[agora] 告警：outbox" not in out_ok
+    assert len(err_ok.splitlines()) == 1
 
 
 def test_c973_5_alive_lock_refused_and_oserror_tolerance(tmp_path, capsys, monkeypatch):
@@ -205,3 +226,20 @@ def test_c973_8_outbox_since_falls_back_to_folder_mtime(tmp_path):
         (folder / store.OUTBOX_SINCE_FILE).write_text(bad, encoding="ascii")
         os.utime(folder, (target_mtime, target_mtime))
         assert store.outbox_since(folder) == target_mtime
+
+
+def test_c973_7_stage_uses_now_when_previous_outbox_since_is_none(tmp_path, monkeypatch):
+    paths = _fake_paths(tmp_path)
+    ulid = "01AAAAAAAAAAAAAAAAAAAAAAAA"
+    header = {"id": f"agora:{ulid}"}
+    t0 = 1_800_000_000.0
+    t1 = t0 + 5000.0
+
+    monkeypatch.setattr(store, "now", lambda: t0)
+    store.stage(paths, header, "body 1", None)
+
+    monkeypatch.setattr(store, "now", lambda: t1)
+    real_outbox_since = store.outbox_since
+    with mock.patch.object(store, "outbox_since", return_value=None):
+        store.stage(paths, header, "body 2", None)
+    assert real_outbox_since(paths.outbox / ulid) == t1

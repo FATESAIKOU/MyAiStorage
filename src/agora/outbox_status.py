@@ -152,14 +152,15 @@ def stale_threshold(environ=os.environ) -> int:
     raw = environ.get(STALE_SECONDS_ENV)
     if raw is None or re.fullmatch(r"[0-9]+", raw) is None:
         return STALE_SECONDS_DEFAULT
-    val = int(raw)
+    try:
+        val = int(raw)
+    except ValueError:
+        return STALE_SECONDS_DEFAULT
     return val if val > 0 else STALE_SECONDS_DEFAULT
 
 
 def stale_alert(folders: dict[str, Path], *, now: float, threshold: int) -> dict | None:
     """Return alert metadata when the oldest waiting outbox entry exceeds `threshold` seconds."""
-    if not folders:
-        return None
     oldest_ulid: str | None = None
     oldest_since: float | None = None
     for ulid, folder in folders.items():
