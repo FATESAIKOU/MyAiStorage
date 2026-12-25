@@ -211,6 +211,11 @@ def isolated_home(tmp_path, monkeypatch, request):
         # wants a fake sets it again with monkeypatch.
         monkeypatch.setenv("MEMRECALL_AGORA_CMD", "/nonexistent/agora")
         monkeypatch.delenv("MEMRECALL_CREDSCAN_CMD", raising=False)
+        # #961: memrecall's other environment knobs (per-run budget, state directory, index scope).
+        # Always cleared in unit tests so an outer shell cannot override them; a test that wants
+        # one sets it again with monkeypatch.setenv.
+        for var in ("MEMRECALL_MAX_SHOW_PER_RUN", "MEMRECALL_STATE_DIR", "MEMRECALL_INDEX_SCOPE"):
+            monkeypatch.delenv(var, raising=False)
         # #954: the rclone that Drive calls run, and the Claude projects folder the credscan reads.
         # Unset, rclone falls back to whatever `rclone` is on PATH (the real Drive), and an outer
         # AGORA_CLAUDE_PROJECTS would point the credscan at the real sessions, so a unit test that

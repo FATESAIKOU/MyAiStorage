@@ -41,8 +41,8 @@ import 任何測試模組或測試 helper 時，如果使用者真實的目錄�
 
 #### Scenario: 外層 shell 有設這些變數
 - **WHEN** 外層 shell 匯出 `AGORA_RCLONE` 指到真的 rclone，且 unit 測試開始
-- **THEN** `AGORA_RCLONE` 是 `/nonexistent/rclone`；另外三個指令與 `AGORA_CLAUDE_PROJECTS` 同樣不沿用外層值
+- **THEN** `AGORA_RCLONE` 是 `/nonexistent/rclone`；另外五個指令與 `AGORA_CLAUDE_PROJECTS` 同樣不沿用外層值
 
 #### Scenario: CI 乾淨環境
 - **WHEN** 外層沒有這些變數，unit 測試開始
-- **THEN** 同上：四個指令與 `AGORA_CLAUDE_PROJECTS` 都由 `isolated_home` 設好，不會退回 PATH 上的 `rclone` 或 `~/.claude/projects`
+- **THEN** 同上：六個指令與 `AGORA_CLAUDE_PROJECTS` 都由 `isolated_home` 設好（`MEMRECALL_CREDSCAN_CMD` 清掉），不會退回 PATH 上的 `rclone` 或 `~/.claude/projects`
