@@ -317,6 +317,7 @@ class FakeSidecar:
                 "session": session,
                 "fresh": fresh,
                 "agent_args": agent_args,
+                "on_state": [],
             }
         )
         if issue is not None:
