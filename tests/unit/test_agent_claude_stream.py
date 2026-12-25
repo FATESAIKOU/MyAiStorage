@@ -546,24 +546,41 @@ def test_a_broken_line_wins_over_a_non_dict_line(tmp_path):
         C._exported(SID, path, path.parent / "session", label=path.name)
 
 
-def test_an_unhashable_type_fails_like_head(tmp_path):
-    """A dict whose `type` is a list is valid JSON; HEAD's `_turns` hashes it and
-    raises TypeError. The deferred post-parse error must keep that type/text."""
+def test_an_unhashable_type_is_silenced_like_unknown(tmp_path, capsys):
+    """A dict whose `type` is a list is valid JSON; #965 treats non-str top-level
+    types like unknown strings instead of raising TypeError. Streaming (`_exported`)
+    and non-streaming (`_turns`) agree and the drop warning names it `?`."""
     path = tmp_path / "session.jsonl"
     path.write_text('{"type": []}\n', encoding="utf-8")
-    with pytest.raises(TypeError, match="unhashable type: 'list'"):
-        C._exported(SID, path, path.parent / "session", label=path.name)
+    exported, _packed = C._exported(SID, path, path.parent / "session", label=path.name)
+    assert exported.turns == []
+    assert C._turns([{"type": []}]) == exported.turns
+    err = capsys.readouterr().err
+    assert "有 1 行不認得的頂層型別且沒有對話內容，已略過（?×1）" in err
 
 
-def test_a_post_parse_error_waits_for_a_later_syntax_error(tmp_path):
-    """The same precedence for the other post-parse errors: an unhashable `type`
-    would fail `_take_turn`, but HEAD's validation runs first, so the broken line
-    below it is what comes out."""
-    path = tmp_path / "session.jsonl"
-    path.write_text('{"type": []}\n{"type": "user", \n'
-                    + _user("ZZUSER 最後一行是好的"), encoding="utf-8")
+def test_a_post_parse_error_waits_for_a_later_syntax_error(tmp_path, monkeypatch):
+    """HEAD validates every line before processing parsed objects, so an error
+    raised by `_take_turn` waits for a later syntax error; if no syntax error
+    follows, that error is raised."""
+    class Boom(RuntimeError):
+        pass
+
+    def fail(*_args, **_kwargs):
+        raise Boom("boom")
+
+    monkeypatch.setattr(C, "_take_turn", fail)
+
+    with_syntax_error = tmp_path / "syntax.jsonl"
+    with_syntax_error.write_text('{"type": "user", "message": "hi"}\n{"type": "user", \n'
+                                 + _user("ZZUSER 最後一行是好的"), encoding="utf-8")
     with pytest.raises(AgentError, match=r"第 2 行解析失敗"):
-        C._exported(SID, path, path.parent / "session", label=path.name)
+        C._exported(SID, with_syntax_error, tmp_path / "syntax", label=with_syntax_error.name)
+
+    valid = tmp_path / "valid.jsonl"
+    valid.write_text('{"type": "user", "message": "hi"}\n', encoding="utf-8")
+    with pytest.raises(Boom, match="boom"):
+        C._exported(SID, valid, tmp_path / "valid", label=valid.name)
 
 
 def test_the_file_is_read_one_line_at_a_time(tmp_path, monkeypatch):
