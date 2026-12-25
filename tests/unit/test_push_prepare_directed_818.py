@@ -362,3 +362,64 @@ def test_822_managed_pre_copy_look_failure_exits_8_with_unverified_marker(env, m
     assert len(calls) == 2, f"應在第二次 _confirmation_look（copy 前）失敗：{calls}"
     assert publish.REFUSED.get(ulid) == "unverified", publish.REFUSED
     assert ulid in store.outbox_ulids(paths)
+
+
+def test_969_managed_stage_one_sessions_verdict_unknown_exits_8(env, monkeypatch, capsys):
+    """#969: stage one folder missing + `_sessions_verdict` unknown on a managed update
+    (with a seen mark) must call `publish.unverified_if_seen` (exit 8 / agora-lease-unverified)."""
+    from agora import cli, lease
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    seen = lease.seen_path(paths, ulid)
+    seen.parent.mkdir(parents=True, exist_ok=True)
+    seen.write_text("seen\n", encoding="utf-8")
+    publish.REFUSED.clear()
+    calls: list[str] = []
+
+    def gone_on_stage_one(drive, looked_at):
+        calls.append(looked_at)
+        return store._Look(there=False, files={})
+
+    monkeypatch.setattr(store, "_confirmation_look", gone_on_stage_one)
+    monkeypatch.setattr(store, "_sessions_verdict", lambda drive: "unknown")
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 8, f"預期 exit 8（unverified），實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" in err, err
+    assert len(calls) == 1, f"應在第一次 _confirmation_look（stage one）觸發：{calls}"
+    assert publish.REFUSED.get(ulid) == "unverified", publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_969_managed_pre_copy_sessions_verdict_unknown_exits_8(env, monkeypatch, capsys):
+    """#969: pre-copy folder missing + `_sessions_verdict` unknown on a managed update
+    (with a seen mark) must call `publish.unverified_if_seen` (exit 8 / agora-lease-unverified)."""
+    from agora import cli, lease
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    seen = lease.seen_path(paths, ulid)
+    seen.parent.mkdir(parents=True, exist_ok=True)
+    seen.write_text("seen\n", encoding="utf-8")
+    publish.REFUSED.clear()
+    real_look = store._confirmation_look
+    calls: list[str] = []
+
+    def gone_on_stage_two(drive, looked_at):
+        calls.append(looked_at)
+        if len(calls) == 2:
+            return store._Look(there=False, files={})
+        return real_look(drive, looked_at)
+
+    monkeypatch.setattr(store, "_confirmation_look", gone_on_stage_two)
+    monkeypatch.setattr(store, "_sessions_verdict", lambda drive: "unknown")
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 8, f"預期 exit 8（unverified），實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" in err, err
+    assert len(calls) == 2, f"應在第二次 _confirmation_look（copy 前）觸發：{calls}"
+    assert publish.REFUSED.get(ulid) == "unverified", publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
