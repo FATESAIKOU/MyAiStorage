@@ -14,7 +14,7 @@
 | `errors.py`（#341） | 5 | 全 CLI 共用的 `InputError` |
 | `round_child.py` | 109 | periodic round 的子行程本體（`python -m agora.round_child`） |
 | `start_child.py` | 59 | startup load 的子行程本體（`python -m agora.start_child`） |
-| `store.py` | 3212 | 本機 outbox、mirror、索引（`Index`）、Drive（`Drive`，包 rclone）、上傳、`sync` |
+| `store.py` | 3212 | 本機 outbox、mirror、索引（`Index`）、Drive（`Drive`，包 rclone）、上傳、`sync`；（#973，設計已核准、未實作）outbox 條目的起始時間標記 `.since`（`stage` 寫入並繼承前一版，唯讀 `outbox_since`） |
 | `header.py` | 264 | 共用 header（OKF frontmatter）的讀寫與驗證 |
 | `background.py` | 143 | 背景上傳器 |
 | `cache.py` | 455 | 預覽、快取 |
@@ -32,7 +32,7 @@
 | `inflight.py`（#744，葉） | 39 | state 目錄 fd 的 `flock`：整庫列表的同機在途單飛 |
 | `remote_exit.py`（#744） | 64 | `RemoteStop` 的標記行（`agora-deadline`／`agora-rate-limited`）與結束碼 11／12 的唯一對映 |
 | `show_remote.py`（#744） | 143 | `show session <id> --remote`（自 `cli.py` 抽出；不 import `cli`） |
-| `outbox_status.py`（#744 PR-D） | 271 | `agora outbox status [--json]`：純讀的 outbox 快照（不連網、不取鎖、不寫檔） |
+| `outbox_status.py`（#744 PR-D） | 271 | `agora outbox status [--json]`：純讀的 outbox 快照（不連網、不取鎖、不寫檔）；（#973，設計已核准、未實作）積壓告警的唯一判斷：`stale_threshold`、`stale_alert`（純函式） |
 | `outbox_errors.py`（#744 PR-D，葉） | 77 | `outbox-errors.json` 格式的唯一定義（`read`／`write`；寫入者是上傳路徑的 `publish_results.ResultRecorder`） |
 | `outbox_parked.py`（#880 PR-3，葉，已實作並合併：#910 56dd53ad） | 約 80 | `<state>/outbox-parked.json` 格式的唯一定義（`read`／`write`，比照 `outbox_errors`；寫入者是 `store.upload_batch`） |
 | `session_writeback.py`（#826，設計 v3、未實作） | 約 250～400 | `import --session` 的寫前判斷：`check_target`（接續紀錄、本機前提、基底快照、經 `lease.Leases.held` 的一次定向查）、`check_lineage`（來源關係、變少）、`recheck`（鎖內重比快照，O 剛送完時改基底）；回傳 `Target`（含寫入基底）或拒絕（code／exit／marker）；不匯出、不 stage、不上傳、不取鎖、不接手租約 |
@@ -120,6 +120,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 - **push 期限（#777）**：環境變數 `AGORA_PUSH_DEADLINE_SECONDS`（前景 push 的總期限，預設 240 秒、最大 86400 秒，到期 exit 11）與 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS`（每次 rclone 呼叫的上限，有限正數；無效值 exit 1）。`agora capabilities` 的 version 是 12，公布 `push_deadline_env`、`rclone_call_timeout_env`。
 - **import 寫回既有 session（#826，設計 v3、未實作；D-69）**：`agora import session --external-session-id <E> --agent <a> --session <S>`；寫前拒絕（stdout 空、不寫、不新建）回 1（`agora-writeback-refused`＋JSON code）／4／7／8／14，寫後（stdout `agora:<S>`）回 0／3／7／8，沿用既有 marker；`store.stage` 多一個關鍵字 `base=`；`lease.Leases.held`、`publish.base_snapshot` 新公開；capability `cli.import_session_flag`。另案 `AGORA_LEASE_HOST`（capability `lease_host_env`／`lease_host_env_name`）。
 - **#880 outbox 更新的版本比對（已實作並合併：PR-1 #906、PR-2 #907、PR-3 #910）**：`publish.version_verdict(local, remote, recorded) -> None | "stale-base"`（純函式；`refuse_mirror` 與 `refuse` 共用）；`publish.refuse(..., snapshot=None, remotes=None)` 兩個選用參數；PR-3：`store.parked_ulids(paths)`、`background.run(..., include_parked=False)`／`_waiting(paths, include_parked=False)`（`drain.run` 傳 `True`）；`store.push_outbox`／`upload_batch` 新增 keyword-only 選用參數 `exclude`（從本輪送出集合減去；`selected` 仍只代表使用者點名的 id）。exit 碼、marker、JSON、`agora outbox status` 輸出不變。
+- **#973 outbox 積壓告警（設計已核准、未實作；`docs/design-notes/973-outbox-stale-alert.md`；D-973-1）**：環境變數 `AGORA_OUTBOX_STALE_SECONDS`（正整數，預設 3600，其他值退回預設）；一般前景指令超過門檻時 stderr 印機器行 `agora-outbox-stale count= oldest_id= age_seconds= threshold_seconds=` 與一行中文告警（不改結束碼）；`outbox status --json` 頂層末尾加 `stale`（物件或 `null`，`v` 維持 1），stderr 不變，文字模式在限流行後、條目行前至多一行；`outbox_status.stale_alert(folders, *, now, threshold)`、`stale_threshold(environ)`、`store.outbox_since(folder)`。不進 capabilities；沒有新的模組邊（`cli → outbox_status → store`，`store` 不反向 import）。
 - **store**：`Paths`、`StoreError`、`Drive`（`folder_id`、`list_sessions` …）、`Index`、`stage`、`remember`、`index_pending`、`upload_batch`、`push_outbox`、`kick_uploader`、`hold_upload_lock`、`sync`。不變式見 decisions D-1～D-7。`Index` 的「雲端沒有」標記只有增量的 `add_missing(ulids)`／`unmark_missing(ulids)`（#600 起沒有 `mark_missing`，沒有清空整張 `cloud_missing` 的入口）；讀仍是 `cloud_has`、`missing_in_cloud`。`Drive.list_one(ulid, *, timeout=None)`。見下面「agora sync 的缺失確認」。（#602，PR #606）`seen_current(paths, index, ulid, drive=None, *, warn=warn) -> dict | None`、`Index.row(ulid)` 與唯讀的 `Drive.known_root() -> str | None`，見「agora continue 的開啟單查」。（#824，已實作，D-824-1～6）`refresh_one(paths, index, ulid, *, deadline=None) -> RefreshState`（寫回前對一個 session 做一次定向查，只在雲端較新時下載那一個 session.md；本機有未送出的寫入時不查、不建 `Drive`、不動 mirror）與 `local_write_pending(paths, ulid) -> bool`（`seen_current` 抽出的本機判斷，純重構）；`cli._presync(paths, ids)` 的職責改為對每個 id 呼叫 `refresh_one`、印說明行、把 `RemoteStop` 轉成 exit 11／12，不再呼叫 `store.sync`（`_sync_for` 仍給讀取類指令用）。
 - **continue 的子行程協議**（在 continue_shell）：stdin 送一份 JSON 狀態，stdout 回一份 JSON payload；round 的 payload 必含 `ROUND_DIFF_KEYS`；load 的錯誤用 `{"err": {"kind", "text"}}` 回報；RemoteStop（DeadlineExceeded／RateLimited）另帶可省略的 `stop` 物件（#896，`continue_shell.child_error` ↔ `_raise_child_error`）。
 
