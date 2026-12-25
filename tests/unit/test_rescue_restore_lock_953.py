@@ -267,7 +267,7 @@ def test_push_passes_deadline_budget_to_restore_done_and_rescue(world, tmp_path,
     monkeypatch.setattr(store, "restore_done", spy_restore)
     monkeypatch.setattr(store, "_rescue_deleted", spy_rescue)
 
-    cache.push(a, [ulid], {}, deadline=dl.Deadline(2.0))
+    cache.push(a, [ulid], {}, deadline=dl.Deadline(2.0, clock=lambda: 0.0))
 
     assert len(seen_restore) == 1
     assert seen_restore[0] is not None and 0.0 < seen_restore[0] <= 2.0, seen_restore
