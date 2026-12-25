@@ -564,7 +564,7 @@ def full_state(paths) -> None:
 def test_c46_the_object_has_the_documented_keys_in_the_documented_order_and_types(paths):
     full_state(paths)
     s = json.loads(outbox_status.render_json(snap(paths)))
-    assert list(s) == ["v", "snapshot_at", "uploader", "rate_limit", "config", "sources", "entries"]
+    assert list(s) == ["v", "snapshot_at", "uploader", "rate_limit", "config", "sources", "entries", "stale"]
     assert s["v"] == 1 and re.fullmatch(STAMP, s["snapshot_at"]) and s["snapshot_at"] == "2027-01-15T08:00:00Z"
     assert list(s["uploader"]) == ["lock_holder", "owner"] and s["uploader"]["lock_holder"] in ("alive", "none", "unknown")
     assert list(s["rate_limit"]) == ["next_retry_at", "write_not_before", "consecutive", "scope"]
@@ -1249,7 +1249,7 @@ def scan_outbox_status(source: str) -> list[str]:
     """C-52: what `outbox_status` may and may not do with the back-off record and files; returns the violations."""
     allowed_agora = {"background", "backoff", "deadline", "lease", "outbox_errors", "publish_results", "store", "exit_codes"}
     allowed_std = {"__future__", "calendar", "datetime", "json", "math", "os", "re", "sys", "time", "pathlib", "typing", "agora"}
-    allowed_store = {"outbox_folders", "Paths", "now", "backoff_for"}
+    allowed_store = {"outbox_folders", "outbox_since", "Paths", "now", "backoff_for"}
     bad: list[str] = []
     tree = ast.parse(source)
     for node in ast.walk(tree):
