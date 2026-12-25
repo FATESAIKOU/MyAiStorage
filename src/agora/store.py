@@ -4529,8 +4529,11 @@ class Index:
     def __init__(self, paths: Paths):
         paths.cache.mkdir(parents=True, exist_ok=True)
         path = paths.cache / "index.sqlite"
+        opened_id: tuple[int, int] | None = None
         if path.exists():
             try:
+                st = path.stat()
+                opened_id = (st.st_dev, st.st_ino)
                 self._connect(path)
                 if self._ready():       # the common case writes nothing: no DDL, no lock
                     return
@@ -4540,12 +4543,26 @@ class Index:
                 # only a reason to look under the lock; the file is judged (and deleted) there (#872);
                 # an I/O error is just as much "look again there" (#886)
                 self._drop_connection()
+                opened_id = None
+            except OSError:
+                self._drop_connection()
+                opened_id = None
         # Setting up - and filling a new index from the mirror - is one step under the lock, and
         # `user_version` is written last: a second process either waits here or sees an index
         # that is not ready yet, never a half-filled one that looks done.
         with open(paths.cache / "index.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             existed = path.exists()
+            if opened_id is not None:
+                # Another process may have replaced `path` while we waited on the lock; drop a
+                # connection that still points at the unlinked inode so `_setup` opens the new one (#979).
+                try:
+                    st = path.stat()
+                    current_id: tuple[int, int] | None = (st.st_dev, st.st_ino)
+                except OSError:
+                    current_id = None
+                if current_id != opened_id:
+                    self._drop_connection()
             try:
                 bumped = self._setup_again_on_ioerr(path)
             except sqlite3.DatabaseError as e:
