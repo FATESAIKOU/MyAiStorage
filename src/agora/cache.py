@@ -377,7 +377,7 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
     try:
         held = wait_upload_lock(paths, drive, deadline)
         drive.check_deadline("等鎖")
-        store.restore_done(paths, selected)
+        store.restore_done(paths, selected, timeout=store._lock_budget(drive))
         staged = store.outbox_ulids(paths, selected)
         left = store.push_outbox(drive, paths, selected=selected)
         # A selected session staged after the snapshot still goes under this lock.

@@ -227,7 +227,7 @@ REVIEWED_BROAD = collections.Counter({
     ("start_child.py", "run"): 1, ("sync_child.py", "main"): 1,
     ("store.py", "_communicate"): 2, ("store.py", "_stop_group"): 1, ("store.py", "stage"): 1,
     ("store.py", "acquire_upload_lock_nb"): 1, ("store.py", "_entry_header"): 1, ("store.py", "_build_batch"): 1,
-    ("store.py", "_clean_segments"): 1, ("store.py", "_rescue_deleted"): 1, ("store.py", "_named_raw"): 1,
+    ("store.py", "_clean_segments"): 1, ("store.py", "_put_back_locked"): 1, ("store.py", "_rescue_deleted"): 2, ("store.py", "_named_raw"): 1,
     ("store.py", "_join_segments"): 1, ("store.py", "list_sessions"): 1, ("store.py", "list_sessions_with_ids"): 1,
     ("store.py", "_stage_raw"): 1, ("store.py", "_tx"): 1, ("store.py", "download_many"): 2,
 })
