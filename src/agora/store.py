@@ -1694,7 +1694,23 @@ def uploader_is_running(paths: Paths) -> bool:
     return False
 
 
-def restore_done(paths: Paths, selected: set[str] | None = None) -> None:
+def _put_back_locked(paths: Paths, ulid: str, done: Path, folder: Path,
+                     *, timeout: float | None = None) -> None:
+    """Put `.done-<ulid>` back under `session_write_lock`; leave it on lock failure."""
+    try:
+        with session_write_lock(paths, ulid, timeout=timeout):
+            _put_back(done, folder)
+    except (StoreError, OSError):
+        pass
+
+
+def _outbox_pending(paths: Paths, ulid: str) -> bool:
+    """Whether `ulid` is still waiting in outbox - either directly or claimed in `.done-<ulid>`."""
+    return (paths.outbox / ulid).is_dir() or (paths.outbox / f".done-{ulid}").is_dir()
+
+
+def restore_done(paths: Paths, selected: set[str] | None = None,
+                 *, timeout: float | None = None) -> None:
     """Put back `.done-<ULID>` folders an uploader left behind, so they go again.
 
     Only by whoever has just taken the upload lock - the background, at the start of
@@ -1706,15 +1722,26 @@ def restore_done(paths: Paths, selected: set[str] | None = None) -> None:
     if not paths.outbox.exists():
         return
     if selected is not None:
-        for ulid in selected:
-            if not _ULID_NAME.fullmatch(ulid):
-                continue
-            done = paths.outbox / f".done-{ulid}"
-            if done.is_dir():
-                _put_back(done, paths.outbox / ulid)
+        targets = [
+            (ulid, paths.outbox / f".done-{ulid}")
+            for ulid in selected
+            if _ULID_NAME.fullmatch(ulid) and (paths.outbox / f".done-{ulid}").is_dir()
+        ]
+    else:
+        targets = [
+            (done.name[len(".done-"):], done)
+            for done in paths.outbox.glob(".done-*")
+        ]
+    if not targets:
         return
-    for done in paths.outbox.glob(".done-*"):
-        _put_back(done, paths.outbox / done.name[len(".done-"):])
+    budget = lock_timeout() if timeout is None else max(0.0, timeout)
+    end = time.monotonic() + budget
+    for ulid, done in targets:
+        if _ULID_NAME.fullmatch(ulid):
+            _put_back_locked(paths, ulid, done, paths.outbox / ulid,
+                             timeout=max(0.0, end - time.monotonic()))
+        else:
+            _put_back(done, paths.outbox / ulid)
 
 
 def _restorable_old(paths: Paths) -> dict[str, Path]:
@@ -3344,7 +3371,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         rescued = {}
         for ulid in gone:
             say(f"存在檢查 {ulid}：不在了")
-            rescued[ulid] = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+            rescued[ulid] = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices, timeout=_lock_budget(drive))
             rec.rescued(ulid, rescued[ulid])
             _forget_folder_record(paths, ulid)
             entries.pop(ulid, None)
@@ -3356,7 +3383,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         # X still in the outbox was not rescued: an edit landed while we were reading it,
         # or we could not read it. Either way it is still waiting - the next round meets
         #「.update 而 Drive 沒有」again - and Y goes up in this one (V1).
-        left.extend(u for u in gone if (paths.outbox / u).is_dir())
+        left.extend(u for u in gone if _outbox_pending(paths, u))
     else:
         # L7: an update needs its id to still be there, or we would put back what
         # another machine deleted.
@@ -3406,7 +3433,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         rescued = {}
         for ulid in gone:
             say(f"存在檢查 {ulid}：不在了")
-            rescued[ulid] = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+            rescued[ulid] = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices, timeout=_lock_budget(drive))
             rec.rescued(ulid, rescued[ulid])
             _forget_folder_record(paths, ulid)
             entries.pop(ulid, None)
@@ -3418,7 +3445,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         # X still in the outbox was not rescued: an edit landed while we were reading it,
         # or we could not read it. Either way it is still waiting - the next round meets
         #「.update 而 Drive 沒有」again - and Y goes up in this one (V1).
-        left.extend(u for u in gone if (paths.outbox / u).is_dir())
+        left.extend(u for u in gone if _outbox_pending(paths, u))
 
     if not any(u in entries for u in updates):
         return updates, again, ids_before
@@ -3490,13 +3517,13 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             if state == "orphans":
                 say(f"存在檢查 {ulid}：資料夾裡只剩沒有 session.md 的檔（孤兒），當成不在了")
             say(f"存在檢查 {ulid}：不在了")
-            new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+            new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices, timeout=_lock_budget(drive))
             rec.rescued(ulid, new_id)
             _forget_folder_record(paths, ulid)
             entries.pop(ulid, None)
             if new_id and new_id not in entries and (paths.outbox / new_id).exists():
                 _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
-            if (paths.outbox / ulid).is_dir():
+            if _outbox_pending(paths, ulid):
                 left.append(ulid)
         if no_sessions:
             # Nothing to compare against this round: the copy creates `sessions/` and no
@@ -3563,13 +3590,13 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
                             left.append(ulid)
                         continue
                     say(f"存在檢查 {ulid}：不在了")
-                    new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+                    new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices, timeout=_lock_budget(drive))
                     rec.rescued(ulid, new_id)
                     _forget_folder_record(paths, ulid)
                     entries.pop(ulid, None)
                     if new_id and new_id not in entries and (paths.outbox / new_id).exists():
                         _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
-                    if (paths.outbox / ulid).is_dir():
+                    if _outbox_pending(paths, ulid):
                         left.append(ulid)
                 else:
                     say(f"存在檢查 {ulid}：還在，這一輪送出")
@@ -3624,13 +3651,13 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
                 if (paths.outbox / ulid).is_dir():
                     left.append(ulid)
                 continue
-            new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices)
+            new_id = _rescue_deleted(paths, paths.outbox / ulid, ulid, say, notices, timeout=_lock_budget(drive))
             rec.rescued(ulid, new_id)
             entries.pop(ulid, None)
             _forget_folder_record(paths, ulid)
             if new_id and new_id not in entries and (paths.outbox / new_id).exists():
                 _adopt_entry(paths, new_id, entries, documents, manifests, drive=drive)
-            if (paths.outbox / ulid).is_dir():
+            if _outbox_pending(paths, ulid):
                 left.append(ulid)
     return updates, again, ids_before
 
@@ -3990,12 +4017,12 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                     say(f"{ulid} 清掉剛寫回去的資料夾失敗，不另存，留在 outbox 下一輪再判斷：{e}")
                     left.append(ulid)
                     continue
-                new_id = _rescue_deleted(paths, folder, ulid, say, notices)
+                new_id = _rescue_deleted(paths, folder, ulid, say, notices, timeout=_lock_budget(drive))
                 rec.rescued(ulid, new_id)
                 _forget_folder_record(paths, ulid)
                 if new_id and new_id not in entries and (paths.outbox / new_id).exists():
                     left.append(new_id)          # Y goes up on the next pass
-                if (paths.outbox / ulid).is_dir():
+                if _outbox_pending(paths, ulid):
                     left.append(ulid)
                 continue
         if any(files.get(seg["file"]) != seg["md5"] for seg in manifests.get(ulid, [])):
@@ -4099,7 +4126,8 @@ def _adopt_entry(paths: Paths, ulid: str, entries: dict, documents: dict, manife
         manifests[ulid] = copy.deepcopy(raw_segments(raw_block))
 
 
-def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = False) -> str | None:
+def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = False,
+                    *, timeout: float | None = None) -> str | None:
     """N5: the session Drive no longer has - keep this edit as a session of its own.
 
     Returning the old version to that id would undo the other machine's deletion, so
@@ -4107,11 +4135,13 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
     outbox entry goes away with it (spec「只有自己驗過的版本離開 outbox」). Returns the
     new ULID, or None when even that failed - then X stays, so nothing is lost.
     """
-    kind = update_kind(folder)   # read before the claim: the marker goes with the folder
     done = paths.outbox / f".done-{ulid}"
     try:
-        folder.rename(done)      # V1: claim it before reading, like H1 does - what we
-    except OSError:
+        with session_write_lock(paths, ulid, timeout=timeout):
+            kind = update_kind(folder)   # read before the claim: the marker goes with the folder
+            folder.rename(done)          # V1: claim it before reading, like H1 does - what we
+    except (StoreError, OSError) as e:
+        say(f"{ulid} 寫入鎖拿不到或改名失敗，留在 outbox 下一輪再試：{e}")
         return None             # rescue is whatever we took, never a version a `stage`
                                 # swaps in while we work (that one waits for the next round)
     try:
@@ -4122,7 +4152,7 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
         raw = (done / name) if name else None      # the path: an 800 MB raw is not read into memory here
     except (OSError, h.HeaderError, StoreError) as e:
         say(f"{ulid} 雲端沒有，而且讀不出這筆（{e}）；留在 outbox 等你處理")
-        _put_back(done, folder)
+        _put_back_locked(paths, ulid, done, folder, timeout=timeout)
         return None
     index = Index(paths)
     agora = h.agora_of(hdr)
@@ -4156,7 +4186,7 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
         y = stage(paths, new_hdr, body, raw)
     except OSError as e:
         say(f"{ulid} 另存新 Session 失敗（{e}）；留在 outbox 等你處理")
-        _put_back(done, folder)
+        _put_back_locked(paths, ulid, done, folder, timeout=timeout)
         return None
     remember(paths, y)     # V2: Y is a session of this machine now - mirror and index,
                            # or it would only exist on Drive (P1 all over again)
