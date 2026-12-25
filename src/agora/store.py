@@ -3313,6 +3313,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         if answer == "unknown":
             say(f"存在檢查 {ulid}：資料夾不在，直接查 sessions/ 也失敗（{look.error}），"
                 f"當成看不到，留到下一輪")
+            publish.unverified_if_seen(paths, [ulid])
             entries.pop(ulid, None)
             if (paths.outbox / ulid).is_dir():
                 left.append(ulid)
@@ -3505,6 +3506,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
                 if answer == "unknown":
                     say(f"存在檢查 {ulid}：資料夾不在，直接查 sessions/ 也失敗（{look.error}），"
                         f"當成看不到，留到下一輪")
+                    publish.unverified_if_seen(paths, [ulid])
                     entries.pop(ulid, None)
                     if (paths.outbox / ulid).is_dir():
                         left.append(ulid)
