@@ -3372,6 +3372,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             if state == "empty":
                 # An empty folder is not proof of anything (V6, #152 B1).
                 say(f"存在檢查 {ulid}：直接查是空的，不能確認被刪，留到下一輪")
+                publish.unverified_if_seen(paths, [ulid])
                 entries.pop(ulid, None)
                 if (paths.outbox / ulid).is_dir():
                     left.append(ulid)
@@ -3452,6 +3453,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             if not really_gone(drive, ulid, say):
                 # The listing missed it or the look failed. Do not send it from a list
                 # we know is wrong, and do not rescue it: it waits for the next round.
+                publish.unverified_if_seen(paths, [ulid])
                 entries.pop(ulid, None)
                 if (paths.outbox / ulid).is_dir():
                     left.append(ulid)
@@ -3521,6 +3523,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
                 continue
             if state == "empty":
                 say(f"存在檢查 {ulid}：直接查是空的，不能確認被刪，留到下一輪")
+                publish.unverified_if_seen(paths, [ulid])
                 entries.pop(ulid, None)
                 if (paths.outbox / ulid).is_dir():
                     left.append(ulid)
@@ -3614,6 +3617,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
                     if not really_gone(drive, ulid, say):
                         # Same rule as the first check (#152): one listing missing an
                         # id is not proof, and a failed look is not either. It waits.
+                        publish.unverified_if_seen(paths, [ulid])
                         entries.pop(ulid, None)
                         if (paths.outbox / ulid).is_dir():
                             left.append(ulid)

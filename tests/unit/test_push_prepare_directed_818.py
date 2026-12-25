@@ -423,3 +423,269 @@ def test_969_managed_pre_copy_sessions_verdict_unknown_exits_8(env, monkeypatch,
     assert len(calls) == 2, f"應在第二次 _confirmation_look（copy 前）觸發：{calls}"
     assert publish.REFUSED.get(ulid) == "unverified", publish.REFUSED
     assert ulid in store.outbox_ulids(paths)
+
+
+def test_969_unseen_stage_one_sessions_verdict_unknown_exits_2(env, monkeypatch, capsys):
+    """#971: reverse case for #969 stage one — without a seen mark, exit 2 and not marked."""
+    from agora import cli
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    publish.REFUSED.clear()
+    calls: list[str] = []
+
+    def gone_on_stage_one(drive, looked_at):
+        calls.append(looked_at)
+        return store._Look(there=False, files={})
+
+    monkeypatch.setattr(store, "_confirmation_look", gone_on_stage_one)
+    monkeypatch.setattr(store, "_sessions_verdict", lambda drive: "unknown")
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 2, f"預期 exit 2，實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" not in err, err
+    assert len(calls) == 1, f"應在第一次 _confirmation_look（stage one）觸發：{calls}"
+    assert ulid not in publish.REFUSED, publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_969_unseen_pre_copy_sessions_verdict_unknown_exits_2(env, monkeypatch, capsys):
+    """#971: reverse case for #969 pre-copy — without a seen mark, exit 2 and not marked."""
+    from agora import cli
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    publish.REFUSED.clear()
+    real_look = store._confirmation_look
+    calls: list[str] = []
+
+    def gone_on_stage_two(drive, looked_at):
+        calls.append(looked_at)
+        if len(calls) == 2:
+            return store._Look(there=False, files={})
+        return real_look(drive, looked_at)
+
+    monkeypatch.setattr(store, "_confirmation_look", gone_on_stage_two)
+    monkeypatch.setattr(store, "_sessions_verdict", lambda drive: "unknown")
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 2, f"預期 exit 2，實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" not in err, err
+    assert len(calls) == 2, f"應在第二次 _confirmation_look（copy 前）觸發：{calls}"
+    assert ulid not in publish.REFUSED, publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_971_whole_listing_really_gone_false_managed_exits_8(env, monkeypatch, capsys):
+    """#971 (a): whole-listing path where `really_gone` returns False on a managed update
+    (with a seen mark) must call `publish.unverified_if_seen` (exit 8 / agora-lease-unverified)."""
+    from agora import cli, lease
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    seen = lease.seen_path(paths, ulid)
+    seen.parent.mkdir(parents=True, exist_ok=True)
+    seen.write_text("seen\n", encoding="utf-8")
+    publish.REFUSED.clear()
+
+    monkeypatch.setattr(store, "directed_batch", lambda n: False)
+    monkeypatch.setattr(store, "_listing_with_md5", lambda drive: {})
+    monkeypatch.setattr(store, "really_gone", lambda drive, u, say: False)
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 8, f"預期 exit 8（unverified），實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" in err, err
+    assert publish.REFUSED.get(ulid) == "unverified", publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_971_whole_listing_really_gone_false_unseen_exits_2(env, monkeypatch, capsys):
+    """#971 (a): reverse case — without a seen mark, exit 2 and not marked."""
+    from agora import cli
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    publish.REFUSED.clear()
+
+    monkeypatch.setattr(store, "directed_batch", lambda n: False)
+    monkeypatch.setattr(store, "_listing_with_md5", lambda drive: {})
+    monkeypatch.setattr(store, "really_gone", lambda drive, u, say: False)
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 2, f"預期 exit 2，實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" not in err, err
+    assert ulid not in publish.REFUSED, publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_971_whole_listing_stage_two_really_gone_false_managed_exits_8(env, monkeypatch, capsys):
+    """#971: whole-listing stage two `really_gone` False with a seen mark must exit 8."""
+    from agora import cli, lease
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    seen = lease.seen_path(paths, ulid)
+    seen.parent.mkdir(parents=True, exist_ok=True)
+    seen.write_text("seen\n", encoding="utf-8")
+    publish.REFUSED.clear()
+    real_listing = store._listing_with_md5
+    calls: list[int] = []
+
+    def missing_on_second(drive):
+        calls.append(1)
+        if len(calls) == 2:
+            return {}
+        return real_listing(drive)
+
+    monkeypatch.setattr(store, "directed_batch", lambda n: False)
+    monkeypatch.setattr(store, "_listing_with_md5", missing_on_second)
+    monkeypatch.setattr(store, "really_gone", lambda drive, u, say: False)
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 8, f"預期 exit 8（unverified），實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" in err, err
+    assert len(calls) == 2, calls
+    assert publish.REFUSED.get(ulid) == "unverified", publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_971_whole_listing_stage_two_really_gone_false_unseen_exits_2(env, monkeypatch, capsys):
+    """#971: reverse case — whole-listing stage two `really_gone` False without a seen mark exits 2."""
+    from agora import cli
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    publish.REFUSED.clear()
+    real_listing = store._listing_with_md5
+    calls: list[int] = []
+
+    def missing_on_second(drive):
+        calls.append(1)
+        if len(calls) == 2:
+            return {}
+        return real_listing(drive)
+
+    monkeypatch.setattr(store, "directed_batch", lambda n: False)
+    monkeypatch.setattr(store, "_listing_with_md5", missing_on_second)
+    monkeypatch.setattr(store, "really_gone", lambda drive, u, say: False)
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 2, f"預期 exit 2，實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" not in err, err
+    assert len(calls) == 2, calls
+    assert ulid not in publish.REFUSED, publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_971_directed_stage_one_empty_managed_exits_8(env, monkeypatch, capsys):
+    """#971: directed stage one `state == 'empty'` with a seen mark must exit 8."""
+    from agora import cli, lease
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    seen = lease.seen_path(paths, ulid)
+    seen.parent.mkdir(parents=True, exist_ok=True)
+    seen.write_text("seen\n", encoding="utf-8")
+    publish.REFUSED.clear()
+    calls: list[str] = []
+
+    def empty_on_stage_one(drive, looked_at):
+        calls.append(looked_at)
+        return store._Look(there=True, files={})
+
+    monkeypatch.setattr(store, "_confirmation_look", empty_on_stage_one)
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 8, f"預期 exit 8（unverified），實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" in err, err
+    assert len(calls) == 1, calls
+    assert publish.REFUSED.get(ulid) == "unverified", publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_971_directed_stage_one_empty_unseen_exits_2(env, monkeypatch, capsys):
+    """#971: reverse case — directed stage one `state == 'empty'` without a seen mark exits 2."""
+    from agora import cli
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    publish.REFUSED.clear()
+    calls: list[str] = []
+
+    def empty_on_stage_one(drive, looked_at):
+        calls.append(looked_at)
+        return store._Look(there=True, files={})
+
+    monkeypatch.setattr(store, "_confirmation_look", empty_on_stage_one)
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 2, f"預期 exit 2，實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" not in err, err
+    assert len(calls) == 1, calls
+    assert ulid not in publish.REFUSED, publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_971_directed_stage_two_empty_managed_exits_8(env, monkeypatch, capsys):
+    """#971: directed stage two `state == 'empty'` with a seen mark must exit 8."""
+    from agora import cli, lease
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    seen = lease.seen_path(paths, ulid)
+    seen.parent.mkdir(parents=True, exist_ok=True)
+    seen.write_text("seen\n", encoding="utf-8")
+    publish.REFUSED.clear()
+    real_look = store._confirmation_look
+    calls: list[str] = []
+
+    def empty_on_stage_two(drive, looked_at):
+        calls.append(looked_at)
+        if len(calls) == 2:
+            return store._Look(there=True, files={})
+        return real_look(drive, looked_at)
+
+    monkeypatch.setattr(store, "_confirmation_look", empty_on_stage_two)
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 8, f"預期 exit 8（unverified），實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" in err, err
+    assert len(calls) == 2, calls
+    assert publish.REFUSED.get(ulid) == "unverified", publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
+
+
+def test_971_directed_stage_two_empty_unseen_exits_2(env, monkeypatch, capsys):
+    """#971: reverse case — directed stage two `state == 'empty'` without a seen mark exits 2."""
+    from agora import cli
+    paths = store.Paths.from_env()
+    ulid = _confirmed_update(env, paths)
+    publish.REFUSED.clear()
+    real_look = store._confirmation_look
+    calls: list[str] = []
+
+    def empty_on_stage_two(drive, looked_at):
+        calls.append(looked_at)
+        if len(calls) == 2:
+            return store._Look(there=True, files={})
+        return real_look(drive, looked_at)
+
+    monkeypatch.setattr(store, "_confirmation_look", empty_on_stage_two)
+
+    rc = cli.main(["push", "session", f"agora:{ulid}"])
+    err = capsys.readouterr().err
+
+    assert rc == 2, f"預期 exit 2，實際 {rc}；stderr={err}"
+    assert f"agora-lease-unverified agora:{ulid}" not in err, err
+    assert len(calls) == 2, calls
+    assert ulid not in publish.REFUSED, publish.REFUSED
+    assert ulid in store.outbox_ulids(paths)
