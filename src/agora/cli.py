@@ -1724,10 +1724,12 @@ def _claim_rescue_entry(paths: store.Paths, ulid: str) -> str:
     done = paths.outbox / f".done-{ulid}"
     if folder.is_dir():
         try:
-            folder.rename(done)
-        except OSError:
+            with store.session_write_lock(paths, ulid):
+                if folder.is_dir():
+                    folder.rename(done)
+                    return "claimed"
+        except (store.StoreError, OSError):
             return "busy"    # lost the race after seeing it - treat as busy
-        return "claimed"
     return "busy" if done.exists() else "empty"
 
 
@@ -2161,7 +2163,7 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             # at the recheck: the entry may not become visible again before the adopted
             # session is remembered, or the uploader's rescue of X could land a second one
             # first (L-5).
-            store._put_back(paths.outbox / f".done-{old_ulid}", paths.outbox / old_ulid)
+            store._put_back_locked(paths, old_ulid, paths.outbox / f".done-{old_ulid}", paths.outbox / old_ulid)
     return saved, note
 
 
