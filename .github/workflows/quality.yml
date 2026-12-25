@@ -5,7 +5,7 @@ name: Quality
 # other metric values are report only.
 #
 # The uses: line is pinned to a commit SHA so the same inputs keep producing the same
-# numbers. 6b0ddf6346d7162c0c9944c05039744835c1eae9 is MyCodeQuality v0.12.0
+# numbers. 000766267d7fe91094b1fb69a9b4b3e95ec3d889 is MyCodeQuality v0.15.0
 # (workflow_call contract: qmetrics-ref required); to upgrade, change both the uses: ref and qmetrics-ref to the new SHA.
 
 on:
