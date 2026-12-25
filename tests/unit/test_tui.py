@@ -4909,8 +4909,17 @@ def test_the_search_runs_again_after_a_reload_without_reading_the_whole_file():
             await _search(pilot, "獨有的字")
             assert app.cache[hdr["id"]].at == 0, "the reader asked for it: it is all here"
 
+            recounted = asyncio.Event()
+            orig_search = app.run_preview_search
+
+            def wait_search(*args, **kwargs):
+                orig_search(*args, **kwargs)
+                recounted.set()
+
+            app.run_preview_search = wait_search
             app.reload()                          # what an action does when it is done
-            await pilot.pause(0.6)
+            await asyncio.wait_for(recounted.wait(), timeout=5.0)
+            await pilot.pause()
             assert app.cache[hdr["id"]].at, "reload reads the tail again, and no more than that"
             assert _count(app) == "共 1 個  內容已更新", "counted again, with no match on screen"
             assert pane.cursor_location[0] == pane.document.line_count - 1, "the cursor is at the end"
