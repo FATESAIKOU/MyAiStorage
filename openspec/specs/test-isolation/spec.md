@@ -37,7 +37,7 @@ import 任何測試模組或測試 helper 時，如果使用者真實的目錄�
 
 ### Requirement: 單元測試不沿用外層的外部指令與目錄設定
 
-單元測試（沒有 `integration` 標記的測試）MUST 自己決定外部指令與目錄，不沿用外層 shell 的值：`AGORA_OPENCODE_CMD`、`AGORA_CLAUDE_CMD`、`AGORA_AGY_CMD`、`AGORA_RCLONE` MUST 被設成不存在的 `/nonexistent/...`，`AGORA_CLAUDE_PROJECTS` MUST 指到該測試的暫存目錄。整合測試不受此限，照外層設定。（#954）
+單元測試（`request.keywords` 不含 `integration` 的測試）MUST 自己決定外部指令與目錄，不沿用外層 shell 的值：`AGORA_OPENCODE_CMD`、`AGORA_CLAUDE_CMD`、`AGORA_AGY_CMD`、`AGORA_RCLONE`、`MEMRECALL_AGORA_CMD` MUST 被設成不存在的 `/nonexistent/...`，`MEMRECALL_CREDSCAN_CMD` MUST 被清掉（回到預設的 repo 內 `agora.credscan`），`AGORA_CLAUDE_PROJECTS` MUST 指到該測試的暫存目錄。整合測試（`request.keywords` 含 `integration`：有 `integration` 標記，或位在 `tests/integration/` 目錄下）不受此限，照外層設定。（#954、#956）
 
 #### Scenario: 外層 shell 有設這些變數
 - **WHEN** 外層 shell 匯出 `AGORA_RCLONE` 指到真的 rclone，且 unit 測試開始

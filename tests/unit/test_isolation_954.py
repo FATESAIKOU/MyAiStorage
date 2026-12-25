@@ -26,6 +26,8 @@ OUTER = {
     "AGORA_AGY_CMD": "/outer-shell/bin/agy",
     "AGORA_RCLONE": "/outer-shell/bin/rclone",
     "AGORA_CLAUDE_PROJECTS": "/outer-shell/claude/projects",
+    "MEMRECALL_AGORA_CMD": "/outer-shell/bin/agora",
+    "MEMRECALL_CREDSCAN_CMD": "/outer-shell/bin/credscan",
 }
 
 
@@ -47,6 +49,7 @@ CMD_VARS = {
     "AGORA_CLAUDE_CMD": "/nonexistent/claude",
     "AGORA_AGY_CMD": "/nonexistent/agy",
     "AGORA_RCLONE": "/nonexistent/rclone",
+    "MEMRECALL_AGORA_CMD": "/nonexistent/agora",
 }
 
 
@@ -56,8 +59,37 @@ def test_external_command_is_the_nonexistent_stand_in(var):
     assert os.environ.get(var) != OUTER[var]
 
 
+def test_memrecall_credscan_cmd_is_cleared():
+    """#956: MEMRECALL_CREDSCAN_CMD is unset in unit tests so it uses the in-repo default,
+    never an outer shell override."""
+    assert "MEMRECALL_CREDSCAN_CMD" not in os.environ
+    assert os.environ.get("MEMRECALL_CREDSCAN_CMD") != OUTER["MEMRECALL_CREDSCAN_CMD"]
+
+
 def test_claude_projects_folder_is_inside_the_test_directory(tmp_path):
     value = os.environ.get("AGORA_CLAUDE_PROJECTS")
     assert value, "AGORA_CLAUDE_PROJECTS is unset; credscan would fall back to ~/.claude/projects"
     assert value != OUTER["AGORA_CLAUDE_PROJECTS"]
     assert value == str(tmp_path / "claude-projects")
+
+
+def test_integration_keeps_outer_rclone_and_claude_projects(tmp_path, monkeypatch):
+    """#956: with the `integration` marker in request.keywords, isolated_home leaves
+    AGORA_RCLONE and AGORA_CLAUDE_PROJECTS as the outer environment set them."""
+    import types
+    import conftest
+
+    outer_rclone = "/outer-shell/bin/rclone"
+    outer_projects = "/outer-shell/claude/projects"
+    fake_request = types.SimpleNamespace(keywords={"integration"})
+    inner_home = tmp_path / "int"
+    inner_home.mkdir()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("AGORA_RCLONE", outer_rclone)
+        mp.setenv("AGORA_CLAUDE_PROJECTS", outer_projects)
+        fn = getattr(conftest.isolated_home, "_fixture_function", None) or getattr(
+            conftest.isolated_home, "__wrapped__", conftest.isolated_home
+        )
+        fn(inner_home, mp, fake_request)
+        assert os.environ.get("AGORA_RCLONE") == outer_rclone
+        assert os.environ.get("AGORA_CLAUDE_PROJECTS") == outer_projects
