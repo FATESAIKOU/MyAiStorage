@@ -27,6 +27,8 @@ from agora.errors import InputError
 from agora.exit_codes import EXIT_ERROR, EXIT_INPUT
 
 JSON_VERSION = 1                     # C-46: fields are only ever added at the end of an object; a rename or removal bumps it
+STALE_SECONDS_ENV = "AGORA_OUTBOX_STALE_SECONDS"
+STALE_SECONDS_DEFAULT = 3600
 STAGES = ("staged", "uploading", "retry-wait", "lease-refused", "owner-mismatch", "unknown")
 KINDS = ("deadline", "rate-limited", "offline", "lease-conflict", "lease-unverified", "other")
 USAGE = "[agora] 用法：agora outbox status [--json]"
@@ -145,6 +147,56 @@ def _number(value: float) -> float | int:
     return int(value) if value == int(value) else value
 
 
+def stale_threshold(environ=os.environ) -> int:
+    """Positive integer seconds from `AGORA_OUTBOX_STALE_SECONDS`, or 3600 for missing/invalid values."""
+    raw = environ.get(STALE_SECONDS_ENV)
+    if raw is None or re.fullmatch(r"[0-9]+", raw) is None:
+        return STALE_SECONDS_DEFAULT
+    try:
+        val = int(raw)
+    except ValueError:
+        return STALE_SECONDS_DEFAULT
+    return val if val > 0 else STALE_SECONDS_DEFAULT
+
+
+def stale_alert(folders: dict[str, Path], *, now: float, threshold: int) -> dict | None:
+    """Return alert metadata when the oldest waiting outbox entry exceeds `threshold` seconds."""
+    oldest_ulid: str | None = None
+    oldest_since: float | None = None
+    for ulid, folder in folders.items():
+        since = store.outbox_since(folder)
+        if since is None:
+            continue
+        if oldest_since is None or since < oldest_since or (since == oldest_since and ulid < (oldest_ulid or "")):
+            oldest_since = since
+            oldest_ulid = ulid
+    if oldest_ulid is None or oldest_since is None:
+        return None
+    age = now - oldest_since
+    if not (age > threshold):
+        return None
+    return {
+        "oldest_id": f"agora:{oldest_ulid}",
+        "age_seconds": int(age),
+        "threshold_seconds": threshold,
+        "count": len(folders),
+    }
+
+
+def format_stale_marker(alert: dict) -> str:
+    return (
+        f"agora-outbox-stale count={alert['count']} oldest_id={alert['oldest_id']} "
+        f"age_seconds={alert['age_seconds']} threshold_seconds={alert['threshold_seconds']}"
+    )
+
+
+def format_stale_text(alert: dict) -> str:
+    return (
+        f"[agora] 告警：outbox 最舊一筆（{alert['oldest_id']}）已積壓 {alert['age_seconds']} 秒"
+        f"（門檻 {alert['threshold_seconds']} 秒，共 {alert['count']} 筆）"
+    )
+
+
 def _config() -> dict:
     """The settings that decide how long a call may take (C-46); a bad variable is `null`, never an error (D-c)."""
     def seconds(name: str, default: float) -> float | int | None:
@@ -216,6 +268,7 @@ def snapshot(paths, *, wall: Callable[[], float] = time.time,
             "last_attempt_at": row["ts"] if row and _is_stamp(row.get("ts")) else None,
             "staged_at": staged_at,
             "next_retry_at": backoff.utc_stamp(record.writes_at) if stage == "retry-wait" else None})
+    stale = stale_alert(folders, now=now, threshold=stale_threshold(os.environ))
     order = ("outbox", "publish_results", "rate_state", "outbox_errors", "lock_probe")
     return Snapshot({
         "v": JSON_VERSION, "snapshot_at": backoff.utc_stamp(now),
@@ -223,7 +276,8 @@ def snapshot(paths, *, wall: Callable[[], float] = time.time,
         "rate_limit": None if record is None else {
             "next_retry_at": backoff.utc_stamp(record.at("read")), "write_not_before": backoff.utc_stamp(record.writes_at),
             "consecutive": record.consecutive, "scope": record.scope},
-        "config": _config(), "sources": {k: sources[k] for k in order}, "entries": entries}, window_over=not window_open)
+        "config": _config(), "sources": {k: sources[k] for k in order}, "entries": entries,
+        "stale": stale}, window_over=not window_open)
 
 
 def _word(value: object) -> str:
@@ -244,6 +298,8 @@ def render_text(snap: Snapshot) -> str:
             lines.append(f"限流：窗已過（{until}，連續 {count} 次），下次呼叫即可重試")
         else:
             lines.append(f"限流：下次 {until} 連續 {count} 次")
+    if snap.get("stale") is not None:
+        lines.append(format_stale_text(snap["stale"]))
     for e in snap["entries"]:
         error = e["last_error"]
         lines.append(f"{e['id']} stage={e['stage']} kind={_word(error and error['kind'])} "

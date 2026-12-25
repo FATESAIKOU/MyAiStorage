@@ -446,7 +446,7 @@ def test_stage_fsyncs_the_files_it_writes_and_the_folders_around_them(remote, mo
     tmp = paths.outbox / f".tmp-{folder.name}"
     raw_name = store.raw_name(h.agora_of(hdr)["raw"])
     assert {p.name for kind, p in seen if kind == "file" and p.parent == tmp} == \
-        {"session.md", raw_name, store.UPDATE_MARK}, seen
+        {"session.md", raw_name, store.UPDATE_MARK, ".since"}, seen
     assert ("dir", tmp) in seen, "the files, and the names pointing at them, before the swap"
     assert ("dir", paths.outbox) in seen, "and the rename that put them in the outbox"
     assert len(synced) == len(seen), "each of those really reached the disk, not just the call"
@@ -489,7 +489,11 @@ def test_stage_fsyncs_each_written_file_before_the_swap_and_the_outbox_after_it(
     hdr = _header()
     folder = store.stage(paths, hdr, "## user\nCSV\n", source if raw_as_path else source.read_bytes())
     raw_name = store.raw_name(h.agora_of(hdr)["raw"])
-    written = {"raw": (folder / raw_name).stat(), "session.md": (folder / "session.md").stat()}
+    written = {
+        "raw": (folder / raw_name).stat(),
+        "session.md": (folder / "session.md").stat(),
+        ".since": (folder / ".since").stat(),
+    }
     directory, outbox = folder.stat(), paths.outbox.stat()
 
     def synced(info) -> bool:

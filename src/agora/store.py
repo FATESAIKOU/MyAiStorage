@@ -1468,6 +1468,9 @@ def stage(paths: Paths, header: dict, body: str,
     # newest complete one back as the entry, so the version replaced by this call is that
     # one and not the stale `.old-` (design #640 2.4 #1).
     _finish_crashed_swap(paths, ulid, folder, tmp, old)
+    previous_entry = outbox_folders(paths).get(ulid)
+    inherited_since = outbox_since(previous_entry) if previous_entry is not None else None
+    entry_since = inherited_since if inherited_since is not None else now()
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
     try:
@@ -1522,6 +1525,7 @@ def stage(paths: Paths, header: dict, body: str,
             # The base goes with the kind, in one write (#695 C-7): the folder that is
             # about to go in, not the one that is there, and before the swap.
             mark_update(tmp, kind, base, sent_md5=sent)
+        _write_file(tmp / OUTBOX_SINCE_FILE, f"{entry_since}\n".encode("ascii"))
         _fsync_dir(tmp)                    # the files and the names pointing at them
         # Swap in whole, so a crash never leaves an outbox entry without session.md
         # (C4): the old entry is renamed aside, the new one moved in, then the old removed (R6).
@@ -1815,6 +1819,28 @@ def outbox_ulids(paths: Paths, selected: set[str] | None = None) -> set[str]:
     if wanted is not None:
         return {u for u in wanted if (paths.outbox / u).is_dir()}
     return {p.name for p in paths.outbox.iterdir() if p.is_dir() and not p.name.startswith(".")}
+
+
+OUTBOX_SINCE_FILE = ".since"
+
+
+def outbox_since(folder: Path) -> float | None:
+    """Epoch seconds since this entry has continuously waited in the outbox.
+
+    Reads `.since` if it holds a finite float; otherwise falls back to the folder's
+    `st_mtime` (pre-upgrade entries or corrupt marker). Returns `None` if `stat` fails.
+    """
+    try:
+        raw = (folder / OUTBOX_SINCE_FILE).read_text(encoding="ascii").strip()
+        val = float(raw)
+        if math.isfinite(val):
+            return val
+    except (OSError, ValueError, UnicodeError, TypeError):
+        pass
+    try:
+        return folder.stat().st_mtime
+    except OSError:
+        return None
 
 
 def outbox_folders(paths: Paths) -> dict[str, Path]:

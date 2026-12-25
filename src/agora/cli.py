@@ -4392,6 +4392,18 @@ def _main(argv: list[str] | None = None) -> int:
                 print(f"[agora] {line}", file=sys.stderr)
             if waiting := (len(store.outbox_folders(paths)) if args.action == "push" else store.outbox_count(paths)):
                 print(f"[agora] outbox 有 {waiting} 筆未上傳", file=sys.stderr)
+            try:
+                from agora import outbox_status
+                stale = outbox_status.stale_alert(
+                    store.outbox_folders(paths),
+                    now=store.now(),
+                    threshold=outbox_status.stale_threshold(os.environ),
+                )
+            except OSError:
+                stale = None
+            if stale is not None:
+                print(outbox_status.format_stale_marker(stale), file=sys.stderr)
+                print(outbox_status.format_stale_text(stale), file=sys.stderr)
             if queued := store.queued_for_trash(paths):
                 # N10 / design L4: what is still on Drive because a purge failed. Not while
                 # the background is on it - that run says so itself, in upload.log.

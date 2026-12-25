@@ -115,9 +115,9 @@ def test_stage_cuts_the_manifest_in_the_pass_that_stages_the_raw(env):
     assert [s["md5"] for s in segs] == [md5(data[:C]), md5(data[C:2 * C]), md5(data[2 * C:])]
     assert [s["file"] for s in segs] == [
         f"seg-0001-{i:04d}-{s['md5'][:12]}.part" for i, s in enumerate(segs)]
-    # the outbox still holds only session.md and the one whole raw - segments are cut at upload
+    # the outbox still holds only session.md, the one whole raw, and .since - segments are cut at upload
     assert sorted(p.name for p in (paths.outbox / ulid).iterdir()) == sorted(
-        ["session.md", f"raw-{md5(data)[:12]}.json"])
+        ["session.md", f"raw-{md5(data)[:12]}.json", ".since"])
 
 
 @pytest.mark.parametrize("data,sizes", [(b"", [0]), (b"x", [1]), (b"y" * C, [C]),
