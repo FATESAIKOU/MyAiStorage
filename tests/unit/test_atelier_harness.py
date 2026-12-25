@@ -271,6 +271,12 @@ PM_V13_NEW_SENTENCES = (
     '私有 repo、含私人資訊或不確定時，role open 一律帶 `data:"real"`（MAS 這類公開 repo 才用 `public`）；Gateway 不替你判定。',
 )
 PM_V13_KEY_SENTENCES = PM_V12_KEY_SENTENCES + PM_V13_NEW_SENTENCES
+#: `pm` v14／`impl` v7 keep every earlier sentence and add one owner-approved
+#: exception (待決 190＝A): operator steps written in an approved plan.
+PM_V14_NEW_SENTENCES = (
+    '**唯一例外**：本人核准的計畫，寫明由操作員執行的步驟，可以由指定的隊員執行；沒寫到的照樣停下來問。派工 brief 要附題目 id、答覆 id 與計畫位置，隊員開始前自己查得到才做；憑證的值照舊不可看、不可印。',
+)
+PM_V14_KEY_SENTENCES = PM_V13_KEY_SENTENCES + PM_V14_NEW_SENTENCES
 
 #: The T-9 steps of item 7 (pm and pmo v10), in the order they must appear (F-4).
 T9_STEP_MARKERS = ("①", "②", "③", "④", "⑤", "⑥")
@@ -376,6 +382,10 @@ IMPL_V6_NEW_SENTENCES = (
 REV_V6_NEW_SENTENCES = IMPL_V6_NEW_SENTENCES
 IMPL_V6_KEY_SENTENCES = IMPL_V5_KEY_SENTENCES + IMPL_V6_NEW_SENTENCES
 REV_V6_KEY_SENTENCES = REV_V5_KEY_SENTENCES + REV_V6_NEW_SENTENCES
+IMPL_V7_NEW_SENTENCES = (
+    "**唯一例外**：本人核准的計畫，寫明由操作員執行的步驟，可以由指定的隊員執行；沒寫到的照樣停下來問。派工 brief 要附題目 id、答覆 id 與計畫位置，你開始前自己查得到才做；憑證的值照舊不可看、不可印。被安全檢查擋下照舊停。",
+)
+IMPL_V7_KEY_SENTENCES = IMPL_V6_KEY_SENTENCES + IMPL_V7_NEW_SENTENCES
 #: `rev` v7 (#864) keeps every v6 sentence but the v5 skill-loading line: it makes
 #: ponytail-review mandatory and writes its points (the six lean kinds) into the
 #: body. That one v5 line is replaced (see `REPLACED_SENTENCES`), so v7 drops it
@@ -795,6 +805,7 @@ PM_V10_REL = "atelier/worker-team/pm/v10.md"
 PM_V11_REL = "atelier/worker-team/pm/v11.md"
 PM_V12_REL = "atelier/worker-team/pm/v12.md"
 PM_V13_REL = "atelier/worker-team/pm/v13.md"
+PM_V14_REL = "atelier/worker-team/pm/v14.md"
 IMPL_V2_REL = "atelier/worker-team/impl/v2.md"
 REV_V2_REL = "atelier/worker-team/rev/v2.md"
 IMPL_V3_REL = "atelier/worker-team/impl/v3.md"
@@ -804,6 +815,7 @@ REV_V4_REL = "atelier/worker-team/rev/v4.md"
 IMPL_V5_REL = "atelier/worker-team/impl/v5.md"
 REV_V5_REL = "atelier/worker-team/rev/v5.md"
 IMPL_V6_REL = "atelier/worker-team/impl/v6.md"
+IMPL_V7_REL = "atelier/worker-team/impl/v7.md"
 REV_V6_REL = "atelier/worker-team/rev/v6.md"
 REV_V7_REL = "atelier/worker-team/rev/v7.md"
 PMO_V3_REL = "atelier/pmo/pm/v3.md"
@@ -1041,6 +1053,10 @@ def findings_for(path: str, text: str) -> Findings:
         and version_match is not None and int(version_match.group(1)) >= 12
     pm_version_13_or_later = team == "worker-team" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 13
+    pm_version_14_or_later = team == "worker-team" and role == "pm" \
+        and version_match is not None and int(version_match.group(1)) >= 14
+    impl_version_7_or_later = role == "impl" \
+        and version_match is not None and int(version_match.group(1)) >= 7
     pmo_version_4_or_later = team == "pmo" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 4
     # The H4 trigger sentence is version-bound (see its list above): v3 and v4
@@ -1132,6 +1148,8 @@ def findings_for(path: str, text: str) -> Findings:
             (pm_version_11_or_later, PM_V11_NEW_SENTENCES, "v11 起的 worker-team pm"),
             (pm_version_12_or_later, PM_V12_NEW_SENTENCES, "v12 起的 worker-team pm"),
             (pm_version_13_or_later, PM_V13_NEW_SENTENCES, "v13 起的 worker-team pm"),
+            (pm_version_14_or_later, PM_V14_NEW_SENTENCES, "v14 起的 worker-team pm"),
+            (impl_version_7_or_later, IMPL_V7_NEW_SENTENCES, "v7 起的 impl"),
             (pmo_version_4_or_later, PMO_V4_KEY_SENTENCES, "v4 起的 pmo pm"),
             (pmo_version_5, PMO_V5_KEY_SENTENCES, "v5 的 pmo pm"),
             (pmo_version_6_or_later, PMO_V6_KEY_SENTENCES, "v6 起的 pmo pm"),
@@ -1460,6 +1478,8 @@ KEY_SENTENCE_CASES: list[tuple[str, str, str]] = (
     + [(PM_V11_REL, sentence, "關鍵句") for sentence in PM_V11_KEY_SENTENCES]
     + [(PM_V12_REL, sentence, "關鍵句") for sentence in PM_V12_KEY_SENTENCES]
     + [(PM_V13_REL, sentence, "關鍵句") for sentence in PM_V13_KEY_SENTENCES]
+    + [(PM_V14_REL, sentence, "關鍵句") for sentence in PM_V14_KEY_SENTENCES]
+    + [(IMPL_V7_REL, sentence, "關鍵句") for sentence in IMPL_V7_KEY_SENTENCES]
     + [(PMO_V10_REL, sentence, "關鍵句") for sentence in PMO_V10_KEY_SENTENCES]
     + [(PMO_V11_REL, sentence, "關鍵句") for sentence in PMO_V11_NEW_SENTENCES]
     + [(PMO_V8_REL, sentence, "關鍵句") for sentence in PMO_V8_KEY_SENTENCES]
@@ -2474,7 +2494,7 @@ def test_pm_v9_without_a_v8_sentence_is_flagged(sentence):
 
 def test_pm_v12_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "worker-team/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v13.md"
+    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v14.md"
     text = (REPO / PM_V12_REL).read_text(encoding="utf-8")
     assert "id: atelier:worker-team-pm@v12\n" in text
     assert "version: v12\n" in text
@@ -2822,7 +2842,8 @@ def test_the_gated_real_pairs_include_the_known_ones():
     newer = {n for _, n in GATED_REAL_PAIRS}
     assert {PM_V9_REL, PM_V10_REL, PMO_V8_REL, PMO_V10_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
             ARCH_V5_REL, REV_V7_REL, IMPL_V4_REL, REV_V4_REL, IMPL_V5_REL, REV_V5_REL,
-            PM_V13_REL, IMPL_V6_REL, REV_V6_REL} <= newer
+            PM_V13_REL, IMPL_V6_REL, REV_V6_REL,
+            PM_V14_REL, IMPL_V7_REL} <= newer
 
 
 @pytest.mark.parametrize("older,newer", GATED_REAL_PAIRS)
@@ -2922,7 +2943,7 @@ def test_pm_v12_without_a_new_sentence_is_flagged(sentence):
 
 def test_pm_v13_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "worker-team/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v13.md"
+    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v14.md"
     text = (REPO / PM_V13_REL).read_text(encoding="utf-8")
     assert "id: atelier:worker-team-pm@v13\n" in text
     assert "version: v13\n" in text
@@ -3020,3 +3041,25 @@ def test_arch_v4_and_rev_v6_are_not_bound_by_the_new_sentences():
     assert all(s not in rev for s in REV_V7_NEW_SENTENCES)
     assert not findings_for(ARCH_V4_REL, arch).errors
     assert not findings_for(REV_V6_REL, rev).errors
+
+
+# --- pm v14／impl v7：本人核准計畫的操作員步驟例外（待決 190＝A） ----------------
+
+
+@pytest.mark.parametrize("older,rel,sentence", (
+    (PM_V13_REL, PM_V14_REL, PM_V14_NEW_SENTENCES[0]),
+    (IMPL_V6_REL, IMPL_V7_REL, IMPL_V7_NEW_SENTENCES[0]),
+), ids=("pm-v14", "impl-v7"))
+def test_operator_step_exception_is_the_only_body_change(older, rel, sentence):
+    """舊版沒有例外；新版本文拿掉這一句、版號換回去後，與舊版逐字相同。"""
+    old = (REPO / older).read_text(encoding="utf-8")
+    new = (REPO / rel).read_text(encoding="utf-8")
+    assert sentence not in old and new.count(sentence) == 1
+    assert not findings_for(rel, new).errors
+    assert findings_for(rel, new.replace(sentence, "", 1)).errors
+    old_v, new_v = Path(older).stem, Path(rel).stem
+    old_body = old.split("\n---\n", 1)[1]
+    line = next(l for l in new.split("\n") if sentence in l)
+    assert line.lstrip() == f"- {sentence}"
+    new_body = new.split("\n---\n", 1)[1].replace(line + "\n", "", 1)
+    assert new_body.replace(f"（{new_v}）", f"（{old_v}）") == old_body
