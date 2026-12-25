@@ -93,8 +93,8 @@ def test_c17_write_gate_out_of_budget_is_unverified_never_free(world, env):
         lease._look(drive, paths, ulid, None)
     assert info.value.code == "unverified"
     out = lease.gate(drive, paths, [(ulid, None)])
-    assert out[ulid][2] == "unverified" and out[ulid][0] is True
-    assert "free" not in json.dumps(out)
+    assert out[ulid][2].code == "unverified" and out[ulid][0] is True
+    assert "free" not in json.dumps([out[ulid][0], out[ulid][1], out[ulid][2].code])
 
 
 # ---- C-17: search --strict -----------------------------------------------------------------

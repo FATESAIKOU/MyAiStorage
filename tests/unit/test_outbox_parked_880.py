@@ -202,7 +202,7 @@ def test_only_stale_base_is_parked(world, tmp_path, monkeypatch, code):
 
     monkeypatch.setattr(
         lease, "gate",
-        lambda drive, paths, items, errors=None: {u: (True, HEX_A, code) for u, _ in items},
+        lambda drive, paths, items: {u: (True, HEX_A, lease.LeaseError(code)) for u, _ in items},
     )
     publish.REFUSED.clear()
     assert store.upload_batch(store.Drive(a), a) == [ulid]
@@ -622,7 +622,7 @@ def test_parked_gc_on_terminal_and_other_refusal(world, tmp_path, monkeypatch):
     assert u4 in _read_parked_raw(a4)["parked"]
     monkeypatch.setattr(
         lease, "gate",
-        lambda drive, paths, items, errors=None: {u: (True, HEX_A, "occupied") for u, _ in items},
+        lambda drive, paths, items: {u: (True, HEX_A, lease.LeaseError("occupied")) for u, _ in items},
     )
     assert store.upload_batch(store.Drive(a4), a4) == [u4]
     assert _read_parked_raw(a4)["parked"] == {}

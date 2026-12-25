@@ -114,7 +114,8 @@ def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict |
         decided = lease.gate(drive, paths, items)
     except (OSError, ValueError):
         return {ulid: "unverified" for ulid, _ in items}
-    for ulid, (managed, remote, code) in decided.items():
+    for ulid, (managed, remote, refusal) in decided.items():
+        code = None if refusal is None else refusal.code
         if remotes is not None:
             remotes[ulid] = remote
         if code is None and managed and ulid in unpaired:
@@ -180,18 +181,17 @@ def refuse_mirror(drive: store.Drive, paths: store.Paths, ulid: str, mirror_md5:
     """C-6 for a mirror push, plus #800 stale-base / UNKNOWN guard for unmanaged sessions."""
     if override not in (None, OVERWRITE, REVIVE):
         raise ValueError(f"unknown override: {override!r}")
-    errors: dict[str, lease.LeaseError] = {}
     try:
-        managed, remote, code = lease.gate(drive, paths, [(ulid, listed)], errors=errors)[ulid]
+        managed, remote, refusal = lease.gate(drive, paths, [(ulid, listed)])[ulid]
     except (OSError, ValueError):
         REFUSED[ulid] = "unverified"
         raise lease.LeaseError("unverified") from None
-    if code is None and managed and remote is not None and mirror_md5 != remote:
-        code = "unverified"
-    if code is not None:
-        REFUSED[ulid] = code
-        # `from errors.get(ulid)`: a failed look stays the cause, so push can still say offline (#792)
-        raise lease.LeaseError(code) from errors.get(ulid)
+    if refusal is not None:
+        REFUSED[ulid] = refusal.code
+        raise refusal
+    if managed and remote is not None and mirror_md5 != remote:
+        REFUSED[ulid] = "unverified"
+        raise lease.LeaseError("unverified")
     if managed or listed is None or override == OVERWRITE:
         return
 
