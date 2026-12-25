@@ -37,12 +37,12 @@ import 任何測試模組或測試 helper 時，如果使用者真實的目錄�
 
 ### Requirement: 單元測試不沿用外層的外部指令與目錄設定
 
-單元測試（`request.keywords` 不含 `integration` 的測試）MUST 自己決定外部指令與目錄，不沿用外層 shell 的值：`AGORA_OPENCODE_CMD`、`AGORA_CLAUDE_CMD`、`AGORA_AGY_CMD`、`AGORA_RCLONE`、`MEMRECALL_AGORA_CMD` MUST 被設成不存在的 `/nonexistent/...`，`MEMRECALL_CREDSCAN_CMD` MUST 被清掉（回到預設的 repo 內 `agora.credscan`），`AGORA_CLAUDE_PROJECTS` MUST 指到該測試的暫存目錄。整合測試（`request.keywords` 含 `integration`：有 `integration` 標記，或位在 `tests/integration/` 目錄下）不受此限，照外層設定。（#954、#956）
+單元測試（`request.keywords` 不含 `integration` 的測試）MUST 自己決定外部指令與目錄，不沿用外層 shell 的值：`AGORA_OPENCODE_CMD`、`AGORA_CLAUDE_CMD`、`AGORA_AGY_CMD`、`AGORA_RCLONE`、`MEMRECALL_AGORA_CMD` MUST 被設成不存在的 `/nonexistent/...`，`MEMRECALL_CREDSCAN_CMD` MUST 被清掉（回到預設的 repo 內 `agora.credscan`），`MEMRECALL_MAX_SHOW_PER_RUN`、`MEMRECALL_STATE_DIR`、`MEMRECALL_INDEX_SCOPE` MUST 被清掉，`AGORA_CLAUDE_PROJECTS` MUST 指到該測試的暫存目錄。整合測試（`request.keywords` 含 `integration`：有 `integration` 標記，或位在 `tests/integration/` 目錄下）不受此限，照外層設定。（#954、#956、#961、#963）
 
 #### Scenario: 外層 shell 有設這些變數
 - **WHEN** 外層 shell 匯出 `AGORA_RCLONE` 指到真的 rclone，且 unit 測試開始
-- **THEN** `AGORA_RCLONE` 是 `/nonexistent/rclone`；另外五個指令與 `AGORA_CLAUDE_PROJECTS` 同樣不沿用外層值
+- **THEN** `AGORA_RCLONE` 是 `/nonexistent/rclone`；另外五個指令、`MEMRECALL_MAX_SHOW_PER_RUN`、`MEMRECALL_STATE_DIR`、`MEMRECALL_INDEX_SCOPE` 與 `AGORA_CLAUDE_PROJECTS` 同樣不沿用外層值
 
 #### Scenario: CI 乾淨環境
 - **WHEN** 外層沒有這些變數，unit 測試開始
-- **THEN** 同上：六個指令與 `AGORA_CLAUDE_PROJECTS` 都由 `isolated_home` 設好（`MEMRECALL_CREDSCAN_CMD` 清掉），不會退回 PATH 上的 `rclone` 或 `~/.claude/projects`
+- **THEN** 同上：六個指令與 `AGORA_CLAUDE_PROJECTS` 都由 `isolated_home` 設好（`MEMRECALL_CREDSCAN_CMD`、`MEMRECALL_MAX_SHOW_PER_RUN`、`MEMRECALL_STATE_DIR`、`MEMRECALL_INDEX_SCOPE` 清掉），不會退回 PATH 上的 `rclone` 或 `~/.claude/projects`
