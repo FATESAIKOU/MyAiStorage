@@ -829,6 +829,7 @@ def test_sidecar_open_builds_the_agents_post(opener):
         "agent": "claude-code",
         "workdir": WORKDIR,
         "input": "i",
+        "on_state": [],
         "provider": PROVIDER,
         "model": MODEL,
     }
@@ -850,6 +851,7 @@ def test_the_agents_post_omits_provider_and_model_when_absent(opener):
         "agent": "claude-code",
         "workdir": WORKDIR,
         "input": "i",
+        "on_state": [],
     }
 
 
@@ -1034,7 +1036,7 @@ def test_open_legacy_post_json_unchanged(pmo_env, opener, case):
     rc, _, err = run_open(pmo_env, deps, *flags)
     assert (rc, err) == (0, "")
     first_input = (ARCH_FIRST_INPUT_TUI if case == "tui" else ARCH_FIRST_INPUT).format(**ARCH_FIELDS)
-    expected = {"id": TEAM_PM, "agent": "claude-code", "workdir": WORKDIR, "input": first_input}
+    expected = {"id": TEAM_PM, "agent": "claude-code", "workdir": WORKDIR, "input": first_input, "on_state": []}
     if case == "tui":
         expected.update(tui=True, fresh=True)
     if case == "session":
@@ -1065,8 +1067,23 @@ def test_open_n13a_passes_mode_to_builder_and_remains_manual(pmo_env, opener, mo
     rc, _, err = run_open(pmo_env, deps, "--issue", TICKET)
     assert (rc, err) == (0, "")
     expected = {"id": TEAM_PM, "agent": "claude-code", "workdir": WORKDIR,
-                "input": ARCH_FIRST_INPUT.format(**ARCH_FIELDS), "provider": PROVIDER,
-                "model": MODEL, "issue": TICKET}
+                "input": ARCH_FIRST_INPUT.format(**ARCH_FIELDS), "on_state": [],
+                "provider": PROVIDER, "model": MODEL, "issue": TICKET}
     assert seen == [("n13a", expected)]
     assert "role" not in seen[0][1]
     assert opener.requests[0]["data"].decode() == json.dumps(expected)
+
+
+@pytest.mark.parametrize("mode", ["legacy", "n13a"])
+def test_sidecar_open_sends_empty_on_state(opener, mode):
+    """#980: POST /agents always sends on_state: [] in both role_resolve_mode values."""
+    opener.answer = (201, json.dumps(agent_object()).encode())
+    Sidecar(TEAM_SIDECAR).open_agent(
+        agent_id=TEAM_PM,
+        agent="claude-code",
+        workdir=WORKDIR,
+        input="i",
+        role_resolve_mode=mode,
+    )
+    payload = json.loads(opener.requests[0]["data"])
+    assert payload["on_state"] == []

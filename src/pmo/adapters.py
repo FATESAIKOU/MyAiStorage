@@ -469,6 +469,7 @@ class Sidecar:
             "agent": agent,
             "workdir": workdir,
             "input": input,
+            "on_state": [],
         }
         if tui:
             payload["tui"] = True

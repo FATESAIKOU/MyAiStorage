@@ -248,6 +248,7 @@ def test_the_sidecar_fake_records_the_whole_open_request():
         "session": None,
         "fresh": False,
         "agent_args": ("--effort", "high"),
+        "on_state": [],
     }
     assert "subscription" not in payload
 
