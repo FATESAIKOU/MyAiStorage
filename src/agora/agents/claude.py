@@ -425,13 +425,13 @@ def _take_turn(turns: Turns, o: dict, dropped: Counter | None = None) -> None:
     """The `_turns` mapping for one line, kept as the line goes by (P13)."""
     handlers = {"user": _user_lines, "assistant": _assistant_lines}
     otype = o.get("type")
-    if otype in handlers:
+    if isinstance(otype, str) and otype in handlers:
         if _is_noise(o):
             return
         lines = handlers[otype](o)
         if lines is not None:
             turns.append((otype, lines))
-    elif otype in _SILENT_TYPES:
+    elif isinstance(otype, str) and otype in _SILENT_TYPES:
         return
     elif _speaks(o):
         turns.append(("user", [f"[skip {otype}]"]))
@@ -674,13 +674,13 @@ def _turns(objs: list[dict]) -> list[tuple[str, list[str]]]:
     turns: list[tuple[str, list[str]]] = []
     for o in objs:
         otype = o.get("type")
-        if otype in handlers:
+        if isinstance(otype, str) and otype in handlers:
             if _is_noise(o):
                 continue
             lines = handlers[otype](o)
             if lines is not None:
                 turns.append((otype, lines))
-        elif otype in _SILENT_TYPES:
+        elif isinstance(otype, str) and otype in _SILENT_TYPES:
             continue
         elif _speaks(o):
             turns.append(("user", [f"[skip {otype}]"]))

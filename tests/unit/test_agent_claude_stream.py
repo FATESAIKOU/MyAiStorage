@@ -546,13 +546,17 @@ def test_a_broken_line_wins_over_a_non_dict_line(tmp_path):
         C._exported(SID, path, path.parent / "session", label=path.name)
 
 
-def test_an_unhashable_type_fails_like_head(tmp_path):
-    """A dict whose `type` is a list is valid JSON; HEAD's `_turns` hashes it and
-    raises TypeError. The deferred post-parse error must keep that type/text."""
+def test_an_unhashable_type_is_silenced_like_unknown(tmp_path, capsys):
+    """A dict whose `type` is a list is valid JSON; #965 treats non-str top-level
+    types like unknown strings instead of raising TypeError. Streaming (`_exported`)
+    and non-streaming (`_turns`) agree and the drop warning names it `?`."""
     path = tmp_path / "session.jsonl"
     path.write_text('{"type": []}\n', encoding="utf-8")
-    with pytest.raises(TypeError, match="unhashable type: 'list'"):
-        C._exported(SID, path, path.parent / "session", label=path.name)
+    exported, _packed = C._exported(SID, path, path.parent / "session", label=path.name)
+    assert exported.turns == []
+    assert C._turns([{"type": []}]) == exported.turns
+    err = capsys.readouterr().err
+    assert "有 1 行不認得的頂層型別且沒有對話內容，已略過（?×1）" in err
 
 
 def test_a_post_parse_error_waits_for_a_later_syntax_error(tmp_path):
