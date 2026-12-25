@@ -1717,8 +1717,10 @@ def _claim_rescue_entry(paths: store.Paths, ulid: str) -> str:
     rescue that mints without claiming can land a second session while the
     uploader is still mid-rescue, because neither sees the other's work yet.
     Returns "claimed" (`.done-X` is ours now - clean it when done), "busy"
-    (`.done-X` already held: someone is mid-rescue, wait and adopt instead) or
-    "empty" (nothing staged - mint directly).
+    (`.done-X` already held: someone is mid-rescue, wait and adopt instead),
+    "locked" (`session_write_lock` timed out while `outbox/X` is still present
+    and no `.done-X` exists - caller must keep pending and retry later, not
+    mint or delete `outbox/X`), or "empty" (nothing staged - mint directly).
     """
     folder = paths.outbox / ulid
     done = paths.outbox / f".done-{ulid}"
@@ -1728,6 +1730,10 @@ def _claim_rescue_entry(paths: store.Paths, ulid: str) -> str:
                 if folder.is_dir():
                     folder.rename(done)
                     return "claimed"
+        except store.EditLockTimeout:
+            if done.exists():
+                return "busy"
+            return "locked" if folder.is_dir() else "empty"
         except (store.StoreError, OSError):
             return "busy"    # lost the race after seeing it - treat as busy
     return "busy" if done.exists() else "empty"
@@ -2080,6 +2086,8 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             # rescues land side by side while neither sees the other.
             old_ulid = _ulid_of(run.target)
             claim = _claim_rescue_entry(paths, old_ulid)
+            if claim == "locked":
+                raise cas_edit.EditLockTimeout(old_ulid)
             hit = None
             if claim == "busy":
                 hit = _wait_inflight_rescue(paths, record, old_ulid)

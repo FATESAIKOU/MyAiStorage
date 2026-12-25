@@ -48,13 +48,136 @@ def test_claim_rescue_entry_respects_session_write_lock(monkeypatch):
 
     with store.session_write_lock(paths, ulid, timeout=0):
         status = cli._claim_rescue_entry(paths, ulid)
-        assert status == "busy", f"expected 'busy' when lock held, got {status!r}"
+        assert status == "locked", f"expected 'locked' when lock held and outbox/<ulid> still present, got {status!r}"
         assert folder.is_dir(), "_claim_rescue_entry moved outbox/<ulid> while lock was held"
         assert not done.exists(), "_claim_rescue_entry created .done-<ulid> while lock was held"
 
     # Once unlocked, claiming succeeds.
     assert cli._claim_rescue_entry(paths, ulid) == "claimed"
     assert done.is_dir()
+    assert not folder.exists()
+
+
+def test_claim_rescue_entry_rechecks_folder_inside_lock(monkeypatch):
+    # 低-1: if another process renames outbox/X -> .done-X while we wait for the lock,
+    # the re-check inside `session_write_lock` must see it is gone and return "busy".
+    paths = _make_paths(monkeypatch)
+    ulid = h.new_ulid()
+    folder = store.stage(paths, _header(ulid, "v1"), "## user\nv1\n", b'{"v": 1}', update=True)
+    done = paths.outbox / f".done-{ulid}"
+    renamed = []
+
+    @contextlib.contextmanager
+    def race_lock(p, u, timeout=None):
+        folder.rename(done)
+        yield
+
+    orig_rename = Path.rename
+
+    def tracked_rename(self: Path, target):
+        renamed.append((self, target))
+        return orig_rename(self, target)
+
+    monkeypatch.setattr(store, "session_write_lock", race_lock)
+    monkeypatch.setattr(Path, "rename", tracked_rename)
+
+    status = cli._claim_rescue_entry(paths, ulid)
+    assert status == "busy", f"expected 'busy' after concurrent move, got {status!r}"
+    assert len(renamed) == 1, f"expected only the racing move, not a second rename: {renamed}"
+    assert done.is_dir()
+
+
+def test_write_one_keeps_pending_and_outbox_when_claim_lock_busy(monkeypatch):
+    # 中-1: when `_claim_rescue_entry` cannot acquire X's lock and `outbox/X` is still
+    # present, `_write_one` must treat it as `_lock_busy`: keep pending, do not mint a
+    # new session, and do not delete `outbox/X`.
+    paths = _make_paths(monkeypatch)
+    ulid = h.new_ulid()
+    target_id = f"agora:{ulid}"
+    folder = store.stage(paths, _header(ulid, "v1"), "## user\nv1\n", b'{"v": 1}', update=True)
+    done = paths.outbox / f".done-{ulid}"
+
+    record = {
+        "agora_id": target_id,
+        "agent": "opencode",
+        "agent_session_id": "ses_959",
+        "title": "v1",
+    }
+    run = cli._Run(paths=paths, record=record)
+    exported = cli.Exported(session_id="ses_959", raw=b'{"v": 2}', title="v1")
+
+    monkeypatch.setattr(cli, "_write_target", lambda *a, **kw: (target_id, _header(ulid, "v1"), True))
+    monkeypatch.setattr(cli, "_follow", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "_auto_header", lambda *a, **kw: _header(h.new_ulid(), "minted"))
+
+    class DummyAgent:
+        name = "opencode"
+
+        def turns(self, raw):
+            return []
+
+    with store.session_write_lock(paths, ulid, timeout=0):
+        saved, ret_target, _ = cli._write_one(paths, run, exported, DummyAgent(), check_drive=True)
+
+    assert saved is None
+    assert ret_target == target_id
+    assert run.pending_kept is True
+    assert folder.is_dir(), "outbox/X was deleted while X's lock was held"
+    assert not done.exists()
+    assert [p.name for p in paths.outbox.iterdir()] == [ulid], "unexpected new session minted"
+
+
+def test_save_continue_finally_puts_back_under_lock(monkeypatch):
+    # 中-2: `_save_continue`'s `finally` must call `store._put_back_locked`, so if X's
+    # lock is held when putting back, `.done-X` stays in place instead of being moved
+    # back unlocked.
+    paths = _make_paths(monkeypatch)
+    ulid = h.new_ulid()
+    target_id = f"agora:{ulid}"
+    folder = store.stage(paths, _header(ulid, "v1"), "## user\nv1\n", b'{"v": 1}', update=True)
+    done = paths.outbox / f".done-{ulid}"
+
+    record = {
+        "agora_id": target_id,
+        "agent": "opencode",
+        "agent_session_id": "ses_959",
+        "title": "v1",
+    }
+    run = cli._Run(paths=paths, record=record)
+    exported = cli.Exported(session_id="ses_959", raw=b'{"v": 2}', title="v1")
+
+    class DummyAgent:
+        name = "opencode"
+
+        def turns(self, raw):
+            return []
+
+    # Let `_claim_rescue_entry` succeed, then fail inside `_save_continue` so `finally`
+    # tries to put `.done-X` back under lock; fake `session_write_lock` yields for claim
+    # (call 1) and times out for put-back (call 2).
+    monkeypatch.setattr(cli, "_find_rescue", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("stop")))
+    lock_calls = [0]
+
+    @contextlib.contextmanager
+    def claim_ok_putback_busy(p, u, timeout=None):
+        lock_calls[0] += 1
+        if lock_calls[0] == 1:
+            yield
+        else:
+            raise store.EditLockTimeout("busy")
+
+    monkeypatch.setattr(store, "session_write_lock", claim_ok_putback_busy)
+
+    try:
+        cli._save_continue(paths, run, DummyAgent(), exported, target_id=target_id,
+                           hdr=_header(ulid, "v1"), is_new=True)
+    except RuntimeError as e:
+        assert str(e) == "stop"
+    else:
+        raise AssertionError("expected RuntimeError('stop')")
+
+    assert lock_calls[0] == 2, f"expected claim + put-back lock calls, got {lock_calls[0]}"
+    assert done.is_dir(), ".done-X was moved back even though put-back lock timed out"
     assert not folder.exists()
 
 
@@ -126,4 +249,67 @@ def test_rescue_deleted_shares_timeout_budget_across_claim_and_put_back(monkeypa
     assert now[0] <= 1.0, (
         f"_rescue_deleted exceeded shared 1.0s budget: elapsed={now[0]}s, timeouts={waited}"
     )
+    assert done.is_dir()
+
+
+def test_rescue_deleted_claim_lock_uses_remaining_budget(monkeypatch):
+    # 低-2a: claim lock in `_rescue_deleted` must use `end - time.monotonic()`, not raw `timeout`.
+    paths = _make_paths(monkeypatch)
+    ulid = h.new_ulid()
+    folder = store.stage(paths, _header(ulid, "v1"), "## user\nv1\n", b'{"v": 1}', update=True)
+    messages: list[str] = []
+
+    ticks = iter([0.0, 0.4, 0.4])
+    seen_timeouts: list[float] = []
+
+    @contextlib.contextmanager
+    def fake_lock(p, u, timeout=None):
+        seen_timeouts.append(0.0 if timeout is None else timeout)
+        raise store.EditLockTimeout("busy")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(store.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(store, "session_write_lock", fake_lock)
+
+    assert store._rescue_deleted(paths, folder, ulid, messages.append, timeout=1.0) is None
+    assert len(seen_timeouts) == 1
+    assert abs(seen_timeouts[0] - 0.6) < 1e-9, f"expected remaining budget 0.6, got {seen_timeouts}"
+    assert folder.is_dir()
+
+
+def test_rescue_deleted_stage_failure_put_back_uses_remaining_budget(monkeypatch):
+    # 低-2b: stage-failure `_put_back_locked` in `_rescue_deleted` must use remaining budget.
+    paths = _make_paths(monkeypatch)
+    ulid = h.new_ulid()
+    folder = store.stage(paths, _header(ulid, "v1"), "## user\nv1\n", b'{"v": 1}', update=True)
+    done = paths.outbox / f".done-{ulid}"
+    messages: list[str] = []
+
+    now = [0.0]
+    waited: list[float] = []
+    calls = [0]
+
+    @contextlib.contextmanager
+    def fake_lock(p, u, timeout=None):
+        t = 0.0 if timeout is None else timeout
+        calls[0] += 1
+        waited.append(t)
+        if calls[0] == 1:
+            now[0] += 0.6
+            yield
+        else:
+            now[0] += t
+            raise store.EditLockTimeout("busy")
+
+    def failing_stage(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(store, "session_write_lock", fake_lock)
+    monkeypatch.setattr(store, "stage", failing_stage)
+
+    assert store._rescue_deleted(paths, folder, ulid, messages.append, timeout=1.0) is None
+    assert calls[0] == 2
+    assert abs(waited[1] - 0.4) < 1e-9, f"expected remaining budget 0.4 for stage put-back, got {waited}"
+    assert now[0] <= 1.0
     assert done.is_dir()
