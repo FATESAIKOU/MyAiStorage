@@ -1,78 +1,81 @@
 # #973：outbox 最舊一筆積壓過久告警
 
-- **狀態**：設計草案（待審）
+- **狀態**：設計 v2（待審）
 - **對應 issue**：`FATESAIKOU/MyAiStorage#973`（層級 d；P-25：背景上傳卡死無告警）
 - **原則**：只做本 repo 介面與告警輸出；不改租約／上傳／退出碼語意；不新增背景守護行程。
 
-## 1. 「最舊一筆」的年齡從哪裡算
+## 1. 「最舊一筆」的年齡從哪裡算（H-2）
 
 **事實（讀碼）**：
-- `store.outbox_folders(paths)`（`src/agora/store.py:1820-1839`）唯讀列出所有未確認上傳的資料夾：`outbox/<ULID>`、可復原的 `.old-<ULID>`、`.done-<ULID>`、以及 `.tmp-<ULID>`。
-- `outbox_status.snapshot()`（`src/agora/outbox_status.py:207-210`）目前用 `folder.stat().st_mtime` 計算 `staged_at`（註解標明 `inferred: the last time this entry was staged`）。
-- `store.stage()`（`src/agora/store.py:1463-1472`）在同一個 Session 再次 stage 時，會把新版本寫進 `.tmp-<ULID>`，最後透過 rename 取代 `outbox/<ULID>`，舊版移到 `.old-<ULID>`。
+- `store.outbox_folders(paths)`（`src/agora/store.py:1820-1838`）唯讀列出所有未確認上傳的資料夾：`outbox/<ULID>`、可復原的 `.old-<ULID>`、`.done-<ULID>`、`.tmp-<ULID>`。
+- `outbox_status.snapshot()`（`src/agora/outbox_status.py:207-210`）的 `staged_at` 用 `folder.stat().st_mtime`（最後一次 stage）。
+- 週期寫回預設每 5 分鐘 stage 一次（`src/agora/cli.py:80` 的 `SYNC_PERIOD_MINUTES = 5.0`），會替換 `outbox/<ULID>`。若沿用 `st_mtime`，進行中的對話年齡永遠最多約 5 分鐘，上傳卡死時不會告警。
 
-**推論與風險**：
-- **同一 Session 再次 stage**：新的 `outbox/<ULID>` 目錄 `st_mtime` 會變成**最新這次** stage 的時間，若一直有新進度寫入同一個 Session，會把年齡歸零而漏報。
-- **`.done-` / 回收 / rescue / rename**：POSIX 的 `rename()` 本身**不會**改動被移動目錄的 `st_mtime`（只會改父目錄的 `st_mtime`）；但若該目錄被重新建立或寫入檔案，目錄 `st_mtime` 就會更新。
-- **建議**：在 PR-1（最小、單一 PR）**沿用既有 `folder.stat().st_mtime`**（與 `outbox_status.py:208` 的 `staged_at` 一致，不改 outbox 格式、不新增 sidecar 檔）；同時在文件與測試明確記錄限制：**已知限制（同一 Session 持續覆寫 stage 時 `st_mtime` 會歸零）**。若後續實戰發現同一 Session 反覆覆寫造成漏報，再另開單於 `stage()` 保留 `first_staged_at`。
-- **理由**：本單是層級 d（一個 PR 做完），沿用既有 `staged_at` 來源最簡單、零寫入風險、與 `agora outbox status` 完全一致；且 P-25 的情境是「背景上傳卡死」，其他未再被寫入的 Session 其 `st_mtime` 不會歸零。
+**做法：條目自記 `.since`**：
+- `store.py` 新增標記檔 `.since`（內容為 epoch 秒文字）與唯讀函式 `outbox_since(folder) -> float | None`：
+  - `.since` 是有限數字就用它；否則退回 `folder.stat().st_mtime`（相容升級前舊條目或損壞內容）；`stat` 失敗回 `None`。
+- `store.stage()` 在 `_finish_crashed_swap` 之後，從 `outbox_folders(paths).get(ulid)`（含 `.done-`／`.old-`）繼承 `outbox_since`，沒有前一版就用 `store.now()`；在 `_fsync_dir(tmp)`（`src/agora/store.py:1525`）之前 `_write_file` 寫進 `tmp`。
+  - 繼承**不看** `update`（與 `_inherited_sent` 在 `src/agora/store.py:1461` 只在 `update` 時不同，新 Session 的 continue 也要繼承）。
+- 上傳器不改。`outbox status` 的 `staged_at` 語意不變（仍是最後一次 stage）。
+- **定義與已知限制**：年齡為「條目連續待在 outbox 的時間；中途有舊版確認過、新版又排著，也不歸零，清空才歸零」。
 
-## 2. 告警出現在哪
+## 2. 告警出現在哪（M-2、M-3）
 
-**事實（讀碼）**：
-- 一般前景命令在 `src/agora/cli.py:4393-4394` 已經會印：
-  ```python
-  if waiting := (len(store.outbox_folders(paths)) if args.action == "push" else store.outbox_count(paths)):
-      print(f"[agora] outbox 有 {waiting} 筆未上傳", file=sys.stderr)
+**介面**：
+- **一般前景指令**：走到 `src/agora/cli.py:4393-4394` 的指令，超過門檻時在 `stderr` 印：
+  ```text
+  agora-outbox-stale count=<N> oldest_id=agora:<ULID> age_seconds=<INT> threshold_seconds=<INT>
+  [agora] 告警：outbox 最舊一筆（agora:<ULID>）已積壓 <INT> 秒（門檻 <INT> 秒，共 <N> 筆）
   ```
-- `agora outbox status [--json]` 在 `src/agora/outbox_status.py:29` 宣告 `JSON_VERSION = 1`（C-46：物件欄位**只增不刪不改名**），在 `outbox_status.py:271` 印固定 stderr 標記行 `agora-outbox-status ...`。
+- **`agora outbox status --json`**：`JSON_VERSION` 維持 `1`（C-46 只增欄位），頂層末尾新增：
+  ```json
+  "stale": null | {"oldest_id": "agora:<ULID>", "age_seconds": <int>, "threshold_seconds": <int>, "count": <int>}
+  ```
+  鍵一律出現，無告警為 `null`。**`stderr` 不變**，仍只有一行 `agora-outbox-status ...`（`src/agora/outbox_status.py:271`，維持 C-47）。
+- **`agora outbox status`（文字模式）**：`stderr` 不變；`stdout` 在限流行之後、條目行之前至多印一行上述中文告警（條目行維持在尾端；此為 C-47 的補記）。
+- **不進 capabilities**：呼叫端看 `stale` 鍵是否存在即可判斷版本。
 
-**建議**：
-1. **哪些指令**：
-   - 所有走到 `cli.py:4393-4394` 的前景命令（已讀 outbox 數量之處），在最舊一筆年齡超過門檻時，於 `stderr` 多印一行告警標記與說明。
-   - `agora outbox status`（文字與 `--json`）：在 JSON 頂層**新增**選用／可為 `null` 的告警摘要物件，並在 `stderr` 印同一條固定標記行。
-2. **stderr 標記行格式**：
-   - 固定單行、空白分隔 key=value，方便呼叫端 grep／解析（不解析中文）：
-     ```text
-     agora-outbox-stale count=<N> oldest_id=agora:<ULID> age_seconds=<INT> threshold_seconds=<INT>
-     ```
-   - 緊接一行人類可讀說明（`cli.py` 與 `outbox status` 文字模式）：
-     ```text
-     [agora] 告警：outbox 最舊一筆（agora:<ULID>）已積壓 <INT> 秒（門檻 <INT> 秒，共 <N> 筆）
-     ```
-3. **進 `agora outbox status --json`（C-46 只加欄位）**：
-   - 在頂層 `entries` 之後新增 `"stale": null | {"oldest_id": "agora:<ULID>", "age_seconds": <int>, "threshold_seconds": <int>, "count": <int>}`（`v` 維持 `1`）。
-   - 文字模式 `render_text()` 在有 stale 時多印一行相同的中文告警。
-4. **是否進 capabilities**：**不加**（可由 `agora outbox status --json` 的 `stale` 欄位存在與否直接判斷，避免牽動既有 `capabilities` 測試）。
-5. **誰會看到**：本 repo 只提供上述 `stderr` 標記行與 `outbox status --json` 的 `stale` 欄位；sidecar 等其他 repo 若要轉發告警，另行讀取該介面。
+**不會印告警的指令（M-3）**：
+- `cli.py:4393` 之前就早分派或返回的指令不會印：`lease`、`outbox`、`migrate`、`capabilities`、互動模式、`show --local-only`、`show --remote`、參數錯誤。
+- 長時間執行中的 `continue` 只在開頭檢查一次，之後的週期寫回不會再印。
+- 卡住期間沒有新指令就沒有 `stderr` 告警，呼叫端要自行輪詢 `agora outbox status --json`（是否請 sidecar 端另開單由 PM 定）。
 
-## 3. 門檻預設值與環境變數
+## 3. 門檻與計算規則（L-2）
 
-- **環境變數**：`AGORA_OUTBOX_STALE_SECONDS`
-- **預設值**：`3600` 秒（60 分鐘）。
-  - 理由：正常背景上傳／退避窗（`backoff.cap` 預設 300 秒，`upload_total` 預設 900 秒，見 `docs/design-notes/744-backoff-status.md:69-71`）在短暫限流時會自行恢復；60 分鐘遠大於單次退避總預算，能避免短暫抖動誤報，同時足夠早發現卡死。
-- **非法值處理**：與 `outbox_status._config()`（`src/agora/outbox_status.py:148-158`）一致，**不讓指令失敗、不改變退出碼**。
-  - 非數字、`nan`、`inf`、`<= 0`、或無法解析 → 回退預設值 `3600`，並在該次 `outbox status --json` 不報錯（前景也不改退出碼）。
+- **環境變數**：`AGORA_OUTBOX_STALE_SECONDS`，預設 `3600` 秒（`RCLONE_COPY_TIMEOUT = 1800.0`，`src/agora/store.py:48`，預設為單次 copy 逾時的兩倍）。
+- **解析規則**：比照 `README.md:41` 的 `AGORA_SYNC_THROTTLE_SECONDS`，只收**正整數**；空字串、0、負數、非數字等其他值一律退回 `3600`，不多印行、不讓指令失敗。
+- **比較與輸出**：用原始浮點 `now - since > threshold`（負的年齡不算、恰等於不告警）；輸出取整（`int`）。`count` 為 outbox 全部等待筆數。
+- **文件**：`README.md` 補上 `AGORA_OUTBOX_STALE_SECONDS`、標記行與 `stale` 欄位（列入 PR 範圍）。
 
-## 4. 不得誤報／干擾
+## 4. 不排除項目與容錯（H-1、M-1、L-1）
 
-- **哪些 stage 要算**：
-  - `staged`、`retry-wait`、`unknown`：**要算**（實際上都在等上傳；`retry-wait` 若超過 60 分鐘仍未清空，同樣是使用者需要知道的積壓）。
-  - `uploading`：**不算**（目前 `lock_holder == "alive"`，代表上傳器正在工作；避免大檔案或慢上傳誤報）。
-  - `lease-refused`：**不算**（屬租約拒絕／需人工處理的已知停滯，與「背景上傳卡死」不同）。
-  - **簡化原則**：在 `cli.py:4393`（未跑完整 `snapshot()` 時）至少要能直接讀 `outbox_folders` 與 `st_mtime`；若希望兩處判定完全一致，直接抽一個小函式 `stale_alert(paths, *, wall=..., threshold=...)`（讀 `outbox_folders`、排除 `lock_holder == "alive"` 與 `lease-refused`），供 `cli.py` 與 `outbox_status.py` 共用。
-- **退出碼不變**：無論是否觸發 stale 告警，前景命令與 `agora outbox status` 的退出碼一律維持原狀（`0` 或原本的結果碼）。
-- **讀不到時間怎麼辦**：某個資料夾 `stat()` 丟出 `OSError`（例如剛好被上傳完成移走）→ 略過該筆，不炸出例外、不誤報；若全部都讀不到 → 視為無 stale（`None`）。
+- **不排除 `uploading`（H-1）**：`outbox_status.py:199` 只要 `holder == "alive"`，全部條目都會是 `uploading`。排除它會讓卡住的上傳器靜音整個 outbox，漏掉本單主要情境；且 3600 秒已是單次 `rclone copy` 逾時的兩倍。
+- **不排除 `lease-refused`（M-1，PM 裁定）**：資料仍不在 Drive 且停放條目不會自己好，照樣告警；同時免去在前景路徑讀 `publish-results.jsonl`。
+- **純函式共用介面**：
+  - `outbox_status.stale_alert(folders: dict[str, Path], *, now: float, threshold: int) -> dict | None`
+  - `outbox_status.stale_threshold(environ) -> int`
+  - `cli.py` 與 `snapshot()` 各傳自己的 `folders`，時鐘都用 `store.now`。
+- **容錯（L-1）**：`cli.py:4393` 在大 `try` 內，告警碼絕不能讓指令失敗。單筆 `stat()`／讀 `.since` 失敗略過不拋；`outbox_folders` 丟 `OSError` → 不告警、指令照跑、退出碼不變。
 
-## 5. 契約與轉紅測試
+## 5. 架構清單（L-4）
 
-**PR 切分**：目標 **1 個 PR**（改動集中在 `outbox_status.py` 抽 `stale_alert`／擴充 JSON 與 text、`cli.py:4393-4394` 印告警、新增對應單元測試）。
+- **模組切割**：`store.py`（`.since` 寫入與 `outbox_since` 唯讀讀取）→ `outbox_status.py`（`stale_threshold`、`stale_alert`、`stale` JSON 欄位與文字行）→ `cli.py`（前景呼叫與輸出）。
+- **依賴方向**：`cli → outbox_status → store`，`store` 不反向 import。
+- **精簡與重用**：共用 `outbox_folders`、`store.now` 與 `stale_alert` 純函式；不引入鎖探測或結果檔讀取，預計改動約百行內、單一 PR。
+- **被捨棄方案**：
+  - `os.utime` 保留資料夾 mtime：會改掉 `staged_at` 語意，且之後有人在資料夾裡建檔就歸零。
+  - 排除 `uploading`／`lease-refused`：會漏報主要情境且增加耦合。
+- **風險與未決**：`tests/unit/test_outbox_status_744.py` 的 `mk()` 多數不設 mtime、`AGORA_NOW` 固定在 `2027-01-15`，真實 mtime 會觸發告警；本 PR 需同步更新 C-46 鍵清單（加 `stale`）與夾具時間，並跑全套單元測試（L-3）。`docs/architecture/overview.md` 於核准後由架構師更新（同 PR）。
 
-| 編號 | 契約 | 轉紅測試（不靠牆鐘：注入 `wall` 與/或 `os.utime` 設 mtime） |
+## 6. 契約與轉紅測試
+
+| 編號 | 契約 | 轉紅測試（注入 `now` 與/或 `.since`／`os.utime`） |
 |---|---|---|
-| C-973-1 | 超過門檻時，`stale_alert()` 回傳 `oldest_id`、`age_seconds`、`threshold_seconds`、`count`（取最舊一筆）。 | 建立兩筆假 outbox 目錄，用 `os.utime` 設為 `now - 4000` 與 `now - 100`，注入 `wall=lambda: now`，斷言選出 `now - 4000` 那筆且 `age_seconds == 4000`、`count == 2`。 |
-| C-973-2 | 未超過門檻（`age <= threshold`）時，回傳 `None`，不印告警。 | 設 `mtime = now - 3600`（恰等於預設門檻），斷言回 `None`、stderr 不含 `agora-outbox-stale`。 |
-| C-973-3 | `AGORA_OUTBOX_STALE_SECONDS` 可覆寫門檻；非法值（`0`、`-1`、`abc`、`nan`、`inf`）回退預設 `3600` 且不改退出碼。 | `monkeypatch.setenv` 逐格測試合法值 `60` 與上述非法值，斷言退出碼不變、非法值套用 `3600`。 |
-| C-973-4 | `agora outbox status --json` 僅新增頂層 `stale` 欄位（`v` 維持 `1`）；有告警時 stderr 印 `agora-outbox-stale ...` 標記行。 | 跑 `outbox_status.main(["status", "--json"])`，斷言 JSON `v == 1`、`stale` 欄位正確、stderr 含 `agora-outbox-stale`。 |
-| C-973-5 | `uploading`（`lock_holder == "alive"`）與 `lease-refused` 不觸發告警；`stat()` 失敗的資料夾略過不拋例外。 | 假 `proc_locks` 回傳 alive 持有鎖時斷言 `stale is None`；`publish-results.jsonl` 標記 `refused` 時斷言 `stale is None`；monkeypatch `Path.stat` 丟 `OSError` 時斷言不拋例外且回 `None`。 |
-| C-973-6 | 前景命令（`cli.py:4393-4394` 路徑）在積壓超過門檻時印 `agora-outbox-stale ...` 與 `[agora] 告警：...`，且退出碼不變。 | 在隔離目錄造一筆 `mtime = now - 7200` 的假 outbox，執行唯讀前景命令，斷言 stderr 含標記行且 exit code 與無告警時相同。 |
+| C-973-1 | 超過門檻時，`stale_alert()` 回傳 `oldest_id`、`age_seconds`、`threshold_seconds`、`count`（取最舊一筆；`count` 為全部等待筆數）。 | 建立兩筆假 outbox，分別設 `now - 4000` 與 `now - 100`，斷言選出較舊那筆且 `age_seconds == 4000`、`count == 2`。 |
+| C-973-2 | 未超過門檻（`now - since <= threshold`，含恰等於與負年齡）回傳 `None`，不印告警。 | 設 `since = now - 3600` 與 `now + 10`，斷言回 `None`、stderr 不含 `agora-outbox-stale`。 |
+| C-973-3 | `AGORA_OUTBOX_STALE_SECONDS` 只收正整數；空字串、`0`、`-1`、`abc`、`nan`、`inf`、`1.5` 等一律退回 `3600`、不多印行、不改退出碼。 | 逐格測試合法值 `60` 與上述非法值，斷言退出碼不變、非法值套用 `3600`。 |
+| C-973-4 | `agora outbox status --json` 頂層末尾有 `stale`（無告警為 `null`，`v` 維持 `1`）；`stderr` 仍只有一行 `agora-outbox-status`。 | 跑 `outbox_status.main(["status", "--json"])`，斷言 JSON `v == 1`、`stale` 正確、stderr 恰一行且符合 C-47。 |
+| C-973-5 | 鎖 alive 時照樣告警；`lease-refused` 照樣告警；條目列舉後消失（`stat` 失敗）略過不拋；`outbox_folders` 丟 `OSError` 不告警、退出碼不變。 | 假 `proc_locks` alive 與 `publish-results.jsonl` refused 均斷言有告警；模擬 `stat`／`outbox_folders` 丟 `OSError` 斷言不拋例外且退出碼不變。 |
+| C-973-6 | 會走到 `cli.py:4393` 的前景指令（如 `search session --no-sync`）積壓超標時，stderr 印 `agora-outbox-stale ...` 與 `[agora] 告警：...`，退出碼不變。 | 隔離目錄造一筆 `now - 7200` 的假 outbox，執行 `search session --no-sync`，斷言 stderr 含標記行與中文告警且退出碼不變。 |
+| C-973-7 | 同一 ULID 在 `t0` stage、`t0 + 4000` 再 stage，年齡仍從 `t0` 算（含前一版在 `.done-`）；確認上傳清空後再 stage 重新起算。 | 模擬 `stage()` 兩次（含移到 `.done-`），斷言 `.since` 維持 `t0`；刪除後重 stage 斷言 `.since` 更新。 |
+| C-973-8 | 沒有 `.since` 或 `.since` 內容損壞／非有限數字的條目，退回資料夾 `st_mtime`。 | 分別移除 `.since`、寫入 `abc`／`nan`／`inf`，斷言 `outbox_since()` 回傳資料夾 mtime。 |
