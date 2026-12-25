@@ -28,6 +28,9 @@ OUTER = {
     "AGORA_CLAUDE_PROJECTS": "/outer-shell/claude/projects",
     "MEMRECALL_AGORA_CMD": "/outer-shell/bin/agora",
     "MEMRECALL_CREDSCAN_CMD": "/outer-shell/bin/credscan",
+    "MEMRECALL_MAX_SHOW_PER_RUN": "1",
+    "MEMRECALL_STATE_DIR": "/outer-shell/memrecall/state",
+    "MEMRECALL_INDEX_SCOPE": "bogus",
 }
 
 
@@ -66,6 +69,20 @@ def test_memrecall_credscan_cmd_is_cleared():
     assert os.environ.get("MEMRECALL_CREDSCAN_CMD") != OUTER["MEMRECALL_CREDSCAN_CMD"]
 
 
+MEMRECALL_KNOBS = (
+    "MEMRECALL_MAX_SHOW_PER_RUN",
+    "MEMRECALL_STATE_DIR",
+    "MEMRECALL_INDEX_SCOPE",
+)
+
+
+@pytest.mark.parametrize("var", MEMRECALL_KNOBS)
+def test_memrecall_knob_is_cleared(var):
+    """#961: memrecall's other environment knobs are unset in unit tests, never inherited."""
+    assert var not in os.environ
+    assert os.environ.get(var) != OUTER[var]
+
+
 def test_claude_projects_folder_is_inside_the_test_directory(tmp_path):
     value = os.environ.get("AGORA_CLAUDE_PROJECTS")
     assert value, "AGORA_CLAUDE_PROJECTS is unset; credscan would fall back to ~/.claude/projects"
@@ -73,23 +90,32 @@ def test_claude_projects_folder_is_inside_the_test_directory(tmp_path):
     assert value == str(tmp_path / "claude-projects")
 
 
-def test_integration_keeps_outer_rclone_and_claude_projects(tmp_path, monkeypatch):
-    """#956: with the `integration` marker in request.keywords, isolated_home leaves
-    AGORA_RCLONE and AGORA_CLAUDE_PROJECTS as the outer environment set them."""
+INTEGRATION_KEPT = (
+    "AGORA_OPENCODE_CMD",
+    "AGORA_CLAUDE_CMD",
+    "AGORA_AGY_CMD",
+    "AGORA_RCLONE",
+    "MEMRECALL_AGORA_CMD",
+    "MEMRECALL_CREDSCAN_CMD",
+    "AGORA_CLAUDE_PROJECTS",
+)
+
+
+def test_integration_keeps_outer_commands_and_claude_projects(tmp_path):
+    """#956, #961: with the `integration` marker in request.keywords, isolated_home leaves
+    all external command variables and AGORA_CLAUDE_PROJECTS as the outer environment set them."""
     import types
     import conftest
 
-    outer_rclone = "/outer-shell/bin/rclone"
-    outer_projects = "/outer-shell/claude/projects"
     fake_request = types.SimpleNamespace(keywords={"integration"})
     inner_home = tmp_path / "int"
     inner_home.mkdir()
     with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("AGORA_RCLONE", outer_rclone)
-        mp.setenv("AGORA_CLAUDE_PROJECTS", outer_projects)
+        for var in INTEGRATION_KEPT:
+            mp.setenv(var, OUTER[var])
         fn = getattr(conftest.isolated_home, "_fixture_function", None) or getattr(
             conftest.isolated_home, "__wrapped__", conftest.isolated_home
         )
         fn(inner_home, mp, fake_request)
-        assert os.environ.get("AGORA_RCLONE") == outer_rclone
-        assert os.environ.get("AGORA_CLAUDE_PROJECTS") == outer_projects
+        for var in INTEGRATION_KEPT:
+            assert os.environ.get(var) == OUTER[var], f"{var} was overwritten in integration mode"
