@@ -1,7 +1,7 @@
 # #991 `push session --all` 定向查離線回 8／3，README 寫 13
 
 - 工單：MyAiStorage#991。前案：#874（`push --all`）、#797（`publish.OFFLINE`）。
-- 基準：`c854dd20`（含 #996 的 main）。狀態：**已實作**（`a3fe0a77`，待合併）；非作者審查「可以」；J-991-1～4 PM 全照建議。
+- 基準：`c854dd20`（含 #996 的 main）。狀態：**已實作**（`40db4740`，PR #1002）；非作者審查「可以」；J-991-1～4 PM 全照建議。
 - 作者：anthropic/claude-sonnet-5-6（架構師親寫）。非作者審查：Gemini Helium (Low)。
 - 結論：**重現成立**。修程式（`drain.py` 約 2 行），不把 README 改成 8／3。
 
