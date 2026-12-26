@@ -4530,15 +4530,15 @@ class Index:
         paths.cache.mkdir(parents=True, exist_ok=True)
         path = paths.cache / "index.sqlite"
         if path.exists():
-            try:
-                self._connect(path)
-                if self._ready():       # the common case writes nothing: no DDL, no lock
-                    return
-            except sqlite3.DatabaseError as e:
-                if not (_is_corrupt(e) or _is_ioerr(e)):
-                    raise
-                # only a reason to look under the lock; the file is judged (and deleted) there (#872);
-                # an I/O error is just as much "look again there" (#886)
+            with open(paths.cache / "index.lock", "a") as shared:
+                fcntl.flock(shared, fcntl.LOCK_SH)
+                try:
+                    self._connect(path)
+                    if self._ready():
+                        return
+                except sqlite3.DatabaseError as e:
+                    if not (_is_corrupt(e) or _is_ioerr(e)):
+                        raise
                 self._drop_connection()
         # Setting up - and filling a new index from the mirror - is one step under the lock, and
         # `user_version` is written last: a second process either waits here or sees an index

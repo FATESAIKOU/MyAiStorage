@@ -132,6 +132,8 @@ sys(3.45.1)-w2-k7: __init__:4048 _setup:4079 _ready:4125
 
 ## 4. 契約（C-886-n）：全部確定性，hook 固定在**方法層**
 
+#979 起快路徑連線不帶進持鎖段，`_connect` 次數＋1（C-886-2a／2b／2c）。
+
 共同做法（v3）：**`_to_wal` 迴圈只在 `_connect` 層用連線代理斷言**（C-886-2c／2d／5）；`_ready`／`_tx`／`_connect` 用方法層 hook（`monkeypatch.setattr(store.Index, …)`，wrapper 在「第 N 次呼叫」丟錯）。沿用 `tests/unit/test_index_autorebuild_872.py` 的夾具（`world`、`unlinks`、`rebuilds`、`fake_error`、`image`、`opened`、`check_ok`、`make_v1`、`garbage`）。**用 `monkeypatch.setattr(store.Index, "<方法>", wrapper)`，wrapper 在「第 N 次呼叫」丟 `fake_error(sqlite3.OperationalError, <code>, "SQLITE_IOERR…", "disk I/O error")`，其餘走真的實作；不在 SQL 層注入**（H-2 (c)：SQL 層注入的呼叫次數會依牆鐘變）。沒有執行緒競賽、沒有外部負載；**斷言不依牆鐘**（C-886-5 的「BUSY 持續」情形以縮短的 `INDEX_BUSY_MS`〔300 ms〕到期而結束，但斷言只看嘗試次數 > 2，不看時間）；`fcntl.flock` 以包裝器計數或放在固定交錯點（仿 `test_c11_a_winner_that_finished_while_we_waited_is_not_deleted`，`:682`）。IOERR 碼用 `10`（plain）與擴充碼（266 READ、522 SHORT_READ、4618 SHMOPEN）參數化。
 
 | # | 契約（輸入 → 輸出） | 轉紅點 |

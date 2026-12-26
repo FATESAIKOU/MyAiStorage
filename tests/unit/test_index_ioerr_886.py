@@ -180,34 +180,34 @@ def count_and_fail(monkeypatch, name, fail_on):
 
 def test_c2a_ready_under_the_lock_fails_once(world, capsys, monkeypatch, rebuilds, unlinks):
     """C-886-2a: v1 index (so the lock is reached); `_ready` call 2 (first under the lock) raises: success,
-    `_ready` 3 calls, `_connect` 2 (first step + the redo: the redo drops the old connection)."""
+    `_ready` 3 calls, `_connect` 3 (probe, locked setup, and redo on a new connection)."""
     make_v1(world.db)
     spy = count_and_fail(monkeypatch, "_ready", lambda n: n == 2)
     rebuilds.clear()
     capsys.readouterr()
 
     assert opened(world.paths) == world.ulids
-    assert (spy.count("_ready"), spy.count("_connect")) == (3, 2)
+    assert (spy.count("_ready"), spy.count("_connect")) == (3, 3)
     no_damage(capsys, rebuilds, unlinks, rebuilt=[1])
     check_ok(world)
 
 
 def test_c2b_ddl_under_the_lock_fails_once(world, capsys, monkeypatch, rebuilds, unlinks):
-    """C-886-2b: v1 index; the first `_tx` (the DDL) raises: success, `_connect` 2."""
+    """C-886-2b: v1 index; the first `_tx` (the DDL) raises: success, `_connect` 3."""
     make_v1(world.db)
     spy = count_and_fail(monkeypatch, "_tx", lambda n: n == 1)
     rebuilds.clear()
     capsys.readouterr()
 
     assert opened(world.paths) == world.ulids
-    assert spy.count("_connect") == 2
+    assert spy.count("_connect") == 3
     no_damage(capsys, rebuilds, unlinks, rebuilt=[1])
     check_ok(world)
 
 
 def test_c2c_to_wal_fails_once_and_the_redo_keeps_wal_and_shm(world, capsys, monkeypatch, rebuilds, unlinks):
     """C-886-2c: `PRAGMA journal_mode = WAL` raises I/O once (connection proxy): success with exactly 2
-    attempts (one per `_setup`: no loop), `_connect` 2; the redo does not delete the -wal / -shm of a
+    attempts (one per `_setup`: no loop), `_connect` 3; the redo does not delete the -wal / -shm of a
     database that exists."""
     keeper = sqlite3.connect(world.db, isolation_level=None)    # keeps a -wal / -shm beside the file
     keeper.execute("PRAGMA user_version = 1")
@@ -230,7 +230,7 @@ def test_c2c_to_wal_fails_once_and_the_redo_keeps_wal_and_shm(world, capsys, mon
     finally:
         keeper.close()
 
-    assert state["wal"] == 2 and state["connect"] == 2
+    assert state["wal"] == 2 and state["connect"] == 3
     assert removed == []
     no_damage(capsys, rebuilds, unlinks, rebuilt=[1])
     check_ok(world)
