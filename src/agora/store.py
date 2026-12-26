@@ -4446,13 +4446,26 @@ def _index_base(paths: Paths, ulid: str, drive: Drive | None = None) -> tuple:
             db.close()
 
 
-def record_pushed(paths: Paths, ulid: str, expect: str, md5: str, header: dict, body: str,
-                  drive: Drive | None = None) -> bool:
-    """Conditionally update `index.sqlite` after a verified push without flock or rebuild (#800)."""
+def _file_id(path: Path) -> tuple[int, int] | None:
+    """(st_dev, st_ino) for `path`, or None if missing (#999)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _record_once(paths: Paths, ulid: str, expect: str, md5: str, header: dict, body: str,
+                 drive: Drive | None = None) -> bool | None:
+    """One attempt to conditionally update `index.sqlite` without flock or rebuild (#800, #999).
+
+    Returns None when the index file was replaced before COMMIT.
+    """
     if drive is not None:
         drive.check_deadline("索引")
     db_path = paths.cache / "index.sqlite"
-    if not db_path.exists():
+    fid = _file_id(db_path)
+    if fid is None:
         return False
     db = None
     try:
@@ -4493,7 +4506,7 @@ def record_pushed(paths: Paths, ulid: str, expect: str, md5: str, header: dict, 
                 drive.check_deadline("索引")
             db.execute("COMMIT")
             committed = True
-            return True
+            return True if _file_id(db_path) == fid else None
         finally:
             if not committed and db.in_transaction:
                 db.execute("ROLLBACK")
@@ -4505,6 +4518,17 @@ def record_pushed(paths: Paths, ulid: str, expect: str, md5: str, header: dict, 
     finally:
         if db is not None:
             db.close()
+
+
+def record_pushed(paths: Paths, ulid: str, expect: str, md5: str, header: dict, body: str,
+                  drive: Drive | None = None) -> bool:
+    """Conditionally update `index.sqlite` after a verified push without flock or rebuild (#800, #999)."""
+    for _ in range(2):
+        res = _record_once(paths, ulid, expect, md5, header, body, drive=drive)
+        if res is not None:
+            return res
+    warn(f"{ulid} 推送後無法更新索引：索引檔連續被替換，略過")
+    return False
 
 
 def _backup_rejected(paths: Paths, ulid: str, mirror_md5: str, snapshot: bytes) -> tuple[bool, Path | str]:
@@ -4537,6 +4561,9 @@ class Index:
 
     def __init__(self, paths: Paths):
         paths.cache.mkdir(parents=True, exist_ok=True)
+        self._paths = paths
+        self._building = False
+        self._file: tuple[int, int] | None = None
         path = paths.cache / "index.sqlite"
         if path.exists():
             with open(paths.cache / "index.lock", "a") as shared:
@@ -4571,7 +4598,11 @@ class Index:
             if bumped is None:      # another process finished while we waited
                 return
             if bumped:
-                self.rebuild_from_mirror(paths)
+                self._building = True
+                try:
+                    self.rebuild_from_mirror(paths)
+                finally:
+                    self._building = False
             with self._tx():
                 self.db.execute(f"PRAGMA user_version = {INDEX_VERSION}")
 
@@ -4620,6 +4651,7 @@ class Index:
         # Autocommit: a transaction is only what `_tx` opens, so no statement holds a lock by accident.
         # `timeout` is SQLite's busy handler: the one bound on how long a write waits (INDEX_BUSY_MS).
         self.db = sqlite3.connect(path, timeout=INDEX_BUSY_MS / 1000, isolation_level=None)
+        self._file = _file_id(path)
         self.db.execute("PRAGMA synchronous = NORMAL")
 
     def _to_wal(self) -> None:
@@ -4693,13 +4725,23 @@ class Index:
         row = self.db.execute("SELECT md5 FROM sessions WHERE ulid=?", (ulid,)).fetchone()
         return row[0] if row else None
 
+    def _write(self, apply: Callable[[], None]) -> None:
+        path = self._paths.cache / "index.sqlite"
+        for _ in range(2):
+            with self._tx():
+                apply()
+            if self._building or _file_id(path) == self._file:
+                return
+            fresh = Index(self._paths)
+            self.db.close()
+            self.db, self._file = fresh.db, fresh._file
+        raise sqlite3.OperationalError("index file replaced while writing")
+
     def put(self, ulid: str, md5: str, header: dict, body: str) -> None:
-        with self._tx():
-            _write_row(self.db, ulid, md5, header, body)
+        self._write(lambda: _write_row(self.db, ulid, md5, header, body))
 
     def drop(self, ulid: str) -> None:
-        with self._tx():
-            self._delete(ulid)
+        self._write(lambda: self._delete(ulid))
 
     def _delete(self, ulid: str, fts: bool = True) -> None:
         self.db.execute("DELETE FROM sessions WHERE ulid=?", (ulid,))
@@ -4715,15 +4757,13 @@ class Index:
         or an offline machine would declare the whole library deleted on the next start.
         Incremental, so each confirmed session is on disk before the next look starts.
         """
-        with self._tx():
-            self.db.executemany("INSERT OR IGNORE INTO cloud_missing VALUES (?)",
-                                [(ulid,) for ulid in sorted(ulids)])
+        rows = [(ulid,) for ulid in sorted(ulids)]
+        self._write(lambda: self.db.executemany("INSERT OR IGNORE INTO cloud_missing VALUES (?)", rows))
 
     def unmark_missing(self, ulids: Iterable[str]) -> None:
         """Drop markers for sessions a complete listing shows again (or no longer candidates)."""
-        with self._tx():
-            self.db.executemany("DELETE FROM cloud_missing WHERE ulid=?",
-                                [(ulid,) for ulid in sorted(ulids)])
+        rows = [(ulid,) for ulid in sorted(ulids)]
+        self._write(lambda: self.db.executemany("DELETE FROM cloud_missing WHERE ulid=?", rows))
 
     def cloud_has(self, ulid: str) -> bool:
         """Whether Drive still has this session (T1 R6). One we never indexed counts as local."""
