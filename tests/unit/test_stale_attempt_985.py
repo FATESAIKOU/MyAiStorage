@@ -194,7 +194,7 @@ def test_c985_11_flock_failure_two_foreground_searches(world, background, monkey
     real_flock = inflight.fcntl.flock
     state_stat = paths.state.stat()
     def broken(fd, operation):
-        stat = os.fstat(fd)
+        stat = os.fstat(fd if isinstance(fd, int) else fd.fileno())
         if (stat.st_dev, stat.st_ino) == (state_stat.st_dev, state_stat.st_ino):
             raise OSError('injected flock failure')
         return real_flock(fd, operation)
