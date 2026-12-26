@@ -11,7 +11,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, field
 
-from agora import background, cache, outbox_errors, store
+from agora import background, cache, outbox_errors, publish, store
 
 
 @dataclass
@@ -87,5 +87,6 @@ def run(paths: store.Paths, *, deadline) -> Result:
     if hold is not None:
         raise store.RateLimited(hold)
     _, entries = outbox_errors.read(paths.state)
-    offline = any(entries.get(u, {}).get("kind") == "offline" and entries[u]["at"] >= since for u in left)
+    offline = any(u in publish.OFFLINE or
+                  (entries.get(u, {}).get("kind") == "offline" and entries[u]["at"] >= since) for u in left)
     return Result(left, offline, error)

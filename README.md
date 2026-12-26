@@ -219,7 +219,7 @@ agora push session --all    # 把這台機器還沒送到 Drive 的全部推完�
 | 7／8 | 剩下的 id 被租約拒絕，8 優先。**7 要讀 JSON 的 `code`**：`occupied`（別人持有，也可能是身分變數設錯）、`lost`、`stale-base`（別台已改過，要人處理） | `agora-lease-conflict`／`agora-lease-unverified agora:<ULID>` 加 JSON 行 |
 | 11 | 期限用完（等鎖、補存、單次呼叫逾時被吞掉但總期限已過也算） | `agora-deadline push budget_seconds=<N> elapsed_seconds=<N>` |
 | 12 | 限流窗擋下 | `agora-rate-limited push next=<時刻> retry_after_seconds=<N>`（每個行程一行） |
-| 13 | 這次 drain 的上傳批次被記成離線 | 不印 `agora-remote-offline`：`--all` 的離線是整批的事實，沒有每個 id 的 rc；`push <id>` 的離線仍是 exit 2 |
+| 13 | 這次 drain 有剩下的 id 是因為離線（列 Drive、查單一 session、上傳或上傳後確認連不上），租約託管的也算 | 不印 `agora-remote-offline`，也不印 7／8 的租約行：13 排在 7／8 之前；`push <id>` 的離線仍是 exit 2 |
 | 143 | 被 SIGTERM，而且還有剩 | — |
 
 - **11／12 不代表重試一定會好**：分類先看期限與限流，所以 `remaining` 裡可能還有 `.bad`、F1 殘骸這類不會自己變好的項目。重試後若變成 3，就交給人處理。

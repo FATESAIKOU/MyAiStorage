@@ -512,7 +512,7 @@ def test_c797_8_drain_unchanged(world, tmp_path, monkeypatch, capsys, managed):
     monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
     capsys.readouterr()
     code, _, err = _run(capsys, "push", "session", "--all")
-    assert code == (8 if managed else 3), err
+    assert code == 13, err
     assert "agora-remote-offline " not in err
 
 
