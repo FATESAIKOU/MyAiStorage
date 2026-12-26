@@ -272,6 +272,21 @@ def test_c939_2_and_4_oversized_fixed_lines(world, q):
     assert found.hits == () and found.cut == 5
 
 
+def test_c939_4_cli_all_hits_cut(world, q):
+    for n in range(1, 6):
+        world.put(U(n), f"needle {n}\n", tags=("role:r1",))
+    world.put(U(19), "unread\n", tags=("role:r1",), show_exit=1)
+    world.put(U(20), secret(), tags=("role:r1",))
+    world.run()
+    scope = ",".join(f"ulid:{U(n)}" for n in range(1, 41))
+    world.store.set_meta(store.SCOPE_META, scope)
+    out = q("find", "needle", "--max-tokens", "200")
+    data = json.loads(q("find", "needle", "--max-tokens", "200", "--json"))
+    assert out == "\n".join([retrieve.INDEX_INCOMPLETE, SCOPED_LINE, retrieve.scope_line(scope),
+                             retrieve.NOTICE, retrieve.cut_line(5)]) + "\n"
+    assert data["results"] == [] and data["cut"] == 5
+
+
 def test_c939_2_no_hits_fixed_lines_over_budget(world, q):
     world.put(U(19), "unread\n", tags=("role:r1",), show_exit=1)
     world.put(U(20), secret(), tags=("role:r1",))

@@ -65,6 +65,15 @@ def test_c1000_2_over_200_chars_format_and_prefix():
     assert len(",".join(items[:shown_s + 1])) > 200
 
 
+def test_c1000_2_whole_items_filling_exactly_200_chars_are_kept():
+    items = ["role:" + "a" * 95, "role:" + "b" * 94, "role:c"]
+    prefix = ",".join(items[:2])
+    assert len(prefix) == 200
+    match = _TRUNCATED_RE.fullmatch(retrieve.scope_line(",".join(items)))
+    assert match
+    assert match.groups() == (prefix, "3", "2")
+
+
 def test_c1000_3_token_cap_1000_ulids_and_3_long_roles():
     ulids_1000 = ",".join(f"ulid:{U(n)}" for n in range(1, 1001))
     long_roles = ",".join(f"role:{c * 128}" for c in ("a", "b", "c"))
