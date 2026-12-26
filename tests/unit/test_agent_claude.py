@@ -920,13 +920,15 @@ def test_list_sessions_covers_every_project_and_sorts_newest_first(claude_env, t
     lines = (proj / f"{SID}.jsonl").read_text().splitlines()
     older = [json.dumps({**json.loads(l), "timestamp": "2026-09-01T00:00:00.000Z"})
              for l in lines]
-    (other / "44444444-2222-4333-8444-555555555555.jsonl").write_text(
-        "\n".join(older) + "\n", encoding="utf-8")
+    older_path = other / "44444444-2222-4333-8444-555555555555.jsonl"
+    older_path.write_text("\n".join(older) + "\n", encoding="utf-8")
+    os.utime(older_path, (1_000_000_000, 1_000_000_000))
+    os.utime(proj / f"{SID}.jsonl", (1_000_000_100, 1_000_000_100))
     listed = C.ADAPTER.list_sessions()
     assert {i.session_id for i in listed} == {SID, "44444444-2222-4333-8444-555555555555"}
     stamps = [i.updated_at for i in listed]
     assert stamps == sorted(stamps, reverse=True)      # newest first
-    assert listed[0].session_id == SID                  # this one was written last
+    assert listed[0].session_id == SID                  # this one has the newer mtime
 
 
 def test_list_sessions_falls_back_to_the_file_time(claude_env):
