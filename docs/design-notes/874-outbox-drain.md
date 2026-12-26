@@ -220,6 +220,8 @@ agora push session --all
 - **11／12 不代表重試一定會好**（低-7）：分類先看期限與限流，所以 `remaining` 裡可能還有 `.bad`、F1 殘骸這類重試也不會消失的項目。README 要寫明：重試之後如果變成 3，就交給人處理。
 - 為什麼 13 不印 marker：`push <id>` 是逐個 id 判定離線，能帶 rc；`--all` 的離線是整批層級的事實（`outbox-errors.json`），沒有每個 id 的 rc。MLP 指名要 13，所以 `--all` 回 13；`push <id>` 仍然回 2，不變。
 
+  #991 修訂：離線來源為 `outbox-errors.json` 加 `publish.OFFLINE`。
+
 ### 3.4 capabilities
 
 - `capabilities_payload()["cli"]["push_all_flag"] = True`，`capabilities.version` 升到 19。合併時如果已經有別的 PR 升過，就取下一號。MLP 應該以這個欄位存不存在來判斷，不要比對 version。

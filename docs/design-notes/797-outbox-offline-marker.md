@@ -91,6 +91,8 @@ SOLID：S 符合（`publish` 本來就放這次行程的發布判定）；O 符�
 | C-797-7 | 同一行程兩次 push：第一次離線，第二次因非離線原因留在 outbox → 第二次沒有該行 | `test_c797_7_offline_note_does_not_leak`（護欄：拿掉 `upload_batch` 的 `clear()` 轉紅） |
 | C-797-8 | `push session --all` 查詢離線 → 無該行；exit 8／3 同現況 | `test_c797_8_drain_unchanged`（護欄） |
 
+#991 起 C-797-8 的 exit 為 13。
+
 **晚到 ID 的第二輪**（`push session agora:U agora:V`，沒看過租約；包住 `store.push_outbox`，第一輪 `lsjson` 離線，返回前 `_edit_here(V)` 使 V 晚到，再改故障設定）：
 
 | # | 第二輪 → 輸出 | 轉紅測試 |
