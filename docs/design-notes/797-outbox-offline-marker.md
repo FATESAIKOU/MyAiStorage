@@ -110,7 +110,7 @@ SOLID：S 符合（`publish` 本來就放這次行程的發布判定）；O 符�
 | C-797-9f | copy `session.md`（3912） | `_copy_batch` 只在檔案清單是 `session.md` 時丟出 | `test_c797_9f_copy_session` |
 | C-797-9g | 第一段整庫列表（3421；C-797-6 走得到，但 `__cause__` 會遮住旁表） | `DIRECTED_BATCH_MAX=0`，只讓第 1 次 `_listing_with_md5` 回該 error | `test_c797_9g_stage_one_listing` |
 
-呼叫次序以探針在現況上確認過（單筆更新：`_confirmation_look` 依序在 3361、3490、3937；整庫分支 `_listing_with_md5` 依序在 3419、3581、3952、`cache.py:394`）。上述測試尚未實作，未驗證轉紅。
+呼叫次序以探針在現況上確認過（單筆更新：`_confirmation_look` 依序在 3361、3490、3937；整庫分支 `_listing_with_md5` 依序在 3419、3581、3952、`cache.py:394`）。測試已實作於 `tests/unit/test_push_stderr_792.py`；逐一拿掉各登記點、gate 與每輪清表，都有測試轉紅（head c92d0c5）。
 
 測試策略：單元層，沿用 `test_lease_exit_695` 的假 rclone；驗收門檻由 PM 定。動到 `store.py`，實作者推之前跑全部單元測試。
 
