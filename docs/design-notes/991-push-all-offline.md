@@ -1,11 +1,11 @@
 # #991 `push session --all` 定向查離線回 8／3，README 寫 13
 
 - 工單：MyAiStorage#991。前案：#874（`push --all`）、#797（`publish.OFFLINE`）。
-- 基準：`c854dd20`（含 #996 的 main）。狀態：**設計，未實作**。
-- 作者：anthropic/claude-sonnet-5-6（架構師親寫）。需非作者審查。
+- 基準：`c854dd20`（含 #996 的 main）。狀態：**已實作**（`a3fe0a77`，待合併）；非作者審查「可以」；J-991-1～4 PM 全照建議。
+- 作者：anthropic/claude-sonnet-5-6（架構師親寫）。非作者審查：Gemini Helium (Low)。
 - 結論：**重現成立**。修程式（`drain.py` 約 2 行），不把 README 改成 8／3。
 
-## 0. 判斷點（作者提議、PM 未指示）
+## 0. 判斷點（作者提議；PM 已全照建議裁定）
 
 | 編號 | 內容 | 建議 | 決定者 |
 |---|---|---|---|
@@ -100,7 +100,7 @@ offline = any(u in publish.OFFLINE
 | C-991-5 | 非離線失敗 → unmanaged 3、managed 8 | 護欄 |
 | C-991-6 | 只有租約占用、沒有離線 → 7 帶 marker | 護欄（既有 C-874-7） |
 | C-991-7 | outbox 空、只有垃圾桶佇列離線 → 3 | 護欄 |
-| C-991-8 | 一筆被占用＋另一筆定向查離線 → 13，兩筆都留著，stderr 無 `agora-lease-conflict` | 紅（7）；依 J-991-2 |
+| C-991-8 | 一筆被占用＋另一筆定向查離線 → 13，兩筆都留著，stderr 沒有以 `agora-lease-conflict ` 開頭的行（`[agora] …` 診斷行照舊） | 紅（7）；依 J-991-2 |
 | C-991-9 | `publish.note_offline` 換成 no-op、新條目全部離線 → 仍是 13 | 護欄（擋「只看 `OFFLINE`」） |
 
 ## 10. 測試策略與文件
