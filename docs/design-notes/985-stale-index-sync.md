@@ -1,160 +1,147 @@
-# 985：索引過舊後，帶期限的前景同步永遠補不完
+# 985：索引過舊後，前景同步永遠補不完
 
-狀態：設計 v2（作者模式，架構師親寫）。v1 經非作者審查（高 3、中 4）與 PMO 兩個條件後改版，逐條回應見 §8。修訂 #870（D-870-1）的同步策略。以 origin/main `fb4d90f7` 讀碼。
+狀態：設計 v3（作者模式，架構師親寫）。v2 複審「要修」後，PM 裁定收窄：只改一般 `search`。修訂 #870（D-870-1）。以 `fb4d90f7` 讀碼（到 `673e5132` 為止 `src/agora` 沒變）。
 
 ## 0. 結論
 
-1. 過舊（距 `last-sync` > 3600 s）時，兩個觸發點把一輪同步交給 #870 既有的分離背景行程（期限 900 s）：
-   - **A（帶期限的讀取）**：`store.sync` 的整輪超過期限 → 放掉 `inflight` 之後起背景行程，原例外照丟、不多印字。
-   - **B（一般 `search`）**：過舊時仍先前景同步；**過舊後已有一輪沒跑完**（被砍、逾時、離線）→ 改起背景行程、用本機索引回答並印年齡。
-2. 一個計數檔 `<state>/stale-rounds`：過舊時每開始一輪加一，任何一輪完成就刪掉。B 用它判斷，一般 `search` 在它 ≥ 2 時印警告（PMO 條件 2）。
-3. 完成判準（PM 裁定）：**只保證「能在背景 900 s 內、且每次 rclone 呼叫在其上限內完成」的那一輪**。超出的是已知限制，靠上面的警告看得到；不做跨輪進度機制。
-4. 其他指令的資料來源、輸出、結束碼、期限不變（§3.4）。
-5. `src/` 約 +45／−10 行（`store.py`、`sync_child.py`）；`cli.py`、`inflight.py` 不改；單一 PR。
+1. 只改 `store.sync_or_defer`（一般 `search` 專用）。過舊（距 `last-sync` > 3600 s）時，仍先前景同步一次；**那一次沒跑完**（被砍、出錯、離線、限流），之後的一般 `search` 用本機索引回答、印年齡，改起 #870 既有的分離背景同步（期限 900 s）。
+2. 紀錄只有一個檔 `<state>/stale-attempt`，內容是嘗試當下的 `last-sync`。內容仍等於現在的 `last-sync`＝沒跑完。沒有計數、不必清除。
+3. **v2 的 A（帶期限的讀取逾時後起背景行程）整個拿掉。** 它讓 `strict`、`show`、`delete` 多一個會持鎖的子行程，也就改了它們的副作用；拿掉後 `store.sync`、`_sync_round`、`sync_child.py`、上傳器、簽名與既有守門測試全部不動。
+4. **代價（要 PM 知道）**：工單判準 (a)「之後不再永遠卡住」只在有人跑一般 `search` 時成立。只跑 `show`／`search --strict` 的呼叫端行為與現況完全相同，逾時後不會有人接手，也看不到警告。
+5. 完成判準（PM 裁定）：只保證背景 900 s 內、且每次 rclone 呼叫在上限內能完成的輪次。
+6. `src/` 約 +30／−5 行，一個檔，單一 PR。
 
 ## 1. 現況（讀碼）
 
-| 讀取 | 同步 | 期限 | 過舊時的結果 |
+| 讀取 | 同步 | 期限 | 過舊時 |
 |---|---|---|---|
-| `search --strict`、`delete`、CAS `edit`、寫回的 `_write_target` | `store.sync`（不節流） | 有 | 整輪超過 → 失敗，`last-sync` 不動，沒有人接手 |
-| `show`（`_sync_for`） | `store.sync(throttle=True)` | 60 s | 整輪超過 → 有本機版就顯示本機版（exit 0），沒有人接手 |
-| 一般 `search` | `sync_or_defer` | 無 | 超過 3600 s 就在前景跑完整輪；呼叫端自己的逾時把它砍掉就什麼都不留（工單推論） |
+| 一般 `search` | `sync_or_defer` | 無 | 超過 3600 s 就在前景跑完整輪；呼叫端自己的逾時砍掉它就什麼都不留（工單推論） |
+| `show`、`search --strict`、`delete`、CAS `edit`、寫回 | `store.sync` | 有（`show --no-sync` 沒有） | 整輪超過期限則 `last-sync` 不動。本單不改 |
 
 工單實測：停約 55 小時後，一輪 436 s（一台）、51 s（另一台）。本文沒有重新量真 Drive。
 
-## 2. 介面與模組切割
+## 2. 模組切割、介面、依賴方向
 
-沒有公開指令、旗標、環境變數或結束碼的改動。
+只改 `store.py`：`sync_or_defer` 加兩個私有小函式。沒有公開指令、旗標、環境變數、函式簽名或結束碼定義的改動；不新增鎖、不新增依賴邊（`cli → store → inflight`、`sync_child → store` 照舊）。
 
-| 模組 | 改動 |
+| 函式 | 內容 |
 |---|---|
-| `store.sync` | 新關鍵字參數 `background: bool = False`（只有背景行程傳 True）；過舊時開始前把 `stale-rounds` 加一；帶期限的過舊讀取不讓路（§3.3）；`with inflight.hold` **之外**接 `DeadlineExceeded`：過舊、非 `background`、`AGORA_SYNC` 不是 `inline` → `_start_background_sync`，然後 `raise` |
-| `store._sync_round` | 寫完 `last-sync` 之後刪 `stale-rounds` |
-| `store._stale_rounds(paths) -> int` | 讀計數；沒有、讀不到、不是整數 → 0 |
-| `store._start_background_sync(paths) -> "recent" \| "started" \| "failed"` | 由 `sync_or_defer` 尾段抽出：`bg-sync-attempt` 60 s 內不重起，否則 `_spawn_background_sync` |
-| `store.sync_or_defer` | 見 §3.2 |
-| `sync_child.py` | `--background`：`store.sync(..., throttle=True, kick=False, background=True)`，其餘不變；不帶旗標（互動介面用的）行為不變 |
-
-依賴方向與 origin/main 相同（`cli → store → inflight`、`sync_child → store`）。不新增鎖、不新增依賴邊。
+| `_stale_attempt_unfinished(paths) -> bool` | `stale-attempt` 與 `last-sync` 的位元組相同。任一讀不到 → False。不解析內容 |
+| `_note_stale_attempt(paths, say)` | 把 `last-sync` 的位元組寫進 `stale-attempt`；`OSError` 印「寫不進同步紀錄…」後照常往下 |
+| `sync_or_defer` | §3 |
 
 ## 3. 行為
 
-過舊＝`sync_age` 有值且**嚴格大於** `BACKGROUND_MAX_AGE_S`。從未同步（沒有年齡）與時戳在未來（年齡為負）都不算過舊：行為與現況相同。
-
-### 3.1 A 與背景行程
-
-- 放在 `store.sync`：`show` 自己吞掉逾時，放在 CLI 最外層看不到。
-- 放在 `with` 之外：子行程起來時父行程已放掉 `inflight`。
-- 子行程沿用 #870 的讓路（`throttle=True`）：`inflight` 被持有或未到期就結束、不碰 Drive。**單一實例就是既有的 `inflight`**。起得出子行程表示 `bg-sync-attempt` 寫得進狀態目錄，所以鎖目錄存在。
-- 子行程 `kick=False`（PM 裁定）：不啟動上傳器，`delete` 逾時後不會因救援而送出待刪版本。`background=True`：自己逾時不再起下一個。
-- 突發上限：`bg-sync-attempt` 的判讀與寫入不是原子的，N 個同時逾時的呼叫最多起 N 個子行程；拿不到 `inflight` 的立即結束（0 次 rclone）。
-
-### 3.2 B：一般 `search`
+過舊＝`sync_age` 有值且嚴格大於 `BACKGROUND_MAX_AGE_S`。
 
 ```
-未到期或 AGORA_SYNC=inline                  → 照舊
-從未同步、索引空、或（過舊且 stale-rounds=0） → 照舊前景
-其餘（未過舊；或過舊且 stale-rounds≥1）       → index_pending，然後：
-    過舊且 stale-rounds≥2 → 印警告
-    inflight 忙          → #873 那行（過舊時句尾加「（上次同步在 N 分鐘前）」）
-    否則先 kick_uploader（子行程不再做這件事），再 _start_background_sync：
-        failed  → 退回前景（C-870-17）
-        started → #870 那行「到期的同步改在背景進行…（上次同步在 N 分鐘前）」
-        recent  → 過舊時印「這次用本機索引（上次同步在 N 分鐘前）」；未過舊照舊不印
+未到期或 AGORA_SYNC=inline            → 照舊
+沒有年齡（從未同步、壞值）或索引空      → 照舊前景
+過舊、inflight 沒人持有、還沒試過這個 last-sync
+                                      → 寫 stale-attempt，照舊前景
+其餘：index_pending，然後
+  inflight 忙      → #873 那行（過舊時句尾加年齡）
+  60 s 內剛起過    → 過舊時印「這次用本機索引（上次同步在 N 分鐘前）」
+  否則             → 過舊時先印警告；起背景行程
+                       起不出 → 退回前景（C-870-17）
+                       起出了 → 過舊「已嘗試在背景啟動同步，這次先用本機索引（…）」
+                                未過舊＝#870 原句
 ```
 
-- 只有 `started` 那行宣稱背景在跑；忙、剛試過、起失敗都不宣稱。
-- 警告句：`[agora] 同步已啟動 N 次都沒有跑完；要在前景跑完整輪：AGORA_SYNC=inline agora search session`。N 可能含正在跑的那一次，所以寫「沒有跑完」而不是「失敗」。開頭不是 `[agora] 本機索引`（#611 C-4）。
-- 為何用計數而不是比兩個時戳：不受同秒、時鐘回撥影響；只在真的開始一輪時寫（讓路的不算）。併行時，較早完成的一輪可能刪掉較晚那輪的紀錄：下次過舊多做一次前景，即現況。計數的讀改寫不是原子的，併發時可能少算。
-- 讀寫刪 `stale-rounds` 的 `OSError` 全部吞掉：寫不進去就等於現況。
+警告句：`[agora] 先前的同步沒有跑完，索引還是舊的；要在前景跑完整輪：AGORA_SYNC=inline agora search session`。開頭不是 `[agora] 本機索引`（#611 C-4）。
 
-### 3.3 帶期限的過舊讀取不讓路
+### 3.1 什麼時候一定會有一輪跑起來
 
-有了背景行程，之後的 `show` 會遇到它持著 `inflight`；照 #873 讓路的話，`show` 會**因本單**改成直接拿舊索引回答。所以 `throttle and busy` 多一個例外：過舊、有期限、非 `background` → 照跑自己那一輪（逾時才顯示本機版，訊息照舊）。一般 `search` 的前景、互動介面的子行程沒有期限，照舊讓路；索引未過舊時照舊讓路。
+前提：`stale-attempt` 等於 `last-sync`（已失敗過一次）。**任何一次一般 `search`，只要當下沒人持 `inflight`、且距上次起子行程滿 60 s，就起一個背景行程；它拿得到鎖、且該輪在上限內跑得完，`last-sync` 就前進。**
 
-### 3.4 只影響一般 `search`（PMO 條件 1）
+- 一般 `search` 在這個狀態下自己不再開前景輪，所以不會自己擋住自己。
+- 看到忙時不起行程、不碰 `bg-sync-attempt`，不吃掉 60 s 的窗。
+- 父行程探完鎖、子行程取鎖前被別人搶走：子行程照舊讓路結束；滿 60 s 後的下一次 `search` 再試。沒有自動重試鏈。
+- **反例（保證不成立）**：別的指令（`show`、`--strict`、寫回…）的輪次彼此重疊，蓋住每一次一般 `search` 的時刻。已知限制。
 
-| 指令 | 讀取來源 | 本單的改動 | 依據 |
-|---|---|---|---|
-| 一般 `search` | `sync_or_defer` | B：可能用本機索引回答，一定印年齡 | `cmd_search` 是 `sync_or_defer` 唯一呼叫端 |
-| `search --strict` | `store.sync(strict=True)` | 只多 A；失敗照舊，不退回本機 | `cmd_search` 的 `args.strict` 分支 |
-| `search --no-sync`（recall 的列表） | `store.Index`，不呼叫 `sync` | 無 | 同上；`memrecall/agora_cli.py` 的 `LIST_ARGS` |
-| `show --local-only`（recall 的讀取） | 只讀 mirror 的 `session.md` | 無 | `cmd_show_local_only` |
-| `show --remote` | 直接向 Drive 問該 session | 無 | `show_remote.cmd_show_remote` |
-| `show` | `store.sync(throttle=True)` | A、§3.3；資料來源與現況相同 | `_sync_for` |
-| `show --no-sync`（名為不同步、實際仍同步，且沒有期限） | 同上 | **有一處不同**：背景行程持 `inflight` 時照 #873 讓路，印「另一個 agora…」後顯示本機版（現況是自己跑一輪）。不擴大例外：呼叫端本來就要求不同步，而且有明示那行 | `_main` 對它不設期限 |
-| `push`（含 `--all`）、`pull` | 不呼叫 `store.sync` | 無 | `_drain`／`drain.run`、`_pull_or_push` |
-| `delete`、CAS `edit`、寫回 `_write_target` | `store.sync` | 只多 A | `_delete_sync` 等 |
+### 3.2 看得到（PMO 條件 2）
+
+- 觀測入口就是一般 `search`。每次**要再起一輪**而上一輪沒跑完時印警告；連續失敗時每個 60 s 窗最多一次。忙、剛起過的那幾次只印年齡。
+- 沒有計數，併行寫入是同一份內容，不會少算或互刪。讀到寫一半的檔 → 不相等 → 多做一次前景（即現況）。
+- 紀錄內容壞掉：不解析，下一次覆寫。紀錄寫不進：每次過舊的 `search` 印「寫不進同步紀錄，這輪沒跑完的話之後不會提醒：…」並照現況走前景；前景的錯誤與結束碼照原樣。
+- `missing` 確認階段的限流／逾時照舊被 `_confirm_missing` 吞掉、`last-sync` 照寫：**算跑完**，沒確認到的下一輪再做。
+- 列表失敗（非 strict 回本機索引、不寫 `last-sync`）：算沒跑完。
+
+### 3.3 其他指令（PM 裁定、PMO 條件 1）
+
+| 指令 | 本單 |
+|---|---|
+| `search --strict`、`show`（含 `--no-sync`）、`delete`、CAS `edit`、寫回 | 程式路徑與寫的檔不變 |
+| `search --no-sync`、`show --local-only`（recall 只用這兩個）、`show --remote`、`push`、`pull` | 不變 |
+
+背景輪持 `inflight` 時，`show` 照既有 busy 語意用本機索引並印「另一個 agora 正在列 Drive」（不認得的 id 仍會再跑一輪）。今天一般 `search` 的同步（前景或背景）就已如此，種類沒有新增；差別是失敗過後，背景輪最長多佔 900 s。其他會寫的指令不節流，不受持鎖影響。
+
+`inflight` 為 `absent`（開不了目錄或沒有 `flock`）：視為沒人持有，子行程也不讓路；最多每 60 s 起一個、每個最長 900 s，可能並存多個。與 #870 現況相同。
+
+### 3.4 一般 `search` 改變了什麼（相對現況）
+
+- 過舊且前景失敗過：改回本機結果、exit 0。包含原本會失敗的情況（如限流）：原因只在第一次前景看得到，之後要照警告句在前景跑才看得到。
+- 同狀態下，上傳器由背景子行程在它的那一輪啟動（啟動的程式位置不動）；忙或 60 s 內的那幾次 `search` 不啟動。
+- 過舊、別人正在列時的 #873 那行多了年齡。
 
 ## 4. SOLID 與層級
 
-- S：何時補同步、幾輪沒跑完在 `store`；單一實例仍是 `inflight`；起行程仍是一個 helper。
-- O：`sync` 加一個有預設值的關鍵字參數，前景呼叫端不改。
-- L：`sync` 的回傳與例外不變。I：沒有新協定。D：依賴方向不變。
-- 不符合：`sync` 多了「失敗時起行程」的副作用與一個只給子行程用的參數。理由：它是唯一看得到每一個整輪逾時的地方；放呼叫端要寫多處，容易漏。
+- S 符合：何時前景、何時背景仍只在 `sync_or_defer`。
+- O 不符合：改的是既有函式本體。理由：這是策略本身。
+- L、I、D 符合：回傳型別、簽名、依賴方向不變。
 
 ## 5. 精簡
 
-- 重用：`sync_child`、`_spawn_background_sync`、`bg-sync-attempt`、`inflight`、`kick_uploader`、`write_atomic`、`sync_age`。
-- v1 砍掉：另一把單一實例鎖、子行程不讓路、兩個時戳比較。
-- 沒做：改期限值、跨輪進度、新環境變數、等背景行程、背景行程寫 log。
-- 估計：`src/` 約 +45／−10；新測試檔約 220 行；既有測試兩處登記（§6 末）。
-- 更小的案：只做 A。不採（PM 裁定保留 B）：只用一般 `search`、又自帶逾時的呼叫端仍然卡住。拿掉 `age > 3600` 那條件（一律背景）不採：`show`／`--strict` 不經那條路，且丟掉 #870 保住的「閒置／交接後第一次查詢是新的」。
+- 重用：`inflight`、`bg-sync-attempt`、`_spawn_background_sync`、`sync_child`、`sync_age`、`index_pending`。
+- 相對 v2 砍掉：A、`background` 參數、`show` 不讓路例外、計數檔與 `_sync_round` 的刪除、`_start_background_sync`、父行程踢上傳器、兩處守門測試登記。
+- 估計：`src/` +30／−5；新測試約 180 行；README 那行補一句。
+- 更小的案：拿掉紀錄、過舊一律背景。不採：丟掉 #870「閒置後第一次查詢是新的」，且分不出失敗與單純閒置，沒辦法警告。
+- 被捨棄：A（見 §0.3）；計數（併行少算、要改 `_sync_round`）；父行程接例外來判斷（被 SIGKILL 時接不到）。
 
 ## 6. 契約
 
-假 Drive、假 rclone 延遲；`AGORA_SYNC` 要先 `delenv`。「過舊」的 fixture 用 `last-sync` = 7200 s 前。
+假 Drive、假 rclone 延遲；`AGORA_SYNC` 先 `delenv`；「過舊」＝`last-sync` 為 7200 s 前；「失敗過」＝`stale-attempt` 與 `last-sync` 相同。
 
-| # | 契約 | 轉紅（改壞或現況） |
+| # | 契約 | 改壞會紅 |
 |---|---|---|
-| C-985-1 | 過舊、列表慢過期限：`search --strict`、`delete`、CAS `edit`、`show`（本機有與沒有）的 stdout、stderr、結束碼與沒有背景行程時相同（`delete` 不刪不排）；每個場景各自恰起一個背景行程；真子行程結束後 `last-sync` 前進、`stale-rounds` 消失 | 現況：不起行程 |
-| C-985-2 | 不起行程：年齡剛好 3600 s、沒有 `last-sync`、年齡為負或非有限數、`AGORA_SYNC=inline`、限流、其他錯誤 | 拿掉任一條件 |
-| C-985-3 | `main(["--background"])`：自己超過期限不再起行程；`inflight` 被持有時 rclone 呼叫 0 次、不加計數；從不呼叫 `kick_uploader`（outbox 有待送條目時） | 拿掉 `background=True`／`kick=False`／改 `throttle=False` |
-| C-985-4 | 過舊、別的行程持 `inflight`：帶期限的 `show` 仍向 Drive 列表、不印「另一個 agora」；未過舊時照舊讓路 | 拿掉 §3.3 的例外 |
-| C-985-5 | 起行程、寫計數任一丟 `OSError`：帶期限指令的輸出與結束碼不變；`search` 退回前景（C-870-17） | 讓例外逃出 |
-| C-985-6 | 計數：過舊時開始一輪加一（前景、strict、背景都算）；讓路與未過舊不加；任一輪完成即刪；逾時、離線、限流、被 SIGKILL 後仍在 | 改在完成時加、或完成不刪 |
-| C-985-7 | 端到端：列表慢，第一個一般 `search` 子行程在計數寫下後 SIGKILL（只殺自己起的那個行程群組）；第二個立即回本機索引、印年齡、起背景行程；它結束後 `last-sync` 前進 | 現況：第二次又在前景等 |
-| C-985-8 | 過舊且 `stale-rounds` = 0（含上一輪完成後再次過舊）：一般 `search` 走前景 | 一律背景（C-870-12 也紅） |
-| C-985-9 | 過舊且用本機索引回答（started／recent／busy 三種）一定印分鐘數；只有 started 說「改在背景進行」；未過舊的輸出與現況相同 | 忙或剛試過時也宣稱背景、或不印年齡 |
-| C-985-10 | 警告：過舊且 `stale-rounds` ≥ 2 的一般 `search` 印那一行；1 不印；該行不以 `[agora] 本機索引` 開頭。含連續兩個背景子行程各自失敗（離線／超過期限）後的端到端一例 | 拿掉警告、或完成不歸零 |
-| C-985-11 | B 走背景時父行程啟動上傳器（outbox 有待送條目） | 拿掉父行程的 `kick_uploader` |
-| C-985-12 | 守門（PMO 條件 1）：過舊時有沒有 `stale-rounds`，`search --no-sync`、`show --local-only`、`show --remote`、`push`、`pull` 的 stdout、stderr、結束碼相同且不起背景行程；`search --strict`、`show` 仍向 Drive 列表 | 讓任一者走 `sync_or_defer` 或讀該檔決定來源 |
+| C-985-1 | 過舊、沒試過、沒人持鎖：寫 `stale-attempt` 後走前景，不起行程；上一輪完成後再次過舊也一樣 | 一律背景；紀錄寫在 `sync` 之後 |
+| C-985-2 | 端到端：列表慢，第一個一般 `search` 寫下紀錄後 SIGKILL（只殺自己起的行程群組）；第二個立即回本機、印年齡與警告、起背景行程；它結束後 `last-sync` 前進、之後不再警告 | 現況：第二次又在前景等 |
+| C-985-3 | 過舊、別人持 `inflight`：不寫紀錄、不起行程、不寫 `bg-sync-attempt`、不警告，那行帶年齡 | 忙時照樣記、起、或碰窗 |
+| C-985-4 | 失敗過：子行程因鎖被持有而結束（0 次 rclone）→ 60 s 內不再起 → 之後的 `search` 再起並跑完 | 忙時吃掉窗；不再起 |
+| C-985-5 | 兩個真的、重疊的帶期限 `--strict` 都逾時：期間的 `search` 回 busy 行、不起行程；兩者結束後下一次起背景行程，`last-sync` 前進 | 同上 |
+| C-985-6 | 警告：只在失敗過、且這次要起行程時印；連續兩個子行程失敗，兩次嘗試各印一次；60 s 內不印 | 拿掉警告；完成後仍警告 |
+| C-985-7 | 紀錄是垃圾位元組 → 覆寫、不丟例外。紀錄路徑是目錄 → 每次印「寫不進同步紀錄」、走前景、exit code 與前景錯誤同現況 | 讓 `OSError`／解碼錯誤逃出；靜默 |
+| C-985-8 | 守門：`search --strict`、`show`（含 `--no-sync`）、`delete`、CAS `edit`、`push`、`pull`、`search --no-sync`、`show --local-only`、`show --remote` 不建 `stale-attempt`／`bg-sync-attempt`；預放「失敗過」紀錄與否，輸出與結束碼相同 | 紀錄判斷移進 `sync` 或 `cli` |
 
-既有測試要改兩處，都是登記、不放寬：`test_remote_stop_sites_744.py`（`DEADLINE_SITES` 加 `("store.py", "sync")`、53→54、5→6、加一列 `store.sync`）；`test_list_singleflight_744.py` 的簽名守門（加 `"background"`、關鍵字參數 7→8）。`test_slow_remote_search_870.py` 不改。
+`test_slow_remote_search_870.py` 與 744 守門測試不改。870 §4.1「超過 3600 s 一律前景」改為「超過 3600 s、沒人在列、且這個 `last-sync` 還沒試過才前景」。
 
 ## 7. 測試策略
 
-C-985-1、7、10 端到端用真子行程（等自己起的那個行程結束，不等時鐘）；背景行程內部行為在行程內呼叫 `sync_child.main`；其餘以計次替身換 `_spawn_background_sync`（沿用 870 的 `spawned`／`children`）。README 的 `search` 那行補過舊行為與警告。驗收門檻由 PM 定。
+C-985-2、5 用真子行程，等自己起的行程結束；C-985-4 在行程內呼叫 `sync_child.main`；其餘沿用 870 的 `spawned` 替身。驗收門檻由 PM 定。
 
-修訂 #870 的範圍：870 §4.1「超過 3600 s 一律前景」改為「超過 3600 s 且過舊後沒有未跑完的輪次才前景」；C-870-10、12～17 的測試不變。
-
-## 8. 審查回應
+## 8. v2 審查回應
 
 | 審查點 | 處理 |
 |---|---|
-| 1 單一實例鎖不成立 | 拿掉新鎖，用既有 `inflight` 讓路；突發上限寫明（§3.1），C-985-3 |
-| 2 救援子行程啟動上傳器 | `kick=False`（PM 裁定），父行程的一般 `search` 自己踢；C-985-3、11 |
-| 3 仍可能永遠補不完 | PM 裁定縮小完成判準（§0.3）；警告看得到（§3.2）；R-1、R-2 |
-| 4 busy／剛試過分支失實 | 計數只在真的開始一輪時寫；只有 started 宣稱背景；C-985-9 |
-| 5 並行輪次 | 子行程照舊讓路。新增的並行只有 §3.3 的 `show` 與背景行程，屬既有種類（`--strict` 從不讓路）；交錯安全見 R-4 |
-| 6 錯誤與期限 | 新增的只有讀兩個小檔、touch、一次不等待的 `Popen`，`OSError` 全吞；本機開銷沒量；C-985-1、5 |
-| 7 時戳比較 | 改為計數檔（§3.2） |
-| 8、9 文件與測試 | §0 改寫、§6 重列；本版仍有契約沒寫測試（§9） |
-| 10 精簡 | B 保留（PM 裁定），子行程一律 `kick=False` |
+| 高 1 `show`／A 改了行為 | A 與例外拿掉（§3.3）、C-985-8 |
+| 高 2 活性 | §3.1 觸發條件與反例、C-985-4、5 |
+| 高 3 計數與可見性 | 改成單一紀錄（§3.2）、C-985-6、7；`strict`／`show` 使用者看不到是已知限制（R-1） |
+| 中 4 上傳器 | 程式不動；時點差異寫在 §3.4 |
+| 中 5 新並行的資料安全 | 不新增種類：子行程就是 #870 的、照舊讓路；既有交錯列 R-4 |
+| 中 6 期限與錯誤 | 改動只在沒有期限的一般 `search`；紀錄不解析；`missing` 語意見 §3.2 |
+| 中 7 `absent`、措辭 | §3.3；「已嘗試在背景啟動同步」 |
 
 ## 9. 風險、未決與原型
 
-| # | 事項 |
-|---|---|
-| R-1 | 單次 rclone 呼叫超過上限（列表 300 s）時任何路徑都跑不完；看得到（警告），不修 |
-| R-2 | 整輪超過 900 s：已下載的會留著（#744 C-6），之後的觸發可能收斂；不保證、沒實測 |
-| R-3 | 分離行程只保證不在呼叫端的行程群組；呼叫端照行程樹或整個容器收掉時仍會一起死（推論） |
-| R-4 | 不節流的輪次與其他輪次並行時，下載鎖只包 staging；`unfinished` 整檔覆寫與 `cloud_missing` 的交錯是現況就有的性質（`--strict`），本單不證明也不修。建議另開 d 級查證單（PM 決定） |
-| R-5 | 別的輪次持著 `inflight` 時子行程讓路；下一次觸發（≥ 60 s 後）再起 |
-| R-6 | 背景輪進行中，`--strict` 與它排同一把下載鎖，仍可能 exit 11 |
-| R-7 | 從未同步的機器只做帶期限讀取時仍會卡住（J-985-2，PM 接受不處理） |
-| R-8 | 部署前舊版仍卡住；手動解法是不帶逾時跑一次 `agora search session`（工單實測） |
+| # | 事項 | 誰決定 |
+|---|---|---|
+| R-1 | 只用 `show`／`--strict` 的呼叫端不受益（§0.4） | PM（裁定範圍的代價） |
+| R-2 | 單次 rclone 超過上限、或整輪超過 900 s：不保證收斂，只看得到警告 | 已知限制 |
+| R-3 | 分離行程只保證不在呼叫端行程群組；照行程樹或容器收掉仍會一起死（推論） | 已知限制 |
+| R-4 | 不節流的輪次與其他輪次並行時，下載鎖只包 staging；`unfinished` 覆寫與 `cloud_missing` 交錯是現況性質。建議另開 d 級查證單 | PM |
+| R-5 | 紀錄檔可寫不可讀（人為權限）時照現況走前景、不提醒 | 不處理 |
+| R-6 | 部署前舊版仍卡住；手動解法是不帶逾時跑一次 `agora search session`（工單實測） | — |
 
-PM 已決：J-985-1（過舊時前景失敗過一次後，下一次 `search` 用本機索引回答）接受；J-985-2 接受不處理；完成判準縮小；救援子行程 `kick=False`。
+PM 已決：J-985-1（前景失敗過一次後用本機索引回答）、J-985-2（從未同步的機器只做帶期限讀取仍卡住，不處理）、完成判準縮小、收窄到一般 `search`。
 
-原型（`/tmp` 副本套 §2 與 §6 的兩處登記）：八個探針（`--strict`、`show`、`show` 不讓路、子行程讓路且不踢上傳器、自己逾時不接續、警告與三種句子、其他指令不受計數影響、SIGKILL 後改背景）與 870、873、`sync_child`、744 相關檔通過。整套 `tests/unit` 結果見交付訊息。沒跑 `tests/integration`，沒碰真 Drive。C-985-1 的 `delete`／CAS、C-985-2、5、11、12 的大部分測試沒有寫。
+原型（`/tmp` 副本）：`sync_or_defer` 依 §3 改；探針涵蓋 C-985-1～7 的主要路徑與 C-985-8 的三個指令，與 870、873、`sync_child` 一起通過。整套 `tests/unit` 結果見交付訊息。沒跑 `tests/integration`，沒碰真 Drive。
