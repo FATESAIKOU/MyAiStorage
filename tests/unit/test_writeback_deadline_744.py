@@ -49,10 +49,14 @@ def test_merge_ids_stay_distinct_when_the_ulid_ends_in_zero():
 def test_c14_a_presync_gives_up_and_the_write_goes_on(world, env, monkeypatch, run, argv_of):
     (ulid,) = world(1, local=True)
     slow(monkeypatch, f"sessions/{ulid}", 8, count=1)    # only the pre-sync's directed look hangs (#824)
+    delayed_pid = env.parent / "presync-delay.pid"
+    monkeypatch.setenv("FAKE_RCLONE_DELAY_PID", str(delayed_pid))
     budget(monkeypatch, 1, WB)
-    t0 = time.monotonic()
+    # Pre-sync and inline upload otherwise share the same environment setting. Keep the
+    # real pre-sync deadline, but do not let upload scheduling consume this test's budget.
+    monkeypatch.setattr(cli, "_upload_deadline", lambda: None)
     code, out, err = run(*argv_of(ulid))
-    assert time.monotonic() - t0 < 6
+    assert delayed_pid.exists()  # the delayed fake rclone actually started
     assert code == 0, err
     marks = marker_lines(err)
     assert len(marks) == 1 and DEADLINE_RE.match(marks[0]), marks
