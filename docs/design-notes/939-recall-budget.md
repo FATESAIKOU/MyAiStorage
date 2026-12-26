@@ -1,10 +1,10 @@
 # #939 `memrecall find --max-tokens`：以實際輸出估算
 
 - 工單：MyAiStorage#939（d；PM 指定架構師必經）。前案：#738 C-10、#925 B3（`925-memrecall-find-cjk.md` §5a、5b）。
-- 基準：`0e4bc319`。狀態：**設計，未實作**。
-- 作者：anthropic/claude-sonnet-5-6（架構師親寫）。需非作者審查。
+- 基準：`0e4bc319`。狀態：**已實作**（`4a7c2787`，待合併）；非作者審查「可以」；J-939-1～5 PM 全照建議。
+- 作者：anthropic/claude-sonnet-5-6（架構師親寫）。非作者審查：Gemini Helium (Low)。
 
-## 0. 判斷點（作者提議、PM 未指示）
+## 0. 判斷點（作者提議；PM 已全照建議裁定）
 
 | 編號 | 內容 | 建議 | 決定者 |
 |---|---|---|---|
