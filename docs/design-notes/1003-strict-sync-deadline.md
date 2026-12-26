@@ -1,11 +1,13 @@
 # #1003：`search --strict` 在冷機器上超過 60 秒期限
 
 - 工單：#1003（層級 d）。基準：`a841bdcb`。
-- 狀態：**設計，未實作**。
+- 狀態：**設計，未實作**；第一版審查「要修」（中 4、低 2）已改，待複審。
 - 作者：anthropic/claude-sonnet-5-6（架構師親寫）。需非作者審查。
 - 這份只讀程式與既有筆記，沒有連真的 Drive。標「推論」「未驗」的沒有實測。
 
 ## 0. 判斷點
+
+PM 已照建議裁定 J-1003-1～4。
 
 | 編號 | 內容 | 建議 | 決定者 |
 |---|---|---|---|
@@ -18,30 +20,34 @@
 
 讀碼確定：
 
-- `search --strict` 走一輪完整的 `store.sync(strict=True)`，期限是 `AGORA_REMOTE_DEADLINE_SECONDS`（預設 60）。
-- 冷機器上 `need` 超過 `BULK_FILES_FROM_MAX`（2000），`download_many` 跑整庫 `copy --include */session.md --checksum` 進 staging。
-- 期限用完時 rclone 被中止；staging 裡 md5 正確的檔仍發布到 mirror 並進 index，staging 保留。下一輪只需要剩下的。
-- 逾時訊息只有「遠端期限用完（copy，預算 60 秒）」與 `--no-sync` 提示。沒說還差多少、怎麼補齊。
+- `search --strict` 先做 `recover_pending`，再跑一輪不節流的 `store.sync(strict=True)`；兩者共用 `AGORA_REMOTE_DEADLINE_SECONDS`（預設 60）的期限，所以期限可能在進入 sync 前就用完。
+- 冷機器上 `need` 超過 `BULK_FILES_FROM_MAX`（2000），`download_many` 跑整庫 `copy --include */session.md --checksum` 進 staging。整庫模式每次都遍歷全部遠端 session，傳不傳某個檔看 staging 的 checksum。
+- 批次被期限中止時，staging 裡 md5 正確的檔會嘗試發布到 mirror；之後通過 header／raw 處理的才進 index（本機錯誤或 raw 未完成的不算）。少於 `BULK_DOWNLOAD_MIN`（10）的小批走私有暫存目錄，中止時整批丟棄。
+- 逾時訊息是 marker、「遠端期限用完，沒有完成（…）」（內文的階段依中止處而定）與 `--no-sync` 提示，前面可能有其他警告。沒說怎麼補齊。
 
 推論（未驗）：
 
 - 約 13,900 個 session 時，整庫列表約 25～30 秒（#835，Mac）。整庫 `copy` 自己還要再列一次。所以 60 秒的一輪可能只抓到很少、甚至抓不到檔，**單純重跑不一定收斂**。
 - 全部下載以 #364 的量測（1,372 份 142 秒）外推約 23 分鐘。
 
-因此訊息不能只說「重跑」，要給加大期限的指令。
+因此在期限小時，訊息不能只說「重跑」，要給加大期限的指令。
 
 ## 2. 輸出與介面
 
-`search --strict` 因期限用完（exit 11）時，在既有各行**之後**多一行：
+`search --strict` 因期限用完（exit 11）時，在既有各行**之後**多一行。這行是「前段＋後段」：
 
-```
-[agora] 這一輪還有 <N> 個 session 沒抓到（已抓到的保留）。加大期限跑一次：AGORA_REMOTE_DEADLINE_SECONDS=1800 agora search session --strict --limit 1（沒做完就再跑一次）
-```
+| 段 | 條件 | 字串 |
+|---|---|---|
+| 前段（有數字） | 例外帶 `unfetched`（>0） | `[agora] 本輪要更新的 session.md 還有 <N> 個沒抓到。` |
+| 前段（未知版） | 其他 | `[agora] ` |
+| 後段（期限 <1800） | 本次預算小於 1800 | `加大期限跑一次：AGORA_REMOTE_DEADLINE_SECONDS=1800 agora search session --strict --limit 1（沒做完就再跑一次）` |
+| 後段（期限 ≥1800） | 本次預算已 ≥1800 | `目前期限是 <B> 秒，再跑一次接著做` |
 
-- `<N>` 不知道時（列表階段、租約查看等），開頭改成 `[agora] 要更長的時間時，加大期限跑一次：…`，指令與後段相同。
-- 標記行、exit code、stdout、#873 的提示行不變。
+`N` 的定義：本輪待更新（`changed`）中，批次下載被中止後，mirror 仍沒有列表版本而被跳過的筆數。它不是「整個遠端還搜不到幾個」。只有下面兩件都成立才給：期限是在批次下載中用完的；不是停在等鎖（例外的 `op != "lock"`，此時另一個行程可能正在抓）。其他情形（recover、列表、逐筆下載、批次一般失敗後的逐筆、租約查看、等鎖、`N`=0）一律用未知版。
 
-為什麼是 1800：rclone 單次 `copy` 的上限就是 1800 秒（`RCLONE_COPY_TIMEOUT`）。預算不超過它時，切斷一定算「期限用完」（exit 11、下次續抓）。預算更大時，單次 `copy` 可能先撞上限，變成一般錯誤並退回逐筆下載。
+標記行、exit code、stdout、#873 的提示行不變。
+
+1800 的理由：rclone 單次 `copy` 的**預設**上限是 1800 秒（`RCLONE_COPY_TIMEOUT`），預算不超過它時，整庫 `copy` 被切斷算「期限用完」（exit 11、下次續抓）。這個上限可用 `AGORA_RCLONE_CALL_TIMEOUT_SECONDS` 覆寫；覆寫得比預算小時，`copy` 會先以一般錯誤逾時並退回逐筆下載，本單不改這個行為。期限變數本身的合法上限是 86400。
 
 ## 3. 候選作法
 
@@ -57,8 +63,8 @@
 
 | 模組 | 改動 | 不做 |
 |---|---|---|
-| `store.py` | `DeadlineExceeded` 加屬性 `unfetched: int \| None = None`。`_sync_round` 在批次下載被 `RemoteStop` 中止後，逐筆迴圈裡計算跳過的筆數，丟出前寫到例外上（只有 `DeadlineExceeded`） | 不改期限、下載方式、mirror／index／標記的寫法 |
-| `cli.py` | 既有 `if args.action == "search" and args.strict` 區塊，在 #873 提示行後印上面那一行（只有 `DeadlineExceeded`） | 不動 `remote_exit`、`deadline.py`、`show_remote` |
+| `store.py` | `DeadlineExceeded` 加屬性 `unfetched: int \| None = None`。`_sync_round` 在批次下載被中止後，逐筆迴圈裡數跳過的筆數；例外是 `DeadlineExceeded`、`op != "lock"`、筆數 >0 時才寫上去 | 不改期限、下載方式、解析、mirror／index／outbox／標記的寫法；不為了算準 `N` 多查任何東西 |
+| `cli.py` | 既有 `if args.action == "search" and args.strict` 區塊，在 #873 提示行後照 §2 印那一行（只有 `DeadlineExceeded`；預算取例外的 `budget`） | 不動 `remote_exit`、`deadline.py`、`show_remote` |
 | README | exit 11／`--strict` 說明補一句冷機器做法 | — |
 
 依賴方向不變：`cli → store`，`store` 只帶數字、不組字串。SOLID：單一職責（計數在知道的地方、用字在命令層）；沒有新介面或新抽象。
@@ -67,24 +73,30 @@
 
 ## 5. 風險、限制與量測
 
-- 限制：`<N>` 只在批次下載被中止時給。批次失敗後退回逐筆、逐筆途中逾時時，用沒有 `<N>` 的版本。
+- 限制：`<N>` 只在 §2 的兩個條件下給；小批中止時 `N` 是整批（暫存目錄丟棄）。
+- 限制：續抓只在遠端與 staging 不變、已發布檔的 staging 副本仍正確時省流量；staging 被清掉或改動時會重傳。整庫模式每輪仍遍歷全部。
 - 限制：60 秒的一輪能不能累積進度未驗；本設計不依賴它。
+- 與 C-870-10 的關係：該條要求 `--strict` 的行為與耗時不因 #870 改變。本單只在 strict 逾時多印一行，是有意的輸出變更；不短路、不多起背景同步（既有的 `kick_uploader` 照舊）。
 - 未驗：1800 秒內能否一次抓完。抓不完也只是要再跑一次（每輪固定成本遠小於 1800，推論）。
-- 裝上後量測（不擋本單；真 Drive，需本人單次授權；只記數字）：拋棄式快取與狀態目錄上量 M-1 列表秒數、M-2 預設 60 秒一輪後的 `<N>`（跑兩次看有沒有下降）、M-3 以 1800 跑完的秒數與輪數。若 M-2 顯示重跑會穩定下降，訊息仍然正確；若 M-3 要很多輪，再考慮 E。
+- 裝上後量測（不擋本單；真 Drive，需本人單次授權；只記數字）：拋棄式快取與狀態目錄上量 M-1 列表秒數、M-2 預設 60 秒一輪後的 staging 檔數與 `<N>`（若有；跑兩次看有沒有進展）、M-3 以 1800 跑完的秒數與輪數。若 M-2 顯示重跑會穩定下降，訊息仍然正確；若 M-3 要很多輪，再考慮 E。
 
 ## 6. 給實作的契約
 
-測試用假 rclone 與小預算；訊息中的 `1800` 是固定字串。
+測試用假 rclone 與小預算；訊息中的 `1800` 是固定字串，測試不真的等那麼久。「乾淨狀態」＝沒有 pending、outbox、通知，fixture 的 header 都合法。
 
 | 編號 | 輸入 → 輸出 | 今天 |
 |---|---|---|
-| C-1003-1 | 空 mirror、列出 K≥10 個 session；整庫或 files-from 批次只抓完 n 個後卡住，期限用完 → exit 11、stdout 空、第一行仍是 `agora-deadline search-strict …`；#873 提示行之後恰有一行含 `還有 <K−n> 個 session 沒抓到` 與 `AGORA_REMOTE_DEADLINE_SECONDS=1800 agora search session --strict --limit 1` | 紅（沒有該行） |
-| C-1003-2 | 接 C-1003-1，拿掉卡住、用同一指令再跑 → exit 0；這一次下載的 session.md 不含前面已發布的 n 個 | 綠（續抓回歸） |
-| C-1003-3 | 列表階段期限用完 → exit 11；那一行不含「沒抓到」，仍含同一指令 | 紅 |
-| C-1003-4 | 限流（exit 12）、離線或其他錯誤、`--strict` 成功 → 都沒有這一行 | 綠 |
-| C-1003-5 | `show --remote`、`show`、非 `--strict` 的 `search`、寫回指令期限用完 → stderr 與今天相同 | 綠 |
-| C-1003-6 | 既有 #744、#800、#835、#873 測試不改、全綠 | 綠 |
+| C-1003-1 | 乾淨狀態、空 mirror、K≥10；批次（files-from 與整庫各一格）抓完 n 個後卡住，期限用完 → exit 11、stdout 空、stderr 第一行是 `agora-deadline search-strict …`；#873 提示行之後恰有一行，含 `還有 <K−n> 個沒抓到` 與 §2 的 1800 指令 | 紅 |
+| C-1003-2 | 小批（2≤K<10）批次卡住 → 同上，`N`=K（已抓到的被丟棄）；已有正確 mirror 但 index 缺列的不計入 `N`，舊版 mirror 計入；無效 header／raw 未完成但已下載的不計入 | 紅 |
+| C-1003-3 | 接 C-1003-1：遠端與 staging 不變，同樣的 CLI 參數、拿掉卡住並把測試的預算放寬到足夠 → exit 0。files-from：第二次的請求名單不含已發布的名稱。整庫：第二次仍帶 `--checksum`、同一個 staging，staging 中已正確的檔沒有被重寫（假 rclone 不能證明真 rclone 的傳輸量） | 綠（續抓回歸） |
+| C-1003-4 | 期限用在 recover、列表、單筆下載（`changed` 只有 1）、批次一般失敗後的逐筆、`--json` 租約查看、等 staging 鎖，或 `N`=0 → exit 11、stdout 空、恰一行未知版（不含「沒抓到」） | 紅 |
+| C-1003-5 | 期限 ≥1800 時逾時（用假時鐘或直接給例外）→ 那一行寫目前秒數與「再跑一次」，不含 `AGORA_REMOTE_DEADLINE_SECONDS=1800` | 紅 |
+| C-1003-6 | 限流（含批次中途與列表時的 `RateLimited`，exit 12）、離線或其他錯誤、`--strict` 成功 → 沒有這一行 | 綠 |
+| C-1003-7 | `show --remote`、`show`、非 `--strict` 的 `search`、寫回指令期限用完 → stderr 與今天相同 | 綠 |
+| C-1003-8 | 既有 #744、#800、#835、#870、#873 測試不改、全綠（含 mirror／index 與 outbox 守門的回歸） | 綠 |
+
+`AGORA_RCLONE_CALL_TIMEOUT_SECONDS` 小於預算時行為與今天相同（一般錯誤、退回逐筆）；之後若在逐筆中用完期限，落在 C-1003-4 的未知版。
 
 ## 7. 測試策略
 
-在 `cli` 層跑命令、用 `fake_rclone` 的 `FAKE_RCLONE_BULK_PARTIAL(_HANG)`、`FAKE_RCLONE_FILES_FROM_PARTIAL(_HANG)`、`FAKE_RCLONE_DELAY_MATCH`。整庫那條路要超過 2000 筆，測試把 `BULK_FILES_FROM_MAX` 調小即可。改壞驗證：`_sync_round` 不設 `unfetched` → C-1003-1 紅；`cli` 對所有 `RemoteStop` 都印 → C-1003-4 紅。
+在 `cli` 層跑命令、用 `fake_rclone` 的 `FAKE_RCLONE_BULK_PARTIAL(_HANG)`、`FAKE_RCLONE_FILES_FROM_PARTIAL(_HANG)`、`FAKE_RCLONE_DELAY_MATCH`。整庫那條路要超過 2000 筆，測試把 `BULK_FILES_FROM_MAX` 調小即可。每輪的假延遲與預算各自寫死。改壞驗證：`_sync_round` 不設 `unfetched` → C-1003-1 紅；拿掉 `op != "lock"` → C-1003-4 等鎖格紅；`cli` 不看預算 → C-1003-5 紅；`cli` 對所有 `RemoteStop` 都印 → C-1003-6 紅。
