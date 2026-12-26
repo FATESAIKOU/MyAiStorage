@@ -2,9 +2,9 @@
 
 基底 `5eb07dc0`。設計作者：架構師（claude-sonnet-5-6），需非作者審查。
 
-## 0. 判斷點（作者提議、PM 未指示）
+## 0. 判斷點（PM 已裁定照提議）
 
-| # | 提議 | 理由 |
+| # | 裁定 | 理由 |
 |---|---|---|
 | J-1 | 範圍除了工單寫的 lease 定向查，也含批次的列表、copy 與 copy 後確認 | 同一個根因；`test_push_stderr_792.py:104` 的註解寫「現況，#797 會改」指的是 copy |
 | J-2 | `push --all` 不改（不印、結束碼不動） | README:222 已定 |
@@ -27,21 +27,23 @@
 - `push_outbox`／`upload_batch` 的簽名與回傳型別**不變**。
 - 原因走行程內的旁表，比照 `publish.REFUSED`。
 - 印的人仍只有 `cache.push`（D-798-1 的四個生產者不增加），行格式不變。
-- 結束碼**全部不變**（2／7／8；`--all` 照舊）。
+- 本單**不改任何結束碼**。
 
 ## 3. 模組與介面
 
 **`publish.py`**
 
 ```python
-OFFLINE: dict[str, int] = {}   # ULID -> rc；這一輪批次因離線而留在 outbox
+OFFLINE: dict[str, int] = {}   # ULID -> rc；最後一輪批次裡因離線而留在 outbox
 
 def note_offline(ulids: Iterable[str], err: object) -> None
 ```
 
 `err` 是 `StoreError` 且 `store.classify(err) == "offline"` 時寫入（`returncode` 為 None 記 -1）；其他一律不記、不丟例外。`refuse` 在 `publish.py:118` 拿到 refusal 時呼叫 `note_offline([ulid], refusal.__cause__)`（`lease.gate` 已保留 cause）。
 
-**`store._upload_batch`**：只在下列失敗點各加一行 `publish.note_offline(...)`，控制流程不改。
+**每輪失效（`store.upload_batch`）**：呼叫 `_upload_batch` 之前 `publish.OFFLINE.clear()`。一次 `push` 可能跑兩輪（`cache.py:383-385`：有 ID 晚到時，同一組 `selected` 再跑一輪，`left` 取聯集），每個 ID 的原因**只反映最後一輪**：第二輪改因非離線原因留下、或第二輪送成功，第一輪的離線原因都失效。兩輪 `selected` 相同，整表清空即等於逐 ID 失效。呼叫端只有 `push_outbox`（`store.py:4332`）與 `cache.py:385`，沒有巢狀呼叫。
+
+**登記點**：下列失敗點各加一行 `publish.note_offline(...)`，控制流程不改。前四列在 `_prepare_updates`（`store.py:3297` 起），後四列在 `_upload_batch`（`:3785` 起）。
 
 | 行（`store.py`） | 失敗 | 傳入 |
 |---|---|---|
@@ -56,16 +58,16 @@ def note_offline(ulids: Iterable[str], err: object) -> None
 
 **`cache.push`**
 
-- `cache.py:382` 的 `push_outbox` 之前 `publish.OFFLINE.clear()`（寫讀同一個擁有者）。
+- 不清表（由 `upload_batch` 清）；只在下一點讀。
 - `cache.py:481`：`_offline_error(e)` 有值照舊；**否則**，若該 id 在 `OFFLINE` 且仍在等（`(ulid in staged and ulid in left) or _waiting(paths, ulid)`），印 `agora-remote-offline agora:{ulid} rc={rc}`。每個 id 最多一行，順序在 `agora-upload-failed` 與 `agora-lease-*` 之前。
 
 依賴方向：`store → publish`（既有的函式內 import）、`publish → store`、`cache → publish`（都是既有的邊），沒有新邊。
 
-SOLID：S 符合（`publish` 本來就放這次行程的發布判定）；O 符合（既有簽名不變）；L 不適用；I 符合（一個表、一個函式）；D 符合（無新相依）。弱點：行程全域狀態，沿用 `REFUSED` 的既有做法。
+SOLID：S 符合（`publish` 本來就放這次行程的發布判定）；O 符合（既有簽名不變）；L 不適用；I 符合（一個表、一個函式）；D 符合（無新相依）。弱點：行程全域狀態，沿用 `REFUSED` 的既有做法；**不支援同一行程內並行呼叫** `push`／`upload_batch`（與 `REFUSED` 相同，現在沒有這種呼叫端）。
 
 ## 4. 精簡與被捨棄的方案
 
-重用：`publish.REFUSED` 的模式、`store.classify`、`cache.push` 既有的印出點。估計實作約 25 行、測試約 120 行。
+重用：`publish.REFUSED` 的模式、`store.classify`、`cache.push` 既有的印出點。估計實作約 25 行、測試約 200 行（後段分支共用一個參數化骨架）。
 
 | 方案 | 不採的理由 |
 |---|---|
@@ -85,11 +87,30 @@ SOLID：S 符合（`publish` 本來就放這次行程的發布判定）；O 符�
 | C-797-3 | 沒看過租約、copy 離線 → exit 2；兩行 marker 各一 | 改寫 `:104` 那一支並刪掉「現況」註解（現況紅） |
 | C-797-4 | `lease.gate` 的 refusal 其 `__cause__` 是離線 `StoreError` → `publish.OFFLINE[U] == rc`；cause 是 None 或非離線 → 沒有 U | `test_c797_4_gate_offline_cause_is_noted`（直接測 `publish.refuse`；現況紅） |
 | C-797-5 | 查詢失敗但字樣不算離線 → 沒有 `agora-remote-offline`，結束碼同 C-797-1／2 | `test_c797_5_other_failure_no_offline_line`（護欄） |
-| C-797-6 | `DIRECTED_BATCH_MAX=0`、查詢離線 → 仍恰一行 | `test_c797_6_listing_branch_one_line`（護欄：`elif` 寫成 `if` 轉紅） |
-| C-797-7 | 同一行程：先離線 push，再一次因非離線原因留在 outbox 的 push → 第二次沒有該行 | `test_c797_7_offline_note_does_not_leak`（拿掉 `clear()` 轉紅） |
+| C-797-6 | `DIRECTED_BATCH_MAX=0`、`FAKE_RCLONE_FAIL=lsjson`（批次與 `cache.push` 的整庫列表都離線，旁表與 `__cause__` 同時有）→ 仍恰一行 | `test_c797_6_listing_branch_one_line`（護欄：`elif` 寫成 `if` 轉紅） |
+| C-797-7 | 同一行程兩次 push：第一次離線，第二次因非離線原因留在 outbox → 第二次沒有該行 | `test_c797_7_offline_note_does_not_leak`（護欄：拿掉 `upload_batch` 的 `clear()` 轉紅） |
 | C-797-8 | `push session --all` 查詢離線 → 無該行；exit 8／3 同現況 | `test_c797_8_drain_unchanged`（護欄） |
 
-§3 表中第二段與 copy 後確認的四列另需至少一支讓第一段成功、後段離線的測試（替身讓第二次 `_confirmation_look` 失敗）：`test_c797_9_late_look_offline_prints_line`。
+**晚到 ID 的第二輪**（`push session agora:U agora:V`，沒看過租約；包住 `store.push_outbox`，第一輪 `lsjson` 離線，返回前 `_edit_here(V)` 使 V 晚到，再改故障設定）：
+
+| # | 第二輪 → 輸出 | 轉紅測試 |
+|---|---|---|
+| C-797-10 | copy 失敗但字樣不算離線 → 整個 stderr 沒有 `agora-remote-offline`；exit 2；U、V 都在 outbox | `test_c797_10_second_round_other_failure`（護欄：拿掉 `clear()` 轉紅） |
+| C-797-11 | 故障解除、送成功 → 沒有 `agora-remote-offline`；outbox 空；exit 2 與 U 的 `agora-upload-failed` 同現況（見 §7） | `test_c797_11_second_round_sent`（護欄：拿掉 `clear()` 轉紅） |
+
+**後段四個分支與兩個 copy 分支**（沒看過租約、`push session agora:U`）。每支只讓指定的那一次呼叫失敗（`StoreError("injected failure", returncode=1)`），之前與之後的呼叫都走真的，所以後續列表不會補出 `__cause__`。共同斷言：exit 2；`agora-remote-offline agora:U rc=1` 恰一行；`agora-upload-failed agora:U` 一行；U 仍在 outbox；並斷言注入確實被走到（呼叫計數）。
+
+| # | 分支（`store.py`） | 注入 | 測試（現況紅） |
+|---|---|---|---|
+| C-797-9a | 第二段定向查（3516） | 第 2 次 `_confirmation_look` 回 `there=None`、帶上述 error | `test_c797_9a_stage_two_look` |
+| C-797-9b | 第二段整庫列表（3597） | `DIRECTED_BATCH_MAX=0`，第 2 次 `_listing_with_md5` 回該 error | `test_c797_9b_stage_two_listing` |
+| C-797-9c | copy 後定向確認（3969） | 第 3 次 `_confirmation_look` 回 `there=None` | `test_c797_9c_confirm_look` |
+| C-797-9d | copy 後整庫確認（3988） | `DIRECTED_BATCH_MAX=0`，第 3 次 `_listing_with_md5` 回該 error（第 4 次是 `cache.push` 的列表，成功） | `test_c797_9d_confirm_listing` |
+| C-797-9e | copy 段（3884） | `_copy_batch` 只在檔案清單不是 `session.md` 時丟出 | `test_c797_9e_copy_segments` |
+| C-797-9f | copy `session.md`（3912） | `_copy_batch` 只在檔案清單是 `session.md` 時丟出 | `test_c797_9f_copy_session` |
+| C-797-9g | 第一段整庫列表（3421；C-797-6 走得到，但 `__cause__` 會遮住旁表） | `DIRECTED_BATCH_MAX=0`，只讓第 1 次 `_listing_with_md5` 回該 error | `test_c797_9g_stage_one_listing` |
+
+呼叫次序以探針在現況上確認過（單筆更新：`_confirmation_look` 依序在 3361、3490、3937；整庫分支 `_listing_with_md5` 依序在 3419、3581、3952、`cache.py:394`）。上述測試尚未實作，未驗證轉紅。
 
 測試策略：單元層，沿用 `test_lease_exit_695` 的假 rclone；驗收門檻由 PM 定。動到 `store.py`，實作者推之前跑全部單元測試。
 
@@ -106,4 +127,5 @@ README:222 不改。
 
 - 不印的路徑：`lease.Leases.acquire_all` 寫入／讀回失敗（§1 第三列的 copy 失敗先撞在寫租約上，實作後仍不印；推論自 8 而非 2 的結果）、`folder_ids`、`really_gone`、`_sessions_verdict`。前者沒帶原因、後兩者只回布林，要改要動它們的介面；要做另開單（PM 定）。
 - 新的失敗點若忘了呼叫 `note_offline`，只是少一行 marker，不影響上傳與結束碼。
-- 範圍外觀察：README:222 的 exit 13 依 `outbox-errors.json`，但第一段查詢失敗沒有 `rec.failed`，所以 §1 最後一列回 8／3 而不是 13。本單不改，是否另開單由 PM 定。
+- 範圍外（已另開 #991）：README:222 的 exit 13 依 `outbox-errors.json`，但第一段查詢失敗沒有 `rec.failed`，所以 §1 最後一列回 8／3 而不是 13。
+- 範圍外（探針實測，PM 定是否開單）：晚到 ID 觸發第二輪且第二輪送成功時，因 `left` 取聯集，U 仍被報 `agora-upload-failed`、exit 2，而 outbox 已空。本單不改。
