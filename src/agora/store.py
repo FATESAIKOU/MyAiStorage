@@ -124,6 +124,7 @@ class DeadlineExceeded(RemoteStop):
         self.op = op
         self.budget = budget
         self.elapsed = elapsed
+        self.unfetched: int | None = None
         self.holder = holder              # who held the upload lock, when the wait for it ran out (#777 C-9)
 
 
@@ -5347,12 +5348,14 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
             out_of_budget = e
         except StoreError as e:
             say(f"批次下載失敗，改成逐一下載：{e}")
+    unfetched = 0
     for ulid in changed:
         md5 = remote[ulid]["session.md"]
         local = paths.mirror / ulid / "session.md"
         try:
             if not (local.exists() and md5_file(local) == md5):
                 if out_of_budget is not None:
+                    unfetched += 1
                     continue            # not fetched, so nothing of it changes (C-6)
                 drive.download(ulid, "session.md", local)
             hdr, body = h.split_document(local.read_text(encoding="utf-8"))
@@ -5392,6 +5395,8 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
                                       "legacy": True, "raw_fingerprint": ""}
         index.put(ulid, md5, hdr, body)
     if out_of_budget is not None:
+        if isinstance(out_of_budget, DeadlineExceeded) and out_of_budget.op != "lock" and unfetched:
+            out_of_budget.unfetched = unfetched
         raise out_of_budget            # markers, the unfinished record and `last-sync` stay as they were
     if missing:
         say("Drive 上找不到 sessions/，可能是 folder ID 或 token 有問題，標記不動")
