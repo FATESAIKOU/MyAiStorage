@@ -200,8 +200,17 @@ def from_missing_line(ulid: str) -> str:
     return f"from-not-indexed {ulid}（索引可能落後；結果為空不代表沒有相關）"
 
 
+SCOPE_LINE_CHARS = 200
+
+
 def scope_line(index_scope: str) -> str:
-    return f"索引範圍：{index_scope}（範圍外的 session 不在索引裡；空結果不代表全庫沒有相關）"
+    shown = index_scope
+    if len(index_scope) > SCOPE_LINE_CHARS:
+        kept = index_scope[:SCOPE_LINE_CHARS + 1].rsplit(",", 1)[0]
+        total = index_scope.count(",") + 1
+        k = kept.count(",") + 1
+        shown = f"{kept},…（共 {total} 項，只列 {k} 項；全部見 memrecall status）"
+    return f"索引範圍：{shown}（範圍外的 session 不在索引裡；空結果不代表全庫沒有相關）"
 
 
 WHOLE_COUNT = "全索引計，不分範圍"      # said next to the blocked count when a range is in play
