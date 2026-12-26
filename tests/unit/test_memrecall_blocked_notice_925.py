@@ -192,10 +192,7 @@ def test_a_deleted_session_that_was_blocked_is_not_counted(world, q):
 @pytest.mark.parametrize("index", ["all", "role:r1"])
 @pytest.mark.parametrize("blocked", [False, True])
 @pytest.mark.parametrize("incomplete", [False, True])
-def test_no_budget_is_ever_exceeded(world, q, request, incomplete, blocked, index):
-    if incomplete and not blocked:
-        request.applymarker(pytest.mark.xfail(strict=True, reason="on origin/main too: 1 token over; "
-                                              "left alone so the output with nothing blocked does not change"))
+def test_no_budget_is_ever_exceeded(world, q, incomplete, blocked, index):
     for n in range(1, 9):
         world.put(U(n), f"needle {n} " + "word " * (3 * n) + "\n", title="t" * n, tags=("role:r1",))
     if incomplete:
@@ -207,11 +204,12 @@ def test_no_budget_is_ever_exceeded(world, q, request, incomplete, blocked, inde
     over = []
     for extra in ((), ("--scope", "role", "--role", "r1")):
         for text in ("needle", "zzz-nothing"):
-            for budget in range(200, 301):
-                out = q("find", text, *extra, "--limit", "8", "--max-tokens", str(budget))
-                assert out.startswith(retrieve.INDEX_INCOMPLETE) == incomplete
-                if retrieve.tokens_of(out) > budget:
-                    over.append((text, extra, budget, retrieve.tokens_of(out)))
+            for limit in (1, 8):
+                for budget in range(200, 401):
+                    out = q("find", text, *extra, "--limit", str(limit), "--max-tokens", str(budget))
+                    assert out.startswith(retrieve.INDEX_INCOMPLETE) == incomplete
+                    if retrieve.tokens_of(out) > budget:
+                        over.append((text, extra, limit, budget, retrieve.tokens_of(out)))
     assert not over
 
 
@@ -245,3 +243,85 @@ def test_every_entry_dropped_for_max_tokens_is_counted(world, q, monkeypatch, in
         assert (len(got["results"]), got["cut"]) == (shown, total - shown), budget
         fired += shown < estimated[-1]
     assert fired                        # otherwise this range no longer exercises the loop
+
+
+def test_c939_2_and_4_oversized_fixed_lines(world, q):
+    for n in range(1, 6):
+        world.put(U(n), f"needle {n}\n", tags=("role:r1",))
+    world.run()
+    scope = ",".join(f"ulid:{U(n)}" for n in range(1, 41))
+    world.store.set_meta(store.SCOPE_META, scope)
+    out = q("find", "needle", "--max-tokens", "200")
+    data = json.loads(q("find", "needle", "--max-tokens", "200", "--json"))
+    expected = "\n".join([retrieve.scope_line(scope), retrieve.NOTICE, retrieve.cut_line(5)]) + "\n"
+    assert retrieve.tokens_of(expected) > 200
+    assert out == expected
+    assert data["results"] == [] and data["cut"] == 5
+
+
+def test_c939_2_no_hits_fixed_lines_over_budget(world, q):
+    world.put(U(19), "unread\n", tags=("role:r1",), show_exit=1)
+    world.put(U(20), secret(), tags=("role:r1",))
+    world.run(scope=parse_canonical("role:r1"))
+    world.store.set_meta(store.SCOPE_META, "role:r1")
+    args = ("find", "zzz-nothing", "--scope", "role", "--role", "r1", "--from", U(77), "--max-tokens", "200")
+    out = q(*args)
+    expected = "\n".join([retrieve.INDEX_INCOMPLETE, retrieve.from_missing_line(U(77)), SCOPED_LINE, retrieve.scope_line("role:r1"), retrieve.NOTICE, SCOPED_NO_HIT]) + "\n"
+    assert retrieve.tokens_of(expected) > 200 and out == expected
+    assert json.loads(q(*args, "--json"))["results"] == []
+
+
+def test_c939_3_one_token_over_shortens_last_snippet(world, q, monkeypatch):
+    for n in range(1, 9):
+        world.put(U(n), f"needle {n} " + "word " * (3 * n), title="t" * n)
+    world.put(U(19), "unread", show_exit=1)
+    world.run()
+    original = retrieve.FtsGraph._truncate
+    captured = []
+    def spy(self, *args):
+        found = original(self, *args)
+        captured.append(found)
+        return found
+    monkeypatch.setattr(retrieve.FtsGraph, "_truncate", spy)
+    exercised = False
+    for budget in range(200, 401):
+        out = q("find", "needle", "--limit", "8", "--max-tokens", str(budget))
+        before = captured[-1]
+        if before.hits and before.hits[-1].snippet and retrieve.tokens_of(retrieve.render_text(before)) == budget + 1:
+            data = json.loads(q("find", "needle", "--limit", "8", "--max-tokens", str(budget), "--json"))
+            assert len(data["results"]) == len(before.hits)
+            assert len(data["results"][-1]["snippet"]) < len(before.hits[-1].snippet)
+            assert retrieve.tokens_of(out) <= budget
+            exercised = True
+            break
+    assert exercised
+
+
+def test_c939_5_no_hits_without_cut_keeps_no_hit_line(world, q):
+    world.run()
+    assert q("find", "zzz-nothing") == f"{retrieve.NOTICE}\n{NO_HIT}\n"
+
+
+def test_c939_6_unchanged_when_full_output_fits(world, q):
+    build(world, blocked=False)
+    full = q("find", "needle", "--max-tokens", "100000")
+    for budget in (500, 1500, 2000):
+        assert retrieve.tokens_of(full) <= budget
+        assert q("find", "needle", "--max-tokens", str(budget)) == full
+
+
+def test_c939_7_json_and_text_match_at_budget_boundaries(world, q):
+    for n in range(1, 9):
+        world.put(U(n), f"needle {n} " + "word " * (3 * n), title="t" * n)
+    world.put(U(19), "unread", show_exit=1)
+    world.run()
+    for budget in range(200, 401):
+        args = ("find", "needle", "--limit", "8", "--max-tokens", str(budget))
+        out = q(*args)
+        data = json.loads(q(*args, "--json"))
+        for i, hit in enumerate(data["results"], 1):
+            assert f"{i}. {hit['ulid']} " in out
+            if hit["snippet"]:
+                assert f"   snippet: {hit['snippet']}\n" in out
+        assert sum(line[:1].isdigit() and ". " in line for line in out.splitlines()) == len(data["results"])
+        assert (retrieve.cut_line(data["cut"]) in out) == bool(data["cut"])

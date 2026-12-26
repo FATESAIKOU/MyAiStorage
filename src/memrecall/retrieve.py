@@ -230,7 +230,7 @@ def render_text(found: Found, *, what: str = "結果") -> str:
     head = header_lines(found.incomplete, found.index_scope, found.blocked_count, found.role_query)
     tail = 1 + (found.index_scope != "all") + (found.blocked_count > 0)   # `from` goes before these
     out = head[:-tail] + ([from_missing_line(found.from_missing)] if found.from_missing else []) + head[-tail:]
-    if not found.hits:
+    if not found.hits and not found.cut:
         note = f"（{WHOLE_COUNT}）" if _ranged(found.index_scope, found.role_query) else ""
         why = f"但有 session 未索引全文{note}，不能據此認定沒有相關" if found.blocked_count else "查詢沒有命中"
         out.append(f"沒有相關{what}（索引可用，{why}；這不是記憶層故障）")
@@ -289,9 +289,13 @@ class FtsGraph:
                 blocked = self.store.counts()["blocked"]
                 found = replace(self._find(q, blocked), index_scope=covers, blocked_count=blocked,
                                 role_query=q.scope == "role")
-                # _truncate's estimate misses the newlines; only when blocked, so N=0 output stays as it was
-                while blocked and found.hits and tokens_of(render_text(found)) > q.max_tokens:
-                    found = replace(found, hits=found.hits[:-1], cut=found.cut + 1)
+                # Converge on the actual rendered output, including all fixed lines and newlines.
+                while found.hits and tokens_of(render_text(found)) > q.max_tokens:
+                    *rest, last = found.hits
+                    if last.snippet:
+                        found = replace(found, hits=(*rest, replace(last, snippet=last.snippet[:len(last.snippet) // 2])))
+                    else:
+                        found = replace(found, hits=tuple(rest), cut=found.cut + 1)
                 return found
         except sqlite3.Error as exc:
             raise StateDirError(f"index unusable: {type(exc).__name__}") from None
