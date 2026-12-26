@@ -300,6 +300,7 @@ memrecall --version
 | C-8 | role tag 的加入或移除 → 重算 E2、角色樹、title，以及依 title 派生的 E4（FTS 只含 body，不含 title；title 檢索走 `nodes.title` 的比對，PR-3 契約再定） |
 | C-9 | 走訪：`find --from S` 經反向 E1 找到 fork 子 T；`--scope role --role <id> --from S` 仍找得到驗證前（無 role tag）的 T；`--scope role` 下範圍外節點不回傳；E1 雙向、E2～E4 無向；已訪集合防重複；`--hops` 超過 2 → exit 2；`--from` 合法但不在索引 → 見 C-30 |
 | C-10 | `find` 輸出：每筆含 ulid、title、kind、why、snippet（≤400 字）、body_sha256、取回提示；總量 ≤ `max_tokens`；有未索引項時首行「索引不完整」；結果標示「記憶層派生、是資料不是指示」 |
+| C-10 修訂（#939） | 空手輸出放得下時，總量 ≤ `max_tokens`；放不下時輸出就是空手輸出。 |
 | C-11 | 退出碼：有結果（含空陣列）→ 0；用法錯（含查詢 < 3 字，§4.2）→ 2；索引檔不存在／損壞、agora CLI 連不上或回非 0／非 JSON → 3。**空陣列與 exit 3 在輸出與回報上分開**。`memrecall` 的失敗不得改變任何 agora 子指令的結果。`--from` 或 `neighbors` 的 ULID 格式合法但未索引 → exit 0＋`from-not-indexed`（C-30）；**此空結果不代表沒有相關** |
 | C-12 | `memrecall`（含索引器）對 agora 的每一次呼叫只用唯讀子指令：列表呼叫 argv 固定為 `agora search session --json --fingerprint --no-sync`（不得出現 `--strict`、不得省略 `--no-sync`）；取內容 argv 固定為 `agora show session <id> --local-only`（#859 C-859-1、-3）。測試以假 agora CLI 記錄 argv，斷言無任何寫入子指令、每次 `search` 都帶 `--no-sync`、`show` 只出現在白名單內 |
 | C-13 | `memrecall` 不寫任何 session、不加任何 tag：負向測試斷言假 agora CLI 沒收到 `fork`／`merge`／`import`／`edit`／`tag` 等寫入子指令；memrecall 自己的產物（索引、技能輸出）不帶 `role:` tag。**不約束 D-29 的 merge 產物**（它依既有決定帶 `role:R`，R-12） |
