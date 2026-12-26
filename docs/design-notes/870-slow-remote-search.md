@@ -82,7 +82,7 @@ repo 內看得到的呼叫端（memrecall、孿生契約測試）都是 `--no-sy
 2. `sync_due` 為假（節流未到）→ 照舊（回本機索引，不碰鎖、不起行程）。
 3. **從未同步過**（`sync_age` 為 `None`）或**本機索引是空的** → 照舊前景同步（下一點再加「太舊」）（沒有東西可以先回答，J-870-2）。
 4. 其餘（到期、有舊索引）：**先**呼叫 `index_pending(paths, index, say)`（只碰本機；#222：上次 `remember` 沒建成的索引要在這次補上，中-1），再：
-   - **索引太舊**（`sync_age` **嚴格大於**常數 `BACKGROUND_MAX_AGE_S`＝3600 s；剛好 3600 s 不算太舊）→ 照舊前景同步（§2.1、§4.1）。沒有環境變數、沒有壞值處理。
+   - **索引太舊**（`sync_age` **嚴格大於**常數 `BACKGROUND_MAX_AGE_S`＝3600 s；剛好 3600 s 不算太舊）→ 照舊前景同步（§2.1、§4.1）。沒有環境變數、沒有壞值處理。**#985 修訂**：超過 3600 s **且沒有未完成的紀錄**才前景；前景那一輪開始了卻沒完成，之後改走下面的背景路徑並警告（`985-stale-index-sync.md` §3）。
    - 先試 `inflight.hold`：`busy` → 印 #873 的既有那行，回本機索引（不起行程）。`held` → 立刻放開。
    - 距上次背景嘗試不到 `BG_SYNC_RETRY_S`（60 s，`<state>/bg-sync-attempt` 的 mtime，J-870-4）→ 不起行程，回本機索引（不再印提示）。
    - 否則寫 `bg-sync-attempt`、起**分離的背景行程** `python -m agora.sync_child --background`（`start_new_session=True`、`close_fds=True`、stdin／stdout／stderr 接 `DEVNULL`、`env=None`；形狀仿 `background.start`，`background.py:306-308`），印一行 stderr：`[agora] 到期的同步改在背景進行，這次先用本機索引（上次同步在 N 分鐘前）`，回本機索引。**這一行不以 `[agora] 本機索引` 開頭**（那是 #611 的前綴，C-4 的斷言用它；句子本身含「這次先用本機索引」，C-870-8 只要求整行等於這句）。**起不了背景行程**（`Popen` 丟 `OSError`）→ 退回前景 `sync`（C-870-17），不印這一行。
@@ -143,6 +143,8 @@ repo 內看得到的呼叫端（memrecall、孿生契約測試）都是 `--no-sy
 測試的層級：C-870-1、2、7 要真的子行程（假 rclone 延遲）；C-870-9、12 行程內呼叫（常數以 `monkeypatch` 縮短，不新增公開環境變數）；其餘單元層即可（以 `monkeypatch` 替換 `_spawn_background_sync` 計次）。驗收門檻由 PM 定。
 
 ## 4.1 交接／孿生切換後第一次查詢（PMO 條件，G2：MLP#2866；v1.2 更正）
+
+**#985 修訂**：下文「超過 3600 s 一律前景」現為「超過 3600 s 且沒有未完成的紀錄才前景」；有未完成紀錄時回本機索引、起背景同步並警告結果可能落後（`985-stale-index-sync.md`）。
 
 問題：換成背景同步後，換機或剛切換的 session 第一次 `search` 會不會因為本機索引落後而漏掉剛寫回的內容？
 

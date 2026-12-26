@@ -199,8 +199,8 @@ def test_c57_success_or_failure_leaves_the_same_state_as_a_round_without_the_loc
 def test_c57_the_wrapper_keeps_the_public_signature_and_the_round_is_a_separate_function():
     params = inspect.signature(store.sync).parameters
     assert list(params) == ["paths", "drive", "throttle", "kick", "strict", "strict_missing", "warn", "deadline",
-                            "keep_listing"]
-    assert [p.kind.name for p in params.values()] == ["POSITIONAL_OR_KEYWORD"] * 2 + ["KEYWORD_ONLY"] * 7
+                            "keep_listing", "on_round"]
+    assert [p.kind.name for p in params.values()] == ["POSITIONAL_OR_KEYWORD"] * 2 + ["KEYWORD_ONLY"] * 8
     rounds = inspect.signature(store._sync_round).parameters
     assert list(rounds) == ["paths", "drive", "index", "kick", "strict", "strict_missing", "say", "deadline",
                             "keep_listing"]
