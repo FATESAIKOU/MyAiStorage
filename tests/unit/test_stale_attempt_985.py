@@ -449,7 +449,7 @@ def test_c985_5_rate_limited_first_search_and_retry(world, spawned, monkeypatch,
     monkeypatch.setenv('FAKE_RCLONE_FAIL', '-R')
     monkeypatch.setenv('FAKE_RCLONE_FAIL_MESSAGE', 'googleapi: Error 429: Rate Limit Exceeded, rateLimitExceeded')
     code, _, err = search(run)
-    assert code == 0 and '還沒完成' in err
+    assert code == 0 and '還沒完成' in err and '遠端限流中' in err
     assert store._stale_attempt(paths_()) is True
     code, _, err = search(run)
     assert code == 0 and '還沒完成' in err and len(spawned) == 1
