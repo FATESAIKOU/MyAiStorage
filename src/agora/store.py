@@ -51,7 +51,7 @@ RCLONE_COPY_COMMANDS = frozenset({"copy", "copyto", "move", "moveto"})
 
 SYNC_THROTTLE_S = 300
 #: #870: a due plain `search` hands its sync to a detached child only while the index is no older than
-#: this (seconds, strictly greater means "too old": the foreground does it, as before).
+#: this (seconds, strictly greater means "too old": the first attempt runs in the foreground).
 BACKGROUND_MAX_AGE_S = 3600
 #: #870: at most one background sync attempt per this many seconds (mtime of <state>/bg-sync-attempt).
 BG_SYNC_RETRY_S = 60
@@ -5058,7 +5058,8 @@ def _local_ahead(paths: Paths, index: "Index", ulid: str, guard: set[str], befor
 
 def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
          kick: bool = True, strict: bool = False, strict_missing: bool = False,
-         warn=warn, deadline: Deadline | None = None, keep_listing: bool = False) -> Index:
+         warn=warn, deadline: Deadline | None = None, keep_listing: bool = False,
+         on_round: Callable[[], None] | None = None) -> Index:
     """Start the uploader if anything is waiting, then pull the session.md files whose md5 changed.
 
     `kick=False` is for a command that is about to take an entry out of the outbox
@@ -5103,6 +5104,8 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         if throttle and got == "busy":    # #873: only a throttled round gives way; strict / warm go on
             say("另一個 agora 正在列 Drive，這次用本機索引")
             return index
+        if got == "held" and on_round is not None:
+            on_round()
         try:
             return _sync_round(paths, drive, index, kick=kick, strict=strict,
                                strict_missing=strict_missing, say=say, deadline=deadline,
@@ -5132,12 +5135,42 @@ def _spawn_background_sync(paths: Paths) -> bool:
     return True
 
 
+def _stale_attempt(paths: Paths) -> bool | None:
+    try:
+        attempt = (paths.state / "stale-attempt").read_bytes()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        if not math.isfinite(float(attempt.decode("utf-8"))):
+            return None
+        return attempt == (paths.state / "last-sync").read_bytes()
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _note_stale_attempt(paths: Paths, say) -> None:
+    try:
+        write_atomic(paths.state / "stale-attempt", (paths.state / "last-sync").read_bytes().decode("utf-8"))
+    except (OSError, UnicodeError):
+        say("寫不進同步紀錄")
+
+
 def sync_or_defer(paths: Paths, say=warn) -> Index:
+    index = _sync_or_defer(paths, say)
+    age = sync_age(paths)
+    if age is not None and age > BACKGROUND_MAX_AGE_S and _stale_attempt(paths) is True:
+        say(f"上次完整同步在 {int(age // 60)} 分鐘前，之後的同步還沒完成，結果可能落後；要在前景跑完整輪：AGORA_SYNC=inline agora search session")
+    return index
+
+
+def _sync_or_defer(paths: Paths, say=warn) -> Index:
     """`search`'s throttled sync (#870): a due round whose index is still fresh enough runs in the background.
 
     The foreground does it as before when `AGORA_SYNC=inline`, when nothing is due, when there is no
-    index to answer from (never synced, or empty) and when the index is older than BACKGROUND_MAX_AGE_S.
-    Otherwise this call answers from the local index, a detached child does the round (holding
+    index to answer from (never synced, or empty), and on the first attempt when the index is too old.
+    After an incomplete attempt, or while the index is fresh enough, a detached child does the round (holding
     `inflight`, with its own deadline) and one line says how old the index is. Not for `--strict`,
     `--no-sync` or the write commands: they do not come here.
     """
@@ -5145,8 +5178,14 @@ def sync_or_defer(paths: Paths, say=warn) -> Index:
         return sync(paths, throttle=True)
     age = sync_age(paths)
     index = Index(paths)
-    if age is None or age > BACKGROUND_MAX_AGE_S or index.db.execute("SELECT 1 FROM sessions").fetchone() is None:
+    if age is None or index.db.execute("SELECT 1 FROM sessions").fetchone() is None:
         return sync(paths, throttle=True)
+    if age > BACKGROUND_MAX_AGE_S:
+        attempted = _stale_attempt(paths)
+        if attempted is not True:
+            if attempted is None:
+                say("同步紀錄讀不到或壞了，看不出上一輪有沒有完成")
+            return sync(paths, throttle=True, on_round=lambda: _note_stale_attempt(paths, say))
     index_pending(paths, index, say)    # local only, as `sync` does first (#222): not lost by answering early
     with inflight.hold(paths.state) as got:
         if got == "busy":
@@ -5160,7 +5199,10 @@ def sync_or_defer(paths: Paths, say=warn) -> Index:
         return index
     if not _spawn_background_sync(paths):
         return sync(paths, throttle=True)
-    say(f"到期的同步改在背景進行，這次先用本機索引（上次同步在 {int(age // 60)} 分鐘前）")
+    if age > BACKGROUND_MAX_AGE_S:
+        say(f"已嘗試在背景啟動同步，這次先用本機索引（上次同步在 {int(age // 60)} 分鐘前）")
+    else:
+        say(f"到期的同步改在背景進行，這次先用本機索引（上次同步在 {int(age // 60)} 分鐘前）")
     return index
 
 
