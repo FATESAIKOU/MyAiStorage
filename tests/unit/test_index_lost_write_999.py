@@ -46,9 +46,13 @@ def _write_mirror(paths: Paths, ulid: str, text: str) -> str:
 def test_c999_1_put_after_replace(tmp_path):
     paths = _paths(tmp_path)
     old = Index(paths)
+    stale_db = old.db
     new = _replace_index(paths)
     try:
         old.put("01AAA", "m1", _header("01AAA"), "hello world")
+        assert old.db is not stale_db
+        with pytest.raises(sqlite3.ProgrammingError):
+            stale_db.execute("SELECT 1")
         ro = _ro(paths)
         try:
             assert ro.execute("SELECT md5 FROM sessions WHERE ulid='01AAA'").fetchone() == ("m1",)
@@ -62,6 +66,8 @@ def test_c999_1_put_after_replace(tmp_path):
 
 def test_c999_2_drop_and_missing_after_replace(tmp_path):
     paths = _paths(tmp_path)
+
+    # drop after replace
     old = Index(paths)
     new = _replace_index(paths)
     try:
@@ -72,8 +78,14 @@ def test_c999_2_drop_and_missing_after_replace(tmp_path):
             assert ro.execute("SELECT 1 FROM sessions WHERE ulid='01AAA'").fetchone() is None
         finally:
             ro.close()
+    finally:
+        old.db.close()
+        new.db.close()
 
-        # add_missing with a generator
+    # add_missing with a generator after replace
+    old = Index(paths)
+    new = _replace_index(paths)
+    try:
         old.add_missing(u for u in ("01BBB", "01CCC"))
         ro = _ro(paths)
         try:
@@ -81,8 +93,15 @@ def test_c999_2_drop_and_missing_after_replace(tmp_path):
             assert rows == ["01BBB", "01CCC"]
         finally:
             ro.close()
+    finally:
+        old.db.close()
+        new.db.close()
 
-        # unmark_missing with a generator
+    # unmark_missing with a generator after replace
+    old = Index(paths)
+    new = _replace_index(paths)
+    try:
+        new.add_missing(("01BBB", "01CCC"))
         old.unmark_missing(u for u in ("01BBB",))
         ro = _ro(paths)
         try:
@@ -253,19 +272,31 @@ def test_c999_7_record_pushed_deadline_exceeded_between_attempts(tmp_path, monke
                 raise DeadlineExceeded(stage)
 
     drive = FakeDrive()
+    real_record_once = store._record_once
+    attempts = []
 
-    def replace_and_expire(p):
-        new_idx = _replace_index(paths)
-        try:
-            new_idx.put(ulid, expect, _header(ulid), "old")
-        finally:
-            new_idx.db.close()
-        drive.expired = True
+    def replace_on_first(p):
+        if not attempts:
+            new_idx = _replace_index(paths)
+            try:
+                new_idx.put(ulid, expect, _header(ulid), "old")
+            finally:
+                new_idx.db.close()
         return real_md5_file(p)
 
-    monkeypatch.setattr(store, "md5_file", replace_and_expire)
+    def wrapped_record_once(*args, **kwargs):
+        res = real_record_once(*args, **kwargs)
+        attempts.append(res)
+        if len(attempts) == 1:
+            assert res is None
+            drive.expired = True
+        return res
+
+    monkeypatch.setattr(store, "md5_file", replace_on_first)
+    monkeypatch.setattr(store, "_record_once", wrapped_record_once)
     with pytest.raises(DeadlineExceeded):
         record_pushed(paths, ulid, expect, new_md5, _header(ulid), "new body", drive=drive)
+    assert attempts == [None]
 
 
 def test_c999_8_no_replace_single_tx_and_no_flock(tmp_path, monkeypatch):
@@ -309,12 +340,59 @@ def test_c999_9_rebuild_does_not_reopen(tmp_path, monkeypatch):
     def counted_init(self, p):
         nonlocal init_calls
         init_calls += 1
+        if init_calls > 1:
+            raise RuntimeError("nested Index.__init__ during rebuild")
         return orig_init(self, p)
 
+    orig_index_file = store.index_file
+
+    def index_file_and_unlink(idx, md):
+        db_path = paths.cache / "index.sqlite"
+        for suffix in ("", "-wal", "-shm"):
+            db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
+        return orig_index_file(idx, md)
+
     monkeypatch.setattr(Index, "__init__", counted_init)
+    monkeypatch.setattr(store, "index_file", index_file_and_unlink)
     idx = Index(paths)
     try:
         assert init_calls == 1
         assert idx.md5(ulid) is not None
+    finally:
+        idx.db.close()
+
+
+def test_c999_10_record_pushed_records_file_id_before_connect(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    idx = Index(paths)
+    ulid = "01LLL"
+    expect = "oldmd5"
+    idx.put(ulid, expect, _header(ulid), "old")
+
+    new_md5 = _write_mirror(paths, ulid, "new body")
+    real_connect = sqlite3.connect
+    calls = 0
+
+    def replace_before_connect(database, *args, **kwargs):
+        nonlocal calls
+        if "mode=rw" in str(database):
+            calls += 1
+            if calls == 1:
+                new_idx = _replace_index(paths)
+                try:
+                    new_idx.put(ulid, expect, _header(ulid), "old")
+                finally:
+                    new_idx.db.close()
+        return real_connect(database, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(store.sqlite3, "connect", replace_before_connect)
+        assert record_pushed(paths, ulid, expect, new_md5, _header(ulid), "new body") is False
+        assert calls == 2
+        ro = _ro(paths)
+        try:
+            assert ro.execute("SELECT md5 FROM sessions WHERE ulid=?", (ulid,)).fetchone() == (new_md5,)
+        finally:
+            ro.close()
     finally:
         idx.db.close()
