@@ -101,24 +101,26 @@ def test_push_outbox_still_present_prints_upload_failed(world, tmp_path, monkeyp
     assert failed_lines == [f"agora-upload-failed agora:{ulid}"], err
 
 
-def test_push_outbox_batch_upload_failure_prints_upload_failed_not_remote_offline(
+def test_c797_3_batch_copy_offline(
     world, tmp_path, monkeypatch, capsys
 ):
-    # 現況，#797 會改：outbox 批次的 copy 失敗被 upload_batch 吞成「仍在 outbox」，
-    # 到不了 push 的逐 id 出口，所以只有 upload-failed、沒有 remote-offline。
-    # （`injected failure` 由 autouse fixture 加進 OFFLINE_WORDS，copy 的 stderr 帶離線字樣。）
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})
     _edit_here(a, ulid)                    # 這筆進 outbox，交給批次上傳
-    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")
+    calls = []
+    def fail_copy(*args, **kwargs):
+        calls.append(1)
+        raise store.StoreError("injected failure", returncode=1)
+    monkeypatch.setattr(store, "_copy_batch", fail_copy)
     capsys.readouterr()
 
     code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert calls
     assert code == cli.EXIT_ERROR == 2, err
     lines = err.splitlines()
     assert lines.count(f"agora-upload-failed agora:{ulid}") == 1, err
-    assert not any(line.startswith("agora-remote-offline ") for line in lines), err
+    assert lines.count(f"agora-remote-offline agora:{ulid} rc=1") == 1, err
 
 
 def test_capabilities_reports_push_machine_readable_failures():
@@ -249,11 +251,6 @@ def test_push_non_offline_store_error_does_not_print_remote_offline(
 def test_push_outbox_listing_failure_is_not_re_listed_and_prints_upload_failed(
     world, tmp_path, monkeypatch, capsys
 ):
-    # 方向改了（#787 C-1）：staged 的 id 不再讓 push 重列整庫，所以 outbox 那一輪的
-    # 列表失敗（V6）不會在 push 裡再失敗一次、也不會變成 remote-offline；它和 copy
-    # 失敗一樣被 upload_batch 吞成「仍在 outbox」，push 只印 upload-failed（與
-    # test_push_outbox_batch_upload_failure_prints_upload_failed_not_remote_offline
-    # 同一個方向）。離線的機器可讀出口仍由略過模式的逐筆 look 覆蓋（C-7）。exit 2 不變。
     a = machine(tmp_path, "a", monkeypatch)
     ulid = _new(a)
     cache.pull(a, [ulid], {})
@@ -265,7 +262,7 @@ def test_push_outbox_listing_failure_is_not_re_listed_and_prints_upload_failed(
     assert code == cli.EXIT_ERROR == 2, err
     lines = err.splitlines()
     assert lines.count(f"agora-upload-failed agora:{ulid}") == 1, err
-    assert not any(line.startswith("agora-remote-offline ") for line in lines), err
+    assert lines.count(f"agora-remote-offline agora:{ulid} rc=1") == 1, err
     assert (a.outbox / ulid).is_dir(), "the entry waits in the outbox"
 
 
@@ -384,3 +381,173 @@ def test_push_late_outbox_entry_prints_upload_failed_from_is_dir_only(
     lines = err.splitlines()
     assert lines.count(f"agora-upload-failed agora:{ulid}") == 1, err
     assert not any(line.startswith("agora-remote-offline ") for line in lines), err
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_c797_1_2_batch_look_offline(world, tmp_path, monkeypatch, capsys, managed):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _edit_here(a, ulid)
+    if managed:
+        lease.mark_seen(a, ulid)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    capsys.readouterr()
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    lines = err.splitlines()
+    marker = f"agora-remote-offline agora:{ulid} rc=1"
+    assert code == (8 if managed else 2), err
+    assert lines.count(marker) == 1, err
+    other = f"agora-lease-unverified agora:{ulid}" if managed else f"agora-upload-failed agora:{ulid}"
+    assert lines.index(marker) < next(i for i, line in enumerate(lines) if line.startswith(other))
+    assert (a.outbox / ulid).is_dir()
+    if managed:
+        assert not any(line.startswith("agora-upload-failed ") for line in lines)
+
+
+@pytest.mark.parametrize("branch", ["9a", "9b", "9c", "9d", "9e", "9f", "9g"])
+def test_c797_9_branches(world, tmp_path, monkeypatch, capsys, branch):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _edit_here(a, ulid)
+    error = store.StoreError("injected failure", returncode=1)
+    calls = []
+    if branch in ("9a", "9c"):
+        original = store._confirmation_look
+        target = 2 if branch == "9a" else 3
+        def look(*args, **kwargs):
+            calls.append(1)
+            return store._Look(None, {}, error) if len(calls) == target else original(*args, **kwargs)
+        monkeypatch.setattr(store, "_confirmation_look", look)
+    elif branch in ("9b", "9d", "9g"):
+        monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
+        original = store._listing_with_md5
+        target = {"9b": 2, "9d": 3, "9g": 1}[branch]
+        def listing(*args, **kwargs):
+            calls.append(1)
+            return error if len(calls) == target else original(*args, **kwargs)
+        monkeypatch.setattr(store, "_listing_with_md5", listing)
+    else:
+        original = store._copy_batch
+        target = 1
+        def copy(drive, paths, names, **kwargs):
+            is_session = all(name.endswith('/session.md') for name in names)
+            if is_session == (branch == "9f"):
+                calls.append(1)
+                raise error
+            return original(drive, paths, names, **kwargs)
+        monkeypatch.setattr(store, "_copy_batch", copy)
+    capsys.readouterr()
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    lines = err.splitlines()
+    assert len(calls) >= target
+    assert code == 2, err
+    assert lines.count(f"agora-remote-offline agora:{ulid} rc=1") == 1, err
+    assert lines.count(f"agora-upload-failed agora:{ulid}") == 1, err
+    assert (a.outbox / ulid).is_dir()
+
+
+def test_c797_4_gate_offline_cause_is_noted(world, tmp_path, monkeypatch):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    for cause, expected in [(store.StoreError("injected failure", returncode=7), 7),
+                            (store.StoreError("other", returncode=1), None), (None, None)]:
+        publish.OFFLINE.clear()
+        refusal = publish._Refusal("unverified", "unverified")
+        refusal.__cause__ = cause
+        monkeypatch.setattr(lease, "gate", lambda *args: {ulid: (True, None, refusal)})
+        publish.refuse(store.Drive(a), a, [(ulid, {})], set())
+        assert publish.OFFLINE.get(ulid) == expected
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_c797_5_other_failure_no_offline_line(world, tmp_path, monkeypatch, capsys, managed):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _edit_here(a, ulid)
+    if managed:
+        lease.mark_seen(a, ulid)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", "other failure")
+    capsys.readouterr()
+    code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert code == (8 if managed else 2)
+    assert "agora-remote-offline " not in err
+
+
+def test_c797_6_listing_branch_one_line(world, tmp_path, monkeypatch, capsys):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _edit_here(a, ulid)
+    monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    capsys.readouterr()
+    _, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert err.splitlines().count(f"agora-remote-offline agora:{ulid} rc=1") == 1
+
+
+def test_c797_7_offline_note_does_not_leak(world, tmp_path, monkeypatch, capsys):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _edit_here(a, ulid)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    _run(capsys, "push", "session", f"agora:{ulid}")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL_MESSAGE", "other failure")
+    _, _, err = _run(capsys, "push", "session", f"agora:{ulid}")
+    assert "agora-remote-offline " not in err
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_c797_8_drain_unchanged(world, tmp_path, monkeypatch, capsys, managed):
+    a = machine(tmp_path, "a", monkeypatch)
+    ulid = _new(a)
+    cache.pull(a, [ulid], {})
+    _edit_here(a, ulid)
+    if managed:
+        lease.mark_seen(a, ulid)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    capsys.readouterr()
+    code, _, err = _run(capsys, "push", "session", "--all")
+    assert code == (8 if managed else 3), err
+    assert "agora-remote-offline " not in err
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_c797_10_11_second_round(world, tmp_path, monkeypatch, capsys, success):
+    a = machine(tmp_path, "a", monkeypatch)
+    u, v = _new(a), _new(a)
+    cache.pull(a, [u, v], {})
+    _edit_here(a, u)
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsjson")
+    original = store.push_outbox
+    def first(*args, **kwargs):
+        result = original(*args, **kwargs)
+        _edit_here(a, v)
+        monkeypatch.delenv("FAKE_RCLONE_FAIL")
+        if not success:
+            def fail(*args, **kwargs):
+                raise store.StoreError("other failure", returncode=1)
+            monkeypatch.setattr(store, "_copy_batch", fail)
+        return result
+    monkeypatch.setattr(store, "push_outbox", first)
+    capsys.readouterr()
+    code, _, err = _run(capsys, "push", "session", f"agora:{u}", f"agora:{v}")
+    assert code == 2, err
+    assert "agora-remote-offline " not in err
+    assert (a.outbox / u).is_dir() != success
+    assert (a.outbox / v).is_dir() != success
+    if success:
+        assert f"agora-upload-failed agora:{u}" in err
+
+
+def test_c797_note_missing_rc_and_non_error(monkeypatch):
+    publish.OFFLINE.clear()
+    monkeypatch.setattr(store, "classify", lambda err: "offline")
+    publish.note_offline(["item"], store.StoreError("offline"))
+    assert publish.OFFLINE == {"item": -1}
+    publish.note_offline(["ignored"], None)
+    assert "ignored" not in publish.OFFLINE

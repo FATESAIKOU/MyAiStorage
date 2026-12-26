@@ -482,6 +482,9 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
                 if offline is not None:
                     rc = offline.returncode if offline.returncode is not None else -1
                     print(f"agora-remote-offline agora:{ulid} rc={rc}", file=sys.stderr)
+                elif ulid in publish.OFFLINE and (
+                        (ulid in staged and ulid in left) or _waiting(paths, ulid)):
+                    print(f"agora-remote-offline agora:{ulid} rc={publish.OFFLINE[ulid]}", file=sys.stderr)
                 # A refused id (7/8) keeps only its lease marker: "upload failed" would send a
                 # retry at a version the lease gate just said not to retry (review 792-2 中-1).
                 if ulid not in publish.REFUSED and (
