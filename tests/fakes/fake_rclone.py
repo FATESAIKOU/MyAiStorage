@@ -111,6 +111,7 @@ FAKE_RCLONE_FILES_FROM_PARTIAL=<n>: a `copy --files-from` whose *source* is the 
 only the first n listed names and then exits 1 (#835 C-2): a download killed halfway.
 FAKE_RCLONE_FILES_FROM_PARTIAL_HANG=1 makes it hang instead of exiting 1 (#835 C-6), the
 names-only bulk download's counterpart of FAKE_RCLONE_BULK_PARTIAL_HANG.
+FAKE_RCLONE_FILES_FROM_PARTIAL_MESSAGE overrides the failure text after those files are copied.
 FAKE_RCLONE_BULK_PARTIAL_HANG and FAKE_RCLONE_FILES_FROM_PARTIAL_HANG write the hung call's
 pid to FAKE_RCLONE_DELAY_PID (if set) before they hang, so a test can check it was stopped.
 
@@ -565,7 +566,8 @@ elif cmd == "copy" and "--files-from" in params:
             shutil.copy2(src / rel, dst / rel)
         if os.environ.get("FAKE_RCLONE_FILES_FROM_PARTIAL_HANG"):      # #835 C-6: stops, but never exits
             _hang_here()
-        fail(f"files-from copy stopped after {partial} files")
+        fail(os.environ.get("FAKE_RCLONE_FILES_FROM_PARTIAL_MESSAGE",
+                            f"files-from copy stopped after {partial} files"))
     for rel in listed:
         if not (src / rel).exists():
             if silent:

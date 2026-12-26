@@ -195,6 +195,8 @@ agora show session agora:01K6… --remote    # 只向 Drive 取這一個 session
 
 升版不會自動改寫現存檔。含 `pr-link` 的舊對話首次以新版重新匯出時，閱讀版與先前保存的指紋可能改變一次，且相鄰訊息可能合併。twin 換版時，請在安全點以同一新版先正常重新匯出並確認已持久化，再重新取得準備指紋和 fork；準備、關閉與驗證期間都用同版，並停止舊版寫者寫入同一 session。若有未完成的寫入或同步狀態不明，應中止並重新準備，保留既有比較與租約檢查。
 
+冷機器的 `search --strict` 若期限用完，可執行 `AGORA_REMOTE_DEADLINE_SECONDS=1800 agora search session --strict --limit 1`，沒做完就再跑一次。
+
 `push session` 只傳指定 ID，不順帶排空其他 outbox；背景 uploader 仍處理全部。push 共用總期限，預設 240 秒，可用 `AGORA_PUSH_DEADLINE_SECONDS` 設定有限正秒數（最多 86400）；到期回 exit 11 並輸出階段及積壓。已確認的項目可能已完成，未經 md5 確認的保留待重試。對 unmanaged 的 mirror push，會先比對雲端 `session.md` md5 與本機索引：版本不同時 exit 7 並先備份到 `<state>/push-rejected/`（注意這不是 compare-and-swap，仍受 TOCTOU 與無序 md5 限制）；雲端 md5 不可用時 exit 8，只有已列在列表的項目可加 `--not-exist-upload` 略過檢查直接覆蓋（這是 #800 新增的覆寫用法；若本機索引缺列，覆寫後下一次不帶旗標的編輯仍會 exit 7，需備份＋pull）。
 
 ### push session --all（#874）

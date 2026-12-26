@@ -4444,6 +4444,12 @@ def _main(argv: list[str] | None = None) -> int:
             print(f"[agora] 遠端期限用完，沒有完成（{e}）", file=sys.stderr)
         if args.action == "search" and args.strict:    # #873: the marker stays the first line; this is after it
             print("[agora] 本機索引仍可用：agora search session --no-sync（不連 Drive，結果可能落後）", file=sys.stderr)
+            if isinstance(e, store.DeadlineExceeded):
+                prefix = (f"[agora] 本輪要更新的 session.md 還有 {e.unfetched} 個沒抓到。"
+                          if e.unfetched else "[agora] ")
+                advice = ("加大期限跑一次：AGORA_REMOTE_DEADLINE_SECONDS=1800 agora search session --strict --limit 1（沒做完就再跑一次）"
+                          if e.budget < 1800 else f"目前期限是 {e.budget:g} 秒，再跑一次接著做")
+                print(prefix + advice, file=sys.stderr)
         return code
     except (h.HeaderError, store.StoreError, AgentError) as e:
         print(f"[agora] {e}", file=sys.stderr)
