@@ -3363,6 +3363,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             if state == "alive":
                 continue
             if state == "failed":
+                publish.note_offline([ulid], look.error)
                 say(f"存在檢查 {ulid}：直接查失敗（{look.error}），當成看不到，留到下一輪")
                 publish.unverified_if_seen(paths, [ulid])
                 entries.pop(ulid, None)
@@ -3423,6 +3424,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             # could put back what another machine just deleted, so the updates wait for
             # a round whose listing works; the new ids go up as usual.
             say(f"列不出 Drive 的檔案，{len(updates)} 筆更新留在 outbox 等下一次：{remote}")
+            publish.note_offline(updates, remote)
             publish.unverified_if_seen(paths, updates)
             for u in updates:
                 entries.pop(u, None)
@@ -3514,6 +3516,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
                 say(f"存在檢查 {ulid}：還在，這一輪送出")
                 continue
             if state == "failed":
+                publish.note_offline([ulid], look.error)
                 # Same rule as the first check (#152): a failed look is not proof. It waits.
                 say(f"存在檢查 {ulid}：直接查失敗（{look.error}），當成看不到，留到下一輪")
                 publish.unverified_if_seen(paths, [ulid])
@@ -3599,6 +3602,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             # either, so the updates wait for a round that can see.
             pending = [u for u in updates if u in entries]
             say(f"上傳前再列一次 Drive 失敗，{len(pending)} 筆更新留在 outbox 等下一次：{again}")
+            publish.note_offline(pending, again)
             publish.unverified_if_seen(paths, pending)
             for u in pending:
                 entries.pop(u)
@@ -3769,7 +3773,8 @@ def upload_batch(drive: Drive, paths: Paths, warn=warn, notices: bool = False, *
     Every ID in the outbox when the round started gets one line in `publish-results.jsonl`
     (#729), written in the `finally` so a return or an exception anywhere leaves it.
     """
-    from agora import publish_results   # function-local, like `publish`
+    from agora import publish, publish_results   # function-local, like `publish`
+    publish.OFFLINE.clear()
     rec = publish_results.ResultRecorder(paths, background=notices)
     park = _ParkCollector()
     try:
@@ -3880,6 +3885,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             except RemoteStop:
                 raise                  # #744 C-22: inline upload out of budget; entries stay in the outbox
             except StoreError as e:
+                publish.note_offline(entries, e)
                 rec.failed(e)
                 say(f"段沒傳好，這一輪不傳 session.md：{e}")
                 return sorted(set(entries) | set(left))
@@ -3908,6 +3914,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             except RemoteStop:
                 raise
             except StoreError as e:
+                publish.note_offline(entries, e)
                 rec.failed(e)
                 say(f"session.md 沒傳好：{e}")
                 return sorted(set(entries) | set(left))
@@ -3970,6 +3977,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             # A failed look says nothing either way: nothing leaves the outbox on a guess
             # (V6, #633 C-14: an unreadable answer is not "Drive has no sessions/").
             left.append(ulid)
+            publish.note_offline([ulid], unconfirmed[ulid])
             rec.failed(unconfirmed[ulid])
             say(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試：{unconfirmed[ulid]}")
             continue
@@ -3986,6 +3994,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 # A >K round that could not read its one listing: main's two sentences, so a
                 # failure and「Drive 上根本沒有 sessions/」are not said the same way (C-14).
                 if listing_error is not None:
+                    publish.note_offline([ulid], listing_error)
                     rec.failed(listing_error)
                     say(f"列不出 Drive 的檔案，{ulid} 沒能確認，留在 outbox 下一輪再試：{listing_error}")
                 else:

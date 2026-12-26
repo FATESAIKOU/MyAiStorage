@@ -11,6 +11,7 @@ an update with unknown base or unusable remote md5, and a mirror push of an edit
 from __future__ import annotations
 
 from pathlib import Path
+from collections.abc import Iterable
 
 from agora import lease, store
 
@@ -36,6 +37,14 @@ class _Refusal(lease.LeaseError):
 
 #: The C-8 code of each ID refused in this process; `cli` maps it to exit 7/8 (foreground and inline).
 REFUSED: dict[str, str] = {}
+
+OFFLINE: dict[str, int] = {}
+
+def note_offline(ulids: Iterable[str], err: object) -> None:
+    if isinstance(err, store.StoreError) and store.classify(err) == "offline":
+        for ulid in ulids:
+            OFFLINE[ulid] = err.returncode if err.returncode is not None else -1
+
 
 #: #728 C-5: IDs whose uploader runs under another lease owner (not a refusal: no lease code, no
 #: `REFUSED` entry). ID -> the uploader's owner as read once when that ID was recorded ("?" if unreadable;
@@ -115,6 +124,8 @@ def refuse(drive: store.Drive, paths: store.Paths, items: list[tuple[str, dict |
     except (OSError, ValueError):
         return {ulid: "unverified" for ulid, _ in items}
     for ulid, (managed, remote, refusal) in decided.items():
+        if refusal is not None:
+            note_offline([ulid], refusal.__cause__)
         code = None if refusal is None else refusal.code
         if remotes is not None:
             remotes[ulid] = remote
