@@ -336,7 +336,7 @@ memrecall index --role <id> --dry-run                              # 只列範�
 - 沒有旗標時讀環境變數 `MEMRECALL_INDEX_SCOPE`（逗號分隔的 `role:<id>`、`ulid:<ULID>`，或單獨的 `all`）；命令列給了任何一個範圍旗標，就不讀它。
 - 範圍外的 session 一次 `show` 都不呼叫，也不進索引。`--role` 的範圍預設為完整角色樹；索引檔記下範圍與規則，換了就在旁邊重建。
 - 一個索引檔只有一個範圍；要同時留兩個範圍，用不同的 `MEMRECALL_STATE_DIR`。
-- `memrecall status` 最後兩行印 `index_scope`、`index_scope_rule`；`find`／`neighbors` 在範圍不是 `all` 時多一行「索引範圍」，`--json` 多 `index_scope` 與 `scoped`。`scoped: true` 時空結果不代表全庫沒有相關；`find --scope role --role Y` 而索引不含 Y 時 exit 3（`index-scope-excludes`）。
+- `memrecall status` 最後兩行印 `index_scope`、`index_scope_rule`；`find`／`neighbors` 在範圍不是 `all` 時多一行「索引範圍」（太長時只列前幾項並註明總數），`--json` 多 `index_scope` 與 `scoped`。`scoped: true` 時空結果不代表全庫沒有相關；`find --scope role --role Y` 而索引不含 Y 時 exit 3（`index-scope-excludes`）。
 - 列表要帶 `parents`（較新的 agora）；舊的 agora 搭 `--role` 會 exit 3。
 - `memrecall index` 不同步：只讀本機 agora 的索引與鏡像（`search --no-sync`、`show --local-only`）。別台機器剛存的 session，要等本機 agora 同步過（例如跑一次不帶 `--no-sync` 的 `agora search`）才索引得到；show 的 exit 9／10 會在下一輪重試（#859）。
 - 索引檔用到 SQLite 的 FTS5（trigram）；SQLite 的記憶體安全修補由平台提供（uv 的 Python 或系統的 SQLite），memrecall 不檢查版本。

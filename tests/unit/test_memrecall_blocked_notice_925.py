@@ -248,14 +248,42 @@ def test_every_entry_dropped_for_max_tokens_is_counted(world, q, monkeypatch, in
 def test_c939_2_and_4_oversized_fixed_lines(world, q):
     for n in range(1, 6):
         world.put(U(n), f"needle {n}\n", tags=("role:r1",))
+    world.put(U(19), "unread\n", tags=("role:r1",), show_exit=1)
+    world.put(U(20), secret(), tags=("role:r1",))
+    world.run()
+    scope = ",".join(f"ulid:{U(n)}" for n in range(1, 41))
+    world.store.set_meta(store.SCOPE_META, scope)
+    hits = [retrieve.Hit(ulid=U(n), ulids=(U(n),), kind="s", title=f"t{n}", why="w",
+                         body_sha256="a", snippet=f"needle {n}", hint="") for n in range(1, 6)]
+    graph = retrieve.FtsGraph(world.store)
+    found = graph._truncate(hits, retrieve.Query(text="needle", max_tokens=100), blocked=1)
+    found = retrieve.Found(hits=found.hits, incomplete=found.incomplete, cut=found.cut,
+                           index_scope=scope, blocked_count=1)
+    out = retrieve.render_text(found)
+    expected = "\n".join([
+        retrieve.INDEX_INCOMPLETE,
+        SCOPED_LINE,
+        retrieve.scope_line(scope),
+        retrieve.NOTICE,
+        retrieve.cut_line(5),
+    ]) + "\n"
+    assert retrieve.tokens_of(expected) > 100
+    assert out == expected
+    assert found.hits == () and found.cut == 5
+
+
+def test_c939_4_cli_all_hits_cut(world, q):
+    for n in range(1, 6):
+        world.put(U(n), f"needle {n}\n", tags=("role:r1",))
+    world.put(U(19), "unread\n", tags=("role:r1",), show_exit=1)
+    world.put(U(20), secret(), tags=("role:r1",))
     world.run()
     scope = ",".join(f"ulid:{U(n)}" for n in range(1, 41))
     world.store.set_meta(store.SCOPE_META, scope)
     out = q("find", "needle", "--max-tokens", "200")
     data = json.loads(q("find", "needle", "--max-tokens", "200", "--json"))
-    expected = "\n".join([retrieve.scope_line(scope), retrieve.NOTICE, retrieve.cut_line(5)]) + "\n"
-    assert retrieve.tokens_of(expected) > 200
-    assert out == expected
+    assert out == "\n".join([retrieve.INDEX_INCOMPLETE, SCOPED_LINE, retrieve.scope_line(scope),
+                             retrieve.NOTICE, retrieve.cut_line(5)]) + "\n"
     assert data["results"] == [] and data["cut"] == 5
 
 
