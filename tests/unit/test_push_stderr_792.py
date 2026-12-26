@@ -536,12 +536,12 @@ def test_c797_10_11_second_round(world, tmp_path, monkeypatch, capsys, success):
     monkeypatch.setattr(store, "push_outbox", first)
     capsys.readouterr()
     code, _, err = _run(capsys, "push", "session", f"agora:{u}", f"agora:{v}")
-    assert code == 2, err
+    assert code == (0 if success else 2), err
     assert "agora-remote-offline " not in err
     assert (a.outbox / u).is_dir() != success
     assert (a.outbox / v).is_dir() != success
-    if success:
-        assert f"agora-upload-failed agora:{u}" in err
+    for ulid in (u, v):
+        assert (f"agora-upload-failed agora:{ulid}" in err.splitlines()) != success
 
 
 def test_c797_note_missing_rc_and_non_error(monkeypatch):

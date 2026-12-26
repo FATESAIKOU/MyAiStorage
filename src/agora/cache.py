@@ -382,7 +382,12 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
         left = store.push_outbox(drive, paths, selected=selected)
         # A selected session staged after the snapshot still goes under this lock.
         if any(_arrived_late(i, agents, staged, paths) for i in wanted):
-            left = sorted(set(left) | set(store.upload_batch(drive, paths, selected=selected)))
+            retrying = store.outbox_ulids(paths, selected)
+            retry_left = store.upload_batch(drive, paths, selected=selected)
+            # Keep first-round failures that were not retried, including quarantined entries.
+            confirmed = retrying - set(retry_left) - store.outbox_ulids(paths, selected)
+            confirmed = {u for u in confirmed if not (paths.outbox / ".bad" / u).exists()}
+            left = sorted((set(left) - confirmed) | set(retry_left))
     finally:
         if held is not None:
             held.close()
