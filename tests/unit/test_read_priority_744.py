@@ -770,11 +770,15 @@ def test_c38_a_detached_uploader_process_with_bad_settings_logs_one_line_and_fin
     assert background.start(paths) == background.STARTED
     _wait_until(lambda p: not store.waiting_ulids(p) and _lock_is_free(p), paths)
     _wait_until(lambda p: "背景上傳結束" in (p.state / "upload.log").read_text(encoding="utf-8"), paths)
+    with (paths.state / "upload.log").open("a", encoding="utf-8") as log_file:
+        log_file.write("[agora] 已上傳 01arz3ndektsv4rrffq69abc99\n")
     log = (paths.state / "upload.log").read_text(encoding="utf-8")
     bad = [line for line in log.splitlines() if "背景退避設定有誤" in line]
     assert bad == [f"[agora] 背景退避設定有誤，改用預設：{backoff.BASE_ENV}, {backoff.YIELD_ENV}, {backoff.LOW_LEVEL_RETRIES_ENV}"], log
     assert "的值不合法" not in log                                       # the lenient readers did not add their own
-    assert "-3" not in log and "abc" not in log and "99" not in log     # names, never values
+    # Session identifiers can coincidentally contain the rejected values.
+    without_ulids = re.sub(r"(?i)\b[0-7][0-9a-hjkmnp-tv-z]{25}\b", "<ULID>", log)
+    assert "-3" not in without_ulids and "abc" not in without_ulids and "99" not in without_ulids
     assert not store.waiting_ulids(paths)
 
 
