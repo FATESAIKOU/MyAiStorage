@@ -2977,6 +2977,35 @@ def test_1020_t11_locked_crashed_swap_keeps_pending(env, capsys, monkeypatch, wi
     assert _extra_sessions(a) == []
 
 
+@pytest.mark.parametrize('with_done', [False, True])
+def test_1020_t11_lock_error_crashed_swap_keeps_pending(env, capsys, monkeypatch, with_done):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    _1020_crash(ulid, agent, hdr)
+    if with_done:
+        shutil.copytree(paths().outbox / f'.old-{ulid}', paths().outbox / f'.done-{ulid}')
+    remnants = {p.name: (p / 'session.md').read_bytes() for p in paths().outbox.iterdir()
+                if p.name in {f'.old-{ulid}', f'.tmp-{ulid}', f'.done-{ulid}'}}
+    original = store.session_write_lock
+
+    def fail_lock(p, u, **kwargs):
+        if u == ulid:
+            raise store.StoreError('simulated lock failure')
+        return original(p, u, **kwargs)
+
+    monkeypatch.setattr(store, 'session_write_lock', fail_lock)
+    monkeypatch.setattr(cli, 'RESCUE_CLAIM_WAIT', 0)
+    run_obj = _1020_run(record)
+    saved, _, _ = cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    assert saved is None and run_obj.pending_kept and not run_obj.wrote
+    assert (paths().outbox / f'.old-{ulid}').is_dir()
+    assert (paths().outbox / f'.tmp-{ulid}').is_dir()
+    assert bool((paths().outbox / f'.done-{ulid}').exists()) == with_done
+    assert all((paths().outbox / name / 'session.md').read_bytes() == data
+               for name, data in remnants.items())
+    assert _extra_sessions(a) == []
+
+
 def test_1020_t12_failed_swap_repair_keeps_pending(env, capsys, monkeypatch):
     a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
     record = _record(a)

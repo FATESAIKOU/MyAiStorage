@@ -1782,7 +1782,7 @@ def _claim_rescue_entry(paths: store.Paths, ulid: str) -> str:
     uploader is still mid-rescue, because neither sees the other's work yet.
     Returns "claimed" (`.done-X` is ours now - clean it when done), "busy"
     (`.done-X` already held: someone is mid-rescue, wait and adopt instead),
-    "locked" (the write lock timed out with an interrupted swap, or with
+    "locked" (the write lock failed with an interrupted swap, or timed out with
     `outbox/X` present and no `.done-X`: keep pending and retry), or "empty"
     (nothing staged - mint directly). Finish interrupted swaps under the lock
     before claiming their newest complete version.
@@ -1808,6 +1808,8 @@ def _claim_rescue_entry(paths: store.Paths, ulid: str) -> str:
                 return "busy"
             return "locked" if folder.is_dir() else "empty"
         except (store.StoreError, OSError):
+            if ulid in store._swap_remnants(paths):
+                return "locked"
             return "busy"    # lost the race after seeing it - treat as busy
     return "busy" if done.exists() else "empty"
 
