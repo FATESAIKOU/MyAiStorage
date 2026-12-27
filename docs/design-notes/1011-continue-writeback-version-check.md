@@ -72,7 +72,9 @@
 順序：取新 id → 狀態檔記 `target` → 拿新 id 的鎖 stage → `remember` → 紀錄改名（`_follow`）。
 
 - header：`relation: continue`、`parents` 照現行首次另存的寫法（本次載入版的 `raw_md5`，不用他機的）、`agora.conflict_from: agora:<被讓開的 id>`。
-- 告警（stderr，另存當下印一次）：一行 `agora-forked agora:<原> agora:<新>`，加一句「在你接續的時候被別處改過，另存成 <新 id>；原來那個不動」。
+- 告警：走現行 `_say_note`（週期寫回時進 log、結束時再顯示；補存時直接印 stderr），逐字兩行（MLP 依固定前綴辨認）：
+  - `agora-forked agora:<原ULID> agora:<新ULID>`
+  - `[agora] 在你接續的時候被別處改過，另存成 agora:<新ULID>；原來那個不動`
 - 之後各輪照 `run.target` 寫新 id，同樣要過 §2.2。
 - 補存開始時：狀態檔有 `target` 且本機認得它（outbox、mirror 或索引）→ 以它為目前目標；完全不認得（中斷在 stage 之前等）→ 忽略，照紀錄原目標處理，必要時再另存一份。
 
