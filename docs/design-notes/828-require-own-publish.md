@@ -1,4 +1,4 @@
-# `import --session --require-own-publish`：只覆寫本機自己發佈過的版本（#828）
+# `import --session` 只覆寫本機發佈過的版本，拒絕後能真的分叉（#828）
 
 - 工單：#828（層級 c）；相依：MyLinuxPool#2786
 - 基準：`0d37968b`
@@ -14,6 +14,7 @@
 | J-828-3 | `agora push session`（mirror push）不寫紀錄 | 記了只會放寬。雙方同意 |
 | J-828-4 | 紀錄另存一檔，不沿用 `published/<ulid>.json`，也不回退去讀它 | 那一檔是清舊段的保護依據，清理之後才寫，且「確認時本機又有新版」不寫。改它的寫入時機會動到清段語意 |
 | J-828-5 | 帶旗標時，內容與 S 相同的寫回（noop）遇到他機版本也回 7 | 檢查在匯出 E 之前；代價是偶爾多一個分叉 |
+| J-828-6 | 同一單加 `--exclude-session <S>` | MLP 被拒後用不帶 `--session` 的一般 import 分叉，`by_source(E)` 仍可能挑到 S，原地更新 S（本機索引舊時停在 outbox、exit 0）。MLP 架構審提出；範圍待 PM 確認 |
 
 ## 1. 現況與缺口
 
@@ -40,13 +41,24 @@ agora import --external-session-id <E> --agent <a> --session <S> [--require-own-
 - `code` 字串是穩定契約（MLP 依它分叉）。
 - 能力欄位：`agora capabilities --json` 的 `cli.import_require_own_publish_flag: true`；`capabilities.version` 加一。
 
+### 2.1 `--exclude-session <S>`
+
+```
+agora import --external-session-id <E> --agent <a> --exclude-session <S>
+```
+
+- 意思只有一個：**S 不是這個來源的候選**。`_import_one` 的兩處 `by_source`（增量游標的 probe、要更新誰的 `existing`）都先濾掉 S，以及舊格式的候選。
+- 其餘照一般 import：還有別的候選（例如上次分叉出的 S'）就更新它，重試不重複建；沒有就新建，內容是 E 的完整匯出。
+- 與 `--session`、`--as-new` 互斥（exit 1）。S 格式不合 → exit 1；S 不存在就沒有東西可排除。
+- 能力欄位：`cli.import_exclude_session_flag: true`。
+
 ## 3. 模組切割
 
 | 模組 | 改動 | 不做 |
 |---|---|---|
 | `store` | 紀錄 `<state>/own-publish/<ulid>`（內容是 32 位小寫十六進位 md5）的讀寫；上傳輪的確認迴圈一確認 `files["session.md"] == sent_md5` 就原子寫入（在分成「確認移出／又有新版」各分支**之前**）；`forget_local` 刪掉它 | 不改確認條件、不改清段、不改 `published/` |
 | `session_writeback.check_target` | 多一個參數 `require_own_publish`，在既有基底判斷之後判 §2 的那一關 | 不寫任何東西 |
-| `cli` | 旗標、用法檢查、傳給 `check_target` | 不自己判斷 |
+| `cli` | 兩個旗標與用法檢查；傳給 `check_target`；`_import_one` 的兩處 `by_source` 改走同一個過濾 | 不改 `Index.by_source`、不改一般 import 的其他規則 |
 | `fingerprint` | 能力欄位與版本 | |
 
 依賴方向不變（`cli → session_writeback → store`）。SOLID：S、「寫回能不能做」仍只在 `session_writeback`，「發佈了什麼」由做確認的 `store` 記；O、不帶旗標走原路；L、I、D 無新型別或介面，不適用。
@@ -56,7 +68,7 @@ agora import --external-session-id <E> --agent <a> --session <S> [--require-own-
 ## 4. 精簡與捨棄的方案
 
 - 重用：`store.write_atomic`、`update_sent`、`base_snapshot`、`_refused`、既有 lease 拒絕輸出。
-- 估計：`src` 約 40 行、測試約 150 行，**1 個 PR**。
+- 估計：`src` 約 60 行、測試約 220 行，**1 個 PR**。
 - 捨棄：
   - `--base-md5`：見 J-828-1。
   - 不加旗標、直接收緊 `--session`：會改變既有呼叫端行為。
@@ -64,7 +76,7 @@ agora import --external-session-id <E> --agent <a> --session <S> [--require-own-
 
 ## 5. 與 MLP 端的相依（MLP#2786）
 
-- MLP 只在 crash 寫回帶旗標。缺能力欄位、exit 7、或 8＋`no-publish-record` 就分叉到新 session，**不拿掉旗標重跑**。
+- MLP 只在 crash 寫回帶旗標。缺能力欄位、exit 7、或 8＋`no-publish-record` 就分叉（一般 import＋`--exclude-session <S>`），**不拿掉旗標重跑**。
 - 週期寫入與 crash 寫回要用同一個 agora state 目錄，否則一律 `no-publish-record`。
 - 兩邊合併順序不拘（靠能力欄位）；MLP 實際用得到要等映像帶到新版 agora。
 
@@ -87,6 +99,9 @@ agora import --external-session-id <E> --agent <a> --session <S> [--require-own-
 | C-828-6 | 帶旗標、不在三者之內、有紀錄 → exit 7 `stale-base`，stdout 空、沒有任何寫入 |
 | C-828-7 | 帶旗標、不在三者之內、沒紀錄 → exit 8 `no-publish-record`，stdout 空、沒有任何寫入 |
 | C-828-8 | 既有檢查的拒絕，帶旗標時 exit 碼與 `code` 不變（旗標那一關排最後） |
+| C-828-9 | `--exclude-session S`、S 的來源是 E、沒有別的候選 → 新建 S'（raw＝E 的完整匯出，即使 S 有增量游標），S 的 mirror、outbox 與 Drive 不變 |
+| C-828-10 | 同一指令再跑（S' 已在）→ 更新或 noop S'，不再多建；排除後只剩舊格式候選 → 新建、不報錯 |
+| C-828-11 | 與 `--session`／`--as-new` 同用、或 S 格式不合 → exit 1，什麼都沒寫；不帶旗標的一般 import 行為不變 |
 
 ## 8. 測試策略
 
@@ -98,4 +113,5 @@ agora import --external-session-id <E> --agent <a> --session <S> [--require-own-
 |---|---|
 | 旗標那一關不做 | C-828-6、C-828-7 |
 | 通過集合加回基底 | C-828-6 |
+| 只濾 `existing`、不濾游標 probe | C-828-9（claude 增量匯出） |
 | 紀錄改成只在條目移出 outbox 時寫 | C-828-4、C-828-5（確認時又有新版的案例） |
