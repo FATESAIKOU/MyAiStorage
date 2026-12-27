@@ -14,7 +14,7 @@
 | J-828-3 | `agora push session`（mirror push）不寫紀錄 | 記了只會放寬。雙方同意 |
 | J-828-4 | 紀錄另存一檔，不沿用 `published/<ulid>.json`，也不回退去讀它 | 那一檔是清舊段的保護依據，清理之後才寫，且「確認時本機又有新版」不寫。改它的寫入時機會動到清段語意 |
 | J-828-5 | 帶旗標時，內容與 S 相同的寫回（noop）遇到他機版本也回 7 | 檢查在匯出 E 之前；代價是偶爾多一個分叉 |
-| J-828-6 | 同一單加 `--exclude-session <S>` | MLP 被拒後用不帶 `--session` 的一般 import 分叉，`by_source(E)` 仍可能挑到 S，原地更新 S（本機索引舊時停在 outbox、exit 0）。MLP 架構審提出；範圍待 PM 確認 |
+| J-828-6 | 同一單加 `--exclude-session <S>` | MLP 被拒後用不帶 `--session` 的一般 import 分叉，`by_source(E)` 仍可能挑到 S，原地更新 S（本機索引舊時停在 outbox、exit 0）。MLP 架構審提出；PM 12-27 同意納入本單 |
 
 ## 1. 現況與缺口
 
