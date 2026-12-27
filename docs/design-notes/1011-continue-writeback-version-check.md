@@ -57,7 +57,7 @@
 3. 目標是否換了、是否被刪：沿用現行判斷，但**只拿判斷結果**，header 只用第 2 步的。
 4. **可接受**才寫：
    - header 有 raw：`raw.md5` 屬於 `{record.parent.raw_md5} ∪ written`（`None` 不算成員）。
-   - header 沒有 raw（merge）：只在第 2 步那份 `session.md` 與載入版**逐 byte 相同**時接受。紀錄建立時多記 `parent.session_md5`（與載入的 header 出自同一份 bytes）；舊紀錄沒有這欄＝不接受。
+   - header 沒有 raw（merge）：只在第 2 步那份 `session.md` 的 **md5 等於**紀錄的 `parent.session_md5` 時接受。這個值在紀錄建立時寫入，取自實際載入、解析出 header 的那一份 bytes（不另存整份內容）；舊紀錄沒有這欄＝不接受。
    - 其他（含格式判斷不出來）一律不可接受。
 5. 不可接受 → 不寫 S，放掉鎖，走衝突另存。
 
@@ -85,7 +85,7 @@
 ## 3. 模組切割與 SOLID
 
 - `session_writeback.py`：`version_accepted`。
-- `cli.py`：merge 的逐 byte 條件與 `parent.session_md5`、單一版本讀取、衝突另存、補存時套用 `target`、`_this_runs_rescue` 的排除。
+- `cli.py`：merge 的 md5 條件與 `parent.session_md5`、單一版本讀取、衝突另存、補存時套用 `target`、`_this_runs_rescue` 的排除。
 - `store.py`：狀態檔讀寫刪 helper（沿用 `write_atomic`）。收尾重用 `_finish_crashed_swap`／`outbox_ulids`。
 
 S：判斷在寫回路徑，helper 只存取。D：依賴方向不變（cli → store／publish）。O、L、I 不適用。指令介面、exit 碼、能力欄位不變；header 多一個 `agora.conflict_from`，pending 紀錄多一個 `parent.session_md5`（選填），stderr 多一行 `agora-forked`。
@@ -127,7 +127,7 @@ S：判斷在寫回路徑，helper 只存取。D：依賴方向不變（cli → 
 | C-1011-5 | 目標仍在且沒有移動、又沒有新內容 → 不寫、不另存（同今天） |
 | C-1011-6 | 另一次接續的衝突另存（同 parent、同 agent session id，raw 相同或不同）→ 本次不認、不寫它；兩邊各分叉一次之後不再每輪多一個 |
 | C-1011-7 | 本次衝突另存在任一步中斷後補存 → 寫到自己記下的新 id，或再另存一份；不寫別人的 |
-| C-1011-8 | 目標沒有 raw → 與載入版逐 byte 相同才照寫，否則（含紀錄沒有 `session_md5`）另存 |
+| C-1011-8 | 目標沒有 raw → 目標 `session.md` 的 md5 等於載入版（`parent.session_md5`）才照寫，否則（含紀錄沒有該欄）另存 |
 | C-1011-9 | S 的 outbox 有 `.old-`＋`.tmp-` 或單獨 `.old-` 殘留 → 收尾後照比對處理，內容不丟、不永久卡住 |
 | C-1011-10 | 拿不到可信版本 → Drive 上的 S 不變、不另存，工作保留在 pending |
 
