@@ -147,7 +147,8 @@ def test_c21_1c_wait_target_settled_is_bounded_by_the_remaining_budget(world, en
     paths = store.Paths.from_env()
     fake = _Time()
     monkeypatch.setattr(cli, "time", fake)
-    monkeypatch.setattr(store, "waiting_ulids", lambda p: {ulid})
+    # #1011: the wait looks at the entries as they lie (`outbox_folders`, no repair), not `waiting_ulids`.
+    monkeypatch.setattr(store, "outbox_folders", lambda p: {ulid: p.outbox / ulid})
     monkeypatch.setattr(store, "uploader_is_running", lambda p: True)       # it never finishes
     clock = _Time()
     deadline = None if remaining is None else dl.Deadline(remaining, clock=lambda: 0.0)

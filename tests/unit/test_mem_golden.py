@@ -317,7 +317,7 @@ def test_golden_pipeline(golden_env, capsys):
     target = out.getvalue().strip().splitlines()[-1]
     paths = golden_env
     record = {"agora_id": target, "agent": "claude", "agent_session_id": SID,
-              "dir": CWD, "parent": {"id": target, "raw_md5": "0" * 32},
+              "dir": CWD, "parent": {"id": target, "raw_md5": h.agora_of(store.Index(paths).header(target.split(":")[1]))["raw"]["md5"]},
               "parent_headers": [], "title": "金標準", "before_count": exported.message_count - 1,
               "started_at": "2026-10-19T00:00:00Z", "header_updates": {},
               "add_tags": [], "saved_md5": "0" * 32}
@@ -378,7 +378,7 @@ def test_the_round_child_stages_the_same_golden_bytes(golden_env):
     target = out.getvalue().strip().splitlines()[-1]
     paths = golden_env
     record = {"agora_id": target, "agent": "claude", "agent_session_id": SID,
-              "dir": CWD, "parent": {"id": target, "raw_md5": "0" * 32},
+              "dir": CWD, "parent": {"id": target, "raw_md5": h.agora_of(store.Index(paths).header(target.split(":")[1]))["raw"]["md5"]},
               "parent_headers": [], "title": "金標準", "before_count": exported.message_count - 1,
               "started_at": "2026-10-19T00:00:00Z", "header_updates": {},
               "add_tags": [], "saved_md5": "0" * 32}
@@ -420,7 +420,7 @@ def test_collect_parses_once(golden_env, monkeypatch):
     assert rc == 0
     target = out.getvalue().strip().splitlines()[-1]
     record = {"agora_id": target, "agent": "claude", "agent_session_id": SID,
-              "dir": CWD, "parent": {"id": target, "raw_md5": "0" * 32},
+              "dir": CWD, "parent": {"id": target, "raw_md5": h.agora_of(store.Index(paths).header(target.split(":")[1]))["raw"]["md5"]},
               "parent_headers": [], "title": "計數", "before_count": exported.message_count - 1,
               "started_at": "2026-10-19T00:00:00Z", "header_updates": {},
               "add_tags": [], "saved_md5": "0" * 32}

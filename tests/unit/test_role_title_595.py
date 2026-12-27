@@ -176,8 +176,9 @@ def test_merge_header_role_preserves_merge_title(env, capsys):
 def test_interrupted_continue_recovers_role_title(env, capsys):
     _, sid, _ = _import(capsys, '--header', 'title=X')
     env.sessions['ses_x'] = ['question', 'answer']
+    loaded = h.agora_of(header_of(sid))['raw']['md5']      # #1011: the version this continue loaded
     record = {'agora_id': sid, 'agent': 'opencode', 'agent_session_id': 'ses_x',
-              'dir': '/tmp', 'before_count': 1, 'parent': {'id': sid, 'raw_md5': None},
+              'dir': '/tmp', 'before_count': 1, 'parent': {'id': sid, 'raw_md5': loaded},
               'title': 'X', 'header_updates': {}, 'add_tags': ['role:R']}
     _, lock = cli._write_pending(paths(), record)
     lock.close()

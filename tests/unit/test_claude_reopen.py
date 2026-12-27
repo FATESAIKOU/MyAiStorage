@@ -394,6 +394,10 @@ def test_a_continue_of_a_merge_does_not_pass_keep_id(imported, monkeypatch):
     agora = state["parent"]["agora"]
     agora["relation"] = "merge"
     agora["merge"] = {"by": "claude", "sources": []}
+    # #1011: the launch now reads the header from the mirrored session.md it loads, not from the state,
+    # so the mirror itself must be a merge document.
+    (cli_paths().mirror / imported / "session.md").write_text(
+        h.dump_document(state["parent"], "## 重點\n合併後的內容\n"), encoding="utf-8")
     monkeypatch.setattr(cli, "_require_sections", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_body_for", lambda *a, **k: "## 重點\n合併後的內容\n")
     _Spy.calls = []

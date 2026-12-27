@@ -391,7 +391,7 @@ def test_nothing_new_is_not_written(env, capsys, monkeypatch):
     _, a, _ = _import(capsys)
     staged = _stage_spy(monkeypatch)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": None}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(header_of(a))["raw"]["md5"]}}
     run_obj = cli._Run(paths(), record)
     agent = cli.load_agent("opencode")
 
