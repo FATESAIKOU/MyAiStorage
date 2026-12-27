@@ -2,7 +2,7 @@
 
 - 工單：#1020（層級 d，架構師必經）
 - 基準：`78db3924`（含 #1013）。以臨時測試重現（測試未提交）
-- 狀態：**設計，未實作**；作者 anthropic/claude-sonnet-5-6（架構師親寫）；非作者審查（GPT-6）後修正一次
+- 狀態：**設計，未實作**；作者 anthropic/claude-sonnet-5-6（架構師親寫）；非作者審查（GPT-6）兩輪後修正
 
 ## 0. 判斷點（要 PM 裁定的標 ★）
 
@@ -44,26 +44,26 @@ def _known_version(run, header: dict, doc_md5: str) -> bool
 def _claim_is_known(run, done: Path, saved: dict) -> bool
     # 讀 done/session.md；讀不到、解不開 -> False。
     # _known_version 成立，且 _carried_fields(認領) 的每個鍵都在 saved（交給 _save 的 header）且值相同；
-    # 值用索引同一種表示比（json.dumps、default=str、sort_keys）
+    # 值用索引同一種表示比（json.dumps、default=str、sort_keys）；比較拋 TypeError／ValueError -> False
 ```
 
-`_claim_rescue_entry`：`outbox/X` 或 `.tmp-X` 在時取 X 寫鎖，先 `store._finish_crashed_swap`，再照舊改名認領。
+`_claim_rescue_entry`：`outbox/X` 或 `.tmp-X` 在時取 X 寫鎖，先 `store._finish_crashed_swap`，再照舊改名認領。取鎖失敗時先看換版殘骸（`store._swap_remnants`）：在就回 `locked`，**不論 `.done-X` 是否存在**；不在才走既有的 `busy`／`locked`／`empty`。
 
 `_save_continue`：刪掉另存分支裡的 prefixes 迴圈；Y 的寫鎖區塊（含 `_save`）結束後，`own_claim and not same_id` 時**取 X 寫鎖、在鎖內重讀 `.done-X` 判斷，通過才刪**。這一步的 `StoreError`／`OSError` 吞掉。兩把鎖先後取、不巢狀。之後照舊由 `finally`（`_put_back_locked`）嘗試放回。
 
 `.done-X` 的改名認領與放回都在 X 寫鎖下（上傳端確認 `store.py:4118-4153`、`_rescue_deleted` `:4257-4259`、`restore_done` 經 `_put_back_locked`）。例外是 `delete` 指令直接刪（使用者要刪），以及 `_rescue_deleted` 改名後在鎖外讀（L-1020-6）。
 
-- **C-1020-1** 另存時，`_save` 回傳之前不刪任何 X 的條目；之前任一步拋錯，認領交給 `finally` 嘗試放回。
-- **C-1020-2** 刪除只在 Y 存好後、持 X 寫鎖時做，且 `own_claim`、鎖內重讀的 `.done-X` 是已知版本、使用者欄位都在 Y。鎖拿不到就不刪、不拋錯。
+- **C-1020-1** 另存時，`_save` 回傳之前不刪任何 X 的版本；唯一例外是補完換版中斷：以完整的 `.tmp-X` 取代並清掉 `.old-X`（C-1020-7），補完後的最新版適用本條。之前任一步拋錯，認領交給 `finally` 嘗試放回。
+- **C-1020-2** 刪除只在 Y 存好後、持 X 寫鎖時做，且 `own_claim`、鎖內重讀的 `.done-X` 是已知版本、使用者欄位都在 Y。鎖拿不到就不刪、不拋錯。欄位「相同」以索引的表示法為準：未加引號的日期與同文字的字串這類差異視為已帶到（另存的欄位本來就取自索引，文字內容沒有遺失）。比較時任何 `TypeError`／`ValueError` 算未知：不刪、不拋錯，另存照樣成功。
 - **C-1020-3** 其他情形（版本不認得、有欄位不在 Y、讀不出來）不刪，交 `finally` 嘗試放回。結果：正常回到 `outbox/X`，由上傳端的刪除救援另存（`parents` 含 X）；X 鎖逾時則留在 `.done-X`，等上傳端 `restore_done`；已有新的 `outbox/X` 時 `_put_back` 會丟掉認領那版（#1021）。讀不出來的條目（含壞 UTF-8）只要求前景不刪、不拋錯，不保證上傳端能另存。
 - **C-1020-4** 沒認領到時（`empty`／`busy` 後另存），前景不刪 `outbox/X`、`.done-X`、`.old-X`、`.tmp-X`。認領之後才出現的 `outbox/X` 也留給上傳端。
 - **C-1020-5** 寫回同一 Session 的接受規則行為不變。
 - **C-1020-6** 沿用已另存 Session 的路徑不變：認領一律嘗試放回。
-- **C-1020-7** 認領時遇到換版中斷（`.old-`＋`.tmp-`）：鎖內補完，`.tmp-` 的版本成為條目，再依 C-1020-2／3 處理。**X 鎖逾時或補不完時，本輪停在保留 pending**：不認領、不另存、不回報送出，殘骸原樣。逾時回 `locked`（`outbox/X` 或 `.tmp-X` 在時，不得回 `empty`），走 `_lock_busy`；補完的 `StoreError` 轉 `_VersionUnavailable`，走 `_keep_pending`。
+- **C-1020-7** 認領時遇到換版中斷（`.old-`＋`.tmp-`）：鎖內補完，`.tmp-` 的版本成為條目，再依 C-1020-2／3 處理。**X 鎖拿不到或補不完時，本輪停在保留 pending**（同時有 `.done-X` 也一樣）：不認領、不另存、不回報送出，殘骸原樣。取鎖失敗回 `locked`（不得回 `busy`／`empty`），走 `_lock_busy`；補完的 `StoreError` 轉 `_VersionUnavailable`，走 `_keep_pending`。
 
 ## 3. 測試與改壞驗證
 
-放 `tests/unit/test_cli_sync.py`。以臨時測試驗過：T-8、T-11、T-12、T-13 原碼紅、本版原型綠；T-9、T-10 本版原型綠（原碼在 `_save` 前就刪掉，靠改壞驗證）；T-4 兩邊綠；T-1～T-3、T-5、T-6 是前一版原型驗的；T-7 前一版原型綠，原碼紅是由 R-3 推得。
+放 `tests/unit/test_cli_sync.py`。以臨時測試驗過：T-8、T-11、T-12、T-13 原碼紅、本版原型綠；T-9、T-10 本版原型綠（原碼在 `_save` 前就刪掉，靠改壞驗證）；T-4 兩邊綠；T-1～T-3、T-5、T-6 是前一版原型驗的；T-7 前一版原型綠，原碼紅是由 R-3 推得；T-11 的 `.done-X` 案例、T-14、T-15 未以原型驗。
 
 | 測試 | 內容 | 契約 | 改壞後要變紅 |
 |---|---|---|---|
@@ -75,11 +75,13 @@ def _claim_is_known(run, done: Path, saved: dict) -> bool
 | T-6 | 認領時沒有 `outbox/X`，認領後、`_save` 前另一寫入方 `stage` X：另存後 `outbox/X` 還在 | 4 | 還原 prefixes 迴圈 |
 | T-7 | `.old-X`＋`.tmp-X`（`.tmp-` 是別的版本）：另存回報已送出、沒有待上傳，`.tmp-` 的版本在 Drive 上 | 7 | 拿掉 `_finish_crashed_swap` |
 | T-8 | 解析目標後、認領前，另一寫入方以同一份 raw `stage` 一個新的自訂欄位：該欄位最後在 Drive 上 | 2、3 | 拿掉欄位比對 |
-| T-9 | `_save` 之後 `.done-X` 被換成別的內容：那份內容最後在 Drive 上 | 2 | 改在 `_save` 前判斷、之後照結果刪 |
-| T-10 | `_save` 之後 X 鎖被占住：不拋錯，`.done-X` 還在 | 2、3 | 不取鎖就刪 |
-| T-11 | 換版中斷＋X 鎖被占住：回報未寫、pending 保留、殘骸原樣、沒有新 Session | 7 | 逾時回 `empty` |
+| T-9 | 換手發生在 X 鎖外、刪除步驟取鎖前（`_save` 返回後）把 `.done-X` 換成別的內容：那份內容最後在 Drive 上 | 2 | 改在 `_save` 前判斷、之後照結果刪 |
+| T-10 | `_save` 之後占住 X 鎖直到 `finally` 結束（刪除與放回都逾時）：不拋錯，`.done-X` 還在 | 2、3 | 不取鎖就刪 |
+| T-11 | 換版中斷＋X 鎖被占住（另一案同時有 `.done-X`）：回報未寫、pending 保留、殘骸原樣、沒有新 Session | 7 | 逾時回 `empty`；`.done-X` 判斷排在殘骸前 |
 | T-12 | 換版中斷＋補完拋 `StoreError`：同上 | 7 | 認領函式吞掉錯誤回 `empty` |
-| T-13 | 第一次 `_save` 失敗（digest 已進 `written`），重試成功：Drive 只有一份，`outbox/X` 清掉 | 1、5 | 還原 prefixes 迴圈 |
+| T-13 | 第一次 `_save` 失敗後、重試前：條目還在且 digest 已在 `written`；重試成功：Drive 只有一份，`outbox/X` 清掉 | 1、5 | 還原 prefixes 迴圈 |
+| T-14 | 同一份 raw、索引已跟上的自訂欄位是未加引號的日期：視為已帶到，條目刪掉、只有一份。解析後認領前改成不同文字：條目保留，該文字最後在 Drive 上 | 2 | 改成型別敏感比較（前半紅）；拿掉欄位比對（後半紅） |
+| T-15 | 索引已跟上的自訂欄位是混合型別鍵的 mapping：另存成功、不拋錯、條目不刪 | 2 | 不接 `TypeError` |
 
 C-1020-6 由既有的 adopt 測試顧。欄位在解析目標**之前**寫入的情形，解析時索引已跟著更新，不必另測。
 
@@ -94,7 +96,7 @@ C-1020-6 由既有的 adopt 測試顧。欄位在解析目標**之前**寫入的
 
 主 spec：
 
-- `openspec/specs/session-continue/spec.md` 第 89 行的例外句改為：「例外：另存或沿用時，上傳端排隊的條目不是已經存下的版本（沿用時：與沿用的 Session 不是同一版；另存時：不是本次接續的起點或寫過的版本，或使用者欄位沒有全部帶到另存的 Session），MUST 再另存一份，不得丟掉該條目。」
+- `openspec/specs/session-continue/spec.md` 第 89 行的例外句改為：「例外：另存或沿用時，上傳端排隊的條目不是已經存下的版本（沿用時：與沿用的 Session 不是同一版；另存時：不是本次接續的起點或寫過的版本，或使用者欄位沒有全部帶到另存的 Session），能解析的條目 MUST 再另存一份；讀不出來的條目 MUST 留著，不得由前景丟掉。」
 
 ## 5. 與 #1011、#1013 的互動
 
@@ -110,3 +112,4 @@ C-1020-6 由既有的 adopt 測試顧。欄位在解析目標**之前**寫入的
 - L-1020-5：上傳端在前景持有認領時執行 `restore_done`，會多一份。
 - L-1020-6：認領期間 `.done-X` 可能換手（`restore_done` 放回、另一寫入方 `stage`、上傳端再認領）。刪除步驟只刪已證明存下的內容；但 `finally` 可能把別人的認領放回，`_rescue_deleted` 在鎖外讀的那份也可能被前景刪掉。不做認領身分協定，歸 #1021。
 - L-1020-7：壞 UTF-8 的條目，上傳端的刪除救援不接這個例外（`store.py:4265-4270`），既有行為。
+- L-1020-8：欄位比對用索引表示法，日期與同文字字串、非字串鍵與字串鍵視為相同；另存的 Y 型別可能與認領條目不同。
