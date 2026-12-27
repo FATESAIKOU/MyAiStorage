@@ -2,14 +2,14 @@
 
 - 工單：#1013（層級 d，架構師必經）；#1011 拆出
 - 基準：`665b6410`。讀碼確認成立，並以臨時測試重現（測試未提交）
-- 狀態：**設計，未實作**；作者 anthropic/claude-sonnet-5-6（架構師親寫）。非作者審查兩輪「要修」，本版照 PM 裁定改
+- 狀態：**設計，未實作**；作者 anthropic/claude-sonnet-5-6（架構師親寫）。非作者審查三輪，本版照 PM 裁定改；不再開第四輪設計審查
 
 ## 0. 判斷點
 
 | 編號 | 判斷 | 理由 |
 |---|---|---|
 | J-1013-1 | 問題成立，做修正，不關單 | 三條路徑都重現（第 1 節） |
-| J-1013-2 | 「已存下」只認**同一版**：子 session 的本機 `session.md` 就是這次另存會寫出的那一份（第 2 節） | 閱讀版是前綴不代表 raw 已存下（閱讀版不含工具結果等；分歧匯出、undo 都可能），header 的任何一欄都沒有「可再生」的保證 |
+| J-1013-2 | 「已存下」只認**同一版**：子 session 的本機閱讀版、有效 raw 指紋與指定 header 欄位，和這次另存要寫的相等（第 2 節） | 閱讀版是前綴不代表 raw 已存下（閱讀版不含工具結果等；分歧匯出、undo 都可能），header 的任何一欄都沒有「可再生」的保證 |
 | J-1013-3 | 比不出來就另存，多一份可接受 | PM 定方向 |
 | J-1013-4 | 改一條既有測試的**資料**，斷言不變（PM 已裁定） | `test_an_uploader_that_finds_an_adopted_rescue_mints_nothing`：X 的更新版 title 改成「已另存的那份」，子 session 照抄 X 條目 |
 | J-1013-5 | 只改上傳端，不改前景救援（`cli.py`） | 工單範圍；前景疑點已另開 #1020 |
@@ -40,14 +40,14 @@ R-1 是程式註解承諾保住的情況（「an edit landed in `folder` it stay
 
 ```python
 def _holds(doc: Path, minted: dict, body: str) -> bool:
-    """`doc` 的 session.md 是否就是這次另存會寫出的那一份；比不出來就是 False。"""
+    """`doc` 的閱讀版、raw 指紋、指定 header 欄位是否和另存要寫的相等；比不出來就是 False。"""
 ```
 
 三項全部相等才是 True：
 
 1. 閱讀版：整段相等。
 2. raw 指紋：沒有 `agora.raw` 鍵是「無」；有這個鍵就必須是 mapping 且 `md5` 是 32 位小寫十六進位字串，否則比不出來。
-3. header 其餘部分：只去掉 `id`、`agora.relation`、`agora.raw` 之後整個相等。
+3. header 其餘部分：只去掉 `id`、`agora.relation`、`agora.raw` 之後整個相等，而且**型別敏感**：任何深度的值與 mapping 的鍵，型別和值都要一樣（`true`≠`1`、`false`≠`0`、`1`≠`1.0`≠`"1"`）。不能直接用 dict `==`；建議兩邊各做 `yaml.safe_dump(…, sort_keys=True, allow_unicode=True)` 後比字串（鍵順序不算差異）。
 
 忽略的三項與理由：
 
@@ -68,10 +68,10 @@ def _holds(doc: Path, minted: dict, body: str) -> bool:
 | 編號 | 契約 |
 |---|---|
 | C-1013-1 | 有符合既有篩選、且三項全部相等的子 session：沿用它，回傳其 ULID、刪掉認領、不建新 session，訊息仍是「沿用已另存的 …」 |
-| C-1013-2 | 任一項不同就不沿用，**不論方向**：閱讀版任何差異（含子 session 是條目的延伸）、raw md5、或 header 任一欄只有一邊有或值不同。照現行另存建新 session（`parents` 含 X），內容是認領條目的版本，訊息仍是「存成了 …」 |
+| C-1013-2 | 任一項不同就不沿用，**不論方向**：閱讀版任何差異（含子 session 是條目的延伸）、raw md5、或 header 任一欄只有一邊有、型別不同或值不同。照現行嘗試另存新 session（`parents` 含 X），內容是認領條目的版本，訊息仍是「存成了 …」 |
 | C-1013-3 | 子 session 這一側讀檔、解碼、解析或型別錯誤（檔案不在、權限／I/O 錯、壞 UTF-8、壞 YAML、header 或 `agora` 不是 mapping、`agora.raw` 不是 mapping、沒有 `md5`、`md5` 不合格式）一律算比不出來，**兩邊壞得一樣也算**；該候選之後仍看下一個。只抓 `(OSError, ValueError, TypeError, KeyError, AttributeError)`，不寫 `except Exception`（`test_c70` 會紅） |
 | C-1013-4 | 多個符合篩選的子 session：任一個通過就沿用 |
-| C-1013-5 | 認領條目本身資料異常時**不沿用**，其餘維持現行、本單不加處理：`session.md` 讀不出或解析失敗、`agora.raw` 有值但 `md5` 不合格式（`raw_name` 丟 `StoreError`）→ 放回、回傳 `None`；`agora` 不是 mapping → 組 `new_hdr` 時丟例外，`.done-X` 留著由 `restore_done` 放回。`new_hdr` 移到迴圈前不得讓異常條目多出一條刪除路徑（讀碼推論，T-8 釘住） |
+| C-1013-5 | 認領條目本身資料異常時**不沿用**，其餘維持 `_rescue_deleted` 現行行為、本單不改：讀檔 `OSError`、header 解析失敗、`agora.raw` 有值但 `md5` 不合格式（`raw_name` 丟 `StoreError`）→ 放回 `outbox/X`、回傳 `None`；**壞 UTF-8 → `UnicodeDecodeError` 不在現行的 except 清單，向上拋、`.done-X` 留著**；`agora` 不是 mapping → 組 `new_hdr` 時丟 `TypeError`、`.done-X` 留著。`.done-X` 由 `restore_done` 放回（其限制見 L-1013-1）。`new_hdr` 移到迴圈前不得讓異常條目多出一條刪除路徑 |
 | C-1013-6 | 比對不呼叫 Drive、不讀 raw 檔；函式簽名、呼叫端、狀態檔格式不變 |
 
 信任前提：兩側 header 的 `agora.raw.md5` 視為各自 raw 的指紋（`stage` 寫入時算出）；比對不重讀 raw 驗證，也不確認 raw 現在還拿得到（L-1013-3）。
@@ -82,6 +82,7 @@ def _holds(doc: Path, minted: dict, body: str) -> bool:
 
 - 實作 PR 改三條既有測試的斷言，從「只另存一個」改成「Y 加一份舊版」：`test_an_adopted_claim_goes_back_to_the_outbox`、`test_the_recheck_adopt_write_survives_a_collision`、`test_timeout_mint_clears_only_its_own_claim`。新斷言：除 X 外恰有兩個；原本的 Y 仍含本輪新增那一段，另一個不含、`parents` 含 X。
 - 實作 PR 同時改 `openspec/specs/session-continue/spec.md`（現行 :89「同一段工作 MUST 只另存成一個新的 Session」）加例外（PM 裁定）：「上傳端條目與已另存的 Session 不是同一版時 MUST 再另存一份、不得丟掉」。這裡保證的是沿用這條路；其他路徑見 #1021。
+- 這個例外是比對結果的處置，不保證另存在 I/O 失敗時一定成功，也不涵蓋其他復原路徑（#1021）。
 - 本輪寫進 Y 之後，寫回目標切到 Y，Y' 的 `parents` 只有 X，不會被挑到（讀碼推論）。若本輪寫 Y 失敗、目標還是 X，之後 `_saved_as` 挑 ULID 最大的，可能寫到 Y'；寫的是完整匯出，內容不少，但接續會換到另一份（讀碼推論，未重現）。
 
 ## 6. 範圍、精簡與已知限制
@@ -121,10 +122,11 @@ def _holds(doc: Path, minted: dict, body: str) -> bool:
 | T-7 | 子 session 照抄 X 條目 → 沿用（J-1013-4 那條，只改資料） | 綠，須保持 | C-1013-1 |
 | T-8a | 壞候選（索引後弄壞鏡像：缺檔、壞 UTF-8、壞 YAML、`agora` 非 mapping、`agora.raw` 非 mapping、缺 `md5`、`md5` 不合格式、讀檔丟 `OSError`）→ 另存；壞的加好的（兩種建立順序）→ 沿用好的 | 「另存」各案紅 | C-1013-3、4 |
 | T-8b | 兩側都沒有 raw 且其餘相同 → 沿用；只有一側有 raw → 另存 | 前者綠、後者紅 | C-1013-1、2 |
-| T-8c | 認領版異常（`md5` 不合格式、`agora` 非 mapping）且有子 session → 不沿用，條目資料仍在磁碟上（`outbox/X` 或 `.done-X`） | 預期綠，須保持 | C-1013-5 |
+| T-8c | 認領版異常且有子 session，直接呼叫 `_rescue_deleted`：`md5` 不合格式 → 回 `None`、`outbox/X` 原樣；壞 UTF-8 → 丟 `UnicodeDecodeError`、`.done-X` 原樣；`agora` 非 mapping → 丟 `TypeError`、`.done-X` 原樣 | 綠，須保持 | C-1013-5 |
+| T-8d | 型別不同：未知欄位 `true`／`1`、`false`／`0`，含巢狀清單與 mapping → 另存 | 紅 | C-1013-2 |
 | T-9 | 第 5 節三條斷言修改 | — | C-1013-2 |
 
-改壞驗證：拿掉閱讀版比對，T-4 紅；拿掉 raw md5 比對，T-3 紅；拿掉 header 比對或多忽略 `sources`，T-2／T-5 紅；`_holds` 一律 False，T-6、T-7 紅；例外清單拿掉 `ValueError`，T-8 紅。
+改壞驗證：拿掉閱讀版比對，T-4 紅；拿掉 raw md5 比對，T-3 紅；拿掉 header 比對或多忽略 `sources`，T-2／T-5 紅；header 改用 dict `==`，T-8d 紅；`_holds` 一律 False，T-6、T-7 紅；例外清單拿掉 `ValueError`，T-8 紅。
 
 完成判準：上表轉綠，其餘單元測試保持綠；**沿用子 session 這條路上，沒有比出同一版的條目不丟**（依本機鏡像；其他路徑見第 6 節）。
 
