@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+import yaml
+
 from agora import backoff, inflight, remote_words
 from agora import header as h
 from agora.deadline import Deadline
@@ -4209,6 +4211,36 @@ def _adopt_entry(paths: Paths, ulid: str, entries: dict, documents: dict, manife
         manifests[ulid] = copy.deepcopy(raw_segments(raw_block))
 
 
+def _holds(doc: Path, minted: dict, body: str) -> bool:
+    """Whether the local child holds the exact version that would be rescued."""
+    try:
+        child, child_body = h.split_document(doc.read_text(encoding="utf-8"))
+        if child_body != body:
+            return False
+
+        def comparable(header):
+            result = copy.deepcopy(header)
+            agora = result["agora"]
+            if not isinstance(agora, dict):
+                raise TypeError("agora is not a mapping")
+            if "raw" in agora:
+                raw = agora.pop("raw")
+                if not isinstance(raw, dict):
+                    raise TypeError("raw is not a mapping")
+                md5 = raw["md5"]
+                if not isinstance(md5, str) or not re.fullmatch(r"[0-9a-f]{32}", md5):
+                    raise ValueError("invalid raw md5")
+            else:
+                md5 = None
+            result.pop("id", None)
+            agora.pop("relation", None)
+            return md5, yaml.safe_dump(result, sort_keys=True, allow_unicode=True)
+
+        return comparable(child) == comparable(minted)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = False,
                     *, timeout: float | None = None) -> str | None:
     """N5: the session Drive no longer has - keep this edit as a session of its own.
@@ -4239,23 +4271,6 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
         say(f"{ulid} 雲端沒有，而且讀不出這筆（{e}）；留在 outbox 等你處理")
         _put_back_locked(paths, ulid, done, folder, timeout=max(0.0, end - time.monotonic()))
         return None
-    index = Index(paths)
-    agora = h.agora_of(hdr)
-    source = agora.get("source") or {}
-    if source.get("session_id"):
-        for child in index.children(ulid):
-            chdr = index.header(child) or {}
-            cagora = h.agora_of(chdr)
-            csource = cagora.get("source") or {}
-            if (cagora.get("relation") == "continue"
-                    and csource.get("agent") == source.get("agent")
-                    and csource.get("session_id") == source.get("session_id")):
-                shutil.rmtree(done, ignore_errors=True)
-                line = f"{ulid} 已被別台刪除，這次的修改沿用已另存的 {child}"
-                if notices:
-                    _notice(paths, line)
-                say(line)
-                return child
     new_ulid = h.new_ulid()
     new_hdr = copy.deepcopy(hdr)
     # A continue is the one write that is a relation of its own; an edit is not, and
@@ -4266,6 +4281,24 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
     # Y continues the line: X's own parents, then X (spec「parents 指向 X」, review V3)
     new_hdr["agora"]["parents"] = [*(h.agora_of(hdr).get("parents") or []),
                                    {"id": f"agora:{ulid}"}]
+    index = Index(paths)
+    agora = h.agora_of(hdr)
+    source = agora.get("source") or {}
+    if source.get("session_id"):
+        for child in index.children(ulid):
+            chdr = index.header(child) or {}
+            cagora = h.agora_of(chdr)
+            csource = cagora.get("source") or {}
+            if (cagora.get("relation") == "continue"
+                    and csource.get("agent") == source.get("agent")
+                    and csource.get("session_id") == source.get("session_id")
+                    and _holds(paths.mirror / child / "session.md", new_hdr, body)):
+                shutil.rmtree(done, ignore_errors=True)
+                line = f"{ulid} 已被別台刪除，這次的修改沿用已另存的 {child}"
+                if notices:
+                    _notice(paths, line)
+                say(line)
+                return child
     new_hdr["agora"].pop("raw", None)           # stage names the raw and hashes it again
     try:
         y = stage(paths, new_hdr, body, raw)
