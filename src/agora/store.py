@@ -2680,12 +2680,35 @@ def seen_current(paths: Paths, index: "Index", ulid: str, drive: Drive | None = 
 RefreshState = Literal["local", "current", "updated", "unfinished", "gone", "orphans", "empty", "failed"]
 
 
+def skipped_before(paths: Paths, index: "Index", ulid: str) -> bool:
+    md5 = index.md5(ulid)
+    if not md5 or not re.fullmatch(r"[0-9a-f]{32}", md5):
+        return False
+    try:
+        return (paths.state / "skipped" / f"{ulid}.{md5}").is_file()
+    except OSError:
+        return False
+
+
+def _mark_skipped(paths: Paths, index: "Index", ulid: str) -> None:
+    md5 = index.md5(ulid)
+    if not md5 or not re.fullmatch(r"[0-9a-f]{32}", md5):
+        return
+    try:
+        directory = paths.state / "skipped"
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / f"{ulid}.{md5}").open("xb"):
+            pass
+    except OSError:
+        pass
+
+
 def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline | None = None) -> RefreshState:
     """The pre-write refresh of one session (#824): one directed look, and Drive's session.md only
     when it differs. Says nothing; the caller words the result.
 
     local       a write of ours is still pending (outbox, trash queue, pending-index, a running
-                continue): the local copy rules, Drive is not asked and no `Drive` is built
+                continue), or the index or mirror changed during refresh: the local copy rules
     current     Drive's session.md is the one we have
     updated     Drive's was newer: mirror and index now hold it
     unfinished  Drive's newer version is not whole yet (its raw is missing): nothing local moved
@@ -2702,6 +2725,15 @@ def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline |
 
     if pending():
         return "local"
+    mirror = paths.mirror / ulid / "session.md"
+
+    def mirror_md5() -> str | None:
+        try:
+            return md5_file(mirror)
+        except FileNotFoundError:
+            return None
+
+    before_row, before_mirror = index.md5(ulid), mirror_md5()
     try:
         drive = Drive(paths, deadline=deadline)
     except (OSError, ValueError):
@@ -2736,7 +2768,7 @@ def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline |
             return "failed"
         if raw_state(h.agora_of(hdr).get("raw"), look.files) is False:
             return "unfinished"
-        if pending():
+        if pending() or index.md5(ulid) != before_row or mirror_md5() != before_mirror:
             return "local"
         mirror.parent.mkdir(parents=True, exist_ok=True)
         os.replace(tmp_dir / "session.md", mirror)
@@ -5365,6 +5397,7 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
             raise                      # #744 C-5 (3): not "unreadable, skip it"
         except (StoreError, h.HeaderError, UnicodeDecodeError) as e:
             say(f"{ulid} 讀不到，先跳過：{e}")
+            _mark_skipped(paths, index, ulid)
             continue
         if _local_ahead(paths, index, ulid, guard, before):
             # #610: the local version is newer than this listing: keep the row and the records.
