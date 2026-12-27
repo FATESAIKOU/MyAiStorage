@@ -1989,7 +1989,10 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
                     or (paths.mirror / own_ulid / "session.md").is_file()
                     or store.Index(paths).header(own_ulid) is not None):
                 old_target = run.target
-                run.target = own_target
+                try:
+                    _follow(run, own_target, note=False)
+                except PendingNameTaken:
+                    return _collided(run, own_target)
                 if old_target != own_target:
                     _say_note(run, _conflict_note(record["agora_id"], own_target))
     except (OSError, ValueError, store.StoreError):
@@ -2025,8 +2028,6 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
     try:
         saved, create_note = _save_continue(paths, run, agent, exported, target_id=target_id,
                                             hdr=hdr, is_new=is_new)
-    except _VersionConflict as conflict:
-        saved, create_note = _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
     except _VersionUnavailable as unavailable:
         if unavailable.kick:
             store.kick_uploader(paths)
@@ -2058,8 +2059,6 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         try:
             saved, create_note = _save_continue(paths, run, agent, exported, target_id=target_id,
                                                 hdr=hdr, is_new=is_new)
-        except _VersionConflict as conflict:
-            saved, create_note = _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
         except _VersionUnavailable as unavailable:
             if unavailable.kick:
                 store.kick_uploader(paths)
@@ -2237,7 +2236,9 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             if run.target == record["agora_id"] and record.get("parent"):
                 # First rescue, from the session this run continued: the record knows what
                 # was continued from (C9), even when that id itself was never here (F4).
-                parents = [record["parent"]]
+                parent = dict(record["parent"])
+                parent.pop("session_md5", None)
+                parents = [parent]
             else:
                 # Rescued before and adopted, and that one is gone too: chain the rescues
                 # the way `_rescue_deleted` does, so a session saved twice is still found
@@ -2298,6 +2299,8 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             raw_src = exported.raw_source()
             saved = _save(paths, hdr, body, raw_src, update=same_id, kind="continue",
                           plan=_plan_of(run, exported), upload=False, base=base)
+    except _VersionConflict as conflict:
+        return _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
     except (FileNotFoundError, h.HeaderError) as e:
         if not same_id:
             raise                   # a mint: no id to resolve to again (issue #65 F-1)

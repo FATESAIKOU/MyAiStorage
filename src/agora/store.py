@@ -5837,9 +5837,11 @@ def continue_state_path(paths: Paths, record: dict, pending: Path | None) -> Pat
     folder = paths.state / "continue-state"
     folder.mkdir(parents=True, exist_ok=True)
     identity = record.get("continue_id")
-    if pending is not None:
+    if isinstance(identity, str) and identity:
+        key = hashlib.sha256(identity.encode()).hexdigest()
+    elif pending is not None:
         stat = pending.stat()
-        identity = f"{identity or 'legacy'}:{stat.st_dev}:{stat.st_ino}"
+        identity = f"legacy:{stat.st_dev}:{stat.st_ino}"
         key = hashlib.sha256(identity.encode()).hexdigest()
         anchor = folder / (key + ".pending")
         try:
@@ -5848,8 +5850,8 @@ def continue_state_path(paths: Paths, record: dict, pending: Path | None) -> Pat
             other = anchor.stat()
             if (other.st_dev, other.st_ino) != (stat.st_dev, stat.st_ino):
                 raise StoreError("continue state identity collision")
-    elif isinstance(identity, str) and identity:
-        key = hashlib.sha256(identity.encode()).hexdigest()
+        except OSError:
+            pass
     else:
         raise StoreError("continue state needs its pending record")
     return folder / (key + ".json")

@@ -754,16 +754,6 @@ def test_c9_recovery_waits_for_current_id_lock(env, capsys):
     assert "latest" in document_of(aid)
 
 
-def test_pending_identity_even_if_random_id_collides(tmp_path):
-    from agora import store
-    p = store.Paths(tmp_path / "config", tmp_path / "cache", tmp_path / "state")
-    one, two = tmp_path / "one.json", tmp_path / "two.json"
-    one.write_text("{}")
-    two.write_text("{}")
-    record = {"continue_id": "same", "agora_id": "same", "started_at": "same"}
-    assert store.continue_state_path(p, record, one) != store.continue_state_path(p, record, two)
-
-
 def test_changed_merge_header_loads_raw_without_session_digest(env, capsys, tmp_path):
     import copy
     from agora import cli, header as h
@@ -837,3 +827,70 @@ def test_c4_new_remote_raw_after_snapshot_stays_in_outbox(env, capsys, monkeypat
     cli._write_one(p, run, env.export("ses_a"), env, check_drive=True)
     assert (on_drive(aid) / "session.md").read_bytes() == changed[0]
     assert (p.outbox / ulid / "session.md").is_file()
+
+
+def test_fix_state_without_hardlinks(tmp_path, monkeypatch):
+    from agora import store
+    p = store.Paths(tmp_path / 'config', tmp_path / 'cache', tmp_path / 'state')
+    pending = tmp_path / 'pending'
+    pending.write_text('{}')
+    def unsupported(*args):
+        raise OSError('hard links unsupported')
+    monkeypatch.setattr(store.os, 'link', unsupported)
+    rec = {'continue_id': 'unique'}
+    assert store.continue_state_path(p, rec, pending) == store.continue_state_path(p, rec, None)
+    assert store.continue_state_path(p, {}, pending).suffix == '.json'
+
+
+def test_fix_conflict_state_failure_keeps_pending(env, capsys, monkeypatch):
+    from agora import cli, store
+    aid, run = _run_for(capsys)
+    run.record['parent']['raw_md5'] = 'b' * 32
+    monkeypatch.setattr(store, 'write_continue_state', lambda *a, **k: (_ for _ in ()).throw(OSError('failed')))
+    env.sessions['ses_a'].append('latest')
+    saved, target, _ = cli._write_one(paths(), run, env.export('ses_a'), env, check_drive=True)
+    assert saved is None and target == aid and run.pending_kept
+
+
+def test_fix_adopted_rescue_conflict_names_child(env, capsys, monkeypatch):
+    from agora import cli, header as h
+    from test_cli_sync import _stage_rescue
+    aid, run = _run_for(capsys)
+    child = 'agora:' + _stage_rescue(aid)
+    child_hdr, _ = h.split_document((paths().outbox / child.split(':')[1] / 'session.md').read_text())
+    calls = iter([(aid, header_of(aid), True), (child, child_hdr, False)])
+    monkeypatch.setattr(cli, '_write_target', lambda *a, **k: next(calls))
+    monkeypatch.setattr(cli, '_find_rescue', lambda *a, **k: (child, child_hdr))
+    run.record['parent']['raw_md5'] = 'b' * 32
+    env.sessions['ses_a'].append('latest')
+    saved, target, note = cli._write_one(paths(), run, env.export('ses_a'), env, check_drive=False)
+    assert saved and h.agora_of(header_of(target))['conflict_from'] == child
+    assert f'agora-forked {child} {target}' in note
+
+
+def test_fix_deleted_merge_parent_excludes_session_digest(env, capsys, monkeypatch):
+    from agora import cli, header as h
+    aid, run = _run_for(capsys)
+    run.record['parent']['session_md5'] = 'a' * 32
+    monkeypatch.setattr(cli, '_write_target', lambda *a, **k: (aid, header_of(aid), True))
+    env.sessions['ses_a'].append('latest')
+    saved, target, _ = cli._write_one(paths(), run, env.export('ses_a'), env, check_drive=False)
+    assert saved and 'session_md5' not in h.agora_of(header_of(target))['parents'][0]
+
+
+def test_fix_saved_target_moves_pending_before_skipped_write(env, capsys, monkeypatch):
+    from agora import cli, store
+    aid, run = _run_for(capsys)
+    run.record['parent']['raw_md5'] = 'b' * 32
+    run.record['continue_id'] = 'stable-test-id'
+    env.sessions['ses_a'].append('latest')
+    _, target, _ = cli._write_one(paths(), run, env.export('ses_a'), env, check_drive=False)
+    pending, lock = cli._write_pending(paths(), run.record)
+    fresh = cli._Run(paths(), run.record)
+    fresh.pending, fresh.lock = pending, lock
+    fresh.last_md5 = env.export('ses_a').raw_digest()
+    try:
+        cli._write_one(paths(), fresh, None, env, check_drive=False)
+        assert fresh.target == target and fresh.pending != pending and fresh.pending.exists()
+    finally:
+        lock.close()
