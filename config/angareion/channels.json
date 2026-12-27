@@ -138,11 +138,15 @@
     },
     "team-mycostcontrol-w1": {
       "backend": "aicompany-channel",
-      "issue": 62,
+      "issue": 71,
       "retired": [
         {
           "issue": 34,
           "until": "2026-12-03T17:59:23Z"
+        },
+        {
+          "issue": 62,
+          "until": "2026-12-27T11:47:32Z"
         }
       ]
     },
