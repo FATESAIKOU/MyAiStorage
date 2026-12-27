@@ -4118,6 +4118,14 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 left.append(ulid)
                 say(f"{ulid} 寫入鎖拿不到，這一輪不能確認，留在 outbox 下一輪再試：{e}")
                 continue
+            # An update sent when the sessions listing was absent has no prior folder ID.
+            # The existing uploader can confirm it, but it cannot establish this record's
+            # stronger purge precondition without that ID.
+            if ulid not in updates or (isinstance(again, dict) and ulid in ids_before):
+                try:
+                    write_own_publish(paths, ulid, sent_md5)
+                except OSError as e:
+                    say(f"{ulid} 發佈紀錄寫入失敗：{e}")
             done = paths.outbox / f".done-{ulid}"
             try:
                 folder.rename(done)                      # H1: compare what is *now* in there
@@ -5484,12 +5492,32 @@ def cloud_gone(index: "Index", agora_id: str) -> str | None:
     return None if index.cloud_has(ulid) else cloud_lost(agora_id, index.header(ulid))
 
 
+def read_own_publish(paths: Paths, ulid: str) -> str | None:
+    """Read a valid confirmed local publication, or fail closed."""
+    try:
+        value = (paths.state / "own-publish" / ulid).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    return value if re.fullmatch(r"[0-9a-f]{32}", value) else None
+
+
+def write_own_publish(paths: Paths, ulid: str, md5: str) -> None:
+    """Record the confirmed session version before its outbox entry moves."""
+    directory = paths.state / "own-publish"
+    directory.mkdir(parents=True, exist_ok=True)
+    write_atomic(directory / ulid, md5)
+
+
 def forget_local(paths: Paths, ulid: str) -> None:
     """Drop the local copy of a session: its index row, its search entry, its marker."""
     Index(paths).drop(ulid)
     shutil.rmtree(paths.mirror / ulid, ignore_errors=True)
     _forget_folder_record(paths, ulid)
     forget_cursor(paths, ulid)
+    try:
+        (paths.state / "own-publish" / ulid).unlink(missing_ok=True)
+    except OSError:
+        pass
     try:
         _published_path(paths, ulid).unlink(missing_ok=True)       # the previous-manifest record
     except OSError:

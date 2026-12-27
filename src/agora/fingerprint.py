@@ -19,7 +19,7 @@ SUPPORTED_AGENTS = frozenset({"claude", "opencode", "agy", "codex"})
 CAPABILITIES_PAYLOAD = {
     "schema_version": 1,
     "capabilities": {
-        "version": 20,                      # #918 silent-type set rev below (19: #874 push --all; 18: #744 PR-D outbox status; 17: C1d backoff_env gains the upload yield; 16: C1c rate_limited_exit_code; 15: PR-C0 backoff_*; 14: #826 import --session write-back; 13: #826 PR-H lease_host_env; 12: #792 push machine-readable stderr)
+        "version": 21,                      # #828 import flags; #918 silent-type set rev below (19: #874 push --all; 18: #744 PR-D outbox status; 17: C1d backoff_env gains the upload yield; 16: C1c rate_limited_exit_code; 15: PR-C0 backoff_*; 14: #826 import --session write-back; 13: #826 PR-H lease_host_env; 12: #792 push machine-readable stderr)
         "lease_v1": "best_effort",
         "pre_write_check": True,
         "min_ttl": 600,
@@ -54,6 +54,8 @@ CAPABILITIES_PAYLOAD = {
         "show_local_only_flag": True,       # #744
         "show_fingerprint_local_only_flag": True,   # #744 PR-A2
         "show_remote_flag": True,           # #744 PR-B
+        "import_require_own_publish_flag": True,
+        "import_exclude_session_flag": True,
         "import_session_flag": True,        # #826 import --session
         "deadline_exit_code": 11,
         "rate_limited_exit_code": 12,       # #744 C1c: C-39, `exit_codes.EXIT_RATE_LIMITED`

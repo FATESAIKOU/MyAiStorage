@@ -863,6 +863,7 @@ def cmd_import(args, paths: store.Paths) -> int:
         raise InputError("import 不接 session id；用 --external-session-id 給 agent 自己的 id")
     if not args.external_session_id or not args.agent:
         raise InputError("import 要給 --external-session-id 與 --agent")
+    exclude = getattr(args, "exclude_session", None)
     agent = load_agent(args.agent)
     updates = _updates(args)
     add_tags = list(getattr(args, "add_tag", []) or [])
@@ -881,7 +882,8 @@ def cmd_import(args, paths: store.Paths) -> int:
         _progress("匯入", k, len(ids), external_id)
         try:
             code = _import_one(agent, external_id, updates, paths, index, add_tags,
-                               **({"as_new": True} if getattr(args, "as_new", False) else {}))
+                               **({"as_new": True} if getattr(args, "as_new", False) else {}),
+                               **({"exclude_session": exclude} if exclude is not None else {}))
         except InputError as e:      # a single id used to end here: exit 1 (S1-2)
             print(f"[agora] {external_id} 匯入失敗：{e}", file=sys.stderr)
             code = EXIT_INPUT
@@ -943,7 +945,9 @@ def _import_into_session(args, paths: store.Paths, agent: Agent, ids: list[str],
     drive = store.Drive(paths, deadline=_remote_deadline())
     index = store.Index(paths)
     try:
-        target = session_writeback.check_target(paths, index, ulid, drive)
+        target = session_writeback.check_target(
+            paths, index, ulid, drive, **({"require_own_publish": True}
+                                        if getattr(args, "require_own_publish", False) else {}))
         if isinstance(target, session_writeback.Refusal):
             return _report_refusal(paths, target, agora_id)
         exporter = getattr(agent, "export_increment", None)
@@ -991,7 +995,7 @@ def _import_into_session(args, paths: store.Paths, agent: Agent, ids: list[str],
 
 def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Paths,
                 index: store.Index, add_tags: "list[str] | None" = None, *,
-                as_new: bool = False) -> int:
+                as_new: bool = False, exclude_session: str | None = None) -> int:
     """One import. Unchanged content with no header or tag changes is a no-op that just
     prints the same id (R4: a re-run after Ctrl-C skips what is done).
 
@@ -999,6 +1003,14 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
     that index current, so a later id still sees what an earlier one saved.
     """
     add_tags = add_tags or []
+
+    def candidates(source_id: str) -> list[str]:
+        found = index.by_source(agent.name, source_id)
+        if exclude_session is None:
+            return found
+        return [u for u in found if u != exclude_session and
+                store.raw_kind(h.agora_of(index.header(u) or {}).get("raw")) == "chunks"]
+
     if as_new:
         # The migration switch (design F.1 step 3): the old-format Session of the same source is
         # ignored. One that is already `chunks/1` is the answer - a re-run is a no-op, and nothing
@@ -1012,7 +1024,7 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
     # segments (design B.8, tasks 3.16). The rest export as before.
     exporter = getattr(agent, "export_increment", None)
     if exporter is not None:
-        probe = [] if as_new else index.by_source(agent.name, external_id)
+        probe = [] if as_new else candidates(external_id)
         cursor = store.read_cursor(paths, probe[0]) if probe else None
         increment = exporter(external_id, None, cursor)
         exported = increment.exported
@@ -1022,7 +1034,7 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
     if exported.message_count <= 0:
         raise InputError(f"{external_id} 沒有任何訊息，不匯入")
     body = reading_of(agent, exported)
-    existing = [] if as_new else index.by_source(agent.name, exported.session_id)
+    existing = [] if as_new else candidates(exported.session_id)
     plan = None
     if increment is not None and increment.cursor is not None:
         plan = {"append_from": increment.append_from, "seal_upto": increment.seal_upto,
@@ -3984,6 +3996,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agent-arg", action="append", default=[], metavar="ARG",
                    help="continue：原樣放進 agent 的 argv（只收 = 形式，例如 --agent-arg=--effort）；"
                         "claude 專用，其他 agent 收到會報錯；要轉傳一整串用 -- <參數>…")
+    p.add_argument("--require-own-publish", action="store_true", help="import：僅寫回本機發佈過的版本")
+    p.add_argument("--exclude-session", action="append", default=None, metavar="ID", help="import：排除指定來源候選")
     p.add_argument("--as-new", action="store_true",
                    help="import：遷移用——忽略同來源的舊格式 Session，重新匯入成新的（已有同來源的新格式就回它）；"
                         "舊的一個位元組都不動")
@@ -4318,6 +4332,22 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"[agora] {args.action} 不吃 --add-tag（只有 {'、'.join(ADD_TAG_ACTIONS)} 吃）；"
               f"要改 tags 請用 edit session <id> --add-tag，或 --header 'tags=[…]'", file=sys.stderr)
         return EXIT_INPUT
+    if args.require_own_publish or args.exclude_session is not None:
+        if args.action != "import":
+            print("[agora] --require-own-publish／--exclude-session 只有 import 吃", file=sys.stderr)
+            return EXIT_INPUT
+        if args.require_own_publish and args.session is None:
+            print("[agora] --require-own-publish 需要 --session", file=sys.stderr)
+            return EXIT_INPUT
+        if args.exclude_session is not None:
+            if len(args.exclude_session) != 1 or args.session is not None or args.as_new:
+                print("[agora] --exclude-session 只收一個，不能和 --session 或 --as-new 同用", file=sys.stderr)
+                return EXIT_INPUT
+            try:
+                args.exclude_session = lease.session_id(args.exclude_session[0])
+            except ValueError:
+                print("[agora] --exclude-session 要是 agora:<ULID> 或 ULID", file=sys.stderr)
+                return EXIT_INPUT
     if args.session is not None:
         # #826: --session is import's, same rule as --add-tag above; refused before anything runs.
         if args.action != "import":

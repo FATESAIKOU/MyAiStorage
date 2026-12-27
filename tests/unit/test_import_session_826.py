@@ -1196,7 +1196,8 @@ CAPS = {"lease_v1": "best_effort", "pre_write_check": True, "min_ttl": 600, "max
                         "AGORA_RCLONE_RETRIES", "AGORA_RCLONE_LOW_LEVEL_RETRIES"],
         "outbox_status_json_version": 1, "outbox_errors_file": "outbox-errors.json",  # #744 PR-D C-51
         "fingerprint_reading_rev": 3}       # #948 silent-type set reader revision (#918: 2)
-CLI_CAPS = {"fork_command": True, "show_fingerprint_flag": True, "search_fingerprint_flag": True,
+CLI_CAPS = {"import_require_own_publish_flag": True, "import_exclude_session_flag": True,
+            "fork_command": True, "show_fingerprint_flag": True, "search_fingerprint_flag": True,
             "edit_expect_flags": True, "cas_conflict_exit_code": 6, "show_local_only_flag": True,
             "show_fingerprint_local_only_flag": True, "show_remote_flag": True, "deadline_exit_code": 11,
             "rate_limited_exit_code": 12,       # #744 C1c, C-39
