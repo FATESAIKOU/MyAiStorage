@@ -8,10 +8,10 @@ it uses and a short sha256 of the value (to tell "the same value again" from
 
 Two things keep screenshots from raising false alarms: a jsonl line is parsed
 and the image payloads (`source.data` of an `image` block, any `base64` field)
-are skipped; and any hit with base64 characters touching it on both sides, the
-two runs together `BASE64_RUN` or more, is dropped as letters the encoder
-happened to produce. A real token has whitespace, a quote or a line end on at
-least one side, so its own length never counts. A JSON key named password,
+are skipped; and a hit made entirely of base64 characters, with base64
+characters touching it on both sides and the two runs together `BASE64_RUN` or
+more, is dropped as letters the encoder happened to produce. The hit's own
+length never counts. A JSON key named password,
 client_secret, refresh_token or access_token (any case) with a string value
 of 8 or more characters is reported as `secret-field`. A line that is not
 JSON, or nests too deeply to parse, is scanned as plain text.
@@ -199,7 +199,7 @@ def scan_text(text: str) -> list[tuple[str, int, int, str]]:
             s, e = m.span(gi)
             if any(s < te and ts < e for ts, te in taken):
                 continue
-            if _in_base64_run(text, *m.span()):
+            if _B64.issuperset(m.group(0)) and _in_base64_run(text, *m.span()):
                 continue
             taken.append((s, e))
             value = m.group(gi)
