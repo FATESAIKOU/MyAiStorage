@@ -366,3 +366,64 @@ def test_c11_after_conflict_fork_reimport_reuses_new_session_and_keeps_tags(env,
         rc_i, out_i, _ = _run_import(capsys)
         assert rc_i in (0, 3) and out_i == out2
     assert len(store.Index(p_a).by_source("opencode", "ses_a")) == count_after_fork
+
+
+def test_f1_newest_ok_candidate_wins(env, capsys, tmp_path):
+    """F1 / C-1014-5: When two candidates are both ok, import writes to the newest one."""
+    rc, aid, _ = _import(capsys)
+    assert rc == 0
+    p_a = paths()
+    ulid_s = aid.split(":")[1]
+
+    p_b = _other_machine(tmp_path)
+    env.sessions["ses_a"].append("from-B-v2")
+    v2_md5 = _save_from_other(p_b, env, aid)
+    store.sync(p_a, kick=False, strict=True)
+
+    # A conflict-forks into S2
+    env.sessions["ses_a"].extend(["from-A-1", "from-A-2"])
+    rc2, s2_id, _ = _run_import(capsys)
+    assert rc2 in (0, 3) and s2_id != aid
+
+    # Mark V2 as written for S so both S2 (newer) and S (older) are ok
+    store.record_raw_written(p_a, ulid_s, "opencode", "ses_a", v2_md5)
+
+    env.sessions["ses_a"].append("from-A-3")
+    rc3, out3, err3 = _run_import(capsys)
+    assert rc3 in (0, 3) and out3 == s2_id and "agora-forked" not in err3
+
+
+def test_f2_same_raw_without_record_header_change_updates_in_place(env, capsys):
+    """F2 / C-1014-4: Same raw with no record and --add-tag updates in place, does not fork."""
+    rc, aid, _ = _import(capsys)
+    assert rc == 0
+    p = paths()
+    store.raw_written_path(p, aid.split(":")[1]).unlink(missing_ok=True)
+    rc2, out2, err2 = _run_import(capsys, "--add-tag", "probe-tag")
+    assert rc2 in (0, 3) and out2 == aid and "agora-forked" not in err2
+    assert "probe-tag" in (header_of(aid).get("tags") or [])
+
+
+def test_f4_conflict_fork_does_not_print_before_save_succeeds(env, capsys, tmp_path, monkeypatch):
+    """F4: If _save fails during conflict fork, agora-forked must not be printed to stderr."""
+    rc, aid, _ = _import(capsys)
+    assert rc == 0
+    p_a = paths()
+
+    p_b = _other_machine(tmp_path)
+    env.sessions["ses_a"].append("from-B-v2")
+    _save_from_other(p_b, env, aid)
+    store.sync(p_a, kick=False, strict=True)
+
+    def boom(*a, **k):
+        raise RuntimeError("save failed")
+
+    monkeypatch.setattr(cli, "_save", boom)
+    env.sessions["ses_a"].extend(["from-A-1", "from-A-2"])
+    capsys.readouterr()
+    rc2 = cli.main(["import", "session", "--agent", "opencode", "--external-session-id", "ses_a"])
+    captured = capsys.readouterr()
+    assert rc2 != 0
+    assert "save failed" in captured.err
+    assert "agora-forked" not in captured.err
+    assert "無法確認這個 session" not in captured.err

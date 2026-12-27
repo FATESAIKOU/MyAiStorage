@@ -1055,13 +1055,15 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
         # #1014: pick the newest candidate whose current version is accepted (written/loaded by
         # this agent session or equal to this export); fall back to the newest candidate.
         target_ulid = existing[0]
-        old = _latest_header(target_ulid)
+        old = None
         for cand in existing:
-            cand_hdr = old if cand == existing[0] else _latest_header(cand)
+            cand_hdr = _latest_header(cand)
             if _is_raw_ok(cand, cand_hdr):
                 target_ulid = cand
                 old = cand_hdr
                 break
+        if old is None:
+            old = _latest_header(target_ulid)
         if store.raw_kind(h.agora_of(old).get("raw")) != "chunks":
             # An ordinary import updates `target_ulid` in place, and for a session whose raw this
             # version does not read that would be an automatic upgrade - or a branch that makes
@@ -1148,11 +1150,12 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
     # a new session: its id is minted in _save's header, so there is no earlier cursor to append to
     new_hdr = h.apply_user_overlay(auto, updates, add_tags=add_tags)
     store.record_raw_written(paths, _ulid_of(new_hdr["id"]), agent.name, exported.session_id, new_md5)
+    saved = _save(paths, new_hdr, body, raw_src, plan=plan)
     if conflict_fork:
         print(f"agora-forked agora:{target_ulid} {new_hdr['id']}", file=sys.stderr)
         print(f"[agora] 無法確認這個 session 的現在版本是本機寫的，另存成 {new_hdr['id']}；原來那個不動",
               file=sys.stderr)
-    return _emit(_save(paths, new_hdr, body, raw_src, plan=plan))
+    return _emit(saved)
 
 
 def _branched(index: store.Index, ulid: str) -> bool:
@@ -3231,7 +3234,12 @@ def cmd_continue(args, paths: store.Paths) -> int:
         }
     pending, lock = _write_pending(paths, record)
     if not fork and parent_md5:
-        store.record_raw_written(paths, _ulid_of(source_id), agent.name, launch.agent_session_id, parent_md5)
+        ulid = _ulid_of(source_id)
+        try:
+            with cas_edit.session_write_lock(paths, ulid):
+                store.record_raw_written(paths, ulid, agent.name, launch.agent_session_id, parent_md5)
+        except cas_edit.EditLockTimeout:
+            print(f"[agora] 警告：agora:{ulid} 的寫鎖逾時，未記下載入版本", file=sys.stderr)
     run = _Run(paths, record, pending=pending, lock=lock)
     if fork:
         run.wrote = True          # step 6 already staged B
