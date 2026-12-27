@@ -209,3 +209,21 @@ def recheck(paths: store.Paths, target: Target) -> Target | Refusal:
     if outbox_md5 is not None and now[1] is None and now[0] == outbox_md5:
         return dataclasses.replace(target, base=outbox_md5)
     return _unverified(f"agora:{target.ulid} 在檢查之後被別的寫入改過，沒有寫入（重試會重新檢查）")
+
+
+def version_accepted(header: object, accepted_raw_md5: set[str | None]) -> bool:
+    """Whether a valid raw digest in a header is one of this write's known versions."""
+    if not isinstance(header, dict):
+        return False
+    agora = header.get("agora")
+    if not isinstance(agora, dict):
+        return False
+    raw = agora.get("raw")
+    if store.raw_kind(raw) != "chunks":
+        return False
+    digest = raw.get("md5")
+    if not isinstance(digest, str) or len(digest) != 32:
+        return False
+    if any(c not in "0123456789abcdef" for c in digest):
+        return False
+    return digest in accepted_raw_md5

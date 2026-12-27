@@ -643,7 +643,7 @@ def test_pending_from_dead_agora_is_finished_later(env, capsys):  # S3, N2
     env.sessions["ses_x"] = ["a", "b"]
     record = {"agora_id": parent, "agent": "opencode",
               "agent_session_id": "ses_x", "dir": "/tmp", "before_count": 2,
-              "parent": {"id": parent, "raw_md5": None}, "title": "t"}
+              "parent": {"id": parent, "raw_md5": h.agora_of(store.Index(paths).header(parent.split(":")[1]))["raw"]["md5"]}, "title": "t"}
     _, lock = cli._write_pending(paths, record)
     lock.close()                               # that agora died: nobody holds the lock
     _, _, err = run(capsys, "search", "session")

@@ -391,7 +391,7 @@ def test_nothing_new_is_not_written(env, capsys, monkeypatch):
     _, a, _ = _import(capsys)
     staged = _stage_spy(monkeypatch)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": None}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(header_of(a))["raw"]["md5"]}}
     run_obj = cli._Run(paths(), record)
     agent = cli.load_agent("opencode")
 
@@ -501,7 +501,7 @@ def test_a_rescue_mid_flight_is_adopted_not_minted_again(env, capsys, monkeypatc
     monkeypatch.setattr(cli, "_wait_inflight_rescue", gated_wait)
 
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     result = {}
 
@@ -567,7 +567,7 @@ def test_a_rescue_completed_before_claim_is_adopted_not_minted(env, capsys, monk
 
     monkeypatch.setattr(cli, "_saved_as", miss_once)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     saved, target, _note = cli._write_one(paths(), run, exported, agent, check_drive=True)
     assert target == f"agora:{bid[0]}", f"adopted the rescue, not a new session: {target}"
@@ -607,35 +607,39 @@ def test_adopt_write_survives_confirmation_rename(env, capsys, monkeypatch):
     assert len(bid) == 1, f"setup rescued exactly once: {bid}"
     target = paths().outbox / bid[0]
 
-    entered, renamed, done = threading.Event(), threading.Event(), threading.Event()
+    entered, attempted, finished = threading.Event(), threading.Event(), threading.Event()
     errors = {}
     real_remember = store.remember
 
     def gated_remember(p, folder, index=None, ulid_=None):
-        if folder == target and not renamed.is_set():
+        if folder == target:
             entered.set()
-            assert renamed.wait(timeout=30), "renamer never moved outbox/Y aside"
+            assert attempted.wait(timeout=30), "renamer did not attempt the lock"
+            assert not finished.is_set(), "rename passed the held session lock"
         return real_remember(p, folder, index, ulid_)
 
     monkeypatch.setattr(store, "remember", gated_remember)
+    monkeypatch.setattr(cli, "_uploaded", lambda *args, **kwargs: True)
 
     def renamer():
         try:
             assert entered.wait(timeout=30), "adopt write never reached remember"
-            target.rename(paths().outbox / f".done-{bid[0]}")
-            renamed.set()
-            assert done.wait(timeout=30), "retry never finished"
-            store._put_back(paths().outbox / f".done-{bid[0]}", target)
-        except Exception as e:  # noqa: BLE001 - surfaced below
+            attempted.set()
+            with store.session_write_lock(paths(), bid[0]):
+                target.rename(paths().outbox / f".done-{bid[0]}")
+                store._put_back(paths().outbox / f".done-{bid[0]}", target)
+            finished.set()
+        except Exception as e:
             errors["renamer"] = e
 
-    threading.Thread(target=renamer, daemon=True).start()
+    worker = threading.Thread(target=renamer, daemon=True)
+    worker.start()
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     saved, where, _note = cli._write_one(paths(), run, exported, agent, check_drive=True)
-    done.set()
-    assert not errors, errors
+    worker.join(timeout=30)
+    assert finished.is_set() and not errors, errors
     assert where == f"agora:{bid[0]}", f"adopted the rescue, not a new session: {where}"
 
     assert store.upload_batch(drive, paths()) == []
@@ -683,7 +687,7 @@ def test_an_adopted_claim_goes_back_to_the_outbox(env, capsys, monkeypatch):
 
     monkeypatch.setattr(cli, "_save", watched_save)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     result = {}
 
@@ -745,7 +749,7 @@ def test_a_failure_after_the_recheck_adopt_still_gives_the_claim_back(env, capsy
 
     monkeypatch.setattr(cli, "_source", boom)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     result = {}
 
@@ -791,7 +795,7 @@ def test_a_collision_while_minting_is_not_retried(env, capsys, monkeypatch):
 
     monkeypatch.setattr(cli, "_save", collide_once)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     with pytest.raises(FileNotFoundError):
         cli._write_one(paths(), run, exported, agent, check_drive=True)
@@ -823,7 +827,7 @@ def test_an_adopt_collision_is_retried_once(env, capsys, monkeypatch):
 
     monkeypatch.setattr(cli, "_save", collide_once)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     saved, target, _note = cli._write_one(paths(), run, exported, agent, check_drive=True)
     assert target == f"agora:{bid[0]}", f"the retry lands in the rescue: {target}"
@@ -868,7 +872,7 @@ def test_the_recheck_adopt_write_survives_a_collision(env, capsys, monkeypatch):
 
     monkeypatch.setattr(cli, "_save", collide_once)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     result = {}
 
@@ -923,7 +927,7 @@ def test_a_mint_that_fails_after_staging_is_adopted_next_round(env, capsys, monk
 
     monkeypatch.setattr(store, "remember", collide_once)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     with pytest.raises(FileNotFoundError):
         cli._write_one(paths(), cli._Run(paths(), record), exported, agent, check_drive=True)
     minted = collided[0]
@@ -964,7 +968,7 @@ def test_a_crashed_holder_times_out_and_still_lands_once(env, capsys, monkeypatc
     from agora import background
     monkeypatch.setattr(background, "start", lambda paths, **kw: background.STARTED)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     _saved, target, _note = cli._write_one(paths(), run, exported, agent, check_drive=True)
     assert target != a
@@ -993,7 +997,7 @@ def test_timeout_mint_clears_only_its_own_claim(env, capsys, monkeypatch):
     from agora import background
     monkeypatch.setattr(background, "start", lambda paths, **kw: background.STARTED)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run = cli._Run(paths(), record)
     _saved, target, _note = cli._write_one(paths(), run, exported, agent, check_drive=True)
     assert target != a
@@ -1393,7 +1397,7 @@ def test_subprocess_mid_run_rescue_interleaving(claude_lab, capsys, monkeypatch,
 def _record(a: str, source_id: str = "ses_a") -> dict:
     """The pending record a continue of A would hold."""
     return {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-            "agent_session_id": source_id, "parent": {"id": a, "raw_md5": None}}
+            "agent_session_id": source_id, "parent": {"id": a, "raw_md5": (h.agora_of(header_of(a) or {}).get("raw") or {}).get("md5")}}
 
 
 def _stage_rescue(a: str, *, new_id: str | None = None, parents: list | None = None,
@@ -1407,8 +1411,8 @@ def _stage_rescue(a: str, *, new_id: str | None = None, parents: list | None = N
     agora["relation"] = "continue"
     agora["parents"] = [{"id": a}] if parents is None else parents
     agora["source"] = {"agent": "opencode", "session_id": source_id}
-    agora.pop("raw", None)
-    store.stage(paths(), hdr, "ZZ 另存的話", None)
+    raw = (paths().mirror / ulid / store.raw_name(agora["raw"])).read_bytes()
+    store.stage(paths(), hdr, "ZZ 另存的話", raw)
     return new
 
 
@@ -1710,7 +1714,7 @@ def test_a_periodic_round_uploads_while_the_agent_is_still_running(env, capsys, 
     _wait_spawned(clean_subprocesses, "the import's uploader")
     assert store.upload_batch(store.Drive(paths()), paths()) == []
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": "x"}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(header_of(a))["raw"]["md5"]}}
     run_obj = cli._Run(paths(), record)
 
     cli._periodic_write(run_obj, cli.load_agent("opencode"))
@@ -2253,7 +2257,7 @@ def test_write_one_writes_when_moved_here_even_if_md5_unchanged(env, capsys):
     """T6: when target moved, write must not be skipped even if raw md5 matches last_md5."""
     _, a, _ = _import(capsys)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": "x"}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(header_of(a))["raw"]["md5"]}}
     run_obj = cli._Run(paths(), record)
     agent = cli.load_agent("opencode")
     exported = agent.export("ses_a")
@@ -2271,7 +2275,8 @@ def test_write_one_writes_when_moved_here_even_if_md5_unchanged(env, capsys):
                   "parents": [{"id": a, "raw_md5": "x"}],
                   "source": {"agent": "opencode", "session_id": "ses_a"}},
     }
-    store.Index(paths()).put(child_id.split(":")[1], "dummy", child_hdr, "dummy body")
+    staged_id = _stage_rescue(a, new_id=child_id.split(":")[1])
+    store.remember(paths(), paths().outbox / staged_id)
     saved2, target2, _ = cli._write_one(paths(), run_obj, exported, agent, check_drive=False)
     assert saved2 is not None, "write must not be skipped when target moved"
     assert target2 == child_id
@@ -2281,7 +2286,7 @@ def test_periodic_write_counts_exception_failure(env, capsys, monkeypatch):
     """T7: when an exception happens in _periodic_write, run.failures is incremented."""
     _, a, _ = _import(capsys)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": "x"}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(header_of(a))["raw"]["md5"]}}
     run_obj = cli._Run(paths(), record)
     agent = cli.load_agent("opencode")
 
@@ -2308,7 +2313,7 @@ def test_periodic_write_detects_unuploaded_items_when_uploader_idle(env, capsys,
     """T5: when outbox has unuploaded items and uploader is idle, foreground notices and counts failure."""
     _, a, _ = _import(capsys)
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": "x"}}
+              "agent_session_id": "ses_a", "parent": {"id": a, "raw_md5": h.agora_of(header_of(a))["raw"]["md5"]}}
     run_obj = cli._Run(paths(), record)
     agent = cli.load_agent("opencode")
     (paths().outbox / a.split(":")[1]).mkdir(parents=True, exist_ok=True)
@@ -2688,3 +2693,51 @@ def test_periodic_round_skip_logs_target_not_indexed_without_failure(env, capsys
     assert "[agora] 目標 Session 還沒進本機索引，這一輪先不寫，交給最後一次寫回" in log
     assert "寫回失敗" not in log
 
+
+
+@pytest.mark.parametrize("recovery", [True, False], ids=["recover", "final-after-round"])
+def test_1011_remote_version_survives_continue_writeback(env, capsys, tmp_path, recovery):
+    """A loaded V1, B published V2, A synced V2, then A writes new work."""
+    _, a, _ = _import(capsys)
+    p = paths()
+    ulid = a.split(":")[1]
+    loaded = header_of(a)
+    parent_md5 = h.agora_of(loaded)["raw"]["md5"]
+    record = {"agora_id": a, "agent": "opencode", "dir": str(tmp_path),
+              "agent_session_id": "ses_a", "before_count": 2,
+              "parent": {"id": a, "raw_md5": parent_md5}, "started_at": h.now_iso()}
+    pending, lock = cli._write_pending(p, record)
+    run_obj = cli._Run(p, record, pending=pending, lock=lock)
+    if not recovery:
+        env.sessions["ses_a"].append("A first round")
+        cli._write_one(p, run_obj, env.export("ses_a"), env, check_drive=False)
+        assert not (p.outbox / ulid).exists()
+    else:
+        lock.close()
+    # A separate local store publishes B's changed conversation to the shared fake Drive.
+    other = store.Paths(tmp_path / "b-config", tmp_path / "b-cache", tmp_path / "b-state")
+    store.sync(other, kick=False, strict=True)
+    bhdr = store.Index(other).header(ulid)
+    env.sessions["ses_b"] = ["B different content", "B answer"]
+    bexport = env.export("ses_b")
+    body = cli.reading_of(env, bexport)
+    cli._apply_writeback_fields(bhdr, env, bexport, body)
+    cli._save(other, bhdr, body, bexport.raw_source(), update=True, kind="continue")
+    v2 = (on_drive(a) / "session.md").read_bytes()
+    assert b"B different content" in v2
+    assert not (p.outbox / ulid).exists()
+    from agora import lease
+    assert lease.Leases(store.Drive(p)).inspect(a)["state"] == "free"
+    store.sync(p, kick=False, strict=True)
+    assert (p.mirror / ulid / "session.md").read_bytes() == v2
+    env.sessions["ses_a"].append("A new content after B")
+    assert env.export("ses_a").raw_digest() != parent_md5
+    if recovery:
+        cli.recover_pending(p)
+    else:
+        try:
+            cli._final_write(run_obj, env)
+        finally:
+            lock.close()
+    assert (on_drive(a) / "session.md").read_bytes() == v2, "V2 was overwritten"
+    assert len(_extra_sessions(a)) == 1

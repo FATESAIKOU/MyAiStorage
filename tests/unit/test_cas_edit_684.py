@@ -350,8 +350,11 @@ def _import_a(capsys) -> str:
 
 
 def _wb_run(a: str, **extra) -> cli._Run:
+    # #1011: the record carries the raw the session was loaded at, as a real continue's does; a made-up
+    # value now (rightly) takes the "changed elsewhere, save as new" branch.
+    loaded = h.agora_of(_header_of(a.split(":", 1)[1]))["raw"]["md5"]
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp", "agent_session_id": "ses_a",
-              "parent": {"id": a, "raw_md5": None}, **extra}
+              "parent": {"id": a, "raw_md5": loaded}, **extra}
     return cli._Run(store.Paths.from_env(), record)
 
 
@@ -488,7 +491,14 @@ def test_c10_final_write_keeps_pending_when_the_target_moves_twice(env, wb, caps
     run = _wb_run(a)
     wb.sessions["ses_a"].append("ZZ 第三句")
     before = _text_of(ulid)
-    monkeypatch.setattr(cas_edit, "read_latest", lambda paths_, ulid_: None)   # gone under the lock, both times
+    # #1011: the lock-time version read no longer goes through cas_edit.read_latest; "the target moved under
+    # the lock" is the lock-time look (check_drive=False) resolving elsewhere, on both attempts.
+    real = cli._write_target
+
+    def moved_under_the_lock(paths_, run_, *, check_drive):
+        got = real(paths_, run_, check_drive=check_drive)
+        return got if check_drive else (f"agora:{h.new_ulid()}", got[1], False)
+    monkeypatch.setattr(cli, "_write_target", moved_under_the_lock)
     saved, _, _ = cli._write_one(paths, run, wb.export("ses_a"), wb, check_drive=True)
     assert saved is None
     assert run.pending_kept is True

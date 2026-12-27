@@ -346,7 +346,7 @@ def test_write_one_uses_raw_md5_without_loading_raw(tmp_path, monkeypatch):
     store.remember(paths, store.stage(paths, hdr, "## user\nCSV\n", raw))
     target_id = hdr["id"]
     record = {"agora_id": target_id, "agent": "claude", "agent_session_id": "s",
-              "dir": str(tmp_path), "parent": {"id": target_id, "raw_md5": "0" * 32},
+              "dir": str(tmp_path), "parent": {"id": target_id, "raw_md5": hashlib.md5(raw).hexdigest()},  # #1011: the loaded version, or it is saved aside
               "parent_headers": [], "title": "t", "before_count": 0,
               "started_at": "2026-10-20T00:00:00Z", "header_updates": {},
               "add_tags": [], "saved_md5": "0" * 32}
