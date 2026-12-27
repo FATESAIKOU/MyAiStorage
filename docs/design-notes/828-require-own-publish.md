@@ -2,7 +2,7 @@
 
 - 工單：#828（層級 c）；相依：MyLinuxPool#2786
 - 基準：`0d37968b`
-- 狀態：**設計，未實作**。已依非作者審查（GPT-6 Codex，對 `ec297dc8` 與 `85800281` 補審，結論「要修」）修改，回覆見 §9
+- 狀態：**設計，未實作**。已依非作者審查（GPT-6 Codex，對 `ec297dc8`、`85800281`、`b3c0b0c5`，結論都是「要修」）修改，回覆見 §9
 - 作者：anthropic/claude-sonnet-5-6（架構師親寫）
 
 ## 0. 判斷點
@@ -41,7 +41,7 @@ agora import --external-session-id <E> --agent <a> --session <S> [--require-own-
 - `code` 字串是穩定契約（MLP 依它分叉）。
 - 順序：`check_target` 的既有拒絕 → 本關 → 匯出 → `check_lineage`。本關與 lineage 拒絕（`previous_sources`、`source-elsewhere`、`less-content`）同時成立時回本關的碼。
 - 判斷的是「這次看到的 Drive 版本是不是本機發佈的」，這是不會事後失效的事實，所以寫鎖內不重判紀錄與 marker；本機狀態的變動仍由既有 `recheck` 擋，Drive 之後的變動由上傳前的基底檢查擋（限制見 L-828-3）。
-- 讀取順序：先讀 outbox 條目（`sent_md5`、自身 md5），後讀紀錄。確認時紀錄先於條目移出寫入，所以並行確認只可能造成多拒絕。
+- 讀取順序：先讀 outbox 條目（`sent_md5`、自身 md5），後讀紀錄。確認時紀錄先於條目移出寫入，推論是並行確認只會造成多拒絕（實作以可控交錯測試確認，§8）。
 - 能力欄位：`agora capabilities --json` 的 `cli.import_require_own_publish_flag: true`；`capabilities.version` 加一。
 
 ### 2.1 `--exclude-session <S>`
@@ -53,7 +53,7 @@ agora import --external-session-id <E> --agent <a> --exclude-session <S>
 - 意思只有一個：**S 不是這個來源的候選**。`_import_one` 的兩處 `by_source`（增量游標的 probe、要更新誰的 `existing`）都先濾掉 S，以及舊格式的候選。
 - 其餘照一般 import：依來源複用任一合格候選（取 ULID 最新的），不保證那一個就是上次分叉出的 S'；沒有就新建，內容是 E 的完整匯出。讀不到舊 raw 時照既有行為警告後更新。取捨：和一般 import 同一套規則，不另加分叉識別碼。
 - **只管本次匯入寫哪個 session，不管上傳器。** 新建或更新 S' 會啟動上傳，上傳器照舊處理整個 outbox；S 若有先前已 stage、尚未上傳的條目，照既有的基底檢查上傳或拒絕（任何指令都會如此），本單不排除。
-- 重試不重複建只限：同一個 state 目錄、前一次已成功且索引看得到的**循序**重跑。並行分叉、換或重建 state、stage 中途中斷，都可能多建一個（多一份副本，不掉資料）。
+- 重試不重複建只限：同一個 state 目錄、前一次已成功且索引看得到的**循序**重跑，且候選照一般 import 規則可原地更新。候選已被接續／合併而內容又有變 → 照既有規則保留舊版、另建一個；內容變少 → 照既有規則拒絕（exit 1）。並行分叉、換或重建 state、stage 中途中斷，都可能多建一個（多一份副本，不掉資料）。
 - 與 `--session`、`--as-new` 互斥。格式（寫法與 `--session` 相同，正規化後比對；只收一個，逗號分隔不合格）與互斥在命令入口驗證，早於載入 agent、presync 與任何寫入；不合 → exit 1。S 不存在就沒有東西可排除。可與多個 external id 同用，每個都排除 S。
 - 能力欄位：`cli.import_exclude_session_flag: true`。
 
@@ -68,8 +68,8 @@ agora import --external-session-id <E> --agent <a> --exclude-session <S>
 
 依賴方向不變（`cli → session_writeback → store`）。SOLID：S、「寫回能不能做」仍只在 `session_writeback`，「發佈了什麼」由做確認的 `store` 記；O、不帶旗標走原路；L、I、D 無新型別或介面，不適用。
 
-紀錄寫失敗只用既有的 `say` 警告一行：結果是舊紀錄或沒紀錄，只會多拒絕。
-delete 與在途確認不另外序列化：殘留的紀錄只在 Drive 仍是「本機發佈過的那一版」時放行，且 `deleted`／`not-local`／remote-miss 的既有檢查排在前面。
+紀錄寫失敗只用既有的 `say` 警告一行（前景是 stderr；背景上傳器照它既有的去處），上傳結果不變：結果是舊紀錄或沒紀錄，只會多拒絕。
+delete 與在途確認不另外序列化（`forget_local` 之後，在途確認可能又寫出紀錄）：殘留的紀錄只在 Drive 仍是「本機發佈過的那一版」時放行，且 `deleted`／`not-local`／remote-miss 的既有檢查排在前面。
 
 ## 4. 精簡與捨棄的方案
 
@@ -82,7 +82,8 @@ delete 與在途確認不另外序列化：殘留的紀錄只在 Drive 仍是「
 
 ## 5. 與 MLP 端的相依（MLP#2786）
 
-- MLP 只在 crash 寫回帶旗標。**兩個能力欄位分開檢查**；exit 7、或 8＋`no-publish-record` 就分叉（一般 import＋`--exclude-session <S>`），**不拿掉旗標重跑**。
+- MLP 只在 crash 寫回帶旗標。**兩個能力欄位分開檢查**。只有**寫前拒絕**才分叉：**stdout 空**，且 exit 7、或 8＋`no-publish-record`（分叉＝一般 import＋`--exclude-session <S>`），**不拿掉旗標重跑**。
+- stdout 有 `agora:<S>` 就是已寫進 S（含 inline 上傳回 3／7／8）：照 #826 的寫後處理，**不分叉**。
 - 缺任一能力欄位：不寫回也不分叉，保留原始資料、回報 agora 待升級。不可改用一般 import（可能寫到 S）或 `--as-new`（同來源已有 `chunks/1` session 時只回它的 id、什麼都沒匯入）。兩個旗標同一個 PR 出，正常只會兩個都有或都沒有。
 - 週期寫入與 crash 寫回要用同一個 agora state 目錄，否則拿不到紀錄（沒有可通過的未確認條目時就是 `no-publish-record`）。
 - 兩邊合併順序不拘（靠能力欄位）；MLP 實際用得到要等映像帶到新版 agora。
@@ -91,7 +92,7 @@ delete 與在途確認不另外序列化：殘留的紀錄只在 Drive 仍是「
 
 | 編號 | 限制 |
 |---|---|
-| L-828-1 | 沒有有效紀錄、也沒有可通過的未確認條目（例如他機建的 S、本機首次寫回上傳前就 crash、state 目錄重建、升級後還沒發佈過）→ 拒絕後分叉。不掉資料 |
+| L-828-1 | 既有檢查通過，但沒有有效紀錄、也沒有可通過的未確認條目（例如他機建的 S、本機首次寫回上傳前就 crash、state 目錄重建、升級後還沒發佈過）→ 拒絕後分叉。不掉資料 |
 | L-828-2 | 本機拉下他機版本後，又以別的指令（例如改標題）發佈過，紀錄就是那一版，旗標放行。此時仍靠 `previous_sources`、「變少不覆蓋」與 MLP 的 M-3 |
 | L-828-3 | **本單不杜絕覆寫。** 上傳前的租約／基底檢查和 copy 不是原子的：兩者之間他機取得租約並寫入，仍會被蓋掉。假設是既有的 best-effort 租約互斥（持有期間他機不寫）。PM 12-27 裁定不求原子寫入 |
 
@@ -101,14 +102,14 @@ delete 與在途確認不另外序列化：殘留的紀錄只在 Drive 仍是「
 |---|---|
 | C-828-1 | 不帶旗標、紀錄寫得進去 → stdout、stderr、exit 碼與寫到 Drive 的內容和今天相同；本機只多 `own-publish/<ulid>`。紀錄寫失敗 → 只多一行警告 |
 | C-828-2 | 旗標沒配 `--session` → exit 1，不同步、不寫 mirror／索引／outbox／Drive |
-| C-828-3 | capabilities 有 `cli.import_require_own_publish_flag: true`，版本加一 |
-| C-828-4 | 上傳輪通過既有各關並取得寫鎖、Drive＝送出的版本（含又 stage 了新版）→ 紀錄＝該 md5。資料夾 ID 拿不到或變了、缺段、拿不到寫鎖 → 紀錄不變 |
+| C-828-3 | capabilities 的 `cli.import_require_own_publish_flag`、`cli.import_exclude_session_flag` 都是 `true`，版本加一 |
+| C-828-4 | 上傳輪通過既有各關並取得寫鎖、Drive＝送出的版本（含又 stage 了新版）、紀錄寫入成功 → 紀錄＝該 md5。寫入失敗 → 舊紀錄或無紀錄、上傳結果不變、一行警告。資料夾 ID 拿不到或變了、缺段、拿不到寫鎖 → 紀錄不變 |
 | C-828-5 | 帶旗標、既有檢查（含 lineage）通過、Drive md5 是 §2 三者之一（三者各自單獨成立都算）→ 寫回結果與不帶旗標相同 |
 | C-828-6 | 帶旗標、`check_target` 通過、不在三者之內、有紀錄 → exit 7 `stale-base`，stdout 空、不寫 mirror／索引／outbox／Drive |
 | C-828-7 | 同上但沒有有效紀錄（缺、壞）→ exit 8 `no-publish-record`，stdout 空、同樣什麼都不寫 |
 | C-828-8 | `check_target` 的既有拒絕，帶旗標時 exit 碼與 `code` 不變；本關與 lineage 拒絕同時成立 → 回本關的碼（noop 亦然） |
 | C-828-9 | `--exclude-session S`、S 的來源是 E、沒有別的候選 → 新建 S'（raw＝E 的完整匯出，即使 S 有增量游標）；本次匯入不 stage、不改寫 S（S 既有的待上傳條目仍由上傳器照常處理） |
-| C-828-10 | 同一 state、S' 已建且索引看得到時循序重跑 → 更新或 noop 既有候選，不再多建；排除後只剩舊格式候選 → 新建、不報錯 |
+| C-828-10 | 同一 state、S' 已建且索引看得到、S' 未分支且內容不變少時循序重跑 → 更新或 noop 既有候選，不再多建（其他情形照一般 import 的分支與「變少不覆蓋」規則）；排除後只剩舊格式候選 → 新建、不報錯 |
 | C-828-11 | 與 `--session`／`--as-new` 同用、或 S 格式不合 → exit 1，state、索引、outbox、Drive 都不變、stdout 空；不帶旗標的一般 import 行為不變 |
 
 ## 8. 測試策略
@@ -125,6 +126,11 @@ delete 與在途確認不另外序列化：殘留的紀錄只在 Drive 仍是「
 | directed 與整份列表兩條確認路徑各一；資料夾 ID 未知／改變、缺段、拿鎖失敗、確認時又有新版 | C-828-4 |
 | 通過本關後、上傳前 Drive 被改 → 上傳 7、條目留在 outbox（既有行為，補一案固定） | §2 |
 | 旗標無 `--session` 時沒有任何 Drive 呼叫 | C-828-2 |
+| 寫前拒絕 stdout 空；寫後 inline 上傳回 7／8 時 stdout 有 S | C-828-6、§5 |
+| S' 已分支後內容有變、S' 內容變少時重跑 | C-828-10 |
+| 紀錄寫失敗：已有舊紀錄、首次寫入各一 | C-828-4 |
+| 可控交錯：確認移出、`sent_md5` 更新、delete 各與本關讀取交錯 → 不放行非本機發佈的版本 | C-828-5、C-828-6 |
+| 兩個能力欄位各自的值；呼叫端四種組合由 MLP 測 | C-828-3、§5 |
 | S 有待上傳條目時分叉（上傳 inline 代打）：本次匯入寫下的只有 S' | C-828-9 |
 | S 的不同寫法都被排除；多候選、只剩舊格式候選、舊 raw 讀不到 | C-828-10、C-828-11 |
 | 格式不合、互斥：state、索引、outbox、Drive 不變 | C-828-11 |
@@ -163,3 +169,13 @@ delete 與在途確認不另外序列化：殘留的紀錄只在 Drive 仍是「
 | 中 11 重試不重複建的前提 | 採：限定循序重試（§2.1、C-828-10），不加跨行程來源鎖 |
 | 中 12 複用任一候選 | 採：§2.1 寫明取捨 |
 | 中 13 驗證時點 | 採：命令入口驗證（§2.1、C-828-11） |
+
+對 `b3c0b0c5` 的複審：
+
+| 發現 | 回覆 |
+|---|---|
+| 高 14 寫前／寫後的 7、8 | 採：§5 只在 stdout 空時分叉 |
+| 中 15 循序重試遇分支或變少 | 採：限定 C-828-10 與 §2.1，不改一般 import 的規則 |
+| 中 16 C-828-4 缺寫入失敗 | 採 |
+| 低 17 兩個能力欄位 | 採：C-828-3、§8 |
+| 部分解決的 3、6～9 | §3 寫明 forget 後可能重建；§2 的「只會多拒絕」標為推論並加交錯測試；L-828-1 限定；§8 補案例 |
