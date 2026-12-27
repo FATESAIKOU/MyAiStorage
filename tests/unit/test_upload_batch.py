@@ -892,12 +892,13 @@ def test_a_stage_between_the_list_and_the_raw_copy_does_not_stop_the_batch(env, 
 def _rescue_child(paths, ulid: str, title: str = "已另存的那份") -> str:
     """A session saved out of X the way a rescue would: relation continue, X's own
     source, parents pointing at X - staged as new and searchable right away."""
-    src = (h.agora_of(store.read_entry(paths.outbox / ulid)).get("source") or {})
-    hdr = _header(title)
+    hdr, body = h.split_document((paths.outbox / ulid / "session.md").read_text(encoding="utf-8"))
+    raw = (paths.outbox / ulid / store.raw_name(hdr["agora"]["raw"])).read_bytes()
+    hdr["id"] = f"agora:{h.new_ulid()}"
     hdr["agora"]["relation"] = "continue"
     hdr["agora"]["parents"] = [{"id": f"agora:{ulid}"}]
-    hdr["agora"]["source"] = dict(src)
-    folder = store.stage(paths, hdr, f"## user\n{title}\n", b'{"rescued": 1}')
+    hdr["agora"].pop("raw")
+    folder = store.stage(paths, hdr, body, raw)
     store.remember(paths, folder)
     return folder.name
 
@@ -909,7 +910,7 @@ def test_an_uploader_that_finds_an_adopted_rescue_mints_nothing(env):
     paths = store.Paths.from_env()
     ulid = _stage(paths, "原本的")
     assert store.upload_batch(store.Drive(paths), paths) == []   # X confirmed
-    folder = store.stage(paths, _kept_header(ulid, "改過了"), "## user\n改過了\n", b'{"v": 2}')
+    folder = store.stage(paths, _kept_header(ulid, "已另存的那份"), "## user\n已另存的那份\n", b'{"v": 2}')
     store.remember(paths, folder)
     store.mark_update(folder)
     y = _rescue_child(paths, ulid)
@@ -2123,3 +2124,204 @@ def test_777_background_call_timeout_keeps_outbox_unlocks_and_retries(env, monke
     monkeypatch.setattr(store, '_communicate', real)
     assert background.run(paths) == 0
     assert not (paths.outbox / ulid).exists()
+
+
+def _content_check_setup(remote):
+    import shutil
+    import copy
+    paths = store.Paths.from_env()
+    x = _stage(paths, "原版")
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    hdr = _kept_header(x, "待救援")
+    folder = store.stage(paths, hdr, "## user\n待救援\n", b'raw-one', update=True, kind="continue")
+    store.remember(paths, folder)
+    hdr, body = h.split_document((folder / "session.md").read_text(encoding="utf-8"))
+    child_hdr = copy.deepcopy(hdr)
+    child_hdr["id"] = f"agora:{h.new_ulid()}"
+    child_hdr["agora"]["relation"] = "continue"
+    child_hdr["agora"]["parents"] = [{"id": f"agora:{x}"}]
+    child_hdr["agora"].pop("raw")
+    child = store.stage(paths, child_hdr, body, b'raw-one')
+    store.remember(paths, child)
+    shutil.rmtree(remote / "agora" / "sessions" / x)
+    return paths, x, child.name
+
+
+def _rewrite_document(path, change):
+    hdr, body = h.split_document(path.read_text(encoding="utf-8"))
+    hdr, body = change(hdr, body)
+    path.write_text(h.dump_document(hdr, body), encoding="utf-8")
+
+
+@pytest.mark.parametrize("difference", ["tag", "raw", "body_long", "body_short", "body_raw", "sources_x", "sources_child", "generated", "agora_extra", "conflict_from", "true_one", "false_zero", "raw_missing"])
+def test_rescue_content_difference_is_saved(env, difference):
+    paths, x, child = _content_check_setup(env)
+    original = paths.outbox / x / "session.md"
+    candidate = paths.mirror / child / "session.md"
+    def alter(hdr, body):
+        if difference == "tag": hdr["tags"] = ["額外"]
+        elif difference == "raw": hdr["agora"]["raw"]["md5"] = "a" * 32
+        elif difference == "body_long": body += "extra\n"
+        elif difference == "body_short": body = "short\n"
+        elif difference == "body_raw":
+            body += "extra\n"
+            hdr["agora"]["raw"]["md5"] = "a" * 32
+        elif difference.startswith("sources_"): hdr["sources"] = ["extra"]
+        elif difference == "generated": hdr["generated"] = {"extra": True}
+        elif difference == "agora_extra": hdr["agora"]["extra"] = "extra"
+        elif difference == "conflict_from": hdr["agora"]["conflict_from"] = f"agora:{x}"
+        elif difference in ("true_one", "false_zero"): hdr["extra"] = {"nested": [1 if difference == "true_one" else 0]}
+        elif difference == "raw_missing": hdr["agora"].pop("raw")
+        return hdr, body
+    if difference in ("true_one", "false_zero"):
+        _rewrite_document(original, lambda hdr, body: (dict(hdr, extra={"nested": [difference == "true_one"]}), body))
+    _rewrite_document(original if difference == "sources_x" else candidate, alter)
+    expected, expected_body = h.split_document(original.read_text(encoding="utf-8"))
+    said = []
+    assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == []
+    ids = {p.name for p in (env / "agora" / "sessions").iterdir() if p.is_dir()}
+    new, = ids - {child}
+    saved, saved_body = h.split_document((env / "agora" / "sessions" / new / "session.md").read_text(encoding="utf-8"))
+    assert saved_body == expected_body
+    assert saved["agora"]["raw"]["md5"] == expected["agora"]["raw"]["md5"]
+    for key in ("tags", "sources", "generated", "extra"):
+        assert saved.get(key) == expected.get(key)
+    assert {"id": f"agora:{x}"} in saved["agora"]["parents"]
+    assert any("存成了" in line for line in said)
+
+
+@pytest.mark.parametrize("damage", ["missing", "utf8", "yaml", "agora", "raw", "md5_missing", "md5_invalid", "oserror"])
+def test_rescue_bad_candidate_is_not_adopted(env, monkeypatch, damage):
+    paths, x, child = _content_check_setup(env)
+    candidate = paths.mirror / child / "session.md"
+    if damage == "missing": candidate.unlink()
+    elif damage == "utf8": candidate.write_bytes(b'\xff')
+    elif damage == "yaml": candidate.write_text('---\n[broken\n---\n', encoding="utf-8")
+    elif damage == "oserror":
+        real = Path.read_text
+        def read(path, *args, **kwargs):
+            if path == candidate: raise OSError("candidate unavailable")
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "read_text", read)
+    else:
+        def alter(hdr, body):
+            if damage == "agora": hdr["agora"] = []
+            elif damage == "raw": hdr["agora"]["raw"] = []
+            elif damage == "md5_missing": hdr["agora"]["raw"].pop("md5")
+            else: hdr["agora"]["raw"]["md5"] = "invalid"
+            return hdr, body
+        _rewrite_document(candidate, alter)
+    said = []
+    assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == []
+    assert any("存成了" in line for line in said)
+
+
+def test_rescue_edit_during_remember_is_saved_next_round(env, monkeypatch):
+    import shutil
+    paths = store.Paths.from_env()
+    x = _stage(paths, "原版")
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    store.stage(paths, _kept_header(x, "第一版"), "first\n", b'first', update=True, kind="continue")
+    shutil.rmtree(env / "agora" / "sessions" / x)
+    real = store.remember
+    staged = []
+    def remember_then_edit(p, folder, *args, **kwargs):
+        result = real(p, folder, *args, **kwargs)
+        if folder.name != x and not staged:
+            staged.append(folder.name)
+            store.stage(p, _kept_header(x, "第二版"), "second\n", b'second', update=True, kind="continue")
+        return result
+    monkeypatch.setattr(store, "remember", remember_then_edit)
+    store.upload_batch(store.Drive(paths), paths)
+    assert (paths.outbox / x).exists()
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    docs = [h.split_document(p.read_text(encoding="utf-8")) for p in (env / "agora" / "sessions").glob("*/session.md")]
+    assert {body for _, body in docs} == {"first\n", "second\n"}
+    assert {hdr["agora"]["raw"]["md5"] for hdr, _ in docs} == {hashlib.md5(b'first').hexdigest(), hashlib.md5(b'second').hexdigest()}
+
+
+def test_rescue_interrupted_after_remember_is_adopted(env, monkeypatch):
+    import shutil
+    paths = store.Paths.from_env()
+    x = _stage(paths, "原版")
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    store.stage(paths, _kept_header(x, "待救援"), "body\n", b'raw', update=True, kind="continue")
+    shutil.rmtree(env / "agora" / "sessions" / x)
+    real = store.remember
+    def interrupt(p, folder, *args, **kwargs):
+        real(p, folder, *args, **kwargs)
+        raise RuntimeError("interrupted")
+    with monkeypatch.context() as m:
+        m.setattr(store, "remember", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            store.upload_batch(store.Drive(paths), paths)
+    store.restore_done(paths)
+    said = []
+    assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == []
+    assert len(list((env / "agora" / "sessions").glob("*/session.md"))) == 1
+    assert any("沿用已另存" in line for line in said)
+
+
+@pytest.mark.parametrize("damage", ["md5", "utf8", "agora"])
+def test_rescue_damaged_claim_preserves_existing_behavior(env, damage):
+    paths, x, child = _content_check_setup(env)
+    doc = paths.outbox / x / "session.md"
+    if damage == "utf8": doc.write_bytes(b'\xff')
+    else:
+        def alter(hdr, body):
+            if damage == "md5": hdr["agora"]["raw"]["md5"] = "invalid"
+            else: hdr["agora"] = []
+            return hdr, body
+        _rewrite_document(doc, alter)
+    before = doc.read_bytes()
+    if damage == "md5":
+        assert store._rescue_deleted(paths, paths.outbox / x, x, lambda _: None) is None
+        assert doc.read_bytes() == before
+    else:
+        with pytest.raises(UnicodeDecodeError if damage == "utf8" else TypeError):
+            store._rescue_deleted(paths, paths.outbox / x, x, lambda _: None)
+        assert (paths.outbox / f".done-{x}" / "session.md").read_bytes() == before
+
+
+def test_rescue_both_without_raw_adopts(env):
+    paths, x, child = _content_check_setup(env)
+    for doc in (paths.outbox / x / "session.md", paths.mirror / child / "session.md"):
+        _rewrite_document(doc, lambda hdr, body: (hdr["agora"].pop("raw") and hdr, body))
+    said = []
+    assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == []
+    assert any(f"沿用已另存的 {child}" in line for line in said)
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_rescue_skips_bad_candidate_and_adopts_good_one(env, bad_first):
+    paths, x, first = _content_check_setup(env)
+    hdr, body = h.split_document((paths.outbox / x / "session.md").read_text(encoding="utf-8"))
+    raw = (paths.outbox / x / store.raw_name(hdr["agora"]["raw"])).read_bytes()
+    hdr["id"] = f"agora:{h.new_ulid()}"
+    hdr["agora"]["relation"] = "continue"
+    hdr["agora"]["parents"] = [{"id": f"agora:{x}"}]
+    hdr["agora"].pop("raw")
+    second = store.stage(paths, hdr, body, raw)
+    store.remember(paths, second)
+    bad, good = (first, second.name) if bad_first else (second.name, first)
+    (paths.mirror / bad / "session.md").write_bytes(b'\xff')
+    said = []
+    assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == []
+    assert any(f"沿用已另存的 {good}" in line for line in said)
+    assert not any("存成了" in line for line in said)
+
+
+def test_rescue_claim_without_raw_does_not_adopt_child_with_raw(env):
+    paths, x, child = _content_check_setup(env)
+    def no_raw(hdr, body):
+        hdr["agora"].pop("raw")
+        return hdr, body
+    _rewrite_document(paths.outbox / x / "session.md", no_raw)
+    said = []
+    assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == []
+    ids = {p.name for p in (env / "agora" / "sessions").iterdir() if p.is_dir()}
+    new, = ids - {child}
+    hdr, body = h.split_document((env / "agora" / "sessions" / new / "session.md").read_text(encoding="utf-8"))
+    assert "raw" not in hdr["agora"]
+    assert body == "## user\n待救援\n"
+    assert any("存成了" in line for line in said)

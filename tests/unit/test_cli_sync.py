@@ -720,8 +720,13 @@ def test_an_adopted_claim_goes_back_to_the_outbox(env, capsys, monkeypatch):
     assert store.upload_batch(drive, paths()) == []
     remote = {e["Name"] for e in
               json.loads(drive._run("lsjson", "gdrive:sessions", "--dirs-only"))}
-    assert remote - {ulid} == {bid[0]}, f"exactly one rescue: {sorted(remote)}"
+    kept = remote - {ulid}
+    assert len(kept) == 2 and bid[0] in kept
+    older, = kept - {bid[0]}
     assert "ZZ 65 第八句" in document_of(f"agora:{bid[0]}")
+    assert "ZZ 65 第八句" not in document_of(f"agora:{older}")
+    older_hdr, _ = h.split_document(document_of(f"agora:{older}"))
+    assert {"id": f"agora:{ulid}"} in h.agora_of(older_hdr)["parents"]
 
 
 def test_a_failure_after_the_recheck_adopt_still_gives_the_claim_back(env, capsys, monkeypatch):
@@ -901,8 +906,13 @@ def test_the_recheck_adopt_write_survives_a_collision(env, capsys, monkeypatch):
     assert store.upload_batch(drive, paths()) == []
     remote = {e["Name"] for e in
               json.loads(drive._run("lsjson", "gdrive:sessions", "--dirs-only"))}
-    assert remote - {ulid} == {bid[0]}, f"exactly one rescue: {sorted(remote)}"
+    kept = remote - {ulid}
+    assert len(kept) == 2 and bid[0] in kept
+    older, = kept - {bid[0]}
     assert "ZZ f1 第十一句" in document_of(f"agora:{bid[0]}")
+    assert "ZZ f1 第十一句" not in document_of(f"agora:{older}")
+    older_hdr, _ = h.split_document(document_of(f"agora:{older}"))
+    assert {"id": f"agora:{ulid}"} in h.agora_of(older_hdr)["parents"]
 
 
 def test_a_mint_that_fails_after_staging_is_adopted_next_round(env, capsys, monkeypatch):
@@ -1014,7 +1024,14 @@ def test_timeout_mint_clears_only_its_own_claim(env, capsys, monkeypatch):
     assert store.upload_batch(drive, paths()) == []
     remote = {e["Name"] for e in
               json.loads(drive._run("lsjson", "gdrive:sessions", "--dirs-only"))}
-    assert remote - {ulid} == {target.split(":")[1]}, f"still one rescue: {sorted(remote)}"
+    kept = remote - {ulid}
+    current = target.split(":")[1]
+    assert len(kept) == 2 and current in kept
+    older, = kept - {current}
+    assert "ZZ l4 第七句" in document_of(target)
+    assert "ZZ l4 第七句" not in document_of(f"agora:{older}")
+    older_hdr, _ = h.split_document(document_of(f"agora:{older}"))
+    assert {"id": f"agora:{ulid}"} in h.agora_of(older_hdr)["parents"]
 
 
 def test_a_deletion_mid_run_moves_later_writes_to_the_rescue(env, capsys, monkeypatch, tmp_path):
