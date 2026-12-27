@@ -1769,7 +1769,7 @@ def test_a_foreground_rescue_clears_the_old_target_out_of_the_outbox(env, capsys
     shutil.rmtree(on_drive(a))              # another machine deletes it
     env.sessions["ses_b"] = ["另一段對話", "好"]
     record = {"agora_id": a, "agent": "opencode", "dir": "/tmp",
-              "agent_session_id": "ses_b", "parent": {"id": a, "raw_md5": None}}
+              "agent_session_id": "ses_b", "parent": {"id": a, "raw_md5": h.agora_of(hdr)["raw"]["md5"]}}
     run_obj = cli._Run(paths(), record)
     exported = cli.load_agent("opencode").export("ses_b")
 
@@ -2758,3 +2758,305 @@ def test_1011_remote_version_survives_continue_writeback(env, capsys, tmp_path, 
             lock.close()
     assert (on_drive(a) / "session.md").read_bytes() == v2, "V2 was overwritten"
     assert len(_extra_sessions(a)) == 1
+
+
+def test_1020_save_failure_keeps_claimed_entry(env, capsys, monkeypatch):
+    """T-2: a failed mint must return the known claimed version to the outbox."""
+    a, ulid, agent, _drive, _hdr, _body, _raw, exported = _deleted_mid_run(capsys, "new words")
+    run_obj = cli._Run(paths(), _record(a))
+
+    def fail_save(*args, **kwargs):
+        raise OSError("simulated save failure")
+
+    monkeypatch.setattr(cli, "_save", fail_save)
+    with pytest.raises(OSError, match="simulated save failure"):
+        cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    assert (paths().outbox / ulid).is_dir()
+
+
+def _1020_run(record):
+    run_obj = cli._Run(paths(), record)
+    run_obj.state_path = store.continue_state_path(paths(), record, None)
+    run_obj.continue_state = store.read_continue_state(run_obj.state_path)
+    return run_obj
+
+
+def _1020_other(agent, hdr):
+    other = copy.deepcopy(hdr)
+    agent.sessions['ses_other'] = ['other conversation', 'other answer']
+    exported = agent.export('ses_other')
+    body = cli.reading_of(agent, exported)
+    h.agora_of(other).pop('raw', None)
+    cli._apply_writeback_fields(other, agent, exported, body)
+    return other, body, exported.raw
+
+
+def _1020_stage_other(agent, hdr):
+    other, body, raw = _1020_other(agent, hdr)
+    store.stage(paths(), other, body, raw, update=True, kind='continue')
+
+
+def _1020_docs():
+    root = Path(os.environ['FAKE_REMOTE']) / 'agora' / 'sessions'
+    return [p.read_text(encoding='utf-8') for p in root.glob('*/session.md')]
+
+
+def _1020_write(a, agent, exported):
+    run_obj = cli._Run(paths(), _record(a))
+    saved, target, _ = cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    return run_obj, saved, target
+
+
+def test_1020_t1_unknown_claim_is_uploaded(env, capsys):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    _1020_stage_other(agent, hdr)
+    run_obj = _1020_run(record)
+    saved, target, _ = cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    assert saved and target != a
+    assert store.upload_batch(drive, paths()) == []
+    docs = _1020_docs()
+    assert len(docs) == 2
+    other = next(doc for doc in docs if 'other conversation' in doc)
+    assert a in [p['id'] for p in h.agora_of(h.split_document(other)[0])['parents']]
+
+
+def test_1020_t3_next_write_stays_on_minted_session(env, capsys):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    _1020_stage_other(agent, hdr)
+    run_obj = _1020_run(record)
+    _, target, _ = cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    assert store.upload_batch(drive, paths()) == []
+    agent.sessions['ses_a'].append('another round')
+    _, again, _ = cli._write_one(paths(), run_obj, agent.export('ses_a'), agent, check_drive=True)
+    assert again == target
+    assert store.upload_batch(drive, paths()) == []
+    assert len(_1020_docs()) == 2
+    assert any('other conversation' in doc for doc in _1020_docs())
+
+
+def test_1020_t4_known_claim_is_consumed(env, capsys):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    _, saved, target = _1020_write(a, agent, exported)
+    assert saved and target != a
+    assert not (paths().outbox / ulid).exists()
+    assert not (paths().outbox / f'.done-{ulid}').exists()
+    assert store.upload_batch(drive, paths()) == []
+    assert len(_1020_docs()) == 1
+
+
+def test_1020_t5_unreadable_claim_is_kept(env, capsys):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    (paths().outbox / ulid / 'session.md').write_bytes(b'\xff')
+    run_obj = _1020_run(record)
+    saved, _ = cli._save_continue(paths(), run_obj, agent, exported, target_id=a, hdr=hdr, is_new=True)
+    assert saved
+    assert (paths().outbox / ulid / 'session.md').read_bytes() == b'\xff'
+
+
+def test_1020_t6_new_entry_after_empty_claim_is_kept(env, capsys, monkeypatch):
+    a, ulid, agent, drive, hdr, body, raw, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    shutil.rmtree(paths().outbox / ulid)
+    original = cli._claim_rescue_entry
+    def claim_then_stage(p, u):
+        result = original(p, u)
+        assert result == 'empty'
+        store.stage(p, hdr, body, raw, update=True, kind='continue')
+        return result
+    monkeypatch.setattr(cli, '_claim_rescue_entry', claim_then_stage)
+    cli._save_continue(paths(), _1020_run(record), agent, exported, target_id=a, hdr=hdr, is_new=True)
+    assert (paths().outbox / ulid).is_dir()
+
+
+def _1020_crash(ulid, agent, hdr):
+    folder = paths().outbox / ulid
+    folder.rename(paths().outbox / f'.old-{ulid}')
+    other, body, raw = _1020_other(agent, hdr)
+    # Stage in isolation first, then move its complete entry into the interrupted swap.
+    old = paths().outbox / f'.old-{ulid}'
+    hold = paths().outbox / 'hold-old'
+    old.rename(hold)
+    store.stage(paths(), other, body, raw, update=True, kind='continue')
+    (paths().outbox / ulid).rename(paths().outbox / f'.tmp-{ulid}')
+    hold.rename(old)
+
+
+def test_1020_t7_crashed_swap_is_uploaded(env, capsys):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    _1020_crash(ulid, agent, hdr)
+    run_obj = _1020_run(record)
+    saved, _, _ = cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    assert saved and run_obj.wrote
+    assert store.upload_batch(drive, paths()) == []
+    assert not store.waiting_ulids(paths())
+    assert any('other conversation' in doc for doc in _1020_docs())
+
+
+def test_1020_t8_new_field_after_resolution_survives(env, capsys, monkeypatch):
+    a, ulid, agent, drive, hdr, body, raw, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    original = cli._claim_rescue_entry
+    def stage_then_claim(p, u):
+        updated = copy.deepcopy(hdr)
+        updated['custom_1020'] = 'new field'
+        store.stage(p, updated, body, raw, update=True, kind='continue')
+        return original(p, u)
+    monkeypatch.setattr(cli, '_claim_rescue_entry', stage_then_claim)
+    cli._write_one(paths(), _1020_run(record), exported, agent, check_drive=True)
+    assert store.upload_batch(drive, paths()) == []
+    assert any('new field' in doc for doc in _1020_docs())
+
+
+def test_1020_t9_replaced_claim_is_rechecked(env, capsys, monkeypatch):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    original = cli._save
+    def replace_after_save(*args, **kwargs):
+        result = original(*args, **kwargs)
+        done = paths().outbox / f'.done-{ulid}'
+        shutil.rmtree(done, ignore_errors=True)
+        _1020_stage_other(agent, hdr)
+        (paths().outbox / ulid).rename(done)
+        return result
+    monkeypatch.setattr(cli, '_save', replace_after_save)
+    cli._write_one(paths(), _1020_run(record), exported, agent, check_drive=True)
+    assert store.upload_batch(drive, paths()) == []
+    assert any('other conversation' in doc for doc in _1020_docs())
+
+
+def test_1020_t10_locked_after_save_keeps_done(env, capsys, monkeypatch):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    original = cli._save
+    held = []
+    monkeypatch.setenv('AGORA_EDIT_LOCK_TIMEOUT', '0')
+    def lock_after_save(*args, **kwargs):
+        result = original(*args, **kwargs)
+        done = paths().outbox / f'.done-{ulid}'
+        if not done.exists():
+            store.stage(paths(), hdr, cli.reading_of(agent, exported), exported.raw, update=True, kind='continue')
+            (paths().outbox / ulid).rename(done)
+        lock = store.session_write_lock(paths(), ulid)
+        lock.__enter__()
+        held.append(lock)
+        return result
+    monkeypatch.setattr(cli, '_save', lock_after_save)
+    try:
+        saved, _ = cli._save_continue(paths(), _1020_run(record), agent, exported, target_id=a, hdr=hdr, is_new=True)
+        assert saved
+        assert (paths().outbox / f'.done-{ulid}').is_dir()
+    finally:
+        for lock in held:
+            lock.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize('with_done', [False, True])
+def test_1020_t11_locked_crashed_swap_keeps_pending(env, capsys, monkeypatch, with_done):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    _1020_crash(ulid, agent, hdr)
+    if with_done:
+        shutil.copytree(paths().outbox / f'.old-{ulid}', paths().outbox / f'.done-{ulid}')
+    remnants = {p.name: (p / 'session.md').read_bytes() for p in paths().outbox.iterdir()
+                if p.name in {f'.old-{ulid}', f'.tmp-{ulid}', f'.done-{ulid}'}}
+    monkeypatch.setenv('AGORA_EDIT_LOCK_TIMEOUT', '0')
+    monkeypatch.setattr(cli, 'RESCUE_CLAIM_WAIT', 0)
+    with store.session_write_lock(paths(), ulid):
+        run_obj = _1020_run(record)
+        saved, _, _ = cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    assert saved is None and run_obj.pending_kept and not run_obj.wrote
+    assert (paths().outbox / f'.old-{ulid}').is_dir()
+    assert (paths().outbox / f'.tmp-{ulid}').is_dir()
+    assert bool((paths().outbox / f'.done-{ulid}').exists()) == with_done
+    assert all((paths().outbox / name / 'session.md').read_bytes() == data
+               for name, data in remnants.items())
+    assert _extra_sessions(a) == []
+
+
+def test_1020_t12_failed_swap_repair_keeps_pending(env, capsys, monkeypatch):
+    a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    _1020_crash(ulid, agent, hdr)
+    original = store._finish_crashed_swap
+    def fail(p, u, *args):
+        if u == ulid:
+            raise store.StoreError('repair failed')
+        return original(p, u, *args)
+    monkeypatch.setattr(store, '_finish_crashed_swap', fail)
+    run_obj = _1020_run(record)
+    saved, _, _ = cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    assert saved is None and run_obj.pending_kept and not run_obj.wrote
+    assert (paths().outbox / f'.old-{ulid}').is_dir()
+    assert (paths().outbox / f'.tmp-{ulid}').is_dir()
+    assert _extra_sessions(a) == []
+
+
+def test_1020_t13_retry_recognizes_written_digest(env, capsys, monkeypatch):
+    a, ulid, agent, drive, hdr, body, raw, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    run_obj = _1020_run(record)
+    original = cli._save
+    def fail(*args, **kwargs):
+        raise OSError('save failed')
+    monkeypatch.setattr(cli, '_save', fail)
+    with pytest.raises(OSError):
+        cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    assert (paths().outbox / ulid).is_dir()
+    assert exported.raw_digest() in store.read_continue_state(run_obj.state_path)['written']
+    # A later staged version is known only through the failed attempt's digest.
+    later = copy.deepcopy(hdr)
+    later_body = cli.reading_of(agent, exported)
+    h.agora_of(later).pop('raw', None)
+    cli._apply_writeback_fields(later, agent, exported, later_body)
+    store.stage(paths(), later, later_body, exported.raw, update=True, kind='continue')
+    monkeypatch.setattr(cli, '_save', original)
+    saved, _, _ = cli._write_one(paths(), run_obj, exported, agent, check_drive=True)
+    assert saved
+    assert store.upload_batch(drive, paths()) == []
+    assert not (paths().outbox / ulid).exists()
+    assert len(_1020_docs()) == 1
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_1020_t14_date_field_comparison(env, capsys, monkeypatch, changed):
+    import datetime
+    a, ulid, agent, drive, hdr, body, raw, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    hdr['custom_1020'] = datetime.date(2026, 1, 2)
+    folder = store.stage(paths(), hdr, body, raw, update=True, kind='continue')
+    store.remember(paths(), folder)
+    assert header_of(a)['custom_1020'] == '2026-01-02'
+    original = cli._claim_rescue_entry
+    if changed:
+        def change_then_claim(p, u):
+            updated = copy.deepcopy(hdr)
+            updated['custom_1020'] = 'different text'
+            store.stage(p, updated, body, raw, update=True, kind='continue')
+            return original(p, u)
+        monkeypatch.setattr(cli, '_claim_rescue_entry', change_then_claim)
+    cli._write_one(paths(), _1020_run(record), exported, agent, check_drive=True)
+    assert store.upload_batch(drive, paths()) == []
+    docs = _1020_docs()
+    if changed:
+        assert any('different text' in doc for doc in docs)
+    else:
+        assert len(docs) == 1
+        assert not (paths().outbox / ulid).exists()
+
+
+def test_1020_t15_incomparable_field_keys_keep_claim(env, capsys):
+    a, ulid, agent, drive, hdr, body, raw, exported = _deleted_mid_run(capsys, 'new words')
+    record = _record(a)
+    hdr['custom_1020'] = {1: 'number', 'two': 'string'}
+    folder = store.stage(paths(), hdr, body, raw, update=True, kind='continue')
+    store.remember(paths(), folder)
+    indexed = header_of(a)
+    assert indexed['custom_1020'] == {'1': 'number', 'two': 'string'}
+    run_obj = _1020_run(record)
+    saved, _ = cli._save_continue(paths(), run_obj, agent, exported, target_id=a, hdr=indexed, is_new=True)
+    assert saved
+    assert (paths().outbox / ulid).is_dir()
