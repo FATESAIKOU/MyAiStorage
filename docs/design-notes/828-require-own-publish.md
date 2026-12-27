@@ -82,7 +82,7 @@ delete 與在途確認不另外序列化（`forget_local` 之後，在途確認�
 
 ## 5. 與 MLP 端的相依（MLP#2786）
 
-- MLP 只在 crash 寫回帶旗標。**兩個能力欄位分開檢查**。只有**寫前拒絕**才分叉：**stdout 空**，且 exit 7、或 8＋`no-publish-record`（分叉＝一般 import＋`--exclude-session <S>`），**不拿掉旗標重跑**。
+- MLP 只在 crash 寫回帶旗標。**兩個能力欄位分開檢查**。分叉只在**寫前**（**stdout 空**），判定沿用 #826 M-2（1、7、14 分叉；4、8 稍後再試、上限後分叉；2 照現行 retry），本單只加：8＋`no-publish-record` 不重試、直接分叉。分叉＝一般 import＋`--exclude-session <S>`，**不拿掉旗標重跑**。
 - stdout 有 `agora:<S>` 就是已寫進 S（含 inline 上傳回 3／7／8）：照 #826 的寫後處理，**不分叉**。
 - 缺任一能力欄位：不寫回也不分叉，保留原始資料、回報 agora 待升級。不可改用一般 import（可能寫到 S）或 `--as-new`（同來源已有 `chunks/1` session 時只回它的 id、什麼都沒匯入）。兩個旗標同一個 PR 出，正常只會兩個都有或都沒有。
 - 週期寫入與 crash 寫回要用同一個 agora state 目錄，否則拿不到紀錄（沒有可通過的未確認條目時就是 `no-publish-record`）。
