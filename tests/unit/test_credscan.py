@@ -136,7 +136,7 @@ def test_tool_result_file_base64_is_not_reported(tmp_path):
 
 def test_lookalike_inside_long_base64_text_is_not_reported(tmp_path):
     f = tmp_path / "blob.txt"
-    f.write_text(big_b64_with("1/" + "/0" + rnd(30)) + "\n" + big_b64_with(gh_token()) + "\n")
+    f.write_text(big_b64_with("1/" + "/0" + rnd(30)) + "\n" + big_b64_with("AK" + "IA" + rnd(16, string.ascii_uppercase + string.digits)) + "\n")
     code, out = run([f], tmp_path)
     assert code == 0 and out == ""
 
