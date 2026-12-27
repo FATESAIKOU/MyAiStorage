@@ -75,7 +75,7 @@
 
 sidecar 的定期寫回與 close 寫回用不帶 `--session` 的 `import`，並把回傳的 id 記成該 agent 目前的 session。
 
-- **容器重建**：本機 state 與 agent 的對話檔一起清掉。同一個 role 重開時以 tag 召回 S，claude、opencode 走 `agora continue`，寫回走 #1011：載入版或本紀錄寫過就寫回 **S，id 不變**；之後若改走不帶 `--session` 的匯入（claude 換訂閱），載入時的紀錄讓它仍落在 S。codex、agy 本來就開新對話、新 session（現行行為）。
+- **容器重建**：本機 state 與 agent 的對話檔一起清掉。同一個 role 重開時以 tag 召回 S，claude、opencode 走 `agora continue`，寫回走 #1011：S 仍是載入版或這次接續寫過的就寫回 **S，id 不變**；之後若改走不帶 `--session` 的匯入（claude 換訂閱），載入時的紀錄讓它仍落在 S。codex、agy 本來就開新對話、新 session（現行行為）。
 - **容器重啟**：state 保留，紀錄仍在。
 - **升版當下仍在跑、S 是升版前匯入的**：下一次內容有變的匯入另存一次，之後固定寫新的那筆；新的那筆帶 sidecar 每次匯入所加的 `role:` tag。拿舊 id 明指重開會接到另存前的內容。
 
