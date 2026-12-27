@@ -1,8 +1,8 @@
-# `import --session` 只覆寫本機發佈過的版本，拒絕後能真的分叉（#828）
+# `import --session` 寫回前要求 Drive 是本機發佈過的版本，拒絕後能真的分叉（#828）
 
 - 工單：#828（層級 c）；相依：MyLinuxPool#2786
 - 基準：`0d37968b`
-- 狀態：**設計，未實作**
+- 狀態：**設計，未實作**。已依非作者審查（GPT-6 Codex，對 `ec297dc8`，結論「要修」）修改，回覆見 §9
 - 作者：anthropic/claude-sonnet-5-6（架構師親寫）
 
 ## 0. 判斷點
@@ -26,8 +26,8 @@
 agora import --external-session-id <E> --agent <a> --session <S> [--require-own-publish]
 ```
 
-- 沒帶 `--session` 卻帶旗標：exit 1，什麼都不做。
-- 既有檢查全部通過之後，多一關。Drive 的 `session.md` md5 必須是下列之一：
+- 沒帶 `--session` 卻帶旗標：exit 1，在同步與任何寫入之前拒絕。
+- `check_target` 的既有檢查全部通過之後、匯出 E 之前，多一關。觀察到的 Drive `session.md` md5 必須是下列之一：
   1. 本機最後確認發佈的 md5（§3 的紀錄）
   2. S 未確認 outbox 條目的 `sent_md5`
   3. 該條目自身 `session.md` 的 md5
@@ -39,6 +39,9 @@ agora import --external-session-id <E> --agent <a> --session <S> [--require-own-
 | 沒紀錄（含讀不了、內容不合格） | 8 | `agora-writeback-refused agora:<S>`，JSON `code=no-publish-record` |
 
 - `code` 字串是穩定契約（MLP 依它分叉）。
+- 順序：`check_target` 的既有拒絕 → 本關 → 匯出 → `check_lineage`。本關與 lineage 拒絕（`previous_sources`、`source-elsewhere`、`less-content`）同時成立時回本關的碼。
+- 判斷的是「這次看到的 Drive 版本是不是本機發佈的」，這是不會事後失效的事實，所以寫鎖內不重判紀錄與 marker；本機狀態的變動仍由既有 `recheck` 擋，Drive 之後的變動由上傳前的基底檢查擋（限制見 L-828-3）。
+- 讀取順序：先讀 outbox 條目（`sent_md5`、自身 md5），後讀紀錄。確認時紀錄先於條目移出寫入，所以並行確認只可能造成多拒絕。
 - 能力欄位：`agora capabilities --json` 的 `cli.import_require_own_publish_flag: true`；`capabilities.version` 加一。
 
 ### 2.1 `--exclude-session <S>`
@@ -56,14 +59,15 @@ agora import --external-session-id <E> --agent <a> --exclude-session <S>
 
 | 模組 | 改動 | 不做 |
 |---|---|---|
-| `store` | 紀錄 `<state>/own-publish/<ulid>`（內容是 32 位小寫十六進位 md5）的讀寫；上傳輪的確認迴圈一確認 `files["session.md"] == sent_md5` 就原子寫入（在分成「確認移出／又有新版」各分支**之前**）；`forget_local` 刪掉它 | 不改確認條件、不改清段、不改 `published/` |
+| `store` | 紀錄 `<state>/own-publish/<ulid>`（內容是 32 位小寫十六進位 md5）的讀寫。寫入點：確認迴圈裡資料夾 ID、purge、段完整性各關都通過且**取得 S 寫鎖之後**、`folder.rename(done)` 之前（之後才分「移出／又有新版」各分支）；`forget_local` 刪掉它 | 不改確認條件、不改清段、不改 `published/` |
 | `session_writeback.check_target` | 多一個參數 `require_own_publish`，在既有基底判斷之後判 §2 的那一關 | 不寫任何東西 |
 | `cli` | 兩個旗標與用法檢查；傳給 `check_target`；`_import_one` 的兩處 `by_source` 改走同一個過濾 | 不改 `Index.by_source`、不改一般 import 的其他規則 |
 | `fingerprint` | 能力欄位與版本 | |
 
 依賴方向不變（`cli → session_writeback → store`）。SOLID：S、「寫回能不能做」仍只在 `session_writeback`，「發佈了什麼」由做確認的 `store` 記；O、不帶旗標走原路；L、I、D 無新型別或介面，不適用。
 
-紀錄寫失敗只警告：結果是舊紀錄或沒紀錄，只會多拒絕，不會多放行。
+紀錄寫失敗只用既有的 `say` 警告一行：結果是舊紀錄或沒紀錄，只會多拒絕。
+delete 與在途確認不另外序列化：殘留的紀錄只在 Drive 仍是「本機發佈過的那一版」時放行，且 `deleted`／`not-local`／remote-miss 的既有檢查排在前面。
 
 ## 4. 精簡與捨棄的方案
 
@@ -77,28 +81,29 @@ agora import --external-session-id <E> --agent <a> --exclude-session <S>
 ## 5. 與 MLP 端的相依（MLP#2786）
 
 - MLP 只在 crash 寫回帶旗標。缺能力欄位、exit 7、或 8＋`no-publish-record` 就分叉（一般 import＋`--exclude-session <S>`），**不拿掉旗標重跑**。
-- 週期寫入與 crash 寫回要用同一個 agora state 目錄，否則一律 `no-publish-record`。
+- 週期寫入與 crash 寫回要用同一個 agora state 目錄，否則拿不到紀錄（沒有可通過的未確認條目時就是 `no-publish-record`）。
 - 兩邊合併順序不拘（靠能力欄位）；MLP 實際用得到要等映像帶到新版 agora。
 
 ## 6. 已知限制
 
 | 編號 | 限制 |
 |---|---|
-| L-828-1 | 本機從沒確認發佈過 S（例如他機建的、本機首次寫回確認前就 crash，或 state 目錄重建、升級後還沒發佈過）→ 分叉。不掉資料 |
+| L-828-1 | 沒有有效紀錄、也沒有可通過的未確認條目（例如他機建的 S、本機首次寫回上傳前就 crash、state 目錄重建、升級後還沒發佈過）→ 拒絕後分叉。不掉資料 |
 | L-828-2 | 本機拉下他機版本後，又以別的指令（例如改標題）發佈過，紀錄就是那一版，旗標放行。此時仍靠 `previous_sources`、「變少不覆蓋」與 MLP 的 M-3 |
+| L-828-3 | **本單不杜絕覆寫。** 上傳前的租約／基底檢查和 copy 不是原子的：兩者之間他機取得租約並寫入，仍會被蓋掉。假設是既有的 best-effort 租約互斥（持有期間他機不寫）。PM 12-27 裁定不求原子寫入 |
 
 ## 7. 介面契約
 
 | 編號 | 輸入 → 輸出 |
 |---|---|
-| C-828-1 | 不帶旗標 → stdout、stderr、exit 碼與寫到 Drive 的內容和今天相同 |
-| C-828-2 | 旗標沒配 `--session` → exit 1，什麼都沒寫 |
+| C-828-1 | 不帶旗標、紀錄寫得進去 → stdout、stderr、exit 碼與寫到 Drive 的內容和今天相同；本機只多 `own-publish/<ulid>`。紀錄寫失敗 → 只多一行警告 |
+| C-828-2 | 旗標沒配 `--session` → exit 1，不同步、不寫 mirror／索引／outbox／Drive |
 | C-828-3 | capabilities 有 `cli.import_require_own_publish_flag: true`，版本加一 |
-| C-828-4 | 上傳輪確認 Drive＝送出的版本（含確認當下本機又 stage 了新版）→ 紀錄＝該 md5；沒確認到 → 紀錄不變；寫紀錄失敗 → 上傳結果不變 |
-| C-828-5 | 帶旗標、Drive md5 在 §2 的三者之內 → 與不帶旗標相同地寫回 |
-| C-828-6 | 帶旗標、不在三者之內、有紀錄 → exit 7 `stale-base`，stdout 空、沒有任何寫入 |
-| C-828-7 | 帶旗標、不在三者之內、沒紀錄 → exit 8 `no-publish-record`，stdout 空、沒有任何寫入 |
-| C-828-8 | 既有檢查的拒絕，帶旗標時 exit 碼與 `code` 不變（旗標那一關排最後） |
+| C-828-4 | 上傳輪通過既有各關並取得寫鎖、Drive＝送出的版本（含又 stage 了新版）→ 紀錄＝該 md5。資料夾 ID 拿不到或變了、缺段、拿不到寫鎖 → 紀錄不變 |
+| C-828-5 | 帶旗標、既有檢查（含 lineage）通過、Drive md5 是 §2 三者之一（三者各自單獨成立都算）→ 寫回結果與不帶旗標相同 |
+| C-828-6 | 帶旗標、`check_target` 通過、不在三者之內、有紀錄 → exit 7 `stale-base`，stdout 空、不寫 mirror／索引／outbox／Drive |
+| C-828-7 | 同上但沒有有效紀錄（缺、壞）→ exit 8 `no-publish-record`，stdout 空、同樣什麼都不寫 |
+| C-828-8 | `check_target` 的既有拒絕，帶旗標時 exit 碼與 `code` 不變；本關與 lineage 拒絕同時成立 → 回本關的碼（noop 亦然） |
 | C-828-9 | `--exclude-session S`、S 的來源是 E、沒有別的候選 → 新建 S'（raw＝E 的完整匯出，即使 S 有增量游標），S 的 mirror、outbox 與 Drive 不變 |
 | C-828-10 | 同一指令再跑（S' 已在）→ 更新或 noop S'，不再多建；排除後只剩舊格式候選 → 新建、不報錯 |
 | C-828-11 | 與 `--session`／`--as-new` 同用、或 S 格式不合 → exit 1，什麼都沒寫；不帶旗標的一般 import 行為不變 |
@@ -107,11 +112,38 @@ agora import --external-session-id <E> --agent <a> --exclude-session <S>
 
 單元層，用既有的假 Drive 與 `import --session` 測試。先紅的一案：本機發佈 M1 → Drive 換成他機的 M2、mirror 同步到 M2、E 不在 `previous_sources` 且內容不少 → 不帶旗標會寫（今天）、帶旗標回 7。
 
+另外要有的案例（斷言看 exit、JSON、stdout、outbox／state、假 Drive 內容）：
+
+| 案例 | 對應 |
+|---|---|
+| 三種通過依據各自單獨；紀錄缺、壞、state 重建但條目有效 | C-828-5、C-828-7 |
+| 缺紀錄＋`less-content`、缺紀錄＋`source-elsewhere`、noop＋他機版本 | C-828-8 |
+| 紀錄寫失敗（故障注入），比較 stdout、exit、Drive | C-828-1 |
+| directed 與整份列表兩條確認路徑各一；資料夾 ID 未知／改變、缺段、拿鎖失敗、確認時又有新版 | C-828-4 |
+| 通過本關後、上傳前 Drive 被改 → 上傳 7、條目留在 outbox（既有行為，補一案固定） | §2 |
+| 旗標無 `--session` 時沒有任何 Drive 呼叫 | C-828-2 |
+
+能力版本依實作時基準加一（現為 20）。
+
 改壞驗證：
 
 | 改壞 | 應該紅的 |
 |---|---|
 | 旗標那一關不做 | C-828-6、C-828-7 |
 | 通過集合加回基底 | C-828-6 |
+| 紀錄寫在資料夾 ID／段檢查之前 | C-828-4 |
 | 只濾 `existing`、不濾游標 probe | C-828-9（claude 增量匯出） |
 | 紀錄改成只在條目移出 outbox 時寫 | C-828-4、C-828-5（確認時又有新版的案例） |
+
+## 9. 審查回覆
+
+| 發現 | 回覆 |
+|---|---|
+| 高 1 分叉可能寫回 S | `--exclude-session`（§2.1、C-828-9～11）；PM 已同意 |
+| 高 2 檢查到 copy 的空窗 | 列為 L-828-3 與假設，不求原子寫入（PM 裁定） |
+| 中 3 紀錄寫入太早 | 採：移到各關與寫鎖之後；delete 不序列化，理由見 §3 |
+| 中 4 拒絕順序矛盾 | 採：順序寫進 §2，C-828-8 改寫 |
+| 中 5 逐字不變與警告 | 採：C-828-1、C-828-2 改寫 |
+| 中 6 並行重判 | 不加鎖內重判；理由與讀取順序寫進 §2 |
+| 低 7 敘述過於絕對 | 採：L-828-1、§5 改寫 |
+| 低 8 測試不足 | 採：§8 補案例表 |
