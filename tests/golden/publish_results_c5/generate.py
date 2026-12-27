@@ -175,10 +175,10 @@ CASES = {
 
 
 def _state_tree(root: Path) -> dict:
-    """The state tree, without the per-session write-lock files (#946) or the outbox `.since`
-    timestamp mark (#973): neither is what the recorder owns."""
+    """The state tree, without the per-session write-lock files (#946), the outbox `.since`
+    timestamp mark (#973) or the own-publish record (#828): none is what the recorder owns."""
     return {k: v for k, v in _tree(root, SKIP_STATE).items()
-            if not k.startswith("edit-locks/") and not k.endswith("/.since")}
+            if not k.startswith(("edit-locks/", "own-publish/")) and not k.endswith("/.since")}
 
 
 def _tree(root: Path, skip=()) -> dict:

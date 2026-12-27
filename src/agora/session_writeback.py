@@ -80,7 +80,8 @@ def from_stop(e: store.RemoteStop, what: str | None = None) -> Refusal:
     return _unverified(f"{word}（{what}），沒有寫入" if what else f"{word}，沒有寫入", stop=e)
 
 
-def check_target(paths: store.Paths, index: store.Index, ulid: str, drive: store.Drive) -> Target | Refusal:
+def check_target(paths: store.Paths, index: store.Index, ulid: str, drive: store.Drive, *,
+                 require_own_publish: bool = False) -> Target | Refusal:
     """Steps 2-4 of the flow: the pending record, the local preconditions, the snapshot, Drive."""
     # 2. a continue is running here, or an interrupted one nobody finishes (M-5)
     if store.continuing(paths, ulid):
@@ -138,6 +139,12 @@ def check_target(paths: store.Paths, index: store.Index, ulid: str, drive: store
     else:
         return Refusal(EXIT_LEASE_CONFLICT, "lease", "stale-base",
                        "Drive 上的版本不是本機這一版所依據的（他機已前進），不覆寫")
+    if require_own_publish:
+        record = store.read_own_publish(paths, ulid)
+        if remote not in (outbox_md5, sent_md5, record):
+            if record is None:
+                return _refused("no-publish-record", "沒有本機發佈紀錄，不寫回", EXIT_LEASE_UNVERIFIED)
+            return Refusal(EXIT_LEASE_CONFLICT, "lease", "stale-base", "Drive 版本不是本機發佈的版本，不寫回")
     return Target(ulid, header, snapshot, base, remote)
 
 
