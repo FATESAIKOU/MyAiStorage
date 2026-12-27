@@ -3600,6 +3600,14 @@ def cmd_show(args, paths: store.Paths) -> int:
             print(f"[agora] 連不上 Drive，本機也沒有 {agora_id}", file=sys.stderr)
             return EXIT_REMOTE_OFFLINE
         raise store.StoreError(f"讀不到 Drive 的列表，本機也沒有 {agora_id}：{err}")
+    ulid = _ulid_of(agora_id)
+    if timed_out is None and index.offline_error is None and store.skipped_before(paths, index, ulid):
+        try:
+            result = store.refresh_one(paths, index, ulid, deadline=d)
+            if result in ("failed", "unfinished", "gone", "orphans", "empty"):
+                print(f"[agora] {ulid} 讀不到，先跳過（這次沒拿到新版）", file=sys.stderr)
+        except store.RemoteStop as e:
+            timed_out = e
     hdr = _header_for(index, agora_id)
     if not index.cloud_has(_ulid_of(agora_id)):
         print(f"[agora] {_cloud_lost(agora_id, index)}", file=sys.stderr)
