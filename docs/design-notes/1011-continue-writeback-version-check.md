@@ -13,8 +13,8 @@
 
 | 編號 | 判斷 | 理由 |
 |---|---|---|
-| J-1011-1 | 比 header 的 `raw.md5`（對話內容），不比 `session.md` 的 md5，也不比 header 的 `source` | 只改標籤／標題不該分叉。claude（#190）與 agy 在另一台接續會沿用同一個 agent session id，`source` 分不出是誰寫的 |
-| J-1011-2 | 可接受的版本＝載入時的版本＋這一筆 pending 紀錄寫過（含正要寫）的全部 raw md5 | 週期寫回之後 S 是自己的版本；本機可能讀到更早的自己版本 |
+| J-1011-1 | 比對基準跟著**實際載入的東西**：載 raw 比 header 的 `raw.md5`；載 `session.md`（merge）比 `session.md` 的 md5，寫回後轉為比自己寫出的 raw。不比 header 的 `source` | 只改標籤／標題不該分叉。merge 的 header 可能帶摘要 agent 的 raw，它不隨閱讀版改變。claude（#190）與 agy 在另一台接續會沿用同一個 agent session id，`source` 分不出是誰寫的 |
+| J-1011-2 | 可接受的版本＝載入時的版本＋這一筆 pending 紀錄寫過（含正要寫）的 raw | 週期寫回之後 S 是自己的版本；本機可能讀到更早的自己版本 |
 | J-1011-3 | 不一致就另存新 session | 工單指定。只拒寫會讓工作永遠停在 outbox |
 | J-1011-4 | 另存的新 id 只記在該筆紀錄自己的狀態；衝突另存在 header 標 `agora.conflict_from`，搜尋不認領它 | 現行 `_saved_as`／`_staged_as` 只看 agent session id：claude 兩台接續會認到對方的另存，每輪互相分叉 |
 | J-1011-5 | 拿不到可信版本時保留 pending，不用索引的 header 或未知基底頂替 | unmanaged 的未知基底在上傳端會放行 |
@@ -39,7 +39,7 @@
 
 `<state>/continue-state/<鍵>.json`：`written`（寫過的 raw md5）、`target`（衝突另存出的新 id，沒有就不填）。
 
-- 鍵＝紀錄裡建立後不改寫的 `agora_id`、`agent_session_id`、`started_at` 三者的雜湊。一筆紀錄一份，舊紀錄也算得出來；不清別筆的檔。
+- 鍵要每筆紀錄唯一、改名與重啟後不變、舊紀錄也算得出來；不能只靠時間欄位（`now_iso` 只到秒）。做法由實作定。一筆紀錄一份，不清別筆的檔。
 - 不寫進 pending 紀錄本身：鎖在該檔的 inode 上，只能原地改寫，寫壞會丟掉整筆紀錄。
 - 原子寫入。`written` 在每次 **stage 之前**加上這次的 `exported.raw_digest()`。
 - 只有「不存在」算空；其他讀寫錯誤＝「拿不到」（§2.2）。
@@ -49,19 +49,20 @@
 
 `_save_continue` 寫既有目標時，在 session 寫入鎖內：
 
-1. **先收尾 crash-swap 殘留**：對這個 id 做現行的收尾（`.old-`＋`.tmp-` 走 `_finish_crashed_swap`；單獨的 `.old-` 照 `outbox_ulids` 放回）。之後不會因這兩種形狀一直拿不到。
+1. **先收尾 crash-swap 殘留**：**只對這個 id** 做現行的收尾（`.old-`＋`.tmp-` 走 `_finish_crashed_swap`；單獨的 `.old-` 放回，不呼叫會動到別 id 的全域版本）。之後不會因這兩種形狀一直拿不到。
 2. **取唯一一份**要比對、也要寫在上面的版本：
    - 有 `outbox/<id>`：header 從它讀；不傳 base，照現行由 `stage` 繼承同一條目的基底與 `never_confirmed` 判斷。搬動它的路徑（上傳確認、上傳端認領、前景認領）都要同一把鎖，鎖內不會換。
    - 沒有任何條目：讀一次 mirror 的 `session.md`；header 與基底（同一份 bytes 的 md5）都出自它，`_save(..., base=)` 傳這個值。
    - **拿不到**：只剩 `.done-`、收尾失敗、mirror 讀不到、header 讀不出、狀態檔讀寫失敗。不寫、不另存；週期寫回略過這一輪，最後寫回與補存保留 pending。只剩 `.done-` 時另呼叫 `kick_uploader`，背景起跑的 `restore_done` 會放回。
 3. 目標是否換了、是否被刪：沿用現行判斷，但**只拿判斷結果**，header 只用第 2 步的。
-4. **可接受**才寫：
-   - header 有 raw：`raw.md5` 屬於 `{record.parent.raw_md5} ∪ written`（`None` 不算成員）。
-   - header 沒有 raw（merge）：只在第 2 步那份 `session.md` 的 **md5 等於**紀錄的 `parent.session_md5` 時接受。這個值在紀錄建立時寫入，取自實際載入、解析出 header 的那一份 bytes（不另存整份內容）；舊紀錄沒有這欄＝不接受。
-   - 其他（含格式判斷不出來）一律不可接受。
-5. 不可接受 → 不寫 S，放掉鎖，走衝突另存。
+4. **可接受**才寫，下列任一成立：
+   - `session_writeback.version_accepted(header, {record.parent.raw_md5} ∪ written)`：`raw.md5` 在集合內（`None`、缺 raw、格式判斷不出來回 false）。
+   - 紀錄有 `parent.session_md5`，且第 2 步那份 `session.md` 的 md5 等於它。
+5. 兩者都不成立 → 不寫 S，放掉鎖，走衝突另存。
 
-有 raw 的判斷做成一處純函式 `session_writeback.version_accepted(header, 可接受的 raw md5 集合) -> bool`（`None` 與缺 raw 回 false）。#1014 用同一個，不另寫規則；集合從哪來由各路徑決定。
+`parent.session_md5` 只有**載入的是 `session.md`**（merge 接續）的紀錄才寫，取自實際載入、解析出 header 的那一份 bytes；此時 `parent.raw_md5` 照舊是 `None`，即使 header 帶 raw 也不拿來當基準。首次寫回後 header 的 raw 是自己寫出的，改由第一項接受。
+
+`version_accepted` 只有這一處，#1014 用同一個；集合從哪來由各路徑決定。
 
 `recover_pending` 走同一條路徑。
 
@@ -72,7 +73,7 @@
 順序：取新 id → 狀態檔記 `target` → 拿新 id 的鎖 stage → `remember` → 紀錄改名（`_follow`）。
 
 - header：`relation: continue`、`parents` 照現行首次另存的寫法（本次載入版的 `raw_md5`，不用他機的）、`agora.conflict_from: agora:<被讓開的 id>`。
-- 告警：走現行 `_say_note`（週期寫回時進 log、結束時再顯示；補存時直接印 stderr），逐字兩行（MLP 依固定前綴辨認）：
+- 告警：走現行 `_say_note`（週期寫回時進 log，結束時一定再顯示，之後沒有新內容也一樣；補存時直接印 stderr），逐字兩行（MLP 依固定前綴辨認）：
   - `agora-forked agora:<原ULID> agora:<新ULID>`
   - `[agora] 在你接續的時候被別處改過，另存成 agora:<新ULID>；原來那個不動`
 - 之後各輪照 `run.target` 寫新 id，同樣要過 §2.2。
@@ -85,7 +86,7 @@
 ## 3. 模組切割與 SOLID
 
 - `session_writeback.py`：`version_accepted`。
-- `cli.py`：merge 的 md5 條件與 `parent.session_md5`、單一版本讀取、衝突另存、補存時套用 `target`、`_this_runs_rescue` 的排除。
+- `cli.py`：`parent.session_md5` 的記錄與比對、單一版本讀取、衝突另存、補存時套用 `target`、`_this_runs_rescue` 的排除。
 - `store.py`：狀態檔讀寫刪 helper（沿用 `write_atomic`）。收尾重用 `_finish_crashed_swap`／`outbox_ulids`。
 
 S：判斷在寫回路徑，helper 只存取。D：依賴方向不變（cli → store／publish）。O、L、I 不適用。指令介面、exit 碼、能力欄位不變；header 多一個 `agora.conflict_from`，pending 紀錄多一個 `parent.session_md5`（選填），stderr 多一行 `agora-forked`。
@@ -114,7 +115,7 @@ S：判斷在寫回路徑，helper 只存取。D：依賴方向不變（cli → 
 | L-1011-6 | 上傳端刪除救援不在本單（#1013） |
 | L-1011-7 | 舊版本的機器不比版本、也不看 `conflict_from` |
 | L-1011-8 | 不帶 `--session` 的 `import` 仍會原地覆蓋他機版本（claude／agy 沿用 session id 時），由 #1014 處理 |
-| L-1011-9 | 沒有 raw 的 merge session 只要被改過（含只改標籤），或紀錄是舊格式，就另存 |
+| L-1011-9 | merge 接續在首次寫回前，S 被改過（含只改標籤）就另存；舊格式紀錄的 merge 接續也另存一次 |
 
 ## 6. 介面契約
 
@@ -122,12 +123,12 @@ S：判斷在寫回路徑，helper 只存取。D：依賴方向不變（cli → 
 |---|---|
 | C-1011-1 | S 的內容在載入後被他方改過且本機已是該版，接著週期／最後寫回或 `recover_pending` 有新內容 → S 與它的 outbox 條目不變；本次對話另存為以 S 為 parent、帶 `conflict_from` 的新 session，之後各輪寫它；stderr 有 `agora-forked` 一行 |
 | C-1011-2 | S 是載入版或本紀錄寫過的版本（含未確認、條目仍在 outbox、中斷後補存）→ 照寫 S，不分叉；沒被 Drive 確認過的新 session 仍是同一個 id，不當成更新 |
-| C-1011-3 | 比對時本機已是他方只改 header 的版本（raw 不變）→ 照寫 S，保留他方的 header 改動 |
+| C-1011-3 | 比對時本機已是他方只改 header 的版本（raw 不變）→ 照寫 S，保留他方的 header 改動（merge 首次寫回前除外，見 C-1011-8） |
 | C-1011-4 | 比對之後、stage 之前本機副本被換成他方版本 → Drive 上他方版本不變，本機這一版留在 outbox |
 | C-1011-5 | 目標仍在且沒有移動、又沒有新內容 → 不寫、不另存（同今天） |
 | C-1011-6 | 另一次接續的衝突另存（同 parent、同 agent session id，raw 相同或不同）→ 本次不認、不寫它；兩邊各分叉一次之後不再每輪多一個 |
 | C-1011-7 | 本次衝突另存在任一步中斷後補存 → 寫到自己記下的新 id，或再另存一份；不寫別人的 |
-| C-1011-8 | 目標沒有 raw → 目標 `session.md` 的 md5 等於載入版（`parent.session_md5`）才照寫，否則（含紀錄沒有該欄）另存 |
+| C-1011-8 | merge 接續（不論 header 有沒有 raw）→ S 的 `session.md` 與載入版 md5 相等，或 raw 是本紀錄寫過的 → 照寫；否則（含他方只改閱讀版、紀錄沒有 `session_md5`）另存。非 merge 的目標沒有 raw → 另存 |
 | C-1011-9 | S 的 outbox 有 `.old-`＋`.tmp-` 或單獨 `.old-` 殘留 → 收尾後照比對處理，內容不丟、不永久卡住 |
 | C-1011-10 | 拿不到可信版本 → Drive 上的 S 不變、不另存，工作保留在 pending |
 
@@ -143,11 +144,11 @@ S：判斷在寫回路徑，helper 只存取。D：依賴方向不變（cli → 
 - C-3 用既有掛點 `save_continue_before_lock` 換完整 mirror；C-4 用 `save_continue_locked`（移到比對之後）。
 - C-6：兩台同 agent session id、同 parent，子 session 的 raw 分別等於載入版、本次舊版、不同值；兩邊交錯多輪。
 - C-7：記 `target` 後、stage 後、`remember` 後各中斷一次再補存。
-- C-8：merge 未改（照寫）、只改標籤、被他方接續、載入有 raw 但目標沒有、舊紀錄沒有 `session_md5`。
+- C-8：merge（header 帶 raw、不帶 raw 兩種）未改照寫、他方只改閱讀版另存、首次寫回前只改標籤另存、首次寫回後只改標籤照寫、寫回失敗後再寫；非 merge 目標沒有 raw 另存；舊紀錄沒有 `session_md5`。既有 `test_c4_continuing_a_one_source_merge_writes_back_into_it` 不改、要綠。
 - C-9：用既有故障點 `between-swap-renames` 中斷 → 重啟、補存、上傳，檢查最終內容。
 - C-10：只剩 `.done-`（放回後下一次補存成功）；沒有 mirror、索引 V1、Drive V2；狀態檔讀、寫失敗。
 - **既有測試要改**：`test_cli_sync._stage_rescue` 造的子 session 沒有 raw，實際的上傳端救援一定帶 raw；helper 改成帶載入版的 raw。其他既有斷言若因此要改，列出來回 PM。
-- 改壞驗證：拿掉比對 → 先紅兩案紅；只接受載入版 → C-2 紅；拿掉 `conflict_from` 排除 → C-6 紅；缺 raw 一律接受 → C-8 紅；拿掉收尾 → C-9 紅；mirror 讀不到退回索引 → C-10 紅。
+- 改壞驗證：拿掉比對 → 先紅兩案紅；只接受載入版 → C-2 紅；拿掉 `conflict_from` 排除 → C-6 紅；merge 只比 raw 集合 → 既有 merge 守衛紅；把 header raw 當 merge 的 parent → 閱讀版案紅；拿掉收尾 → C-9 紅；mirror 讀不到退回索引 → C-10 紅。
 
 重現不了就回報，不硬改（工單要求）。
 
@@ -164,3 +165,5 @@ S：判斷在寫回路徑，helper 只存取。D：依賴方向不變（cli → 
 | 中 1 上傳端只比 raw 會丟 header／body | 上傳端整段移到 #1013 |
 | 中 2「上傳中」與 `.done-` 衝突 | 上傳確認全程持鎖，寫回是等鎖；只剩 `.done-` 才算拿不到（§2.2 第 2 步），C-2 改寫成「條目仍在 outbox」 |
 | 中 3 另存的鎖與 crash 時序 | §2.3、C-7 |
+
+最終輪（`88b526b3`，可以，附註記）：註記 1、2、6 併入 §2.1、§2.3、§2.2。實作中發現 merge 的 header 可帶有效 raw、載入的卻是閱讀版（假 Drive 重現），§2.2 第 4 步改為上面的聯集規則。
