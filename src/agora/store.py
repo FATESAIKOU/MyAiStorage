@@ -5880,3 +5880,60 @@ def write_continue_state(path: Path, data: dict) -> None:
 def delete_continue_state(path: Path) -> None:
     path.unlink(missing_ok=True)
     path.with_suffix(".pending").unlink(missing_ok=True)
+
+
+def raw_written_path(paths: Paths, ulid: str) -> Path:
+    return paths.state / "raw-written" / f"{ulid}.json"
+
+
+def _raw_written_key(agent: str, agent_session_id: str) -> str:
+    return f"{agent}:{agent_session_id}"
+
+
+def read_raw_written(paths: Paths, ulid: str, agent: str, agent_session_id: str) -> set[str]:
+    """Raw md5 digests written or loaded for (ulid, agent, agent_session_id).
+
+    Auxiliary state (#1014): unreadable or corrupt means empty (never raises).
+    """
+    if not ulid or not agent or not agent_session_id or not _ULID_NAME.fullmatch(ulid):
+        return set()
+    try:
+        data = json.loads(raw_written_path(paths, ulid).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    items = data.get(_raw_written_key(agent, agent_session_id))
+    if not isinstance(items, list):
+        return set()
+    return {x for x in items if isinstance(x, str)}
+
+
+def record_raw_written(paths: Paths, ulid: str, agent: str, agent_session_id: str, md5: str | None) -> None:
+    """Record a raw md5 digest as written or loaded by this machine (#1014).
+
+    Auxiliary state: write failure only warns and never blocks the caller.
+    Caller should hold the session's write lock when updating an existing session.
+    """
+    if not md5 or not ulid or not agent or not agent_session_id or not _ULID_NAME.fullmatch(ulid):
+        return
+    path = raw_written_path(paths, ulid)
+    key = _raw_written_key(agent, agent_session_id)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        data = raw if isinstance(raw, dict) else {}
+    except (OSError, UnicodeError, ValueError):
+        data = {}
+    items = data.get(key)
+    if not isinstance(items, list):
+        items = []
+    else:
+        items = [x for x in items if isinstance(x, str)]
+    if md5 not in items:
+        items.append(md5)
+    data[key] = items
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(path, json.dumps(data, ensure_ascii=False))
+    except OSError as e:
+        print(f"[agora] 警告：無法寫入本機 raw 紀錄（{path.name}）：{e}", file=sys.stderr)

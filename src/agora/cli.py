@@ -986,6 +986,7 @@ def _import_into_session(args, paths: store.Paths, agent: Agent, ids: list[str],
             hdr = latest[0]                 # the newest header, read under the lock (#684 C-12)
             _apply_writeback_fields(hdr, agent, exported, body)
             hdr = h.apply_user_overlay(hdr, updates, add_tags=add_tags)
+            store.record_raw_written(paths, ulid, agent.name, exported.session_id, exported.raw_digest())
             saved = _save(paths, hdr, body, exported.raw_source(), update=True, kind="continue",
                           plan=plan, upload=False, base=checked.base)
     except cas_edit.EditLockTimeout:
@@ -1041,24 +1042,39 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                 "cursor": increment.cursor, "cursor_ulid": existing[0] if existing else None}
     new_md5 = exported.raw_digest()
     raw_src = exported.raw_source()
+    conflict_fork = False
     if existing:
-        # #946: the comparisons below use the newest local header (outbox first), not the index's row;
-        # the write under the session's lock checks that it is still the one they were made against.
-        found = cas_edit.read_latest(paths, existing[0])
-        old = found[0] if found is not None else index.header(existing[0])
+        def _latest_header(u: str) -> dict | None:
+            found_u = cas_edit.read_latest(paths, u)
+            return found_u[0] if found_u is not None else index.header(u)
+
+        def _is_raw_ok(u: str, hdr_u: dict | None) -> bool:
+            accepted = store.read_raw_written(paths, u, agent.name, exported.session_id) | {new_md5}
+            return session_writeback.version_accepted(hdr_u, accepted)
+
+        # #1014: pick the newest candidate whose current version is accepted (written/loaded by
+        # this agent session or equal to this export); fall back to the newest candidate.
+        target_ulid = existing[0]
+        old = _latest_header(target_ulid)
+        for cand in existing:
+            cand_hdr = old if cand == existing[0] else _latest_header(cand)
+            if _is_raw_ok(cand, cand_hdr):
+                target_ulid = cand
+                old = cand_hdr
+                break
         if store.raw_kind(h.agora_of(old).get("raw")) != "chunks":
-            # An ordinary import updates `existing[0]` in place, and for a session whose raw this
+            # An ordinary import updates `target_ulid` in place, and for a session whose raw this
             # version does not read that would be an automatic upgrade - or a branch that makes
             # the old session undeletable (design C.3). The one way is a re-import beside it.
             raise InputError(
                 f"{external_id} 在 Drive 上已有一個舊格式（這個版本不讀它的 raw）的 Session "
-                f"agora:{existing[0]}；不會原地更新它，也不會分支。要重新匯入成新的 Session 請用 "
+                f"agora:{target_ulid}；不會原地更新它，也不會分支。要重新匯入成新的 Session 請用 "
                 f"agora import … --as-new；舊的留著（閱讀版可讀）或自己 delete")
         unchanged = (h.agora_of(old).get("raw") or {}).get("md5") == new_md5
         if session_writeback.is_noop(old, exported, updates, add_tags):
-            print(f"agora:{existing[0]}")
+            print(f"agora:{target_ulid}")
             return 0
-        if unchanged or not _branched(index, existing[0]):
+        if unchanged or not _branched(index, target_ulid):
             # M5/N1: never silently overwrite with less conversation. Only turns
             # with content count - an undo that drops empty turns is not "less".
             # Unchanged bytes need no comparison (counts are equal by construction),
@@ -1068,27 +1084,27 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
             new_content = content_turn_count(turns_of(agent, exported))
             if not unchanged:
                 try:
-                    old_raw = store.fetch_raw(paths, store.Drive(paths, deadline=_remote_deadline()), existing[0], old)
+                    old_raw = store.fetch_raw(paths, store.Drive(paths, deadline=_remote_deadline()), target_ulid, old)
                     old_content = content_turn_count(agent.turns(old_raw))
                 except store.RemoteStop as e:
-                    raise e.tag("presync", f"agora:{existing[0]}")     # C-59: not "unreadable, update anyway"
+                    raise e.tag("presync", f"agora:{target_ulid}")     # C-59: not "unreadable, update anyway"
                 except (store.StoreError, AgentError):
-                    print(f"[agora] 舊 raw 讀不到，沒做「變少不覆蓋」比對就更新：{existing[0]}",
+                    print(f"[agora] 舊 raw 讀不到，沒做「變少不覆蓋」比對就更新：{target_ulid}",
                           file=sys.stderr)
                     old_content = new_content  # fail-open, but said out loud (review L-3)
                 if new_content < old_content:
                     raise InputError(
                         f"{external_id} 重新匯入的內容比原本少（原本 {old_content} 則有內容的對話，"
                         f"新的 {new_content} 則），不覆蓋原本的版本。要接續請改用跨 agent 接續"
-                        f"（例如 `agora continue session agora:{existing[0]} --agent claude`），"
-                        f"或先對這個 Session 做一次非 fork 的接續（`agora continue session agora:{existing[0]}"
+                        f"（例如 `agora continue session agora:{target_ulid} --agent claude`），"
+                        f"或先對這個 Session 做一次非 fork 的接續（`agora continue session agora:{target_ulid}"
                         " --agent opencode`，接續後會分支）再重新匯入，依分支規則另存成新的 Session。"
                         "（接續中要有至少一則新對話：沒有新內容就不會留下子版本，再重新匯入仍被拒。）")
             # #946: the write itself is under the session's lock, as `edit` and the write-back are. The
             # newest header is read again there: an edit that landed while the old raw was fetched
             # stays (its tags are the ones the overlay goes over), and a version whose raw changed
             # since the comparison above is not overwritten.
-            ulid = existing[0]
+            ulid = target_ulid
             try:
                 with cas_edit.session_write_lock(paths, ulid):
                     latest = cas_edit.read_latest(paths, ulid)
@@ -1098,21 +1114,45 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                     if (h.agora_of(current).get("raw") or {}).get("md5") != (h.agora_of(old).get("raw") or {}).get("md5"):
                         raise LockedError(f"agora:{ulid}", f"agora:{ulid} 在這次匯入比對之後被別的寫入改過內容，"
                                                            "沒有寫入；請重跑 import")
-                    hdr = h.apply_user_overlay(current, updates, add_tags=add_tags)
-                    hdr["agora"]["source"] = _source(agent, exported)
-                    hdr["agora"]["updated_at"] = h.now_iso()
-                    saved = _save(paths, hdr, body, raw_src, update=True, plan=plan, upload=False)
+                    if _is_raw_ok(ulid, current):
+                        hdr = h.apply_user_overlay(current, updates, add_tags=add_tags)
+                        hdr["agora"]["source"] = _source(agent, exported)
+                        hdr["agora"]["updated_at"] = h.now_iso()
+                        store.record_raw_written(paths, ulid, agent.name, exported.session_id, new_md5)
+                        saved = _save(paths, hdr, body, raw_src, update=True, plan=plan, upload=False)
+                    else:
+                        saved = None
+                        old = current
+                        conflict_fork = True
             except cas_edit.EditLockTimeout:
                 raise LockedError(f"agora:{ulid}", f"agora:{ulid} 的寫鎖被別的寫入占住（寫鎖逾時），這次沒有寫入") from None
-            return _emit((saved[0], _uploaded(paths, ulid)))
-        # Already continued or merged from: keep the old version and branch (S7).
-        parents = [{"id": f"agora:{existing[0]}", "raw_md5": (h.agora_of(old).get("raw") or {}).get("md5")}]
-        auto = _auto_header("import", parents, body, title=exported.title, exported=exported, agent=agent,
-                            parent_headers=[old])
+            if not conflict_fork:
+                return _emit((saved[0], _uploaded(paths, ulid)))
+        if conflict_fork:
+            parents = [{"id": f"agora:{target_ulid}", "raw_md5": None}]
+            auto = _auto_header("import", parents, body, title=exported.title, exported=exported, agent=agent,
+                                parent_headers=[old])
+            user = {k: v for k, v in old.items()
+                    if k not in h.SYSTEM_KEYS and k not in ("generated", "sources")}
+            if h.agora_of(old).get("relation") == "merge":
+                user.pop("status", None)
+            auto = {**auto, **user}
+            h.agora_of(auto)["conflict_from"] = f"agora:{target_ulid}"
+        else:
+            # Already continued or merged from: keep the old version and branch (S7).
+            parents = [{"id": f"agora:{target_ulid}", "raw_md5": (h.agora_of(old).get("raw") or {}).get("md5")}]
+            auto = _auto_header("import", parents, body, title=exported.title, exported=exported, agent=agent,
+                                parent_headers=[old])
     else:
         auto = _auto_header("import", [], body, title=exported.title, exported=exported, agent=agent)
     # a new session: its id is minted in _save's header, so there is no earlier cursor to append to
-    return _emit(_save(paths, h.apply_user_overlay(auto, updates, add_tags=add_tags), body, raw_src, plan=plan))
+    new_hdr = h.apply_user_overlay(auto, updates, add_tags=add_tags)
+    store.record_raw_written(paths, _ulid_of(new_hdr["id"]), agent.name, exported.session_id, new_md5)
+    if conflict_fork:
+        print(f"agora-forked agora:{target_ulid} {new_hdr['id']}", file=sys.stderr)
+        print(f"[agora] 無法確認這個 session 的現在版本是本機寫的，另存成 {new_hdr['id']}；原來那個不動",
+              file=sys.stderr)
+    return _emit(_save(paths, new_hdr, body, raw_src, plan=plan))
 
 
 def _branched(index: store.Index, ulid: str) -> bool:
@@ -1121,10 +1161,15 @@ def _branched(index: store.Index, ulid: str) -> bool:
     A fork is a copy that took its own source with it, so A is still the main line and
     importing A's source again updates A where it is. A continue or a merge moved the
     conversation on, and the old version is kept as the start of another line (S7).
+    A conflict fork (#1014) does not branch the original session either.
     """
     for child in index.children(ulid):
-        if h.agora_of(index.header(child) or {}).get("relation") != "fork":
-            return True
+        child_agora = h.agora_of(index.header(child) or {})
+        if child_agora.get("relation") == "fork":
+            continue
+        if child_agora.get("conflict_from") == f"agora:{ulid}":
+            continue
+        return True
     return False
 
 
@@ -2179,6 +2224,7 @@ def _save_version_conflict(paths: store.Paths, run: "_Run", agent: Agent, export
     with cas_edit.session_write_lock(paths, _ulid_of(new_id)):
         hdr = h.apply_user_overlay(hdr, run.record.get("header_updates") or {},
                                    add_tags=run.record.get("add_tags") or [])
+        store.record_raw_written(paths, _ulid_of(new_id), agent.name, exported.session_id, exported.raw_digest())
         saved = _save(paths, hdr, body, exported.raw_source(), update=False,
                       kind="continue", upload=False)
     return saved, _conflict_note(target_id, new_id)
@@ -2297,6 +2343,7 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             # session is gone by the time it goes up the work is saved as a session of its own -
             # as a continue, not as whatever X was (review G2)
             raw_src = exported.raw_source()
+            store.record_raw_written(paths, _ulid_of(hdr["id"]), agent.name, exported.session_id, exported.raw_digest())
             saved = _save(paths, hdr, body, raw_src, update=same_id, kind="continue",
                           plan=_plan_of(run, exported), upload=False, base=base)
     except _VersionConflict as conflict:
@@ -3018,6 +3065,7 @@ def _load_for_launch(paths: store.Paths, state: dict) -> dict:
                               add_tags=add_tags)
         fork_id, fork_title = fork_hdr["id"], fork_hdr["title"]
         fork_md5 = exported.raw_digest()
+        store.record_raw_written(paths, _ulid_of(fork_id), agent.name, exported.session_id, fork_md5)
         saved_fork = _save(paths, fork_hdr, reading_of(agent, exported), exported.raw_source())
     # Nothing below reads the loaded conversation - and below is the whole day -
     # so drop it before the answer goes back: the launch owns its own copy on
@@ -3182,6 +3230,8 @@ def cmd_continue(args, paths: store.Paths) -> int:
             "saved_md5": payload["saved_md5"],
         }
     pending, lock = _write_pending(paths, record)
+    if not fork and parent_md5:
+        store.record_raw_written(paths, _ulid_of(source_id), agent.name, launch.agent_session_id, parent_md5)
     run = _Run(paths, record, pending=pending, lock=lock)
     if fork:
         run.wrote = True          # step 6 already staged B
