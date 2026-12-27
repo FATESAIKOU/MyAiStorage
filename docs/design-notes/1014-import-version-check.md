@@ -53,14 +53,14 @@
 - header 加 `agora.conflict_from: agora:<目標>`。
 - 目標的使用者欄位（標題、tag 等）照 #1011 衝突另存的做法帶到新 session，再蓋上本次的 `--header`／`--add-tag`。
 - stderr 兩行：`agora-forked agora:<目標> agora:<新ULID>`、`[agora] 無法確認這個 session 的現在版本是本機寫的，另存成 agora:<新ULID>；原來那個不動`。
-- stdout 與 exit 碼照一般匯入（stdout 是新 id）。
+- stdout 與 exit 碼照現行新建 session（stdout 是新 id；exit 0，或已存本機但未上傳的 3）。
 
 `_branched(S)` 除現行的 fork 外，也略過 `conflict_from` 等於 S 的子 session。
 
 ### 2.4 使用者與呼叫端看到什麼、之後回到哪一筆
 
-- 另存當下：stdout 是新 id、stderr 上述兩行、退出碼和一般匯入相同（0，或原本的上傳結果碼）。原 session 不動。
-- 之後同一個 agent session 再匯入：候選有新舊兩筆，新的那筆 `ok` → 回新 id，不再多存。
+- 另存當下：stdout 是新 id、stderr 上述兩行、退出碼 0 或 3（同現行新建）。原 session 不動。
+- 之後同一個 agent session 再匯入：候選有新舊兩筆，新的那筆 `ok` → 回新 id，不再多存。新 session 與它的紀錄在 stage 時就在本機，不等上傳確認。
 - 只有這些情況會再多一份：他方又寫過目前這筆（且沒有別的候選 `ok`）；本機紀錄遺失而 agent session 還在（例如只刪了 state 目錄）。
 
 ### 2.5 `continue` 載入之後的不帶 `--session` 匯入
@@ -73,7 +73,7 @@
 
 ### 2.6 MLP sidecar（讀 `981b03b0` 的程式與文件，未在真機驗）
 
-sidecar 的定期寫回與 close 寫回用不帶 `--session` 的 `import`，並把回傳的 id 記成該 agent 目前的 session。
+sidecar 的定期寫回與 close 寫回用不帶 `--session` 的 `import`，並把回傳的 id 記成該 agent 目前的 session（MLP w2 架構師讀 `ecb94403f` 確認，未實跑）。另據同一次讀碼：它丟掉 stderr，另存在 sidecar 端沒有提示；lease 與載入錨點仍指舊 id（推論：舊 session 被佔到 close）。兩者是 sidecar 自己的狀態，不需要改 agora 介面，不在本單。
 
 - **容器重建**：本機 state 與 agent 的對話檔一起清掉。同一個 role 重開時以 tag 召回 S，claude、opencode 走 `agora continue`，寫回走 #1011：S 仍是載入版或這次接續寫過的就寫回 **S，id 不變**；之後若改走不帶 `--session` 的匯入（claude 換訂閱），載入時的紀錄讓它仍落在 S。codex、agy 本來就開新對話、新 session（現行行為）。
 - **容器重啟**：state 保留，紀錄仍在。
@@ -97,7 +97,7 @@ sidecar 的定期寫回與 close 寫回用不帶 `--session` 的 `import`，並�
 | L-1014-2 | 上傳端刪除救援出的 session 沒有紀錄，下次匯入它的來源會再多存一份 |
 | L-1014-3 | 本機還沒拿到他方版本時比不出來；同 L-1011-1（上傳 `stale-base`，停在 outbox） |
 | L-1014-4 | 舊版本的機器不比版本 |
-| L-1014-5 | MLP sidecar 的定期寫回與 close 寫回依賴「再匯入落在同一筆」（§2.6）；上列另存情形會讓它記的 id 換一次。sidecar 其他用到舊 id 的地方（租約等）本單未查證 |
+| L-1014-5 | MLP sidecar 的定期寫回與 close 寫回依賴「再匯入落在同一筆」（§2.6）；上列另存情形會讓它記的 id 換一次。sidecar 端另存無提示、lease／載入錨點留在舊 id（§2.6），由 MLP 另開單 |
 
 ## 5. 介面契約
 
@@ -113,7 +113,7 @@ sidecar 的定期寫回與 close 寫回用不帶 `--session` 的 `import`，並�
 | C-1014-8 | 紀錄讀不到、讀壞或寫不進去 → 指令照做不失敗；讀當作沒有紀錄（至多多存一份，不覆蓋他方版本） |
 | C-1014-9 | 內容變少、舊格式、`--as-new`、`locked`、已分支另存、`--session` 的判斷 → 行為同今天 |
 | C-1014-10 | 本機沒有紀錄 → `continue` 載入 S（沿用 agent session id）→ 尚未寫回就不帶 `--session` 匯入 → 更新 S，id 不變；載入後他方又寫過 → 另存、S 不變 |
-| C-1014-11 | 另存之後同一個 agent session 再匯入 → 回新 id、不再多存；新 session 帶 S 的標題與 tag |
+| C-1014-11 | 另存之後同一個 agent session 再匯入（新 session 尚未上傳也一樣）→ 回新 id、不再多存；新 session 帶 S 的標題與 tag |
 
 ## 6. 測試策略
 
