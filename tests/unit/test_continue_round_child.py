@@ -124,8 +124,11 @@ def _grow(session: Path, workdir: str, text: str) -> None:
 
 
 def _record(agora_id, sid, workdir, agent="claude"):
+    from agora import header as h
+    hdr = store.Index(paths()).header(agora_id.split(":")[1]) or {}
+    parent_raw = (h.agora_of(hdr).get("raw") or {}).get("md5", "0" * 32)
     return {"agora_id": agora_id, "agent": agent, "agent_session_id": sid,
-            "dir": str(workdir), "parent": {"id": agora_id, "raw_md5": "0" * 32},
+            "dir": str(workdir), "parent": {"id": agora_id, "raw_md5": parent_raw},
             "parent_headers": [], "title": "輪中程測試", "before_count": 1,
             "started_at": "2026-10-19T00:00:00Z", "header_updates": {},
             "add_tags": [], "saved_md5": "0" * 32}

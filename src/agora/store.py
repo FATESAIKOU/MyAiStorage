@@ -5830,3 +5830,51 @@ def read_raw_readonly(paths: Paths, drive: Drive, ulid: str, header: dict) -> by
         if total_md5.hexdigest() != raw.get("md5") or total_size != raw.get("size"):
             raise StoreError(f"{ulid} 的 raw 接起來 md5／大小和 header 不符，不讀")
         return joined.read_bytes()
+
+
+def continue_state_path(paths: Paths, record: dict, pending: Path | None) -> Path:
+    """Stable, per-record state; old records use a hard link to pin their inode."""
+    folder = paths.state / "continue-state"
+    folder.mkdir(parents=True, exist_ok=True)
+    identity = record.get("continue_id")
+    if pending is not None:
+        stat = pending.stat()
+        identity = f"{identity or 'legacy'}:{stat.st_dev}:{stat.st_ino}"
+        key = hashlib.sha256(identity.encode()).hexdigest()
+        anchor = folder / (key + ".pending")
+        try:
+            os.link(pending, anchor)
+        except FileExistsError:
+            other = anchor.stat()
+            if (other.st_dev, other.st_ino) != (stat.st_dev, stat.st_ino):
+                raise StoreError("continue state identity collision")
+    elif isinstance(identity, str) and identity:
+        key = hashlib.sha256(identity.encode()).hexdigest()
+    else:
+        raise StoreError("continue state needs its pending record")
+    return folder / (key + ".json")
+
+
+def read_continue_state(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"written": []}
+    if not isinstance(data, dict) or not isinstance(data.get("written"), list):
+        raise StoreError("continue state is invalid")
+    if not all(isinstance(item, str) for item in data["written"]):
+        raise StoreError("continue state is invalid")
+    if "target" in data:
+        target = data["target"]
+        if not isinstance(target, str) or not target.startswith("agora:") or not _ULID_NAME.fullmatch(target[6:]):
+            raise StoreError("continue state is invalid")
+    return data
+
+
+def write_continue_state(path: Path, data: dict) -> None:
+    write_atomic(path, json.dumps(data, ensure_ascii=False))
+
+
+def delete_continue_state(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    path.with_suffix(".pending").unlink(missing_ok=True)

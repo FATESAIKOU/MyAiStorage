@@ -474,7 +474,7 @@ def _lost_in_cloud(paths: store.Paths, agora_id: str, deadline: dl.Deadline | No
     A bad look-timeout setting is an error and is raised.
     """
     ulid = _ulid_of(agora_id)
-    if ulid in store.waiting_ulids(paths) and store.never_confirmed(paths, ulid):
+    if ulid in store.outbox_folders(paths) and store.never_confirmed(paths, ulid):
         return False               # not up yet: ours, not another machine's delete
     drive = store.Drive(paths, **_kw(deadline=deadline))
     try:
@@ -1411,6 +1411,7 @@ def _write_pending(paths: store.Paths, record: dict):
 
     Either way the record is not written, no agent is started, and `EXIT_LOCKED` goes out.
     """
+    record.setdefault("continue_id", h.new_ulid())
     paths.pending.mkdir(parents=True, exist_ok=True)
     path = paths.pending / f"{_ulid_of(record['agora_id'])}.json"
     tmp = path.with_suffix(".json.tmp")          # not matched by *.json, so nobody sees it yet (R5)
@@ -1547,6 +1548,10 @@ class _Run:
     def __init__(self, paths: store.Paths, record: dict, *, pending=None, lock=None,
                  last_md5: str | None = None, deadline: dl.Deadline | None = None):
         self.paths = paths
+        if pending is None and not record.get("continue_id"):
+            record["continue_id"] = h.new_ulid()
+        self.state_path = None
+        self.continue_state = None
         self.deadline = deadline      # #744 C-14/C-21: bounds this run's Drive checks; None = no limit (old behaviour)
         self.record = record
         self.pending = pending        # current path; renamed when the target moves
@@ -1668,6 +1673,8 @@ def _this_runs_rescue(hdr: dict, record: dict, target_ulid: str | None = None) -
     """
     agora = h.agora_of(hdr)
     source = agora.get("source") or {}
+    if target_ulid is not None and agora.get("conflict_from") == f"agora:{target_ulid}":
+        return False
     if (agora.get("relation") != "continue"
             or source.get("agent") != record.get("agent")
             or source.get("session_id") != record.get("agent_session_id")):
@@ -1688,7 +1695,7 @@ def _saved_as(index: store.Index, record: dict, target_ulid: str) -> str | None:
     """
     found = None
     for ulid in index.children(target_ulid):
-        if _this_runs_rescue(index.header(ulid) or {}, record):
+        if _this_runs_rescue(index.header(ulid) or {}, record, target_ulid):
             found = ulid if found is None else max(found, ulid)   # ULIDs sort by time
     return found
 
@@ -1703,10 +1710,7 @@ def _staged_as(paths: store.Paths, record: dict, target_ulid: str) -> tuple[str,
     header comes back with the id: reading it again later could race the uploader.
     """
     found = None
-    for ulid in store.waiting_ulids(paths):
-        folder = paths.outbox / ulid
-        if not folder.is_dir():
-            folder = paths.outbox / f".done-{ulid}"
+    for ulid, folder in store.outbox_folders(paths).items():
         try:
             hdr = store.read_entry(folder)
         except (h.HeaderError, OSError):
@@ -1829,6 +1833,9 @@ def _write_target(paths: store.Paths, run: "_Run", *, check_drive: bool) -> tupl
     def _resolve(synced: bool) -> tuple[str, dict, bool]:
         index = store.Index(paths)
         ulid = _ulid_of(run.target)
+        own_target = (run.continue_state or {}).get("target")
+        if own_target == run.target and (paths.outbox / ulid / "session.md").is_file():
+            return run.target, store.read_entry(paths.outbox / ulid), False
         saved_as = _saved_as(index, run.record, ulid)
         staged = _staged_as(paths, run.record, ulid)
         if staged and (saved_as is None or staged[0] > saved_as):
@@ -1878,6 +1885,8 @@ def _say_note(run: "_Run", note: str | None) -> None:
     store.say(note)
     if run.first_note is None:
         run.first_note = note
+    elif note.startswith("agora-forked ") and note not in run.first_note:
+        run.first_note += "\n" + note
 
 
 class AdoptCollision(Exception):
@@ -1970,6 +1979,21 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
     run.pending_kept = False
     run.kept_reason = None
     record = run.record
+    try:
+        run.state_path = store.continue_state_path(paths, record, run.pending)
+        run.continue_state = store.read_continue_state(run.state_path)
+        own_target = run.continue_state.get("target")
+        if own_target:
+            own_ulid = _ulid_of(own_target)
+            if ((paths.outbox / own_ulid / "session.md").is_file()
+                    or (paths.mirror / own_ulid / "session.md").is_file()
+                    or store.Index(paths).header(own_ulid) is not None):
+                old_target = run.target
+                run.target = own_target
+                if old_target != own_target:
+                    _say_note(run, _conflict_note(record["agora_id"], own_target))
+    except (OSError, ValueError, store.StoreError):
+        return _keep_pending(run, run.target, None, periodic=not check_drive)
     target_id, hdr, is_new = _write_target(paths, run, check_drive=check_drive)
     was = run.target
     try:
@@ -2001,6 +2025,12 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
     try:
         saved, create_note = _save_continue(paths, run, agent, exported, target_id=target_id,
                                             hdr=hdr, is_new=is_new)
+    except _VersionConflict as conflict:
+        saved, create_note = _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
+    except _VersionUnavailable as unavailable:
+        if unavailable.kick:
+            store.kick_uploader(paths)
+        return _keep_pending(run, target_id, note, periodic=not check_drive)
     except cas_edit.EditLockTimeout:
         # #684 C-10 2: another write holds this session's lock for the whole wait
         return _lock_busy(run, target_id, note, periodic=not check_drive)
@@ -2028,6 +2058,12 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         try:
             saved, create_note = _save_continue(paths, run, agent, exported, target_id=target_id,
                                                 hdr=hdr, is_new=is_new)
+        except _VersionConflict as conflict:
+            saved, create_note = _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
+        except _VersionUnavailable as unavailable:
+            if unavailable.kick:
+                store.kick_uploader(paths)
+            return _keep_pending(run, target_id, note, periodic=not check_drive)
         except cas_edit.EditLockTimeout:
             return _lock_busy(run, target_id, note, periodic=not check_drive)
         except _Retarget:
@@ -2064,6 +2100,89 @@ def _last_raw(paths: store.Paths, run: "_Run") -> bytes | None:
         return local.read_bytes()
     except (OSError, store.StoreError):
         return None
+
+
+class _VersionUnavailable(Exception):
+    def __init__(self, *, kick=False):
+        self.kick = kick
+
+
+class _VersionConflict(Exception):
+    def __init__(self, header):
+        self.header = header
+
+
+def _conflict_note(source: str, target: str) -> str:
+    return (f"agora-forked {source} {target}\n"
+            f"[agora] 在你接續的時候被別處改過，另存成 {target}；原來那個不動")
+
+
+def _remember_continue_raw(run: "_Run", digest: str) -> None:
+    if digest not in run.continue_state["written"]:
+        run.continue_state["written"].append(digest)
+    try:
+        store.write_continue_state(run.state_path, run.continue_state)
+    except (OSError, ValueError, store.StoreError) as e:
+        raise _VersionUnavailable() from e
+
+
+def _continue_snapshot(paths: store.Paths, run: "_Run", ulid: str, target_id: str):
+    folder = paths.outbox / ulid
+    tmp = paths.outbox / f".tmp-{ulid}"
+    old = paths.outbox / f".old-{ulid}"
+    try:
+        store._finish_crashed_swap(paths, ulid, folder, tmp, old)
+        if not folder.exists() and old.is_dir() and not tmp.exists():
+            old.rename(folder)
+        if not folder.exists() and (paths.outbox / f".done-{ulid}").exists():
+            raise _VersionUnavailable(kick=True)
+        if not folder.exists() and (old.exists() or tmp.exists()):
+            raise _VersionUnavailable()
+        in_outbox = folder.is_dir()
+        path = (folder if in_outbox else paths.mirror / ulid) / "session.md"
+        document = path.read_bytes()
+        header, _body = h.split_document(document.decode("utf-8"))
+        h.validate(header)
+        if header.get("id") != target_id:
+            raise _VersionUnavailable()
+        again_id, _, is_new = _write_target(paths, run, check_drive=False)
+        if again_id != target_id or is_new:
+            raise _Retarget(target_id)
+        digest = store.hashlib.md5(document).hexdigest()
+        return header, store.BASE_UNSET if in_outbox else digest, digest
+    except (OSError, UnicodeError, h.HeaderError, store.StoreError) as e:
+        raise _VersionUnavailable() from e
+
+
+def _save_version_conflict(paths: store.Paths, run: "_Run", agent: Agent, exported: Exported,
+                           old_header: dict, target_id: str):
+    body = reading_of(agent, exported)
+    if target_id == run.record.get("agora_id"):
+        parent = dict(run.record.get("parent") or {"id": target_id})
+        parent.pop("session_md5", None)
+        parents = [parent]
+    else:
+        old_agora = h.agora_of(old_header)
+        parents = [*(old_agora.get("parents") or []),
+                   {"id": target_id, "raw_md5": (old_agora.get("raw") or {}).get("md5")}]
+    hdr = _auto_header("continue", parents, body,
+                       title=run.record.get("title") or exported.title,
+                       exported=exported, agent=agent, parent_headers=[old_header])
+    user = {k: v for k, v in old_header.items()
+            if k not in h.SYSTEM_KEYS and k not in ("generated", "sources")}
+    if h.agora_of(old_header).get("relation") == "merge":
+        user.pop("status", None)
+    hdr = {**hdr, **user}
+    h.agora_of(hdr)["conflict_from"] = target_id
+    new_id = hdr["id"]
+    run.continue_state["target"] = new_id
+    _remember_continue_raw(run, exported.raw_digest())
+    with cas_edit.session_write_lock(paths, _ulid_of(new_id)):
+        hdr = h.apply_user_overlay(hdr, run.record.get("header_updates") or {},
+                                   add_tags=run.record.get("add_tags") or [])
+        saved = _save(paths, hdr, body, exported.raw_source(), update=False,
+                      kind="continue", upload=False)
+    return saved, _conflict_note(target_id, new_id)
 
 
 def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Exported, *,
@@ -2153,8 +2272,18 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
         lock_ulid = _ulid_of(target_id) if same_id else _ulid_of(hdr["id"])
         fork_ops.hit_test_hook("save_continue_before_lock")
         with cas_edit.session_write_lock(paths, lock_ulid):
+            base = store.BASE_UNSET
             if same_id:
-                hdr = _latest_under_lock(paths, run, lock_ulid, target_id)
+                hdr, base, doc_md5 = _continue_snapshot(paths, run, lock_ulid, target_id)
+                raw = h.agora_of(hdr).get("raw")
+                accepted = set(run.continue_state["written"])
+                accepted.add((record.get("parent") or {}).get("raw_md5"))
+                parent_md5 = (record.get("parent") or {}).get("session_md5")
+                valid = (session_writeback.version_accepted(hdr, accepted)
+                         or (isinstance(parent_md5, str) and parent_md5 == doc_md5))
+                if not valid:
+                    raise _VersionConflict(hdr)
+            _remember_continue_raw(run, exported.raw_digest())
             fork_ops.hit_test_hook("save_continue_locked")
             _apply_writeback_fields(hdr, agent, exported, body)
             # The user's header_updates and add_tags are the first write's to make (C-12): a later
@@ -2168,7 +2297,7 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             # as a continue, not as whatever X was (review G2)
             raw_src = exported.raw_source()
             saved = _save(paths, hdr, body, raw_src, update=same_id, kind="continue",
-                          plan=_plan_of(run, exported), upload=False)
+                          plan=_plan_of(run, exported), upload=False, base=base)
     except (FileNotFoundError, h.HeaderError) as e:
         if not same_id:
             raise                   # a mint: no id to resolve to again (issue #65 F-1)
@@ -2311,7 +2440,7 @@ def _periodic_write(run: "_Run", agent: Agent) -> None:
                     run.failures += 1
                     outcome = f"失敗（第 {run.failures} 次）：{err}"
                 elif saved is None:
-                    if (store.outbox_ulids(run.paths) - store.parked_ulids(run.paths)) and not store.uploader_is_running(run.paths):
+                    if (set(store.outbox_folders(run.paths)) - store.parked_ulids(run.paths)) and not store.uploader_is_running(run.paths):
                         from agora import background
                         run.failures += 1
                         outcome = f"沒有新內容（上傳未完成，第 {run.failures} 次）"
@@ -2576,8 +2705,10 @@ def _wait_target_settled(paths: store.Paths, run: "_Run", timeout: float = 15.0)
     before that in-flight upload settles would race the uploader and print the wrong id.
     """
     ulid = _ulid_of(run.target)
-    if ulid not in store.waiting_ulids(paths):
+    if ulid not in store.outbox_folders(paths):
         return
+    if not (paths.outbox / ulid).exists() and (paths.outbox / f".old-{ulid}").exists():
+        return  # the writer repairs its own swap while holding this id's lock
     if not store.uploader_is_running(paths):
         from agora import background
         background.start(paths)
@@ -2588,7 +2719,7 @@ def _wait_target_settled(paths: store.Paths, run: "_Run", timeout: float = 15.0)
     saw_running = store.uploader_is_running(paths)
     start_time = time.monotonic()
     while time.monotonic() < deadline:
-        if ulid not in store.waiting_ulids(paths):
+        if ulid not in store.outbox_folders(paths):
             return
         if _staged_as(paths, run.record, ulid) or _saved_as(idx, run.record, ulid):
             return
@@ -2722,6 +2853,11 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                 continue
             if not run.pending_kept:
                 run.pending.unlink(missing_ok=True)   # the current path: a rescue may have renamed it
+                if run.state_path is not None:
+                    try:
+                        store.delete_continue_state(run.state_path)
+                    except OSError:
+                        pass
             else:
                 _restore_pending_name(run)            # #608 C-21: kept - back under its own name
                 if path.stem == report:
@@ -2775,6 +2911,14 @@ def _load_for_launch(paths: store.Paths, state: dict) -> dict:
     source_id = state["source_id"]
     parent = state["parent"]
     agora = h.agora_of(parent)
+    parent_session_md5 = None
+    merge_body = None
+    if agora.get("relation") == "merge":
+        document = (paths.mirror / _ulid_of(source_id) / "session.md").read_bytes()
+        parent, merge_body = h.split_document(document.decode("utf-8"))
+        agora = h.agora_of(parent)
+        if agora.get("relation") == "merge":
+            parent_session_md5 = store.hashlib.md5(document).hexdigest()
     fork = bool(state["fork"])
     updates = state["updates"]
     add_tags = state["add_tags"]
@@ -2790,7 +2934,7 @@ def _load_for_launch(paths: store.Paths, state: dict) -> dict:
     if agora.get("relation") == "merge":   # its sections and list of sources, never the sources' raws
         _require_sections(source_id, agora)
         parent_md5 = None
-        lines = [line for line in _body_for(paths, source_id).splitlines() if line.strip()]
+        lines = [line for line in merge_body.splitlines() if line.strip()]
         # a deliberate stand-in reply, then what this fork is (design「接在原生 raw 後面」)
         merge_turn = [("user", [MERGE_NOTE.format(by=agora["merge"].get("by")), *lines]),
                       ("assistant", [MERGE_READY])]
@@ -2882,7 +3026,7 @@ def _load_for_launch(paths: store.Paths, state: dict) -> dict:
     return {"launch": {"argv": launch.argv, "cwd": launch.cwd,
                        "agent_session_id": launch.agent_session_id,
                        "before_count": launch.before_count, "env": launch.env},
-            "parent_md5": parent_md5, "saved_md5": loaded_md5,
+            "parent_md5": parent_md5, "parent_session_md5": parent_session_md5, "saved_md5": loaded_md5,
             "fork_id": fork_id, "fork_title": fork_title, "fork_md5": fork_md5,
             "saved_fork": list(saved_fork) if saved_fork else None}
 
@@ -3024,7 +3168,9 @@ def cmd_continue(args, paths: store.Paths) -> int:
         record = {
             "agora_id": source_id, "agent": agent.name,     # written back in place (design 5.4, user's call)
             "agent_session_id": launch.agent_session_id, "dir": launch.cwd,
-            "parent": {"id": source_id, "raw_md5": parent_md5},
+            "parent": {"id": source_id, "raw_md5": parent_md5,
+                       **({"session_md5": payload["parent_session_md5"]}
+                          if payload.get("parent_session_md5") else {})},
             "parent_headers": [{"id": source_id, "title": parent.get("title"), "agora": {"updated_at": agora.get("updated_at")}}],
             "title": parent.get("title"), "before_count": launch.before_count,
             "started_at": h.now_iso(), "header_updates": updates,
@@ -3180,6 +3326,11 @@ def cmd_continue(args, paths: store.Paths) -> int:
             # the current path: a rescue may have renamed it. Gone already (a name that could
             # not be followed, #608 C-20): the answer is still the save, not an error.
             run.pending.unlink(missing_ok=True)
+            if run.state_path is not None:
+                try:
+                    store.delete_continue_state(run.state_path)
+                except OSError:
+                    pass
         lock.close()
         if run.first_note is not None and final_note is None:
             # The move happened mid-run; its explanation went to the log, so say it again
