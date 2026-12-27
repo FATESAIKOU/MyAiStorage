@@ -56,7 +56,7 @@ def test_c1_other_machine_version_is_not_overwritten_by_import(env, capsys, tmp_
     assert rc2 in (0, 3)
     assert out_id != aid, f"V2 was overwritten in place: out={out_id}, aid={aid}"
     assert h.agora_of(header_of(aid))["raw"]["md5"] == v2_md5
-    assert f"agora-forked {aid} {out_id}" in err
+    assert f"agora-forked {aid} {out_id}" in err.splitlines()   # MLP#3399: a whole line, parsed by the sidecar
     assert f"[agora] 無法確認這個 session 的現在版本是本機寫的，另存成 {out_id}；原來那個不動" in err
     new_hdr = header_of(out_id)
     assert h.agora_of(new_hdr)["conflict_from"] == aid
