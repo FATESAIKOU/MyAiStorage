@@ -86,7 +86,7 @@ REMOTE_SITES = collections.Counter({
     # C1c: ⑦-⑫ and ⑮⑯⑱ become the base (they print or map the kind they got), and the new ones
     ("cli.py", "_presync"): 1, ("cli.py", "_import_into_session"): 1,          # ⑦ ⑧
     ("cli.py", "_delete_sync"): 1, ("cli.py", "cmd_edit"): 1,                  # ⑨ ⑩
-    ("cli.py", "cmd_show"): 1, ("cli.py", "_main"): 1,                         # ⑪ ⑫
+    ("cli.py", "cmd_show"): 2, ("cli.py", "_main"): 1,                         # ⑪ ⑫; #943: the second look at a skipped id
     ("lease.py", "held"): 2,                                                   # ⑮ ⑯
     ("session_writeback.py", "check_lineage"): 1,                              # ⑱
     ("cli.py", "_import_one"): 1, ("cli.py", "cmd_import"): 1,                 # new: C-59
@@ -135,7 +135,7 @@ def _handlers() -> list[tuple[str, str, str, bool]]:
 
 def test_c70_the_table_covers_every_handler_and_none_is_missing():
     handlers = _handlers()
-    assert len(handlers) == 53 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())  # #835 M-2: cmd_search's re-raise is gone
+    assert len(handlers) == 54 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())  # #835 M-2: cmd_search's re-raise is gone
 
 
 def test_c70_every_converted_site_catches_the_base_and_every_other_site_is_unchanged():
@@ -157,7 +157,7 @@ def test_c70_the_counts_are_29_plus_the_new_pure_ones_and_the_own_handling_ones(
     assert sorted((m, f) for m, f, *_ in own) == sorted([
         ("cli.py", "recover_pending"), ("store.py", "_confirm_missing"), ("store.py", "_sync_round"),
         ("store.py", "_upload_batch"), ("cli.py", "_presync"), ("cli.py", "cmd_import"), ("cli.py", "_import_into_session"),
-        ("cli.py", "_import_one"), ("cli.py", "_delete_sync"), ("cli.py", "cmd_edit"), ("cli.py", "cmd_show"),
+        ("cli.py", "_import_one"), ("cli.py", "_delete_sync"), ("cli.py", "cmd_edit"), ("cli.py", "cmd_show"), ("cli.py", "cmd_show"),
         ("cli.py", "cmd_migrate"), ("cli.py", "_main"), ("lease.py", "held"), ("lease.py", "held"),
         ("session_writeback.py", "check_lineage")])
     assert sum(DEADLINE_SITES.values()) == 5
