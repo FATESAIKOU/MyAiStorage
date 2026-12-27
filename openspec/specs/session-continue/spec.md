@@ -86,7 +86,7 @@ import、continue（含 fork）與 edit 在套用 header overlay 後，若本次
 - 定期寫回期間 agora MUST NOT 在終端機輸出任何東西，也 MUST NOT 讀終端機的輸入；訊息記到 log 檔。最後一次寫回之後，有定期寫回失敗過時 MUST 說明失敗次數與 log 的位置。
 - 定期寫回失敗（讀不到、上傳失敗等）MUST NOT 中斷 agent，下一輪再試。
 - 讀到 agent 寫到一半的內容時，MUST NOT 把 Session 寫壞。
-- 接續途中 Session 被刪掉時（不論是這次接續發現、還是背景上傳發現），同一段工作 MUST 只另存成一個新的 Session；之後的寫回（含最後一次與補存）MUST 寫到這個新的 Session。 沿用已另存的 Session 時，上傳端條目與它不是同一版 MUST 再另存一份，不得因沿用而丟掉該條目。
+- 接續途中 Session 被刪掉時（不論是這次接續發現、還是背景上傳發現），同一段工作 MUST 只另存成一個新的 Session；之後的寫回（含最後一次與補存）MUST 寫到這個新的 Session。例外：沿用已另存的 Session 時，上傳端條目與它不是同一版 MUST 再另存一份，不得因沿用而丟掉該條目。
 
 #### Scenario: 執行中看得到進度
 - **WHEN** 用 `agora continue`（沒給 `--sync-period`）接續 Session A，在 agent 裡持續對話超過 5 分鐘，經過一次定期寫回並上傳完成

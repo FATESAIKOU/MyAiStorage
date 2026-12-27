@@ -4223,15 +4223,13 @@ def _holds(doc: Path, minted: dict, body: str) -> bool:
             agora = result["agora"]
             if not isinstance(agora, dict):
                 raise TypeError("agora is not a mapping")
-            raw = agora.pop("raw", None) if "raw" in agora else None
-            if raw is not None:
+            if "raw" in agora:
+                raw = agora.pop("raw")
                 if not isinstance(raw, dict):
                     raise TypeError("raw is not a mapping")
                 md5 = raw["md5"]
                 if not isinstance(md5, str) or not re.fullmatch(r"[0-9a-f]{32}", md5):
                     raise ValueError("invalid raw md5")
-            elif "raw" in header["agora"]:
-                raise TypeError("raw is not a mapping")
             else:
                 md5 = None
             result.pop("id", None)
@@ -4275,9 +4273,12 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
         return None
     new_ulid = h.new_ulid()
     new_hdr = copy.deepcopy(hdr)
+    # A continue is the one write that is a relation of its own; an edit is not, and
+    # keeps X's (spec「continue 另存的用 continue，其他沿用」, review G2)
     if kind == "continue":
         new_hdr["agora"]["relation"] = "continue"
     new_hdr["id"] = f"agora:{new_ulid}"
+    # Y continues the line: X's own parents, then X (spec「parents 指向 X」, review V3)
     new_hdr["agora"]["parents"] = [*(h.agora_of(hdr).get("parents") or []),
                                    {"id": f"agora:{ulid}"}]
     index = Index(paths)

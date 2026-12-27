@@ -2153,7 +2153,7 @@ def _rewrite_document(path, change):
     path.write_text(h.dump_document(hdr, body), encoding="utf-8")
 
 
-@pytest.mark.parametrize("difference", ["tag", "raw", "body_long", "body_short", "body_raw", "sources_x", "sources_child", "generated", "agora_extra", "conflict_from", "true_one", "false_zero", "raw_missing"])
+@pytest.mark.parametrize("difference", ["tag", "raw", "body_long", "body_short", "body_raw", "sources_x", "sources_child", "generated", "agora_extra", "conflict_from", "parents", "true_one", "false_zero", "raw_missing"])
 def test_rescue_content_difference_is_saved(env, difference):
     paths, x, child = _content_check_setup(env)
     original = paths.outbox / x / "session.md"
@@ -2170,6 +2170,7 @@ def test_rescue_content_difference_is_saved(env, difference):
         elif difference == "generated": hdr["generated"] = {"extra": True}
         elif difference == "agora_extra": hdr["agora"]["extra"] = "extra"
         elif difference == "conflict_from": hdr["agora"]["conflict_from"] = f"agora:{x}"
+        elif difference == "parents": hdr["agora"]["parents"] = [{"id": f"agora:{h.new_ulid()}"}]
         elif difference in ("true_one", "false_zero"): hdr["extra"] = {"nested": [1 if difference == "true_one" else 0]}
         elif difference == "raw_missing": hdr["agora"].pop("raw")
         return hdr, body
@@ -2285,8 +2286,11 @@ def test_rescue_damaged_claim_preserves_existing_behavior(env, damage):
 
 def test_rescue_both_without_raw_adopts(env):
     paths, x, child = _content_check_setup(env)
+    def without_raw(hdr, body):
+        hdr["agora"].pop("raw")
+        return hdr, body
     for doc in (paths.outbox / x / "session.md", paths.mirror / child / "session.md"):
-        _rewrite_document(doc, lambda hdr, body: (hdr["agora"].pop("raw") and hdr, body))
+        _rewrite_document(doc, without_raw)
     said = []
     assert store.upload_batch(store.Drive(paths), paths, warn=said.append) == []
     assert any(f"沿用已另存的 {child}" in line for line in said)
