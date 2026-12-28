@@ -1,6 +1,6 @@
 # #1027 FTS 刪除改依 rowid
 
-狀態：設計，待非作者審查。作者：myaistorage-arch-w1-33。基準：main `80f192f3`。
+狀態：設計，已核准（非作者審查「可以」：myaistorage-rev-w1-12）。作者：myaistorage-arch-w1-33。基準：main `80f192f3`。
 
 ## 1. 問題
 
@@ -136,7 +136,7 @@ SELECT CASE WHEN EXISTS(SELECT 1 FROM fts WHERE rowid=?) THEN NULL ELSE ? END, ?
 ## 8. 風險與未決
 
 - 前提「每個 ulid 最多一列 fts」：現有寫入路徑都維持（自第一版 `a819a7e3` 起都是依 ulid 先刪再插、同一交易提交）。若某個庫早已有重複列（沒有已知成因），依 rowid 命中只刪掉一列；現行全掃會順帶清掉。接受，不為此加掃描。
-- 同一前提下，沒有 `sessions` 列卻有 fts 列的孤兒，`drop` 不再順帶清掉；`search` 以 `JOIN sessions` 查，看不到它。
+- 同一前提下，沒有 `sessions` 列卻有 fts 列的孤兒，`drop` 不再順帶清掉；`search` 以 `JOIN sessions` 查，看不到它。之後同一 ulid 再 `put` 會變兩列、搜尋結果重複；現行程式（#866）本來就這樣，寫入路徑不會產生孤兒。
 - 沒有需要 PM 裁定的項目。
 
 PR 切分：一個 PR（`store.py`、新測試、量測腳本、文件）。
