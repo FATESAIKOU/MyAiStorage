@@ -43,7 +43,7 @@ from pathlib import Path
 
 import jsonschema
 
-from agora import backoff, cas_edit
+from agora import backoff, cas_edit, stage_timing
 from agora import fork_ops
 from agora import header as h
 from agora import lease
@@ -222,7 +222,8 @@ def _presync(paths: store.Paths, ids: list[str]) -> store.Index:
     """
     deadline = _writeback_deadline()
     index = store.Index(paths)
-    store.index_pending(paths, index, store.warn)        # the two local steps `store.sync` did first (#222)
+    with stage_timing.stage("index_pending"):
+        store.index_pending(paths, index, store.warn)        # the two local steps `store.sync` did first (#222)
     try:
         for ulid in dict.fromkeys(_ulid_of(i) for i in ids):
             state = store.refresh_one(paths, index, ulid, deadline=deadline)
@@ -327,10 +328,12 @@ def _save(paths: store.Paths, hdr: dict, body: str, raw: bytes | Path | None, *,
     # Read before `stage`, which would leave a fresh folder that never has the marker.
     if base is store.BASE_UNSET:
         update = update and not store.never_confirmed(paths, _ulid_of(hdr["id"]))
-    folder = store.stage(paths, hdr, body, raw, update=update, kind=kind, plan=plan, base=base)
+    with stage_timing.stage("outbox"):
+        folder = store.stage(paths, hdr, body, raw, update=update, kind=kind, plan=plan, base=base)
     if kind == "continue":
         fork_ops.hit_test_hook("save_continue_after_stage")
-    store.remember(paths, folder)
+    with stage_timing.stage("mirror"):
+        store.remember(paths, folder)
     if not upload:
         return hdr["id"], None
     return hdr["id"], _uploaded(paths, folder.name)
@@ -349,7 +352,7 @@ def _uploaded(paths: store.Paths, ulid: str, *, deadline: dl.Deadline | None = N
     # path: an inline run (`AGORA_UPLOAD=inline`) would otherwise lose the terminal's
     # EIO to the write-back that is already done. Only EIO/EPIPE are excused.
     budget = deadline if deadline is not None else _upload_deadline()    # C-16/C-22: inline only
-    with store.terminal_may_be_gone():
+    with stage_timing.stage("upload"), store.terminal_may_be_gone():
         state = background.start(paths, **_kw(deadline=budget))
     if state == background.DEADLINE:
         if strict_deadline and budget is not None:
@@ -945,31 +948,37 @@ def _import_into_session(args, paths: store.Paths, agent: Agent, ids: list[str],
     drive = store.Drive(paths, deadline=_remote_deadline())
     index = store.Index(paths)
     try:
-        target = session_writeback.check_target(
-            paths, index, ulid, drive, **({"require_own_publish": True}
-                                        if getattr(args, "require_own_publish", False) else {}))
+        with stage_timing.stage("check_target"):
+            target = session_writeback.check_target(
+                paths, index, ulid, drive, **({"require_own_publish": True}
+                                            if getattr(args, "require_own_publish", False) else {}))
         if isinstance(target, session_writeback.Refusal):
             return _report_refusal(paths, target, agora_id)
-        exporter = getattr(agent, "export_increment", None)
-        if exporter is not None:
-            increment = exporter(external_id, None, store.read_cursor(paths, ulid))
-            exported = increment.exported
-        else:
-            increment = None
-            exported = agent.export(external_id)
+        with stage_timing.stage("export"):
+            exporter = getattr(agent, "export_increment", None)
+            if exporter is not None:
+                increment = exporter(external_id, None, store.read_cursor(paths, ulid))
+                exported = increment.exported
+            else:
+                increment = None
+                exported = agent.export(external_id)
         if exported.message_count <= 0:
             raise InputError(f"{external_id} 沒有任何訊息，不寫回")
-        refusal = session_writeback.check_lineage(paths, index, target, agent, exported, drive)
+        with stage_timing.stage("check_lineage"):
+            refusal = session_writeback.check_lineage(paths, index, target, agent, exported, drive)
         if refusal is not None:
             return _report_refusal(paths, refusal, agora_id)
     except store.RemoteStop as e:
         return _report_refusal(paths, session_writeback.from_stop(e), agora_id)
-    if session_writeback.is_noop(target.header, exported, updates, add_tags):
+    with stage_timing.stage("digest"):
+        noop = session_writeback.is_noop(target.header, exported, updates, add_tags)
+    if noop:
         if ulid not in store.outbox_folders(paths):
             store.say_out(agora_id)
             return 0
         return _emit((agora_id, _uploaded(paths, ulid)))     # what waits for the uploader goes up now
-    body = reading_of(agent, exported)
+    with stage_timing.stage("export"):
+        body = reading_of(agent, exported)
     plan = None
     if increment is not None and increment.cursor is not None:
         plan = {"append_from": increment.append_from, "seal_upto": increment.seal_upto,
@@ -986,7 +995,9 @@ def _import_into_session(args, paths: store.Paths, agent: Agent, ids: list[str],
             hdr = latest[0]                 # the newest header, read under the lock (#684 C-12)
             _apply_writeback_fields(hdr, agent, exported, body)
             hdr = h.apply_user_overlay(hdr, updates, add_tags=add_tags)
-            store.record_raw_written(paths, ulid, agent.name, exported.session_id, exported.raw_digest())
+            with stage_timing.stage("digest"):
+                raw_digest = exported.raw_digest()
+            store.record_raw_written(paths, ulid, agent.name, exported.session_id, raw_digest)
             saved = _save(paths, hdr, body, exported.raw_source(), update=True, kind="continue",
                           plan=plan, upload=False, base=checked.base)
     except cas_edit.EditLockTimeout:
@@ -1023,24 +1034,26 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
     # An agent that can say where its new bytes start (claude) exports with the cursor of the
     # session an update would go to; the first import has none and is cut whole, already in
     # segments (design B.8, tasks 3.16). The rest export as before.
-    exporter = getattr(agent, "export_increment", None)
-    if exporter is not None:
-        probe = [] if as_new else candidates(external_id)
-        cursor = store.read_cursor(paths, probe[0]) if probe else None
-        increment = exporter(external_id, None, cursor)
-        exported = increment.exported
-    else:
-        increment = None
-        exported = agent.export(external_id)
-    if exported.message_count <= 0:
-        raise InputError(f"{external_id} 沒有任何訊息，不匯入")
-    body = reading_of(agent, exported)
+    with stage_timing.stage("export"):
+        exporter = getattr(agent, "export_increment", None)
+        if exporter is not None:
+            probe = [] if as_new else candidates(external_id)
+            cursor = store.read_cursor(paths, probe[0]) if probe else None
+            increment = exporter(external_id, None, cursor)
+            exported = increment.exported
+        else:
+            increment = None
+            exported = agent.export(external_id)
+        if exported.message_count <= 0:
+            raise InputError(f"{external_id} 沒有任何訊息，不匯入")
+        body = reading_of(agent, exported)
     existing = [] if as_new else candidates(exported.session_id)
     plan = None
     if increment is not None and increment.cursor is not None:
         plan = {"append_from": increment.append_from, "seal_upto": increment.seal_upto,
                 "cursor": increment.cursor, "cursor_ulid": existing[0] if existing else None}
-    new_md5 = exported.raw_digest()
+    with stage_timing.stage("digest"):
+        new_md5 = exported.raw_digest()
     raw_src = exported.raw_source()
     conflict_fork = False
     if existing:
@@ -1073,7 +1086,9 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                 f"agora:{target_ulid}；不會原地更新它，也不會分支。要重新匯入成新的 Session 請用 "
                 f"agora import … --as-new；舊的留著（閱讀版可讀）或自己 delete")
         unchanged = (h.agora_of(old).get("raw") or {}).get("md5") == new_md5
-        if session_writeback.is_noop(old, exported, updates, add_tags):
+        with stage_timing.stage("digest"):
+            noop = session_writeback.is_noop(old, exported, updates, add_tags)
+        if noop:
             print(f"agora:{target_ulid}")
             return 0
         if unchanged or not _branched(index, target_ulid):
@@ -1083,25 +1098,27 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
             # so the old raw is only fetched when something actually changed (L-4).
             # The new export already carried its turns, so the reading version needs
             # no second parse (impl-mem B1b-2).
-            new_content = content_turn_count(turns_of(agent, exported))
-            if not unchanged:
-                try:
-                    old_raw = store.fetch_raw(paths, store.Drive(paths, deadline=_remote_deadline()), target_ulid, old)
-                    old_content = content_turn_count(agent.turns(old_raw))
-                except store.RemoteStop as e:
-                    raise e.tag("presync", f"agora:{target_ulid}")     # C-59: not "unreadable, update anyway"
-                except (store.StoreError, AgentError):
-                    print(f"[agora] 舊 raw 讀不到，沒做「變少不覆蓋」比對就更新：{target_ulid}",
-                          file=sys.stderr)
-                    old_content = new_content  # fail-open, but said out loud (review L-3)
-                if new_content < old_content:
-                    raise InputError(
-                        f"{external_id} 重新匯入的內容比原本少（原本 {old_content} 則有內容的對話，"
-                        f"新的 {new_content} 則），不覆蓋原本的版本。要接續請改用跨 agent 接續"
-                        f"（例如 `agora continue session agora:{target_ulid} --agent claude`），"
-                        f"或先對這個 Session 做一次非 fork 的接續（`agora continue session agora:{target_ulid}"
-                        " --agent opencode`，接續後會分支）再重新匯入，依分支規則另存成新的 Session。"
-                        "（接續中要有至少一則新對話：沒有新內容就不會留下子版本，再重新匯入仍被拒。）")
+            with stage_timing.stage("compare"):
+                new_content = content_turn_count(turns_of(agent, exported))
+                if not unchanged:
+                    try:
+                        with stage_timing.stage("drive_raw"):
+                            old_raw = store.fetch_raw(paths, store.Drive(paths, deadline=_remote_deadline()), target_ulid, old)
+                        old_content = content_turn_count(agent.turns(old_raw))
+                    except store.RemoteStop as e:
+                        raise e.tag("presync", f"agora:{target_ulid}")     # C-59: not "unreadable, update anyway"
+                    except (store.StoreError, AgentError):
+                        print(f"[agora] 舊 raw 讀不到，沒做「變少不覆蓋」比對就更新：{target_ulid}",
+                              file=sys.stderr)
+                        old_content = new_content  # fail-open, but said out loud (review L-3)
+            if not unchanged and new_content < old_content:
+                raise InputError(
+                    f"{external_id} 重新匯入的內容比原本少（原本 {old_content} 則有內容的對話，"
+                    f"新的 {new_content} 則），不覆蓋原本的版本。要接續請改用跨 agent 接續"
+                    f"（例如 `agora continue session agora:{target_ulid} --agent claude`），"
+                    f"或先對這個 Session 做一次非 fork 的接續（`agora continue session agora:{target_ulid}"
+                    " --agent opencode`，接續後會分支）再重新匯入，依分支規則另存成新的 Session。"
+                    "（接續中要有至少一則新對話：沒有新內容就不會留下子版本，再重新匯入仍被拒。）")
             # #946: the write itself is under the session's lock, as `edit` and the write-back are. The
             # newest header is read again there: an edit that landed while the old raw was fetched
             # stays (its tags are the ones the overlay goes over), and a version whose raw changed
@@ -4659,18 +4676,19 @@ def _main(argv: list[str] | None = None) -> int:
               "確認 AGORA_STATE_DIR 指到對的地方）", file=sys.stderr)
         return EXIT_ERROR
     try:
-        with _held_stderr(held, cas), _upload_deadline_of(args), _read_intent_of(args, paths):
+        with stage_timing.reporting(args.action == "import"), _held_stderr(held, cas), _upload_deadline_of(args), _read_intent_of(args, paths):
             # #608 C-19: a continue of exactly one Session names that record, so its refusal can
             # say why it is unsaved. Anything else passes no name (the same finish as before).
             report = _ulid_of(args.ids[0].rstrip(",")) if args.action in ("continue", "fork") and len(args.ids) == 1 else None
             # #608 C-1 / C-13: the opening continue takes only its own record. Without --agent it is
             # refused anyway, so it keeps the finish of every record (only=None).
             only = report if report is not None and args.agent else None
-            args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync or args.session is not None,
-                                                  only=only, report=report,
-                                                  **({"keep_tmp": True} if args.session is not None else {}),
-                                                  **_kw(deadline=args.deadline),
-                                                  **({"strict_deadline": True} if args.action == "push" else {}))
+            with stage_timing.stage("recover"):
+                args.unsaved_reason = recover_pending(paths, notice_only=args.no_sync or args.session is not None,
+                                                      only=only, report=report,
+                                                      **({"keep_tmp": True} if args.session is not None else {}),
+                                                      **_kw(deadline=args.deadline),
+                                                      **({"strict_deadline": True} if args.action == "push" else {}))
             if args.action == "push" and args.deadline.expired():
                 raise store._deadline_error(args.deadline, "復原")
             for line in store.take_notices(paths):
