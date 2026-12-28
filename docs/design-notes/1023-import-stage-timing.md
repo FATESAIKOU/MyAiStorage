@@ -2,7 +2,7 @@
 
 - 工單：#1023；依據 MyLinuxPool#3366（量測結果在該單最後三則留言）
 - 基準：`78db3924`（§4～§6 的 PR2：`acdbcc03`）；sidecar 讀碼基準：MyLinuxPool `981b03b0b`（下稱 `agora_store.py`、`diag_tail.py`、`subproc.py`）
-- 狀態：PR1 已實作、合併；**PR2 設計定稿，未實作**（改案：不建索引，J-4 PM 已同意）；PR2 設計第 1 次退回後已修（§4.2）。作者 anthropic/claude-sonnet-5-6（架構師，需非作者審查）
+- 狀態：PR1 已實作、合併；**PR2 設計定稿，未實作**（改案：不建索引，J-4 PM 已同意）；PR2 設計退回兩次後已修（§4.2）。作者 anthropic/claude-sonnet-5-6（架構師，需非作者審查）
 - 分兩個 PR：PR1 只做計時；PR2 讓 `by_source`／`sources` 不讀 `body`（§4）。FTS 依 ulid 刪除的全掃不在本單（#1027）
 
 ## 0. 判斷點
@@ -115,9 +115,10 @@ MyLinuxPool#3366：`index.sqlite` 約 2.7 GB、WAL 約 192 MB；容器 `memory.m
 `src/agora/store.py`，只動 `Index`。公開簽名與回傳型別不變，沒有新的模組邊（依賴方向照舊）；SOLID：「一列的來源是什麼」收在一處（SRP），沒有新型別或抽象，OCP／LSP／ISP／DIP 不受影響。
 
 - 一個私有產生器讀 `SELECT ulid, CAST(header AS BLOB) FROM sessions WHERE ulid NOT IN (SELECT ulid FROM cloud_missing)`（不加 `ORDER BY`，照表的順序讀），每列回 `(ulid, agent, source_id)`：
-  - **以 header 為準**：`h.upgrade(json.loads(...))` 後取 `agora.source`。
+  - **以 header 為準**：`header` 嚴格 `decode("utf-8")` 成字串後才 `json.loads`（直接餵 bytes 會自動認 UTF-16／32 與 BOM；帶 BOM 因此算讀不出）；頂層是物件才 `h.upgrade`，再取 `agora.source`。缺 `agora` 或缺 `source`＝沒有來源。
   - **值**：字串照用（含空字串）；整數轉字串；其他型別（`null`、布林、浮點、`NaN`、清單、物件）與缺欄一律是 `None`，不用 `str()` 硬轉（`bool` 是 `int` 的子類，要先排除）。
-  - **讀不出的列**（`header` 不是 JSON 物件：`NULL`、非 UTF-8、壞 JSON、頂層不是物件；或 `agora`／`agora.source` 存在但不是物件）：只對這一列 `SELECT agent, source_id FROM sessions WHERE ulid=?`，欄位值原樣用，等於現行行為；不印訊息、不拋錯。`CAST(... AS BLOB)` 是為了讓非 UTF-8 的列在逐列解析時才失敗，否則整個查詢拋 `OperationalError`。
+  - **讀不出的列**：`header` 是 `NULL`、解碼或解析失敗、頂層不是物件，或 `agora`／`agora.source` **存在但不是物件**（含 `null`、空清單、空字串）。只對這一列 `SELECT agent, source_id FROM sessions WHERE ulid=?`，欄位值原樣用，等於現行行為；不印訊息、不拋錯。`CAST(... AS BLOB)` 讓非 UTF-8 的列在逐列解碼時才失敗，否則整個查詢拋 `OperationalError`。
+  - **接哪些錯**：只包住單列的解碼、解析與形狀檢查，接 `(ValueError, RecursionError)`（`ValueError` 涵蓋 `UnicodeDecodeError`、`JSONDecodeError`、過長整數）；`NULL` 與形狀用明確判斷，不靠例外。SQLite 的錯誤（含退路查詢的）不接。
 - `by_source(agent, source_id)`：參數是呼叫端實際傳的字串（`agent.name`、命令列或 adapter 給的 id），任一是 `None` 回 `[]`，其他型別不支援；過濾該產生器，ULID 新到舊。`by_source` 階段照舊包住整個讀取。
 - `sources()`：同一個產生器分組，任一值是 `None` 的列不分組，每組 ULID 新到舊（`tui.py` 取第一個）。兩者共用一份讀法，結果才不會分岔。
 - `h.upgrade` 是必要的：舊形狀的 header 把 `source` 放在頂層（`header()`、`children()` 已經這樣讀）。
@@ -127,9 +128,9 @@ MyLinuxPool#3366：`index.sqlite` 約 2.7 GB、WAL 約 192 MB；容器 `memory.m
 **欄位與 header 會不會不一致**（查 git 歷史）：
 
 - 第一版（`a819a7e3`）欄位取 header 頂層 `source`；`0fddb0b5`／`195827da` 起讀檔時 `upgrade`、欄位取 `agora_of(header)`。兩者都早於 `INDEX_VERSION = 2`（`b7722918`），版本不符的庫會丟掉重建。
-- 版本 2 的寫入端，欄位與 `header` 出自同一個物件、同一句 `INSERT`；呼叫端都經 `split_document`（已升級）；src 歷史上沒有 `UPDATE sessions`。
-- 所以「欄位有、header 沒有」與「兩邊不同」**不會由 agora 的寫入產生**（只可能是外部改寫）。就算第一天的舊程式寫過版本 2 的庫（舊形狀 header＋頂層 `source` 算出的欄位），`upgrade` 後兩邊也相同。
-- 「header 有、欄位 `NULL`」（舊形狀未升級就寫入）同樣不該由版本 2 的寫入端產生；若有，新版查得到、現行查不到。**這是有意的修正。**
+- 版本 2 的寫入端，欄位與 `header` 出自同一個物件、同一句 `INSERT`；src 歷史上沒有 `UPDATE sessions`；現行產品路徑（`put` 的各呼叫端，與經 `record_pushed` 走 `_record_once` 的那一條）傳入的 header 都先經 `split_document` 升級。`put`、`record_pushed` 本身也收未升級的 dict，介面不保證這件事。
+- 所以在**正常產品路徑、受支援的型別（字串、整數）**下，查不到「欄位有、header 沒有」或兩邊不同的成因；這是查現行呼叫端與上面幾個 commit 的結果，不涵蓋外部改寫或任意呼叫端。第一天的舊程式若寫過版本 2 的庫（舊形狀 header＋頂層 `source` 算出的欄位），`upgrade` 後兩邊相同。
+- 「header 有、欄位 `NULL`」（舊形狀未升級就寫入）在上述路徑不會產生；若有這種列，新版查得到、現行查不到。**這是有意的修正。**
 - 同樣有意的差異：布林、浮點的 `session_id` 現行靠 `TEXT` 欄轉型查得到（`True` 是 `'1'`），新版當成沒有來源。實際寫入端只寫字串。
 
 ### 4.3 工單要答的三點
@@ -166,7 +167,7 @@ MyLinuxPool#3366：`index.sqlite` 約 2.7 GB、WAL 約 192 MB；容器 `memory.m
 | C-1023-12（PR2） | `by_source`、`sources` 對 `sessions` 只讀 `ulid`、`header` 兩欄；**例外**：讀不出的列才多讀該列的 `agent`、`source_id` | T-12：兩個呼叫**分開**斷言，各用新的 `Index`（新連線），建好之後才 `set_authorizer`、`finally` 裡關掉；資料沒有壞列；只收 `sessions` 的 `SQLITE_READ`（`cloud_missing` 不算），集合等於 `{ulid, header}`（換回舊查詢、多選 `body`，各自轉紅） |
 | C-1023-13（PR2） | 字串與整數的 `session_id` 結果與現行 SQL 相同：新到舊、不含 `cloud_missing`、空字串是一個值、缺值不屬任何組、參數 `None` 回 `[]`。有意的差異只有 §4.2 兩項（舊形狀 `NULL` 欄查得到；其他型別當沒有來源）。`sources()` 每組新到舊 | T-13：一張表格。資料經 `put` 寫入（字串、空字串、`None`、無 `source`、整數、同 id 不同 agent、同鍵多筆、`cloud_missing`），期望值用**測試裡照抄的現行 SQL** 查同一個庫；布林、浮點、`NaN` 另斷言不在任何組，且查 `'True'`、`'1'`、`'nan'` 不誤認；手插歷史列：舊形狀欄位相同、舊形狀欄位 `NULL`。插入順序用 ULID 遞增；`by_source` 與 `sources()` 都比明確的期望清單，不只互比（拿掉 `upgrade`、改用 `str()`、不轉整數、不排序、拿掉 `cloud_missing` 條件，各有一例紅） |
 | C-1023-14（PR2） | 開既有庫不改它、不重建；新庫與既有庫查詢結果相同 | T-14：既有庫不經 `Index` 建：`sessions`、`fts`、`cloud_missing` 三表照現行 DDL、`journal_mode=WAL`、`user_version=INDEX_VERSION`、資料非空。開庫前後比 `sqlite_master`、版本、所有列，查詢結果對，且 `rebuild_from_mirror` 沒被呼叫；新庫＝`Index(paths)` 後 `put` 同樣內容（加索引或升版本） |
-| C-1023-15（PR2） | 一列讀不出的 header 不讓 `by_source`、`sources` 失敗，該列照欄位值判斷；其他列不受影響 | T-15：表格：`NULL`、壞 JSON、頂層不是物件、非 UTF-8、`source` 不是物件；各驗「欄位有值查得到」「無關的目標照常」「在 `cloud_missing` 就不回」（拿掉退路、拿掉 `CAST`，各轉紅） |
+| C-1023-15（PR2） | 一列讀不出的 header 不讓 `by_source`、`sources` 失敗，該列照欄位值判斷；退路查詢只對讀不出的列執行 | T-15：表格：`NULL`、壞 JSON、頂層不是物件、非 UTF-8（UTF-16 編碼的合法 header，其來源**與欄位值不同**）、`agora` 不是物件、`source` 不是物件、過長整數；各驗「照欄位值查得到」「無關的目標照常」「在 `cloud_missing` 就不回」。另一例：一個壞列加多個正常列，用 `set_trace_callback` 記下退路查詢，只出現壞列的主鍵。深層巢狀不測（拿掉退路、拿掉 `CAST`、直接 `json.loads(bytes)`、對每列都走退路，各轉紅） |
 
 ## 6. PR 切分
 
@@ -190,6 +191,7 @@ MyLinuxPool#3366：`index.sqlite` 約 2.7 GB、WAL 約 192 MB；容器 `memory.m
 - L-5：agent 用 shell 跑 `agora import` 時（非 tty），每個 id 約多二三十行進它的 context。
 - L-6：PR2 只量了讀進的位元組與暖快取耗時、假資料；查詢仍隨筆數與 header 大小線性成長。
 - L-9：讀不出的列只在 `by_source`、`sources` 有退路。`children`、`search`、`header()` 照舊會拋錯，而更新既有 session 的匯入在內容有變時會呼叫 `children`（`cli._branched`）：壞列今天就擋得住這種匯入，本單不改。
+- L-10：退路只處理 `header` 讀不出。欄位本身也無法解碼、或其他 SQLite 錯誤屬於資料庫損壞，照現行方式拋出。
 - L-7：一次多個 id 時，前面 id 的錯誤訊息後面會接著別的 id 的計時行，可能不在 sidecar 的 500／8192 字尾端內（sidecar 不這樣呼叫）。
 - L-8：`recover` 先印的警告一般會被擠出 500 字尾端（§3）；完整 stderr 仍有。
 
@@ -201,4 +203,4 @@ MyLinuxPool#3366：`index.sqlite` 約 2.7 GB、WAL 約 192 MB；容器 `memory.m
 
 - J-4（PR2）：同意改案「不建索引、讀 `header`」，連同 `sources()` 一起改。
 - J-5：同意 FTS 依 ulid 刪除的全掃另開單（§4.4），單號 #1027。
-- 審查裁定：值只承諾字串與整數；以 header 為準、舊形狀是有意修正；讀不出的列退回欄位。
+- 審查裁定：值只承諾字串與整數；嚴格 UTF-8 解碼、只接 `ValueError`／`RecursionError`；以 header 為準、舊形狀是有意修正；讀不出的列退回欄位。
