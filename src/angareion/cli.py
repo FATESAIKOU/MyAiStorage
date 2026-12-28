@@ -20,6 +20,7 @@ from angareion.backend import (
     ChannelNotFoundError,
     Entity,
     EntityResolver,
+    RateLimitError,
     Target,
     parse_backend_time,
 )
@@ -41,7 +42,16 @@ from angareion.config import (
     resolve_identity,
     IDENTITY_ENV,
 )
-from angareion.github import HttpTransport, GitHubIssuesBackend
+from angareion.github import HttpTransport, GitHubIssuesBackend, UncertainPostError
+from angareion.images import (
+    PLACEHOLDER_ASSET_URL,
+    ImageSendError,
+    append_image_lines,
+    has_unclosed_fence,
+    load_images,
+    upload_images,
+    verify_private_repo,
+)
 from angareion.messages import (
     DEFAULT_DATATYPE,
     Message,
@@ -68,6 +78,8 @@ EXIT_OK = 0
 EXIT_USAGE = 1
 EXIT_BACKEND = 2
 EXIT_TIMEOUT = 3
+EXIT_REPO_ACCESS = 5
+EXIT_UNCERTAIN = 6
 # #759: a reading command (`read`, `wait`) without an explicit ANGAREION_IDENTITY. Nothing was
 # read and no cursor file was touched. Same number in `aicomm` (exit_codes.EXIT_NO_IDENTITY).
 EXIT_NO_IDENTITY = 8
@@ -272,6 +284,11 @@ def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: st
             mentions=[parse_address(name, field_name="--mention") for name in args.mention or []],
             in_reply_to=args.in_reply_to,
         )
+        if args.image:
+            images = load_images(args.image)
+            if has_unclosed_fence(body):
+                raise MessageValidationError("本文結尾在未閉合的 code fence 內，無法附上圖片")
+            message.content = append_image_lines(body, [PLACEHOLDER_ASSET_URL] * len(images))
         # Validate everything before touching the backend: a bad message sends nothing.
         serialize_message(message)  # validates, then reads it back: one that cannot be read is refused here
     except MessageValidationError as e:
@@ -279,7 +296,37 @@ def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: st
         return EXIT_USAGE
 
     app.store.ensure_fresh()
-    message_id = app.send(args.channel, message)
+    if not args.image:
+        message_id = app.send(args.channel, message)
+        sys.stdout.write(f"{message_id}\n")
+        return EXIT_OK
+
+    entity = app.store.entity_for(args.channel)
+    if not isinstance(app.backend, GitHubIssuesBackend):
+        raise ImageSendError("只有 GitHub 後端支援 --image", exit_code=EXIT_BACKEND)
+    repo_id = verify_private_repo(app.backend.transport, app.backend.base_url, entity.repo, token)
+    urls = upload_images(app.backend.transport, repo_id, images, token)
+    uploaded = len(urls)
+    message.content = append_image_lines(body, urls)
+    try:
+        message_id = app.write(entity, message, expected_repo=entity.repo)
+    except UncertainPostError as e:
+        raise ImageSendError(
+            f"貼留言結果不確定（{mask_token(str(e), token)}）；請勿自動重送，請先用 angareion log 確認（已上傳 {uploaded} 張）",
+            exit_code=EXIT_UNCERTAIN,
+        ) from e
+    except BackendError as e:
+        err_text = mask_token(str(e), token)
+        perm_note = (
+            "（權限問題）"
+            if not isinstance(e, RateLimitError)
+            and any(code in err_text for code in ("HTTP 401", "HTTP 403", "HTTP 404"))
+            else ""
+        )
+        raise ImageSendError(
+            f"貼留言失敗{perm_note}: {err_text}（已上傳 {uploaded} 張）",
+            exit_code=EXIT_BACKEND,
+        ) from e
     sys.stdout.write(f"{message_id}\n")
     return EXIT_OK
 
@@ -622,6 +669,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Attach a file inline (repeatable).")
     p_send.add_argument("--ref", action="append", default=[], metavar="NAME=LOCATOR",
                         help="Attach a reference or link (repeatable).")
+    p_send.add_argument("--image", action="append", default=[], metavar="PATH",
+                        help="Upload a PNG/JPEG image (<=10 MiB, up to 8, repeatable; GitHub backend only). "
+                             "Check no personal data/keys/host info before sending; uploaded images cannot be deleted "
+                             "and photos may contain EXIF location metadata.")
     p_send.add_argument("--body", metavar="TEXT",
                         help="Message text; '-' reads the text on stdin. Required.")
 
@@ -904,6 +955,9 @@ def main(
     except (ChannelConfigError, RegistryError) as e:
         sys.stderr.write(f"Error: {mask_token(str(e), token)}\n")
         return EXIT_BACKEND
+    except ImageSendError as e:
+        sys.stderr.write(f"Error: {mask_token(str(e), token)}\n")
+        return e.exit_code
     except BackendError as e:
         sys.stderr.write(f"Error: {mask_token(str(e), token)}\n")
         return EXIT_BACKEND

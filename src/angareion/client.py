@@ -92,11 +92,11 @@ class Angareion:
             for validator in validators.get(key, ()):
                 self.read_validators.put(validator.key, validator.record)
 
-    def write(self, entity: Entity, message: Message) -> str:
+    def write(self, entity: Entity, message: Message, *, expected_repo: str | None = None) -> str:
         """Post one message to the page the channel's state calls for (design 542 §1.3); `send` and `decision` use it."""
         if self.writer is None:
             return self.backend.send(entity, message)
-        return self.writer.write(entity, message)
+        return self.writer.write(entity, message, expected_repo=expected_repo)
 
     def send(self, channel: str, message: Message) -> str:
         return self.write(self.store.entity_for(channel), message)
