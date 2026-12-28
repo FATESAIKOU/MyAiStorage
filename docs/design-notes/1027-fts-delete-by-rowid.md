@@ -1,6 +1,6 @@
 # #1027 FTS 刪除改依 rowid
 
-狀態：設計，已核准（非作者審查「可以」：myaistorage-rev-w1-12）。作者：myaistorage-arch-w1-33。基準：main `80f192f3`。
+狀態：已實作（設計已核准，非作者審查「可以」：myaistorage-rev-w1-12）。作者：myaistorage-arch-w1-33。基準：main `80f192f3`。
 
 ## 1. 問題
 
