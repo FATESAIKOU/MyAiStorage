@@ -209,7 +209,7 @@ class PageWriter:
         self._now = now
         self._sleeper = sleeper
 
-    def write(self, entity: Entity, message: Message) -> str:
+    def write(self, entity: Entity, message: Message, *, expected_repo: str | None = None) -> str:
         """Send `message` to the page the channel's state calls for; return the message id (design 542 §1.3, W table)."""
         if not isinstance(self._backend, PageBackend):
             return self._backend.send(entity, message)
@@ -265,6 +265,8 @@ class PageWriter:
             if prior.kind == MISMATCH and not refreshed:
                 refreshed = True
                 e = self._refresh(e.channel)
+                if expected_repo is not None and e.repo != expected_repo:
+                    raise BackendError(f"Channel '{e.channel}' moved to a different repo after refresh")
                 restarts = _restart(e.channel, restarts)
                 continue
             if n is not None and n >= PAGE_COMMENT_LIMIT:

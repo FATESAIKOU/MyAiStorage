@@ -65,7 +65,12 @@ __all__ = [
     "HttpResponse",
     "HttpTransport",
     "USER_AGENT",
+    "UncertainPostError",
 ]
+
+
+class UncertainPostError(BackendError):
+    """A comment POST failed with a transport error or 5xx; delivery is uncertain."""
 
 
 _REPO_IN_URL = re.compile(r"repos/([^/?]+/[^/?]+)/")
@@ -253,6 +258,7 @@ class GitHubIssuesBackend:
         *,
         timeout: float | None = None,
         allow_refusal: bool = False,
+        uncertain: bool = False,
     ) -> HttpResponse:
         """One request. A 403/429 that is a rate limit raises RateLimitError; another 403 raises
         BackendError, unless `allow_refusal` hands it back (POST comments decide that case, design 542 §4)."""
@@ -268,7 +274,8 @@ class GitHubIssuesBackend:
         try:
             resp = self.transport.request(method, url, headers=req_headers, body=body_bytes, timeout=timeout)
         except Exception as e:
-            raise BackendError(f"HTTP request failed: {self._mask(str(e))}") from e
+            err_cls = UncertainPostError if uncertain else BackendError
+            raise err_cls(f"HTTP request failed: {self._mask(str(e))}") from e
 
         if resp.status == 401:
             raise AuthenticationError("Invalid or missing GitHub token (HTTP 401)")
@@ -386,11 +393,14 @@ class GitHubIssuesBackend:
             headers=self._headers(),
             data={"body": serialize_message(message)},
             allow_refusal=True,
+            uncertain=True,
         )
         if resp.status in (200, 201):
             return message.id
         if resp.status in (403, 422):
             raise self._refused_send(entity, resp, url)
+        if 500 <= resp.status < 600:
+            raise UncertainPostError(f"Failed to send to channel '{entity.channel}': HTTP {resp.status}")
         raise BackendError(f"Failed to send to channel '{entity.channel}': HTTP {resp.status}")
 
     def _refused_send(self, entity: Entity, resp: HttpResponse, url: str) -> BackendError:

@@ -166,7 +166,7 @@ def test_send_without_to_builds_a_broadcast_message():
             sent["message"] = message
             return message.id
 
-    args = argparse.Namespace(channel="general", to=None, urgency=5, body="all hands", attach=[], ref=[], mention=[], in_reply_to=None)
+    args = argparse.Namespace(channel="general", to=None, urgency=5, body="all hands", attach=[], ref=[], mention=[], in_reply_to=None, image=[])
     config = argparse.Namespace(identity=PM)
 
     assert cmd_send(args, config, RecordingApp(), token="") == 0
