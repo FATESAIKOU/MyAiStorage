@@ -594,7 +594,9 @@ def status_lines(ix):
     assert code == 0
     lines = out.splitlines()
     assert [ln.split(":")[0] for ln in lines[1:7]] == STATUS_HEAD           # the old lines, in the old order
-    return lines[7:]
+    assert any(line.startswith("last_success ") for line in lines[9:])
+    assert lines[-1].startswith("freshness: ")
+    return lines[7:9]
 
 
 def test_c16_status_says_what_the_index_covers(world, ix, rule):

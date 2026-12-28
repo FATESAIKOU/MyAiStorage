@@ -1,7 +1,7 @@
 """The only door to agora: read-only subprocess calls to its command line (C-12, C-13).
 
-Two calls exist and nothing else: the listing (`search session --json --fingerprint
---no-sync`, never `--strict`, never without `--no-sync`) and `show session <id> --local-only`
+Two listing forms exist: `search session --json [--fingerprint] --no-sync`
+(never `--strict`, never without `--no-sync`) and `show session <id> --local-only`
 (#859: reads the local mirror, never syncs). Neither reaches the network. `_run` refuses any
 other argv before a child starts. A failure of either is `Unavailable`; the caller decides
 what that means.
@@ -22,6 +22,7 @@ import yaml
 
 AGORA_CMD_ENV = "MEMRECALL_AGORA_CMD"
 LIST_ARGS = ("search", "session", "--json", "--fingerprint", "--no-sync")
+LIST_PLAIN_ARGS = ("search", "session", "--json", "--no-sync")
 TIMEOUT_S = 120
 CREDSCAN_CMD_ENV = "MEMRECALL_CREDSCAN_CMD"
 _REV = re.compile(r"^[0-9a-f]{12}$")
@@ -81,8 +82,8 @@ def _split_cmd(text: str) -> list[str]:
 
 
 def _is_allowed(args: tuple[str, ...]) -> bool:
-    """C-859-3: exactly the listing, or `show session <id> --local-only` with a real id."""
-    if args == LIST_ARGS:
+    """C-859-3: only the allowed listings or `show session <id> --local-only` with a real id."""
+    if args in (LIST_ARGS, LIST_PLAIN_ARGS):
         return True
     return (len(args) == 4 and args[:2] == ("show", "session") and args[3] == "--local-only"
             and bool(args[2]) and not args[2].startswith("-"))
@@ -95,12 +96,15 @@ class AgoraCli:
         self.cmd = list(cmd)
         self.timeout = timeout
 
-    def _run(self, args: Sequence[str]) -> str:
+    def _run(self, args: Sequence[str], *, timeout: float | None = None) -> str:
         args = tuple(args)
         if not _is_allowed(args):
             raise ValueError(f"memrecall only sends the listing and `show --local-only`: {list(args)!r}")
+        effective = self.timeout if timeout is None else timeout
+        if effective <= 0:
+            raise Unavailable("agora timeout budget exhausted")
         try:
-            proc = subprocess.run([*self.cmd, *args], capture_output=True, timeout=self.timeout)
+            proc = subprocess.run([*self.cmd, *args], capture_output=True, timeout=effective)
         except (OSError, subprocess.SubprocessError) as exc:
             raise Unavailable(f"cannot run agora: {type(exc).__name__}") from None
         if proc.returncode != 0:
@@ -110,8 +114,8 @@ class AgoraCli:
         except UnicodeDecodeError:
             raise Unavailable("agora output is not UTF-8") from None
 
-    def list_sessions(self) -> list[dict]:
-        out = self._run(LIST_ARGS)
+    def list_sessions(self, *, fingerprint: bool = True, timeout: float | None = None) -> list[dict]:
+        out = self._run(LIST_ARGS if fingerprint else LIST_PLAIN_ARGS, timeout=timeout)
         try:
             rows = json.loads(out)
         except ValueError:
@@ -121,7 +125,7 @@ class AgoraCli:
             raise Unavailable("agora search output is not a list of sessions")
         return rows
 
-    def show_session(self, agora_id: str) -> tuple[dict, str]:
+    def show_session(self, agora_id: str, *, timeout: float | None = None) -> tuple[dict, str]:
         """(header, body) of one session; body as plain `show` prints it (line ends already LF).
 
         `--local-only` keeps the stored CR, so CRLF and lone CR are turned into LF here (C-859-4).
@@ -129,7 +133,7 @@ class AgoraCli:
         if not agora_id or agora_id.startswith("-"):   # the guard in `_run` would raise ValueError
             raise ShowFailed(f"listing gave an id that cannot be shown: {agora_id!r}")
         try:
-            text = self._run(("show", "session", agora_id, "--local-only"))
+            text = self._run(("show", "session", agora_id, "--local-only"), timeout=timeout)
             head, body = split_document(text)
             header = yaml.safe_load(head)
         except ShowFailed:

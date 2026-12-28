@@ -97,7 +97,6 @@ BAD_ARGV = [
     ("show", "--local-only"),
     ("search", "session", "--json", "--fingerprint"),               # no --no-sync
     ("search", "session", "--json", "--fingerprint", "--no-sync", "--strict"),
-    ("search", "session", "--json", "--no-sync"),
     ("capabilities", "--json"),
     ("edit", "session", "agora:x"),
     ("show", "session", "agora:x", "--local-only", ""),
@@ -106,7 +105,7 @@ BAD_ARGV = [
 
 @pytest.mark.parametrize("argv", BAD_ARGV, ids=[" ".join(a) or "empty" for a in BAD_ARGV])
 def test_c859_3_agora_cli_accepts_only_the_two_shapes(world, argv):
-    """Anything but LIST_ARGS or `show session <id> --local-only` is refused before a child starts."""
+    """Anything but the allowed listings or `show session <id> --local-only` is refused before a child starts."""
     with pytest.raises(ValueError):
         world.cli._run(argv)
     assert world.calls() == []

@@ -1,6 +1,7 @@
 import _guard
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +13,8 @@ from _memrecall_world import ULID_A, ULID_B, ULID_C, world  # noqa: F401
 def test_c22_limit_resume_and_list_order(world, monkeypatch, capsys):
     monkeypatch.setenv('MEMRECALL_MAX_SHOW_PER_RUN', '1')
     monkeypatch.setenv('MEMRECALL_STATE_DIR', str(world.state))
+    monkeypatch.setenv('MEMRECALL_AGORA_CMD', f'{sys.executable} {world.cli.cmd[1]}')
+    monkeypatch.setattr(cli, 'time', SimpleNamespace(time=lambda: world.now, monotonic=lambda: 0))
     for u in (ULID_C, ULID_A, ULID_B):
         world.put(u, u)
     r = world.run()
@@ -76,7 +79,7 @@ def test_c23_new_database_has_version(world):
 
 def test_c24_yaml_datetime_is_normalized_recursively(monkeypatch):
     text = "---\nagora:\n  created_at: 2026-01-01T02:00:01+02:00\n  nested: [2026-01-01T00:00:01Z, '2026-01-01T00:00:01Z']\n---\nbody"
-    monkeypatch.setattr(AgoraCli, '_run', lambda self, args: text)
+    monkeypatch.setattr(AgoraCli, '_run', lambda self, args, **kwargs: text)
     header, _ = AgoraCli().show_session('agora:x')
     assert header['agora']['created_at'] == '2026-01-01T00:00:01Z'
     assert header['agora']['nested'] == ['2026-01-01T00:00:01Z'] * 2
@@ -129,7 +132,7 @@ def test_c22_one_slot_alternates_between_failed_and_healthy(world, monkeypatch):
 def test_c24_quoted_non_utc_string_is_normalized(monkeypatch):
     text = ("---\nagora:\n  created_at: '2026-01-01T09:00:00+09:00'\n  updated_at: 2026-01-01T09:00:00+09:00\n"
             "  other: '2026-01-01T00:00:00'\ntitle: '2026-01-01T09:00:00+09:00'\n---\nbody")
-    monkeypatch.setattr(AgoraCli, '_run', lambda self, args: text)
+    monkeypatch.setattr(AgoraCli, '_run', lambda self, args, **kwargs: text)
     header, _ = AgoraCli().show_session('agora:x')
     assert header['agora']['created_at'] == header['agora']['updated_at'] == '2026-01-01T00:00:00Z'
     assert header['agora']['other'] == '2026-01-01T00:00:00Z'

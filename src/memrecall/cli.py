@@ -6,10 +6,11 @@ import argparse
 import os
 import sqlite3
 import sys
+import time
 from typing import Sequence
 
 from memrecall import __version__
-from memrecall import indexer, retrieve, scope as scope_mod, store
+from memrecall import indexer, retrieve, scope as scope_mod, status, store
 from memrecall.agora_cli import AgoraCli, Unavailable
 
 EXIT_OK, EXIT_USAGE, EXIT_UNAVAILABLE = 0, 2, 3
@@ -100,6 +101,32 @@ def _dry_run(scope: scope_mod.Scope) -> int:
     return EXIT_OK
 
 
+def _collect_status(snapshot: status.IndexSnapshot, *, budget_s: float = status.STATUS_BUDGET_S) -> status.StatusReport:
+    now = time.time()
+    deadline = time.monotonic() + budget_s
+    rows = None
+    agora = None
+    try:
+        agora = AgoraCli()
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            rows = agora.list_sessions(fingerprint=False, timeout=remaining)
+    except Unavailable:
+        pass
+    plan = status.plan(snapshot, rows, now=now, retention_s=indexer.RETENTION_S)
+    verified = {}
+    for ulid, agora_id in plan.to_verify:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            _, body = agora.show_session(agora_id, timeout=remaining)
+            verified[ulid] = indexer.body_sha256(body)
+        except Unavailable:
+            verified[ulid] = None
+    return status.evaluate(snapshot, plan, verified=verified, now=now)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -135,7 +162,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except store.StateDirError as exc:
         if lock:
             lock.release()
-        print(f"memrecall: {exc}", file=sys.stderr)
+        message = str(exc)
+        if args.cmd == "status" and message.startswith("no index yet"):
+            message = "沒有索引: " + message
+        print(f"memrecall: {message}", file=sys.stderr)
         return EXIT_UNAVAILABLE
     try:
         if args.cmd in ("find", "neighbors"):
@@ -165,20 +195,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK
         try:
             with st.read_txn():
-                c = st.counts()
+                counts = st.counts()
                 last_at, last_ok = st.get_meta("last_run_at"), st.get_meta("last_run_ok")
                 index_scope, index_rule = st.index_scope()
+                nodes, bridges = {}, {}
+                for ulid in st.all_ulids():
+                    node = st.node(ulid)
+                    nodes[ulid] = status.NodeState(node["state"], node["body_sha256"], node["updated_at"])
+                    if node["state"] == "deleted":
+                        bridges[ulid] = status.DeletedBridge(node["deleted_at"], node["created_at"],
+                            frozenset(st.roles_of(ulid)), tuple(st.derive_edges_of(ulid)))
+                snapshot = status.IndexSnapshot(counts, last_at, last_ok, index_scope, index_rule,
+                                                nodes, bridges)
         except sqlite3.Error as exc:
             print(f"memrecall: index unusable: {type(exc).__name__}: rerun memrecall index", file=sys.stderr)
             return EXIT_UNAVAILABLE
-        incomplete = c["unindexed"] > 0
-        blocked = retrieve.blocked_line(c["blocked"], index_scope != "all") + "\n" if c["blocked"] else ""
-        print(f"{store.INDEX_INCOMPLETE if incomplete else store.INDEX_COMPLETE}\n{blocked}"
-              f"nodes: {c['nodes']}\nunindexed_count: {c['unindexed']}\n"
-              f"blocked_count: {c['blocked']}\ndeleted_count: {c['deleted']}\n"
-              f"last_run_at: {last_at or 'never'}\n"
-              f"last_run_ok: {last_ok or 'never'}\n"
-              f"index_scope: {index_scope}\nindex_scope_rule: {index_rule}")
+        report = _collect_status(snapshot)
+        blocked = retrieve.blocked_line(counts["blocked"], index_scope != "all") if counts["blocked"] else None
+        sys.stdout.write(status.render(report, snapshot, blocked_line=blocked))
         return EXIT_OK
     finally:
         st.close()

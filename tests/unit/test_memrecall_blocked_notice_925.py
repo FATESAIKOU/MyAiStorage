@@ -4,6 +4,8 @@ from __future__ import annotations
 import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve().parent.parent)); import _guard  # noqa: E402,F401
 
 import json
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,6 +35,8 @@ NO_HIT = "沒有相關結果（索引可用，查詢沒有命中；這不是記�
 @pytest.fixture
 def q(world, monkeypatch, capsys):
     monkeypatch.setenv("MEMRECALL_STATE_DIR", str(world.state))
+    monkeypatch.setenv("MEMRECALL_AGORA_CMD", f"{sys.executable} {world.cli.cmd[1]}")
+    monkeypatch.setattr(cli, "time", SimpleNamespace(time=lambda: world.now, monotonic=lambda: 0))
 
     def run(*args):
         capsys.readouterr()
@@ -72,7 +76,8 @@ def doc(results: list, **extra) -> str:
 def status_text(world, *, nodes: int, blocked: int, extra: str = "") -> str:
     return (f"索引完整\n{extra}nodes: {nodes}\nunindexed_count: 0\nblocked_count: {blocked}\ndeleted_count: 0\n"
             f"last_run_at: {world.store.get_meta('last_run_at')}\nlast_run_ok: 1\n"
-            "index_scope: all\nindex_scope_rule: -\n")
+            "index_scope: all\nindex_scope_rule: -\n"
+            "last_success all: 1970-01-12T13:46:40Z\nfreshness: 落後 0；只看本機，看不到還沒同步到本機的 session\n")
 
 
 def test_nothing_blocked_every_output_is_byte_for_byte_what_it_was(world, q):
