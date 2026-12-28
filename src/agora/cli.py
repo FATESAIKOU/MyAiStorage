@@ -1782,23 +1782,34 @@ def _claim_rescue_entry(paths: store.Paths, ulid: str) -> str:
     uploader is still mid-rescue, because neither sees the other's work yet.
     Returns "claimed" (`.done-X` is ours now - clean it when done), "busy"
     (`.done-X` already held: someone is mid-rescue, wait and adopt instead),
-    "locked" (`session_write_lock` timed out while `outbox/X` is still present
-    and no `.done-X` exists - caller must keep pending and retry later, not
-    mint or delete `outbox/X`), or "empty" (nothing staged - mint directly).
+    "locked" (the write lock failed with an interrupted swap, or timed out with
+    `outbox/X` present and no `.done-X`: keep pending and retry), or "empty"
+    (nothing staged - mint directly). Finish interrupted swaps under the lock
+    before claiming their newest complete version.
     """
     folder = paths.outbox / ulid
     done = paths.outbox / f".done-{ulid}"
-    if folder.is_dir():
+    tmp = paths.outbox / f".tmp-{ulid}"
+    old = paths.outbox / f".old-{ulid}"
+    if folder.is_dir() or tmp.is_dir():
         try:
             with store.session_write_lock(paths, ulid):
+                try:
+                    store._finish_crashed_swap(paths, ulid, folder, tmp, old)
+                except (store.StoreError, OSError) as e:
+                    raise _VersionUnavailable() from e
                 if folder.is_dir():
                     folder.rename(done)
                     return "claimed"
         except store.EditLockTimeout:
+            if ulid in store._swap_remnants(paths):
+                return "locked"
             if done.exists():
                 return "busy"
             return "locked" if folder.is_dir() else "empty"
         except (store.StoreError, OSError):
+            if ulid in store._swap_remnants(paths):
+                return "locked"
             return "busy"    # lost the race after seeing it - treat as busy
     return "busy" if done.exists() else "empty"
 
@@ -2233,6 +2244,35 @@ def _save_version_conflict(paths: store.Paths, run: "_Run", agent: Agent, export
     return saved, _conflict_note(target_id, new_id)
 
 
+def _carried_fields(header: dict) -> dict:
+    fields = {k: v for k, v in header.items()
+              if k not in h.SYSTEM_KEYS and k not in ("generated", "sources")}
+    if h.agora_of(header).get("relation") == "merge":
+        fields.pop("status", None)
+    return fields
+
+
+def _known_version(run: "_Run", header: dict, doc_md5: str) -> bool:
+    accepted = set(run.continue_state["written"])
+    accepted.add((run.record.get("parent") or {}).get("raw_md5"))
+    parent_md5 = (run.record.get("parent") or {}).get("session_md5")
+    return (session_writeback.version_accepted(header, accepted)
+            or (isinstance(parent_md5, str) and parent_md5 == doc_md5))
+
+
+def _claim_is_known(run: "_Run", done: Path, saved: dict) -> bool:
+    try:
+        document = (done / "session.md").read_bytes()
+        header, _ = h.split_document(document.decode("utf-8"))
+        if not _known_version(run, header, store.hashlib.md5(document).hexdigest()):
+            return False
+        return all(k in saved and json.dumps(v, default=str, sort_keys=True)
+                   == json.dumps(saved[k], default=str, sort_keys=True)
+                   for k, v in _carried_fields(header).items())
+    except (OSError, UnicodeError, h.HeaderError, TypeError, ValueError):
+        return False
+
+
 def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Exported, *,
                    target_id: str, hdr: dict, is_new: bool) -> tuple[tuple[str, bool], str | None]:
     """Put one version of the conversation into the session the resolver chose.
@@ -2300,10 +2340,7 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             # tags, refs, description, verified and any field of their own. Only the system
             # fields and the two regenerated ones stay behind (review M9); a merge's
             # auto-filled `draft` goes the way it goes when a merge is continued (5.4).
-            rescued = {k: v for k, v in hdr.items()
-                       if k not in h.SYSTEM_KEYS and k not in ("generated", "sources")}
-            if h.agora_of(hdr).get("relation") == "merge":
-                rescued.pop("status", None)
+            rescued = _carried_fields(hdr)
             hdr = _auto_header("continue", parents, body, title=record.get("title") or exported.title,
                                exported=exported, agent=agent, parent_headers=[hdr] if hdr else [])
             hdr = {**hdr, **rescued}
@@ -2311,11 +2348,6 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             how = "被別台機器刪掉了" if was_here else "在這台機器上被刪掉了"
             note = (f"[agora] {run.target} 在你接續的時候{how}，"
                     f"這次的對話另存成 {hdr['id']}；原來那個保持被刪掉的狀態")
-            # Only clear the claim we hold: `.done-` may be another rescue's live claim
-            # on the fallback path below, and clearing it would orphan its work.
-            prefixes = ("", ".done-", ".old-", ".tmp-") if own_claim else ("", ".old-", ".tmp-")
-            for prefix in prefixes:
-                shutil.rmtree(paths.outbox / f"{prefix}{old_ulid}", ignore_errors=True)
         # #684 C-10 2 / C-12: the header is read, changed and staged under this session's write
         # lock; the upload happens after it is let go (in `_write_one`). The lock is on the
         # session that is written: the target, or the new id when this call minted one.
@@ -2325,12 +2357,7 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             base = store.BASE_UNSET
             if same_id:
                 hdr, base, doc_md5 = _continue_snapshot(paths, run, lock_ulid, target_id)
-                raw = h.agora_of(hdr).get("raw")
-                accepted = set(run.continue_state["written"])
-                accepted.add((record.get("parent") or {}).get("raw_md5"))
-                parent_md5 = (record.get("parent") or {}).get("session_md5")
-                valid = (session_writeback.version_accepted(hdr, accepted)
-                         or (isinstance(parent_md5, str) and parent_md5 == doc_md5))
+                valid = _known_version(run, hdr, doc_md5)
                 if not valid:
                     raise _VersionConflict(hdr)
             _remember_continue_raw(run, exported.raw_digest())
@@ -2349,6 +2376,14 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
             store.record_raw_written(paths, _ulid_of(hdr["id"]), agent.name, exported.session_id, exported.raw_digest())
             saved = _save(paths, hdr, body, raw_src, update=same_id, kind="continue",
                           plan=_plan_of(run, exported), upload=False, base=base)
+        if own_claim and not same_id:
+            try:
+                with store.session_write_lock(paths, old_ulid):
+                    done = paths.outbox / f".done-{old_ulid}"
+                    if _claim_is_known(run, done, hdr):
+                        shutil.rmtree(done)
+            except (store.StoreError, OSError):
+                pass
     except _VersionConflict as conflict:
         return _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
     except (FileNotFoundError, h.HeaderError) as e:

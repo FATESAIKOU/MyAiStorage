@@ -410,10 +410,8 @@ def test_t6_delete_clears_the_leftovers_and_nothing_comes_back(drive, tmp_path, 
     assert not (sessions_on(drive) / ulid).exists()
 
 
-def test_t9_the_existing_rescue_does_not_keep_the_staging_version(drive, tmp_path, capsys):
-    """C-9 (旁) / T-9 / L-8: `continue`'s rescue of a `cloud_missing` session mints a new
-    id and its rmtree clears `.old-` and `.tmp-` - `.tmp-`'s newest version is not kept.
-    This pins the existing loss; fixing L-8 will turn it red (J-640-5)."""
+def test_t9_foreground_rescue_sends_the_staging_version(drive, tmp_path, capsys):
+    """The foreground rescue finishes the swap and sends its newest version."""
     paths = store.Paths.from_env()
     ulid, _ = _crashed(paths, tmp_path)
     agora_id = f"agora:{ulid}"
@@ -444,8 +442,9 @@ def test_t9_the_existing_rescue_does_not_keep_the_staging_version(drive, tmp_pat
 
     assert target != agora_id, "the work is saved as a session of its own"
     assert not (paths.outbox / ulid).exists()
-    assert not (paths.outbox / f".old-{ulid}").exists(), "existing behaviour: the rescue clears it"
-    assert not (paths.outbox / f".tmp-{ulid}").exists(), "existing behaviour: `.tmp-` is not kept"
+    assert not (paths.outbox / f".old-{ulid}").exists()
+    assert not (paths.outbox / f".tmp-{ulid}").exists()
+    assert any(_body(p) == V3 for p in sessions_on(drive).iterdir() if (p / "session.md").exists())
 
 
 # --- C-10: the background agrees ------------------------------------------------------
