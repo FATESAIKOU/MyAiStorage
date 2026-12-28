@@ -4469,6 +4469,15 @@ def _is_ioerr(e: sqlite3.DatabaseError) -> bool:
     return code is not None and code & 0xFF == sqlite3.SQLITE_IOERR
 
 
+def _delete_fts(db: sqlite3.Connection, ulid: str, rowid: int) -> None:
+    """Delete `ulid`'s fts row by `rowid` (read from sessions before deleting it), falling back to a scan."""
+    hit = db.execute("SELECT ulid FROM fts WHERE rowid=?", (rowid,)).fetchone()
+    if hit is not None and hit[0] == ulid:
+        db.execute("DELETE FROM fts WHERE rowid=?", (rowid,))
+    else:
+        db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
+
+
 def _write_row(db: sqlite3.Connection, ulid: str, md5: str, header: dict, body: str) -> None:
     """Delete any prior row for `ulid` and insert the new one inside an open transaction."""
     source = h.agora_of(header).get("source") or {}
@@ -4477,18 +4486,23 @@ def _write_row(db: sqlite3.Connection, ulid: str, md5: str, header: dict, body: 
         " ".join(map(str, header.get("tags") or [])), " ".join(map(str, header.get("refs") or [])), body,
     ]))
     # fts.ulid is UNINDEXED: deleting there scans the whole table, so skip it for a new session (#866)
-    fts = db.execute("SELECT 1 FROM sessions WHERE ulid=?", (ulid,)).fetchone() is not None
+    # and delete by sessions' rowid when the two tables match (#1027).
+    row = db.execute("SELECT rowid FROM sessions WHERE ulid=?", (ulid,)).fetchone()
     db.execute("DELETE FROM sessions WHERE ulid=?", (ulid,))
-    if fts:
+    if row is not None:
         with stage_timing.stage("fts_delete"):
-            db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
+            _delete_fts(db, ulid, row[0])
     db.execute("DELETE FROM cloud_missing WHERE ulid=?", (ulid,))
-    db.execute(
+    rowid = db.execute(
         "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
         (ulid, md5, json.dumps(header, ensure_ascii=False, default=str), text,
          source.get("agent"), source.get("session_id"), sort_date(header)),
+    ).lastrowid
+    db.execute(
+        "INSERT INTO fts(rowid, ulid, text) "
+        "SELECT CASE WHEN EXISTS(SELECT 1 FROM fts WHERE rowid=?) THEN NULL ELSE ? END, ?, ?",
+        (rowid, rowid, ulid, text),
     )
-    db.execute("INSERT INTO fts VALUES (?,?)", (ulid, text))
 
 
 def _sqlite_timeout(drive: Drive | None) -> float:
@@ -4830,10 +4844,11 @@ class Index:
     def drop(self, ulid: str) -> None:
         self._write(lambda: self._delete(ulid))
 
-    def _delete(self, ulid: str, fts: bool = True) -> None:
+    def _delete(self, ulid: str) -> None:
+        row = self.db.execute("SELECT rowid FROM sessions WHERE ulid=?", (ulid,)).fetchone()
         self.db.execute("DELETE FROM sessions WHERE ulid=?", (ulid,))
-        if fts:
-            self.db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
+        if row is not None:
+            _delete_fts(self.db, ulid, row[0])
         self.db.execute("DELETE FROM cloud_missing WHERE ulid=?", (ulid,))
 
     def add_missing(self, ulids: Iterable[str]) -> None:
