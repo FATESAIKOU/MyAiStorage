@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve().parent.parent)); import _guard  # noqa: E402,F401  (T8: these helpers need isolation)
 
+import errno
 import http.client
 import json
 import os
@@ -932,16 +933,29 @@ def peer_records(*pairs):
                     for peer, record in sorted(pairs, key=lambda pair: pair[0].port))
 
 
-def free_port():
-    """A loopback port nobody listens on."""
+@pytest.fixture
+def dead_port():
+    """Reserve a loopback port without accepting connections until the test ends."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+        yield s.getsockname()[1]
 
 
-def dead_sidecar(world):
-    """Point aicomm at a loopback port nobody listens on (the local sidecar is unreachable)."""
-    world.setenv("AICOMM_SIDECAR", f"http://127.0.0.1:{free_port()}")
+def test_dead_port_stays_reserved_and_refuses_connections(dead_port):
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        assert other.getsockname()[1] != dead_port
+    with socket.socket() as other:
+        with pytest.raises(OSError) as exc:
+            other.bind(("127.0.0.1", dead_port))
+        assert exc.value.errno == errno.EADDRINUSE
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", dead_port), timeout=1)
+
+
+def dead_sidecar(world, dead_port):
+    """Point aicomm at a reserved loopback port with no listener."""
+    world.setenv("AICOMM_SIDECAR", f"http://127.0.0.1:{dead_port}")
 
 
 def stub_ports(monkeypatch, *ports):
@@ -1223,9 +1237,9 @@ def test_c10_every_port_says_404_is_not_found(world, monkeypatch, capsys):
     assert [q["method"] for q in b.requests] == ["GET"]
 
 
-def test_c10_one_port_that_cannot_be_asked_is_lookup_incomplete(world, monkeypatch, capsys):
+def test_c10_one_port_that_cannot_be_asked_is_lookup_incomplete(world, monkeypatch, capsys, dead_port):
     peer = world.add_peer(name=None)
-    world.link.fresh(peer.port, free_port())  # the second port has no listener
+    world.link.fresh(peer.port, dead_port)  # the second port has no listener
     r = send(world, monkeypatch, capsys)
     assert r.err == "wake: demo-pm-t1 not-woken lookup-incomplete\n"
     assert peer.pokes() == []
@@ -1323,8 +1337,8 @@ def test_c15_every_recipient_rereads_the_link(world, monkeypatch, capsys):
         {"text": WAKE_TEXT, "interrupt": False, "via": "aicomm-peer", "ref": FAKE_ID}]
 
 
-def test_c15_a_sidecar_that_cannot_be_reached_still_looks_elsewhere(world, monkeypatch, capsys):
-    dead_sidecar(world)
+def test_c15_a_sidecar_that_cannot_be_reached_still_looks_elsewhere(world, monkeypatch, capsys, dead_port):
+    dead_sidecar(world, dead_port)
     peer = world.add_peer()
     r = send(world, monkeypatch, capsys)
     assert r.code == 0
@@ -1988,23 +2002,23 @@ def test_406_c8_a_failed_peer_still_lists_its_record(world, monkeypatch, capsys)
 # --- C-9: no poke, no record --------------------------------------------------------------
 
 
-def _local_exited(world):
+def _local_exited(world, dead_port):
     agent(world, state="exited")
 
 
-def _not_found(world):
+def _not_found(world, dead_port):
     world.add_peer(name=None)
 
 
-def _peer_unavailable(world):
+def _peer_unavailable(world, dead_port):
     pass  # the fixture's link has a fresh heartbeat and no ports: nothing to try
 
 
-def _lookup_incomplete(world):
-    world.link.fresh(free_port())  # a port nobody listens on
+def _lookup_incomplete(world, dead_port):
+    world.link.fresh(dead_port)  # a port nobody listens on
 
 
-def _port_out_of_range(world):
+def _port_out_of_range(world, dead_port):
     world.link.ports_text("0\n")
 
 
@@ -2016,8 +2030,8 @@ def _port_out_of_range(world):
     (_port_out_of_range, "peer-port-out-of-range"),
 ], ids=["state-exited", "not-found", "peer-unavailable", "lookup-incomplete",
         "peer-port-out-of-range"])
-def test_406_c9_nobody_poked_means_no_record(world, monkeypatch, capsys, setup, code):
-    setup(world)
+def test_406_c9_nobody_poked_means_no_record(world, monkeypatch, capsys, setup, code, dead_port):
+    setup(world, dead_port)
     r = send(world, monkeypatch, capsys)
     assert r.code == 0
     assert r.err == f"wake: demo-pm-t1 not-woken {code}\n"
