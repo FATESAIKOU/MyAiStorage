@@ -182,11 +182,15 @@
     },
     "team-mylinuxpool-w3": {
       "backend": "aicompany-channel",
-      "issue": 40,
+      "issue": 73,
       "retired": [
         {
           "issue": 29,
           "until": "2026-11-27T01:35:15Z"
+        },
+        {
+          "issue": 40,
+          "until": "2026-12-28T08:45:35Z"
         }
       ]
     },
