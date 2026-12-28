@@ -48,7 +48,7 @@
    ```
 - **換頁沿用與不重送**：`PageWriter.write` 只在 `ChannelFullError` / `WriteRefusedError`（403/422 明確拒絕）重試，重試沿用同一個 `message` 物件與 `urls`，不重傳圖片；`UncertainPostError` 直接穿透回 `cmd_send`（exit `6`，不重送）。
 - **純文字零變化**：`cmd_send` 不帶 `--image` 時不接 `UncertainPostError`，它照既有 `except BackendError` 回 `2` 且 stderr 文字不變；`_request` 預設 `uncertain=False`，GET 與其他呼叫型別不變。
-- **註**：上傳／貼留言的 `401`／`403`／`404`（非限流）依定稿與 C-880-4 暫定回 `2`（stderr 註明權限問題與已上傳幾張），PM 正在與 MyAiEntry 確認。
+- **註**：上傳／貼留言的 `401`／`403`／`404`（非限流）回 `2`（stderr 註明權限問題與已上傳幾張），已和 MyAiEntry 確認；`5` 只留給查 repo 那一步。
 
 ## 3. 上傳前長度計算與逾時
 
@@ -74,7 +74,7 @@
 | 換頁沿用（L4） | `test_rollover_reuses_same_urls_without_reupload`（**page-writer 層**：自造 retired 頁＋`Date`，舊頁補寫被拒改寫現頁 → 不重傳、兩次 POST 含相同 URLs） | 換頁重送時重新上傳 |
 | 契約第 6 點（M2） | `test_rollover_refresh_to_other_repo_refuses_post`（page-writer / CLI 層：現頁滿、registry 不一致、`refresh` 回 `owner/other` → 留言 POST 0 次、exit `2`、stderr 含「已上傳 N 張」） | 拿掉 `expected_repo` 守門 |
 | 非 GitHub | `test_non_github_backend_exits_2_no_upload`（CLI 層：非 `GitHubIssuesBackend` → exit `2`、零上傳、零貼留言） | 未檢查 `isinstance(app.backend, GitHubIssuesBackend)` |
-| 純文字不變（M1） | `test_plain_text_send_5xx_still_exits_2`（CLI 層：不帶 `--image` 遇 `500` → exit `2` **且** stderr 完全等於 `Failed to send to channel 'general': HTTP 500`） | 誤改純文字 exit code 或 stderr 文字 |
+| 純文字不變（M1） | `test_plain_text_send_5xx_still_exits_2`（CLI 層：不帶 `--image` 遇 `500` → exit `2` **且** stderr 完全等於 `Error: Failed to send to channel 'general': HTTP 500` 加換行） | 誤改純文字 exit code 或 stderr 文字 |
 
 ## 5. 使用說明、PR 切分與探針處置
 
