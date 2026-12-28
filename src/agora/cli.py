@@ -1791,18 +1791,20 @@ def _staged_as(paths: store.Paths, record: dict, target_ulid: str) -> tuple[str,
 RESCUE_CLAIM_WAIT = 10.0
 
 
-def _claim_rescue_entry(paths: store.Paths, ulid: str) -> str:
+def _claim_rescue_entry(paths: store.Paths, ulid: str, holding: contextlib.ExitStack) -> str:
     """Take X's outbox entry for this rescue, the way the uploader does (issue #59).
 
     The uploader claims with `outbox/X -> .done-X` before reading; a foreground
     rescue that mints without claiming can land a second session while the
     uploader is still mid-rescue, because neither sees the other's work yet.
-    Returns "claimed" (`.done-X` is ours now - clean it when done), "busy"
-    (`.done-X` already held: someone is mid-rescue, wait and adopt instead),
-    "locked" (the write lock failed with an interrupted swap, or timed out with
-    `outbox/X` present and no `.done-X`: keep pending and retry), or "empty"
-    (nothing staged - mint directly). Finish interrupted swaps under the lock
-    before claiming their newest complete version.
+    Returns "claimed" (`.done-X` is ours now and X's write lock is held by
+    `holding` until the caller exits it), "busy" (`.done-X` already held:
+    someone is mid-rescue, wait and adopt instead), "locked" (the write lock
+    failed with an interrupted swap, or timed out with `outbox/X` present and
+    no `.done-X`: keep pending and retry), or "empty" (nothing staged - mint
+    directly). Any non-"claimed" return releases the lock before returning.
+    Finish interrupted swaps under the lock before claiming their newest
+    complete version.
     """
     folder = paths.outbox / ulid
     done = paths.outbox / f".done-{ulid}"
@@ -1810,13 +1812,15 @@ def _claim_rescue_entry(paths: store.Paths, ulid: str) -> str:
     old = paths.outbox / f".old-{ulid}"
     if folder.is_dir() or tmp.is_dir():
         try:
-            with store.session_write_lock(paths, ulid):
+            with contextlib.ExitStack() as mine:
+                mine.enter_context(store.session_write_lock(paths, ulid))
                 try:
                     store._finish_crashed_swap(paths, ulid, folder, tmp, old)
                 except (store.StoreError, OSError) as e:
                     raise _VersionUnavailable() from e
                 if folder.is_dir():
                     folder.rename(done)
+                    holding.push(mine.pop_all())
                     return "claimed"
         except store.EditLockTimeout:
             if ulid in store._swap_remnants(paths):
@@ -2308,116 +2312,113 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
     same_id = True            # False once the work has been saved as a session of its own
     own_claim = False
     old_ulid = None           # the outbox entry this call claimed, while it holds it
-    try:
-        # F-2: the guard opens here, at the claim, so the claim, the wait, the recheck and
-        # the mint's preparation are all inside it and nothing between them and the write
-        # can skip the `finally` that gives the claim back. N-1: a FileNotFoundError or
-        # HeaderError raised in that preparation - before the mint turns `same_id` False -
-        # is read as an adopt collision and retried once. Harmless (nothing is staged yet,
-        # and the claim goes back in the finally all the same), just one step wider in name
-        # than the M-2 collision it is meant for.
-        if is_new:
-            # Claim X's outbox entry before minting (issue #59): the uploader claims the
-            # same way, and whoever loses the rename must not mint - otherwise the two
-            # rescues land side by side while neither sees the other.
-            old_ulid = _ulid_of(run.target)
-            claim = _claim_rescue_entry(paths, old_ulid)
-            if claim == "locked":
-                raise cas_edit.EditLockTimeout(old_ulid)
-            hit = None
-            if claim == "busy":
-                hit = _wait_inflight_rescue(paths, record, old_ulid)
-            else:
-                own_claim = claim == "claimed"
-            if hit is None:
-                # M-1: the holder may have finished between resolve and claim (staged
-                # and indexed, claim released) - look once more before minting.
-                hit = _find_rescue(paths, record, old_ulid)
-            if hit is not None:
-                target_id, hdr = hit
-                is_new = False
-                note = (f"[agora] {run.target} 在你接續的時候被別台刪掉了，"
-                        f"這次的對話寫到已另存的 {target_id}；原來那個保持被刪掉的狀態")
-        if is_new:
-            if run.target == record["agora_id"] and record.get("parent"):
-                # First rescue, from the session this run continued: the record knows what
-                # was continued from (C9), even when that id itself was never here (F4).
-                parent = dict(record["parent"])
-                parent.pop("session_md5", None)
-                parents = [parent]
-            else:
-                # Rescued before and adopted, and that one is gone too: chain the rescues
-                # the way `_rescue_deleted` does, so a session saved twice is still found
-                # through the first one (design P14).
-                from_agora = h.agora_of(hdr)
-                parents = [*(from_agora.get("parents") or []),
-                           {"id": run.target, "raw_md5": (from_agora.get("raw") or {}).get("md5")}]
-            was_here = bool(hdr)
-            # What the user wrote on the session being rescued comes with the work: case,
-            # tags, refs, description, verified and any field of their own. Only the system
-            # fields and the two regenerated ones stay behind (review M9); a merge's
-            # auto-filled `draft` goes the way it goes when a merge is continued (5.4).
-            rescued = _carried_fields(hdr)
-            hdr = _auto_header("continue", parents, body, title=record.get("title") or exported.title,
-                               exported=exported, agent=agent, parent_headers=[hdr] if hdr else [])
-            hdr = {**hdr, **rescued}
-            same_id = False        # a new id: Drive has never heard of it, so it is not an update
-            how = "被別台機器刪掉了" if was_here else "在這台機器上被刪掉了"
-            note = (f"[agora] {run.target} 在你接續的時候{how}，"
-                    f"這次的對話另存成 {hdr['id']}；原來那個保持被刪掉的狀態")
-        # #684 C-10 2 / C-12: the header is read, changed and staged under this session's write
-        # lock; the upload happens after it is let go (in `_write_one`). The lock is on the
-        # session that is written: the target, or the new id when this call minted one.
-        lock_ulid = _ulid_of(target_id) if same_id else _ulid_of(hdr["id"])
-        fork_ops.hit_test_hook("save_continue_before_lock")
-        with cas_edit.session_write_lock(paths, lock_ulid):
-            base = store.BASE_UNSET
-            if same_id:
-                hdr, base, doc_md5 = _continue_snapshot(paths, run, lock_ulid, target_id)
-                valid = _known_version(run, hdr, doc_md5)
-                if not valid:
-                    raise _VersionConflict(hdr)
-            _remember_continue_raw(run, exported.raw_digest())
-            fork_ops.hit_test_hook("save_continue_locked")
-            _apply_writeback_fields(hdr, agent, exported, body)
-            # The user's header_updates and add_tags are the first write's to make (C-12): a later
-            # round writes the conversation fields over the newest header, so a tag changed by a
-            # CAS edit in between is not undone.
-            if is_new or not run.wrote:
-                hdr = h.apply_user_overlay(hdr, record.get("header_updates") or {},
-                                           add_tags=record.get("add_tags") or [])
-            # `kind`: a continue is the one write that is a relation of its own, and if this
-            # session is gone by the time it goes up the work is saved as a session of its own -
-            # as a continue, not as whatever X was (review G2)
-            raw_src = exported.raw_source()
-            store.record_raw_written(paths, _ulid_of(hdr["id"]), agent.name, exported.session_id, exported.raw_digest())
-            saved = _save(paths, hdr, body, raw_src, update=same_id, kind="continue",
-                          plan=_plan_of(run, exported), upload=False, base=base)
-        if own_claim and not same_id:
-            try:
-                with store.session_write_lock(paths, old_ulid):
-                    done = paths.outbox / f".done-{old_ulid}"
-                    if _claim_is_known(run, done, hdr):
-                        shutil.rmtree(done)
-            except (store.StoreError, OSError):
-                pass
-    except _VersionConflict as conflict:
-        return _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
-    except (FileNotFoundError, h.HeaderError) as e:
-        if not same_id:
-            raise                   # a mint: no id to resolve to again (issue #65 F-1)
-        raise AdoptCollision(e) from e
-    finally:
-        if own_claim:
-            # Issue #65: a claim we took goes back whatever became of the write (F-2: the
-            # guard opens at the claim, so nothing in between can skip it). A mint consumed
-            # the entry already - then this is a no-op; an adopt (the work went into
-            # somebody else's rescue) leaves `outbox/X` waiting, and `_put_back` drops ours
-            # instead if a newer version landed meanwhile. Given back after the write, not
-            # at the recheck: the entry may not become visible again before the adopted
-            # session is remembered, or the uploader's rescue of X could land a second one
-            # first (L-5).
-            store._put_back_locked(paths, old_ulid, paths.outbox / f".done-{old_ulid}", paths.outbox / old_ulid)
+    with contextlib.ExitStack() as holding:
+        try:
+            # F-2: the guard opens here, at the claim, so the claim, the wait, the recheck and
+            # the mint's preparation are all inside it and nothing between them and the write
+            # can skip the `finally` that gives the claim back. N-1: a FileNotFoundError or
+            # HeaderError raised in that preparation - before the mint turns `same_id` False -
+            # is read as an adopt collision and retried once. Harmless (nothing is staged yet,
+            # and the claim goes back in the finally all the same), just one step wider in name
+            # than the M-2 collision it is meant for.
+            if is_new:
+                # Claim X's outbox entry before minting (issue #59): the uploader claims the
+                # same way, and whoever loses the rename must not mint - otherwise the two
+                # rescues land side by side while neither sees the other.
+                old_ulid = _ulid_of(run.target)
+                claim = _claim_rescue_entry(paths, old_ulid, holding)
+                if claim == "locked":
+                    raise cas_edit.EditLockTimeout(old_ulid)
+                hit = None
+                if claim == "busy":
+                    hit = _wait_inflight_rescue(paths, record, old_ulid)
+                else:
+                    own_claim = claim == "claimed"
+                if hit is None:
+                    # M-1: the holder may have finished between resolve and claim (staged
+                    # and indexed, claim released) - look once more before minting.
+                    hit = _find_rescue(paths, record, old_ulid)
+                if hit is not None:
+                    target_id, hdr = hit
+                    is_new = False
+                    note = (f"[agora] {run.target} 在你接續的時候被別台刪掉了，"
+                            f"這次的對話寫到已另存的 {target_id}；原來那個保持被刪掉的狀態")
+            if is_new:
+                if run.target == record["agora_id"] and record.get("parent"):
+                    # First rescue, from the session this run continued: the record knows what
+                    # was continued from (C9), even when that id itself was never here (F4).
+                    parent = dict(record["parent"])
+                    parent.pop("session_md5", None)
+                    parents = [parent]
+                else:
+                    # Rescued before and adopted, and that one is gone too: chain the rescues
+                    # the way `_rescue_deleted` does, so a session saved twice is still found
+                    # through the first one (design P14).
+                    from_agora = h.agora_of(hdr)
+                    parents = [*(from_agora.get("parents") or []),
+                               {"id": run.target, "raw_md5": (from_agora.get("raw") or {}).get("md5")}]
+                was_here = bool(hdr)
+                # What the user wrote on the session being rescued comes with the work: case,
+                # tags, refs, description, verified and any field of their own. Only the system
+                # fields and the two regenerated ones stay behind (review M9); a merge's
+                # auto-filled `draft` goes the way it goes when a merge is continued (5.4).
+                rescued = _carried_fields(hdr)
+                hdr = _auto_header("continue", parents, body, title=record.get("title") or exported.title,
+                                   exported=exported, agent=agent, parent_headers=[hdr] if hdr else [])
+                hdr = {**hdr, **rescued}
+                same_id = False        # a new id: Drive has never heard of it, so it is not an update
+                how = "被別台機器刪掉了" if was_here else "在這台機器上被刪掉了"
+                note = (f"[agora] {run.target} 在你接續的時候{how}，"
+                        f"這次的對話另存成 {hdr['id']}；原來那個保持被刪掉的狀態")
+            # #684 C-10 2 / C-12: the header is read, changed and staged under this session's write
+            # lock; the upload happens after it is let go (in `_write_one`). The lock is on the
+            # session that is written: the target, or the new id when this call minted one.
+            lock_ulid = _ulid_of(target_id) if same_id else _ulid_of(hdr["id"])
+            fork_ops.hit_test_hook("save_continue_before_lock")
+            with cas_edit.session_write_lock(paths, lock_ulid):
+                base = store.BASE_UNSET
+                if same_id:
+                    hdr, base, doc_md5 = _continue_snapshot(paths, run, lock_ulid, target_id)
+                    valid = _known_version(run, hdr, doc_md5)
+                    if not valid:
+                        raise _VersionConflict(hdr)
+                _remember_continue_raw(run, exported.raw_digest())
+                fork_ops.hit_test_hook("save_continue_locked")
+                _apply_writeback_fields(hdr, agent, exported, body)
+                # The user's header_updates and add_tags are the first write's to make (C-12): a later
+                # round writes the conversation fields over the newest header, so a tag changed by a
+                # CAS edit in between is not undone.
+                if is_new or not run.wrote:
+                    hdr = h.apply_user_overlay(hdr, record.get("header_updates") or {},
+                                               add_tags=record.get("add_tags") or [])
+                # `kind`: a continue is the one write that is a relation of its own, and if this
+                # session is gone by the time it goes up the work is saved as a session of its own -
+                # as a continue, not as whatever X was (review G2)
+                raw_src = exported.raw_source()
+                store.record_raw_written(paths, _ulid_of(hdr["id"]), agent.name, exported.session_id, exported.raw_digest())
+                saved = _save(paths, hdr, body, raw_src, update=same_id, kind="continue",
+                              plan=_plan_of(run, exported), upload=False, base=base)
+            if own_claim and not same_id:
+                done = paths.outbox / f".done-{old_ulid}"
+                if _claim_is_known(run, done, hdr):
+                    shutil.rmtree(done, ignore_errors=True)
+        except _VersionConflict as conflict:
+            return _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
+        except (FileNotFoundError, h.HeaderError) as e:
+            if not same_id:
+                raise                   # a mint: no id to resolve to again (issue #65 F-1)
+            raise AdoptCollision(e) from e
+        finally:
+            if own_claim:
+                # Issue #65: a claim we took goes back whatever became of the write (F-2: the
+                # guard opens at the claim, so nothing in between can skip it). A mint consumed
+                # the entry already - then this is a no-op; an adopt (the work went into
+                # somebody else's rescue) leaves `outbox/X` waiting, and `_put_back` drops ours
+                # instead if a newer version landed meanwhile. Given back after the write, not
+                # at the recheck: the entry may not become visible again before the adopted
+                # session is remembered, or the uploader's rescue of X could land a second one
+                # first (L-5).
+                store._put_back(paths.outbox / f".done-{old_ulid}", paths.outbox / old_ulid)
     return saved, note
 
 

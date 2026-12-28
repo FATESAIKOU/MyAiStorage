@@ -669,10 +669,10 @@ def test_an_adopted_claim_goes_back_to_the_outbox(env, capsys, monkeypatch):
     entered, gate = threading.Event(), threading.Event()
     real_claim = cli._claim_rescue_entry
 
-    def gated_claim(p, ulid_):
+    def gated_claim(p, ulid_, holding):
         entered.set()
         assert gate.wait(timeout=30), "the rescue never landed while the claim waited"
-        return real_claim(p, ulid_)
+        return real_claim(p, ulid_, holding)
 
     monkeypatch.setattr(cli, "_claim_rescue_entry", gated_claim)
     # The claim goes back after this write, not before it (issue #65 F-4): the entry may
@@ -742,10 +742,10 @@ def test_a_failure_after_the_recheck_adopt_still_gives_the_claim_back(env, capsy
     entered, gate = threading.Event(), threading.Event()
     real_claim = cli._claim_rescue_entry
 
-    def gated_claim(p, ulid_):
+    def gated_claim(p, ulid_, holding):
         entered.set()
         assert gate.wait(timeout=30), "the rescue never landed while the claim waited"
-        return real_claim(p, ulid_)
+        return real_claim(p, ulid_, holding)
 
     monkeypatch.setattr(cli, "_claim_rescue_entry", gated_claim)
 
@@ -860,10 +860,10 @@ def test_the_recheck_adopt_write_survives_a_collision(env, capsys, monkeypatch):
     entered, gate = threading.Event(), threading.Event()
     real_claim = cli._claim_rescue_entry
 
-    def gated_claim(p, ulid_):
+    def gated_claim(p, ulid_, holding):
         entered.set()
         assert gate.wait(timeout=30), "the rescue never landed while the claim waited"
-        return real_claim(p, ulid_)
+        return real_claim(p, ulid_, holding)
 
     monkeypatch.setattr(cli, "_claim_rescue_entry", gated_claim)
     saves = []
@@ -2861,8 +2861,8 @@ def test_1020_t6_new_entry_after_empty_claim_is_kept(env, capsys, monkeypatch):
     record = _record(a)
     shutil.rmtree(paths().outbox / ulid)
     original = cli._claim_rescue_entry
-    def claim_then_stage(p, u):
-        result = original(p, u)
+    def claim_then_stage(p, u, holding):
+        result = original(p, u, holding)
         assert result == 'empty'
         store.stage(p, hdr, body, raw, update=True, kind='continue')
         return result
@@ -2900,11 +2900,11 @@ def test_1020_t8_new_field_after_resolution_survives(env, capsys, monkeypatch):
     a, ulid, agent, drive, hdr, body, raw, exported = _deleted_mid_run(capsys, 'new words')
     record = _record(a)
     original = cli._claim_rescue_entry
-    def stage_then_claim(p, u):
+    def stage_then_claim(p, u, holding):
         updated = copy.deepcopy(hdr)
         updated['custom_1020'] = 'new field'
         store.stage(p, updated, body, raw, update=True, kind='continue')
-        return original(p, u)
+        return original(p, u, holding)
     monkeypatch.setattr(cli, '_claim_rescue_entry', stage_then_claim)
     cli._write_one(paths(), _1020_run(record), exported, agent, check_drive=True)
     assert store.upload_batch(drive, paths()) == []
@@ -2928,7 +2928,7 @@ def test_1020_t9_replaced_claim_is_rechecked(env, capsys, monkeypatch):
     assert any('other conversation' in doc for doc in _1020_docs())
 
 
-def test_1020_t10_locked_after_save_keeps_done(env, capsys, monkeypatch):
+def test_1020_t10_lock_held_until_done_removed(env, capsys, monkeypatch):
     a, ulid, agent, drive, hdr, _, _, exported = _deleted_mid_run(capsys, 'new words')
     record = _record(a)
     original = cli._save
@@ -2940,18 +2940,16 @@ def test_1020_t10_locked_after_save_keeps_done(env, capsys, monkeypatch):
         if not done.exists():
             store.stage(paths(), hdr, cli.reading_of(agent, exported), exported.raw, update=True, kind='continue')
             (paths().outbox / ulid).rename(done)
-        lock = store.session_write_lock(paths(), ulid)
-        lock.__enter__()
-        held.append(lock)
+        with pytest.raises(store.EditLockTimeout):
+            with store.session_write_lock(paths(), ulid, timeout=0):
+                pass
+        held.append(True)
         return result
     monkeypatch.setattr(cli, '_save', lock_after_save)
-    try:
-        saved, _ = cli._save_continue(paths(), _1020_run(record), agent, exported, target_id=a, hdr=hdr, is_new=True)
-        assert saved
-        assert (paths().outbox / f'.done-{ulid}').is_dir()
-    finally:
-        for lock in held:
-            lock.__exit__(None, None, None)
+    saved, _ = cli._save_continue(paths(), _1020_run(record), agent, exported, target_id=a, hdr=hdr, is_new=True)
+    assert saved
+    assert held
+    assert not (paths().outbox / f'.done-{ulid}').exists()
 
 
 @pytest.mark.parametrize('with_done', [False, True])
@@ -3061,11 +3059,11 @@ def test_1020_t14_date_field_comparison(env, capsys, monkeypatch, changed):
     assert header_of(a)['custom_1020'] == '2026-01-02'
     original = cli._claim_rescue_entry
     if changed:
-        def change_then_claim(p, u):
+        def change_then_claim(p, u, holding):
             updated = copy.deepcopy(hdr)
             updated['custom_1020'] = 'different text'
             store.stage(p, updated, body, raw, update=True, kind='continue')
-            return original(p, u)
+            return original(p, u, holding)
         monkeypatch.setattr(cli, '_claim_rescue_entry', change_then_claim)
     cli._write_one(paths(), _1020_run(record), exported, agent, check_drive=True)
     assert store.upload_batch(drive, paths()) == []
