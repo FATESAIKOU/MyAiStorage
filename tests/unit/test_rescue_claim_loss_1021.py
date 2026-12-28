@@ -162,7 +162,8 @@ def test_7_restore_done_blocked_during_uploader_read(env, monkeypatch):
     assert new_ulid is not None and new_ulid != x
 
 
-def test_c3_uploader_releases_lock_on_return_and_exception(env, monkeypatch):
+@pytest.mark.parametrize('exc_cls', [RuntimeError, KeyboardInterrupt])
+def test_c3_uploader_releases_lock_on_return_and_exception(env, monkeypatch, exc_cls):
     paths = store.Paths.from_env()
     x = _stage(paths)
     # Normal return
@@ -172,15 +173,16 @@ def test_c3_uploader_releases_lock_on_return_and_exception(env, monkeypatch):
     # Exception in remember
     x2 = _stage(paths)
     def boom(*args, **kwargs):
-        raise RuntimeError('remember boom')
+        raise exc_cls('remember boom')
     monkeypatch.setattr(store, 'remember', boom)
-    with pytest.raises(RuntimeError, match='remember boom'):
+    with pytest.raises(exc_cls, match='remember boom'):
         store._rescue_deleted(paths, paths.outbox / x2, x2, lambda _: None)
     with store.session_write_lock(paths, x2, timeout=0):
         pass
 
 
-def test_c3_foreground_releases_lock_on_return_and_exception(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('exc_cls', [RuntimeError, KeyboardInterrupt])
+def test_c3_foreground_releases_lock_on_return_and_exception(tmp_path, monkeypatch, capsys, exc_cls):
     cs.env.__wrapped__(tmp_path, monkeypatch)
     a, x, agent, drive, hdr, body, raw, exported = cs._deleted_mid_run(capsys, 'later')
     paths = store.Paths.from_env()
@@ -197,9 +199,9 @@ def test_c3_foreground_releases_lock_on_return_and_exception(tmp_path, monkeypat
     run2.state_path = tmp_path / 'continue-state-2.json'
     run2.continue_state = {"written": []}
     def boom(*args, **kwargs):
-        raise RuntimeError('save boom')
+        raise exc_cls('save boom')
     monkeypatch.setattr(cli, '_save', boom)
-    with pytest.raises(RuntimeError, match='save boom'):
+    with pytest.raises(exc_cls, match='save boom'):
         cli._save_continue(paths, run2, agent2, exported2, target_id=a2, hdr=hdr2, is_new=True)
     with store.session_write_lock(paths, x2, timeout=0):
         pass
@@ -244,3 +246,21 @@ def test_c5_busy_when_other_holds_lock_and_done_exists(env, monkeypatch):
         monkeypatch.setattr(store, 'session_write_lock', must_not_lock)
         with contextlib.ExitStack() as holding:
             assert cli._claim_rescue_entry(paths, x, holding) == 'busy'
+
+
+def test_10_index_rebuild_is_not_under_x_lock(env, monkeypatch):
+    paths = store.Paths.from_env()
+    x = _stage(paths)
+    (paths.cache / 'index.sqlite').unlink(missing_ok=True)
+    real_rebuild = store.Index.rebuild_from_mirror
+    called = False
+    def checked_rebuild(self, *args, **kwargs):
+        nonlocal called
+        called = True
+        with store.session_write_lock(paths, x, timeout=0):
+            pass
+        return real_rebuild(self, *args, **kwargs)
+    monkeypatch.setattr(store.Index, 'rebuild_from_mirror', checked_rebuild)
+    new_ulid = store._rescue_deleted(paths, paths.outbox / x, x, lambda _: None)
+    assert called, 'Index.rebuild_from_mirror was not called'
+    assert new_ulid is not None and new_ulid != x

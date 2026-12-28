@@ -32,6 +32,7 @@
 - `store._rescue_deleted`（簽名不變）：取鎖＋改名之後不放鎖，整個函式本體在鎖內。
   - 本體裡的兩處放回改用不取鎖的 `_put_back`（同一行程再取同一把 flock 會逾時），`OSError` 照舊吞掉。
   - 認領取鎖的等待照舊是剩餘預算 `max(0, end - time.monotonic())`（#959 低-2a）。
+  - `index = Index(paths)` 放在函式開頭、`budget = …` 之前（不在鎖內，也不吃取鎖預算）；`children`／`header` 的查詢仍在鎖內。開索引丟例外時條目還沒認領，原樣留在 `outbox/X`。
   - 只有「取鎖／認領改名」的失敗回 `None` 並印原訊息；本體丟的例外照舊往外丟，不得被取鎖的 `except` 吃掉。
   - 沿用子 session 的條件加一項：認領條目有 raw 時，該子 session 的鏡像目錄要有同名 raw 檔。只看存在，不讀內容（`remember` 用 `copy_atomic`，不會有半個檔）。`_holds` 不改。
   - `except` 清單加 `UnicodeError`。
@@ -44,7 +45,7 @@
 - 上傳端：`upload.lock` → X。救援期間只持一把 session 鎖；確認段也是一次一把。
 - 前景另存：X → 沿用到的 Y（`cli.py:2356`）或新 id。沒有路徑持子 session 的鎖再等 X；等鎖本來就有上限。前景持 X 時不取 `upload.lock`（`upload=False`，上傳在放鎖之後）。
 - `busy` 路徑的 `_wait_inflight_rescue` 不持鎖。
-- `Index(paths)` 在 X 鎖內開啟：寫入方本來就在 session 鎖內開索引；持 `index.lock` 的路徑不取 session 鎖。
+- 索引缺或升版時 `Index(paths)` 會整批重建（`index.lock` 無上限），所以要在取 X 鎖之前開第一次。上傳端照第 3 節搬；前景不用改，`_write_one` 一定先經 `_write_target`（`cli.py:1914` 開索引）才到 `_save_continue`。之後鎖內再開（`_find_rescue`、`remember`）走快路徑；別的行程正好在重建時仍會等，和寫入方在 session 鎖內開索引相同。持 `index.lock` 的路徑不取 session 鎖，沒有死鎖。
 
 ### 代價
 
@@ -78,6 +79,7 @@ S：認領的獨占由認領者自己負責，`restore_done` 與寫入方不需�
 | C-1021-7 | 認領條目 `session.md` 不是 UTF-8：`_rescue_deleted` 回 `None`，位元組原樣回到 `outbox/X`，不丟例外 | `test_6…` 照原樣；`test_upload_batch.py` 的 `utf8` 損壞案（現斷言丟 `UnicodeDecodeError`，約 :2279）改成本契約，即取代 C-1013-5 的壞 UTF-8 一句 | 拿掉 `UnicodeError` |
 | C-1021-8 | 重複中斷後認領內容一定還在（至少一份另存，可多份） | `test_4…` 斷言改成：副本 ≥1，且每份含 `recover-body` | `rmtree(done)` 移到 `stage` 之前 |
 | C-1021-9 | 沒有持有者的 `.done-X`（崩潰、舊版殘留）照舊由 `restore_done` 放回 | `test_5_lock_failure…` 與既有 `restore_done` 測試 | `restore_done` 略過 `.done-` |
+| C-1021-10 | 上傳端救援時索引不存在：重建發生在取 X 鎖之前 | 新增 `test_10_index_rebuild_is_not_under_x_lock`：刪 `index.sqlite`，把 `Index.rebuild_from_mirror` 包一層，裡面 `session_write_lock(X, timeout=0)` 要拿得到；回傳新 ULID | `index = Index(paths)` 搬回鎖內 |
 
 `test_2_child_changed_after_comparison` 刪掉（J-1021-1）；「比對前已改版就另存」由 #1013 的 T-4 守。
 
@@ -105,7 +107,7 @@ S：認領的獨占由認領者自己負責，`restore_done` 與寫入方不需�
 | `…::test_push_reports_left_when_stage_fails_and_lock_held` | 同上，`push` 回 `(0, 1)` | 同上；回傳值預期仍是 `(0, 1)`（讀碼推論） |
 | `test_upload_batch.py::test_rescue_damaged_claim_preserves_existing_behavior[utf8]` | 丟 `UnicodeDecodeError` | C-1021-7 |
 
-不用改的 1 個：`test_rescue_deleted_claim_lock_uses_remaining_budget` 紅是因為原型沒保留剩餘預算，補上即綠（實作照第 3 節保留）。
+不用改的 1 個：`test_rescue_deleted_claim_lock_uses_remaining_budget` 紅是因為原型沒保留剩餘預算，補上即綠（實作照第 3 節保留）。但 `Index(paths)` 移到鎖外之後，這個案子要在打假時鐘之前先 `store.Index(paths)`（第一次建索引的 `_to_wal` 會用掉假時鐘的刻度，否則 `StopIteration`）；斷言不變。
 
 `test_2` 原樣在原型上是綠的：替身換掉子 session 的 raw，舊檔名（`raw-<md5>`）不在了，放在 `_holds` 之後的 C-1021-6 檢查剛好擋到。raw 不變、只改 header／body 的改版仍不擋，#2 裁定與 J-1021-1 不變。
 

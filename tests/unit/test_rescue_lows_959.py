@@ -271,6 +271,7 @@ def test_rescue_deleted_claim_lock_uses_remaining_budget(monkeypatch):
         raise store.EditLockTimeout("busy")
         yield  # pragma: no cover
 
+    store.Index(paths)
     monkeypatch.setattr(store.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(store, "session_write_lock", fake_lock)
 

@@ -4251,6 +4251,7 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
     outbox entry goes away with it (spec「只有自己驗過的版本離開 outbox」). Returns the
     new ULID, or None when even that failed - then X stays, so nothing is lost.
     """
+    index = Index(paths)
     budget = lock_timeout() if timeout is None else max(0.0, timeout)
     end = time.monotonic() + budget
     done = paths.outbox / f".done-{ulid}"
@@ -4283,7 +4284,6 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
         # Y continues the line: X's own parents, then X (spec「parents 指向 X」, review V3)
         new_hdr["agora"]["parents"] = [*(h.agora_of(hdr).get("parents") or []),
                                        {"id": f"agora:{ulid}"}]
-        index = Index(paths)
         agora = h.agora_of(hdr)
         source = agora.get("source") or {}
         if source.get("session_id"):
