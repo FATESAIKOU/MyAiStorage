@@ -1,6 +1,6 @@
 # #1033 `angareion send --image` 實作設計
 
-介面、檢查、結束碼與契約 C-880-1～6 依 #880 定稿。最簡版：不加用量上限、記帳、停用開關、新相依套件或 `--capabilities`。請求形狀照 worker 實測通過的 `scripts/probe_image_upload.py`（上傳 201、`Authorization: token`、不跟重導向）。
+介面、檢查、結束碼與契約 C-880-1～6 依 #880 定稿。最簡版：不加用量上限、記帳、停用開關、新相依套件或 `--capabilities`。請求形狀照 worker 實測通過的 `scripts/probe_image_upload.py`（本 PR 已刪除）（上傳 201、`Authorization: token`、不跟重導向）。
 
 ## 1. 檔案、函式與依賴方向
 

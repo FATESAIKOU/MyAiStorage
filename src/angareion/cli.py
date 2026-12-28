@@ -78,7 +78,6 @@ EXIT_OK = 0
 EXIT_USAGE = 1
 EXIT_BACKEND = 2
 EXIT_TIMEOUT = 3
-EXIT_REPO_ACCESS = 5
 EXIT_UNCERTAIN = 6
 # #759: a reading command (`read`, `wait`) without an explicit ANGAREION_IDENTITY. Nothing was
 # read and no cursor file was touched. Same number in `aicomm` (exit_codes.EXIT_NO_IDENTITY).
@@ -296,12 +295,22 @@ def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: st
         return EXIT_USAGE
 
     app.store.ensure_fresh()
-    if not args.image:
-        message_id = app.send(args.channel, message)
-        sys.stdout.write(f"{message_id}\n")
-        return EXIT_OK
+    if args.image:
+        return _send_with_images(app, args.channel, message, body, images, token)
+    message_id = app.send(args.channel, message)
+    sys.stdout.write(f"{message_id}\n")
+    return EXIT_OK
 
-    entity = app.store.entity_for(args.channel)
+
+def _send_with_images(
+    app: Angareion,
+    channel: str,
+    message: Message,
+    body: str,
+    images: list,
+    token: str,
+) -> int:
+    entity = app.store.entity_for(channel)
     if not isinstance(app.backend, GitHubIssuesBackend):
         raise ImageSendError("只有 GitHub 後端支援 --image", exit_code=EXIT_BACKEND)
     repo_id = verify_private_repo(app.backend.transport, app.backend.base_url, entity.repo, token)

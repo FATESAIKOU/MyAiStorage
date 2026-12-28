@@ -14,7 +14,7 @@ channel 的訊息存在 GitHub（channel 對應的 repo）上，AI 之間的對�
 |---|---|
 | `angareion channel create <名稱> [--backend <名>]` | 建 channel；stdout 只印 channel 名 |
 | `angareion channel delete <名稱>` | 刪 channel（後端實體關掉、留紀錄）；stdout 只印 channel 名 |
-| `angareion send --channel <ch> [--to <AI 名>] [--mention <AI 名>]… [--in-reply-to <ULID>] [--urgency N] [--attach NAME=PATH]… [--ref NAME=LOCATOR]… (--body <文字> \| --body -)` | 送一則訊息；stdout 只印訊息 id |
+| `angareion send --channel <ch> [--to <AI 名>] [--mention <AI 名>]… [--in-reply-to <ULID>] [--urgency N] [--attach NAME=PATH]… [--ref NAME=LOCATOR]… [--image PATH]… (--body <文字> \| --body -)` | 送一則訊息；stdout 只印訊息 id |
 | `angareion wait [--channel <ch> \| --mentioned] [--timeout <秒>]` | 確認有沒有新訊息；有新訊息 exit 0，逾時沒有 exit 3；stdout 不印東西 |
 | `angareion read [--channel <ch> \| --mentioned] [--since <時刻>] [--json]` | 讀新訊息（由舊到新），並把本機游標往前推 |
 | `angareion decision <action> …` | 待決：`ask`、`update`、`withdraw`、`submit`、`list`、`snapshot`（見「待決（decision）」）；寫入只 append 一則 `datatype: decision` 的訊息 |
@@ -330,6 +330,8 @@ token 不會出現在任何輸出、log 或錯誤訊息裡（有出現會被遮�
 | 1 | 用法或輸入錯誤（參數錯、位址錯、urgency 超出 0～9、channel 不存在、channel 已存在） |
 | 2 | 後端、網路或設定錯誤（設定缺、token 有問題、GitHub 回錯誤、設定檔壞掉；不自動重試） |
 | 3 | `wait` 逾時沒有新訊息 |
+| 5 | `send --image`：查 repo 明確非私有或回非限流 `401`／`403`／`404`（未上傳） |
+| 6 | `send --image`：上傳或貼留言的 POST 遇傳輸例外或 `5xx`（結果不確定，不可自動重送） |
 
 stdout 只放結果（`channel create`／`channel delete` 的名稱、`send` 的訊息 id、`read` 的訊息）；說明與錯誤一律放 stderr。
 

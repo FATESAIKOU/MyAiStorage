@@ -132,8 +132,6 @@ def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, repo: str = R
     monkeypatch.setenv("ANGAREION_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("ANGAREION_TOKEN_FILE", str(token_file))
     monkeypatch.setenv("ANGAREION_IDENTITY", IDENTITY)
-    monkeypatch.setenv("ANGAREION_CONFIG_CLONE", str(clone_dir))
-    monkeypatch.setenv("ANGAREION_CONFIG_PULL_INTERVAL", "0")
     return tmp_path
 
 
@@ -663,6 +661,70 @@ def test_non_github_backend_exits_2_no_upload(
     assert "只有 GitHub 後端支援 --image" in err
     assert tr.uploads() == []
     assert tr.comment_posts() == []
+
+
+def test_secondary_ratelimit_body_only_exits_2_no_permission_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    _setup_env(tmp_path, monkeypatch)
+    img = _make_png(tmp_path)
+    body_only_403 = _json_resp(403, {"message": "You have exceeded a secondary rate limit."})
+
+    tr_repo = FakeTransport(_default_handler(repo_resp=body_only_403))
+    code, _, _ = _run_cli(
+        ["send", "--channel", "general", "--body", "hi", "--image", str(img)],
+        tr_repo,
+        monkeypatch,
+        capsys,
+    )
+    assert code == 2
+    assert tr_repo.uploads() == []
+
+    tr_up = FakeTransport(_default_handler(upload_resps=[body_only_403]))
+    code, _, err = _run_cli(
+        ["send", "--channel", "general", "--body", "hi", "--image", str(img)],
+        tr_up,
+        monkeypatch,
+        capsys,
+    )
+    assert code == 2
+    assert "權限問題" not in err
+    assert tr_up.comment_posts() == []
+
+
+def test_image_boundary_8_images_and_10_mib_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    _setup_env(tmp_path, monkeypatch)
+    imgs = [str(_make_png(tmp_path, f"b{i}.png")) for i in range(8)]
+    tr8 = FakeTransport(
+        _default_handler(
+            upload_resps=[_json_resp(201, {"url": ASSET_1}) for _ in range(8)],
+            comment_resps=[_json_resp(201, {"id": 99})],
+        )
+    )
+    argv = ["send", "--channel", "general", "--body", "hi"]
+    for i in imgs:
+        argv.extend(["--image", i])
+    code, _, _ = _run_cli(argv, tr8, monkeypatch, capsys)
+    assert code == 0
+    assert len(tr8.uploads()) == 8
+
+    exact = _make_png(tmp_path, "exact10m.png", PNG_BYTES + b"\x00" * (MAX_IMAGE_BYTES - len(PNG_BYTES)))
+    tr_big = FakeTransport(
+        _default_handler(
+            upload_resps=[_json_resp(201, {"url": ASSET_1})],
+            comment_resps=[_json_resp(201, {"id": 100})],
+        )
+    )
+    code, _, _ = _run_cli(
+        ["send", "--channel", "general", "--body", "hi", "--image", str(exact)],
+        tr_big,
+        monkeypatch,
+        capsys,
+    )
+    assert code == 0
+    assert len(tr_big.uploads()) == 1
 
 
 def test_plain_text_send_5xx_still_exits_2(

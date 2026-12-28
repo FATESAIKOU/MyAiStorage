@@ -104,10 +104,7 @@ def _is_rate_limit(resp: HttpResponse) -> bool:
         return True
     if resp.headers.get("retry-after") is not None:
         return True
-    try:
-        text = resp.text().lower()
-    except Exception:
-        text = ""
+    text = resp.body.decode("utf-8", "replace").lower()
     return "secondary rate limit" in text
 
 
@@ -191,16 +188,14 @@ def upload_images(
                 f"第 {i} 張上傳結果不確定 (HTTP {resp.status})；請勿自動重送，已上傳 {uploaded} 張",
                 exit_code=6,
             )
-        if _is_rate_limit(resp):
-            reason = f"遇限流 (HTTP {resp.status})"
-        elif resp.status in (401, 403, 404):
-            reason = f"被拒（權限問題，HTTP {resp.status}）"
-        elif not (200 <= resp.status < 300):
-            reason = f"失敗 (HTTP {resp.status})"
-        else:
-            reason = ""
-        if reason:
-            raise ImageSendError(f"第 {i} 張上傳{reason}；已上傳 {uploaded} 張", exit_code=2)
+        if not (200 <= resp.status < 300):
+            if _is_rate_limit(resp):
+                reason = "遇限流"
+            elif resp.status in (401, 403, 404):
+                reason = "被拒（權限問題）"
+            else:
+                reason = "失敗"
+            raise ImageSendError(f"第 {i} 張上傳{reason} (HTTP {resp.status})；已上傳 {uploaded} 張", exit_code=2)
         uploaded += 1
         try:
             data = resp.json()

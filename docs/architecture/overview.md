@@ -249,6 +249,16 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **本機檔案**：`<state_dir>/usage/requests.jsonl`、`requests.jsonl.1`（上一代）、`requests.lock`。與 cursor／wait 檔分開，不分身分（一個狀態目錄一份）。關閉時不建立任何檔。
 - **`scripts/angareion_usage.py`**（82 行）：離線彙總腳本，repo 第一個 `scripts/` 下的檔；只用標準庫、不 import `angareion`／`ainame`、不進套件、沒有 entrypoint。它自己留一份列舉值與身分樣式，由 `tests/unit/test_angareion_usage.py` 鎖住與寫端（`usage` 的列舉值、`ainame.is_valid`／`ROLES`／`MAX_LEN`／`TEAM_MAX_LEN`）一致。
 
+### angareion 附圖送出（#1033；`send --image`）
+
+設計全文在 `docs/design-notes/1033-send-image.md`（對應 #880 定稿）；決定見 decisions D-1033-1。
+
+- **`images.py`**（新）：`load_images`、`has_unclosed_fence`、`append_image_lines`、`verify_private_repo`、`upload_images`、`PreparedImage`、`ImageSendError(BackendError)`。常數 `MAX_IMAGES = 8`、`MAX_IMAGE_BYTES = 10 MiB`、`UPLOAD_TIMEOUT_SECONDS = 120.0`、`ASSET_URL_RE`、`PLACEHOLDER_ASSET_URL`。請求標頭用 `Authorization: token`，不重試、不跟重導向（沿用 `DefaultHttpTransport`）。
+- **`github.py`**：新增 `UncertainPostError(BackendError)`；`_request` 加 `uncertain: bool = False`（僅 `send` 的 comment POST 傳 `True`）；`send` 的 `5xx` 拋 `UncertainPostError`（訊息不變）。
+- **`rollover.py`／`client.py`**：`PageWriter.write` 與 `Angareion.write` 加選用 kwarg `expected_repo: str | None = None`；僅 W-9 `MISMATCH` 觸發 `_refresh` 後檢查 `e.repo != expected_repo`。
+- **`cli.py`**：新增 `EXIT_UNCERTAIN = 6`（結束碼 `5` 由 `ImageSendError.exit_code` 帶出，僅 `--image` 使用）；`send` 加 `--image PATH`（可重複），帶圖段落收在 `_send_with_images()`；純文字路徑不變。`aicomm send` 不轉 `--image`。
+- **新增依賴邊**：`images → {backend, config, messages, transport}`；`cli → images`。`github`／`client`／`rollover` 不依賴 `images`。
+
 ## agora TUI 背景同步（#491；設計中，PR-1～PR-3）
 
 設計：`docs/design-notes/491-tui-background-sync.md`；決策 D-38。
