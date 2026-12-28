@@ -41,6 +41,16 @@ def test_c1_new_and_changed_via_show():
     assert ev().headline == "索引完整"
 
 
+def test_c1_deleted_session_reappears_as_direct_lag():
+    s = snapshot(nodes={ULID_A: replace(NODE, state="deleted")})
+    plan = status.plan(s, [row(updated_at="new")], now=NOW)
+    assert plan.direct_lagging == 1
+    assert plan.to_verify == ()
+    result = status.evaluate(s, plan, now=NOW)
+    assert result.lagging == 1
+    assert result.headline.startswith("索引過期")
+
+
 def test_c2_age_boundary():
     assert not ev(now=NOW + 86400).time_stale
     result = ev(now=NOW + 86401)
