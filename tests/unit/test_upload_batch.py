@@ -2275,11 +2275,11 @@ def test_rescue_damaged_claim_preserves_existing_behavior(env, damage):
             return hdr, body
         _rewrite_document(doc, alter)
     before = doc.read_bytes()
-    if damage == "md5":
+    if damage in ("md5", "utf8"):
         assert store._rescue_deleted(paths, paths.outbox / x, x, lambda _: None) is None
         assert doc.read_bytes() == before
     else:
-        with pytest.raises(UnicodeDecodeError if damage == "utf8" else TypeError):
+        with pytest.raises(TypeError):
             store._rescue_deleted(paths, paths.outbox / x, x, lambda _: None)
         assert (paths.outbox / f".done-{x}" / "session.md").read_bytes() == before
 

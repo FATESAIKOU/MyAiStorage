@@ -3,7 +3,7 @@ import _guard  # noqa: F401
 # #959: low-priority follow-ups from #953 review:
 # 1. `cli._claim_rescue_entry` must hold `session_write_lock` when renaming `outbox/<ulid>`.
 # 2. `publish_results._flush_errors` must keep and record entries parked in `.done-<ulid>`.
-# 3. `store._rescue_deleted` must share one deadline budget across claim and `_put_back_locked`.
+# 3. `store._rescue_deleted` must share one deadline budget across claim and put-back (#1021: one lock).
 # All tests avoid wall-clock sleeps/races (timeout=0 or injected clock + fake lock).
 
 import contextlib
@@ -47,13 +47,15 @@ def test_claim_rescue_entry_respects_session_write_lock(monkeypatch):
     done = paths.outbox / f".done-{ulid}"
 
     with store.session_write_lock(paths, ulid, timeout=0):
-        status = cli._claim_rescue_entry(paths, ulid)
+        with contextlib.ExitStack() as holding:
+            status = cli._claim_rescue_entry(paths, ulid, holding)
         assert status == "locked", f"expected 'locked' when lock held and outbox/<ulid> still present, got {status!r}"
         assert folder.is_dir(), "_claim_rescue_entry moved outbox/<ulid> while lock was held"
         assert not done.exists(), "_claim_rescue_entry created .done-<ulid> while lock was held"
 
     # Once unlocked, claiming succeeds.
-    assert cli._claim_rescue_entry(paths, ulid) == "claimed"
+    with contextlib.ExitStack() as holding:
+        assert cli._claim_rescue_entry(paths, ulid, holding) == "claimed"
     assert done.is_dir()
     assert not folder.exists()
 
@@ -81,7 +83,8 @@ def test_claim_rescue_entry_rechecks_folder_inside_lock(monkeypatch):
     monkeypatch.setattr(store, "session_write_lock", race_lock)
     monkeypatch.setattr(Path, "rename", tracked_rename)
 
-    status = cli._claim_rescue_entry(paths, ulid)
+    with contextlib.ExitStack() as holding:
+        status = cli._claim_rescue_entry(paths, ulid, holding)
     assert status == "busy", f"expected 'busy' after concurrent move, got {status!r}"
     assert len(renamed) == 1, f"expected only the racing move, not a second rename: {renamed}"
     assert done.is_dir()
@@ -128,9 +131,8 @@ def test_write_one_keeps_pending_and_outbox_when_claim_lock_busy(monkeypatch):
 
 
 def test_save_continue_finally_puts_back_under_lock(monkeypatch):
-    # 中-2: `_save_continue`'s `finally` must call `store._put_back_locked`, so if X's
-    # lock is held when putting back, `.done-X` stays in place instead of being moved
-    # back unlocked.
+    # 中-2: `_save_continue`'s `finally` puts the entry back under the claim's own
+    # lock (#1021): one acquisition, and nobody else can write X in between.
     paths = _make_paths(monkeypatch)
     ulid = h.new_ulid()
     target_id = f"agora:{ulid}"
@@ -176,9 +178,9 @@ def test_save_continue_finally_puts_back_under_lock(monkeypatch):
     else:
         raise AssertionError("expected RuntimeError('stop')")
 
-    assert lock_calls[0] == 2, f"expected claim + put-back lock calls, got {lock_calls[0]}"
-    assert done.is_dir(), ".done-X was moved back even though put-back lock timed out"
-    assert not folder.exists()
+    assert lock_calls[0] == 1, f"expected single claim lock covering put-back, got {lock_calls[0]}"
+    assert folder.is_dir(), "outbox/X was not put back under the held claim lock"
+    assert not done.exists()
 
 
 def test_flush_errors_keeps_and_records_done_entries(monkeypatch):
@@ -205,7 +207,7 @@ def test_flush_errors_keeps_and_records_done_entries(monkeypatch):
     assert data[ulid_new]["kind"] == "deadline"
 
 
-def test_rescue_deleted_shares_timeout_budget_across_claim_and_put_back(monkeypatch):
+def test_rescue_deleted_puts_back_under_same_lock_within_budget(monkeypatch):
     paths = _make_paths(monkeypatch)
     ulid = h.new_ulid()
     folder = store.stage(paths, _header(ulid, "v1"), "## user\nv1\n", b'{"v": 1}', update=True)
@@ -245,11 +247,12 @@ def test_rescue_deleted_shares_timeout_budget_across_claim_and_put_back(monkeypa
     monkeypatch.setattr(Path, "read_text", failing_read_text)
 
     assert store._rescue_deleted(paths, folder, ulid, messages.append, timeout=1.0) is None
-    assert calls[0] == 2
+    assert calls[0] == 1
     assert now[0] <= 1.0, (
         f"_rescue_deleted exceeded shared 1.0s budget: elapsed={now[0]}s, timeouts={waited}"
     )
-    assert done.is_dir()
+    assert folder.is_dir()
+    assert not done.exists()
 
 
 def test_rescue_deleted_claim_lock_uses_remaining_budget(monkeypatch):
@@ -268,6 +271,8 @@ def test_rescue_deleted_claim_lock_uses_remaining_budget(monkeypatch):
         raise store.EditLockTimeout("busy")
         yield  # pragma: no cover
 
+    # Build index before mocking the clock so first-time creation doesn't consume fake ticks.
+    store.Index(paths)
     monkeypatch.setattr(store.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(store, "session_write_lock", fake_lock)
 
@@ -277,8 +282,8 @@ def test_rescue_deleted_claim_lock_uses_remaining_budget(monkeypatch):
     assert folder.is_dir()
 
 
-def test_rescue_deleted_stage_failure_put_back_uses_remaining_budget(monkeypatch):
-    # 低-2b: stage-failure `_put_back_locked` in `_rescue_deleted` must use remaining budget.
+def test_rescue_deleted_stage_failure_puts_back_under_same_lock(monkeypatch):
+    # 低-2b, #1021: a stage failure puts the entry back under the claim's own lock, without locking again.
     paths = _make_paths(monkeypatch)
     ulid = h.new_ulid()
     folder = store.stage(paths, _header(ulid, "v1"), "## user\nv1\n", b'{"v": 1}', update=True)
@@ -309,7 +314,7 @@ def test_rescue_deleted_stage_failure_put_back_uses_remaining_budget(monkeypatch
     monkeypatch.setattr(store, "stage", failing_stage)
 
     assert store._rescue_deleted(paths, folder, ulid, messages.append, timeout=1.0) is None
-    assert calls[0] == 2
-    assert abs(waited[1] - 0.4) < 1e-9, f"expected remaining budget 0.4 for stage put-back, got {waited}"
+    assert calls[0] == 1
+    assert folder.is_dir()
+    assert not done.exists()
     assert now[0] <= 1.0
-    assert done.is_dir()

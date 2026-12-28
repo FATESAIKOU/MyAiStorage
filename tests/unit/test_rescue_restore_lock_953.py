@@ -8,6 +8,7 @@ import _guard  # noqa: F401
 import contextlib
 import shutil
 from pathlib import Path
+import pytest
 
 from agora import cache, deadline as dl, header as h, store
 from test_push_directed_list_789 import _machine, world  # noqa: F401
@@ -96,54 +97,50 @@ def test_rescue_deleted_respects_session_write_lock(monkeypatch):
     assert (paths.outbox / new_id).is_dir()
 
 
-def test_rescue_deleted_read_failure_put_back_respects_lock(monkeypatch):
+def test_rescue_deleted_read_failure_holds_lock_until_put_back(monkeypatch):
     paths = _make_paths(monkeypatch)
     ulid = h.new_ulid()
     folder = store.stage(paths, _header(ulid, "v1"), "## user\nv1\n", b'{"v": 1}', update=True)
     done = paths.outbox / f".done-{ulid}"
     messages: list[str] = []
-    held_stack = contextlib.ExitStack()
     orig_read_text = Path.read_text
 
     def failing_read_text(self: Path, *args, **kwargs):
         if self == done / "session.md":
-            held_stack.enter_context(store.session_write_lock(paths, ulid, timeout=0))
+            with pytest.raises(store.EditLockTimeout):
+                with store.session_write_lock(paths, ulid, timeout=0):
+                    pass
             raise OSError("boom")
         return orig_read_text(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", failing_read_text)
-    try:
-        new_id = store._rescue_deleted(paths, folder, ulid, messages.append, timeout=0)
-    finally:
-        held_stack.close()
+    new_id = store._rescue_deleted(paths, folder, ulid, messages.append, timeout=0)
 
     assert new_id is None
-    assert done.is_dir(), "read-failure _put_back renamed .done- while session_write_lock was held"
-    assert not folder.exists()
+    assert folder.is_dir()
+    assert not done.exists()
     assert store._outbox_pending(paths, ulid)
 
 
-def test_rescue_deleted_stage_failure_put_back_respects_lock(monkeypatch):
+def test_rescue_deleted_stage_failure_holds_lock_until_put_back(monkeypatch):
     paths = _make_paths(monkeypatch)
     ulid = h.new_ulid()
     folder = store.stage(paths, _header(ulid, "v1"), "## user\nv1\n", b'{"v": 1}', update=True)
     done = paths.outbox / f".done-{ulid}"
     messages: list[str] = []
-    held_stack = contextlib.ExitStack()
 
     def failing_stage(*args, **kwargs):
-        held_stack.enter_context(store.session_write_lock(paths, ulid, timeout=0))
+        with pytest.raises(store.EditLockTimeout):
+            with store.session_write_lock(paths, ulid, timeout=0):
+                pass
         raise OSError("disk full")
 
     monkeypatch.setattr(store, "stage", failing_stage)
-    try:
-        new_id = store._rescue_deleted(paths, folder, ulid, messages.append, timeout=0)
-    finally:
-        held_stack.close()
+    new_id = store._rescue_deleted(paths, folder, ulid, messages.append, timeout=0)
 
     assert new_id is None
-    assert done.is_dir(), "stage-failure _put_back renamed .done- while session_write_lock was held"
-    assert not folder.exists()
+    assert folder.is_dir()
+    assert not done.exists()
     assert store._outbox_pending(paths, ulid)
 
 
@@ -209,7 +206,7 @@ def test_restore_done_and_rescue_handle_store_error(monkeypatch):
     assert done.is_dir()
 
 
-def test_push_reports_left_when_stage_fails_and_lock_held(world, tmp_path, monkeypatch):
+def test_push_reports_left_when_stage_fails_under_claim_lock(world, tmp_path, monkeypatch):
     a = _machine(tmp_path, "a", monkeypatch)
     monkeypatch.setenv("AGORA_EDIT_LOCK_TIMEOUT", "0")
     ulid = h.new_ulid()
@@ -221,21 +218,19 @@ def test_push_reports_left_when_stage_fails_and_lock_held(world, tmp_path, monke
     f2 = store.stage(a, _header(ulid, "v2"), "## user\nv2\n", b'{"v": 2}', update=True)
     store.remember(a, f2)
     done = a.outbox / f".done-{ulid}"
-    held_stack = contextlib.ExitStack()
 
     def failing_stage(*args, **kwargs):
-        held_stack.enter_context(store.session_write_lock(a, ulid, timeout=0))
+        with pytest.raises(store.EditLockTimeout):
+            with store.session_write_lock(a, ulid, timeout=0):
+                pass
         raise OSError("disk full")
 
     monkeypatch.setattr(store, "stage", failing_stage)
-    try:
-        result = cache.push(a, [ulid], {})
-    finally:
-        held_stack.close()
+    result = cache.push(a, [ulid], {})
 
-    assert result == (0, 1), f"push should report failure when entry stays in .done-, got {result}"
-    assert done.is_dir()
-    assert not f2.exists()
+    assert result == (0, 1), f"push should report failure when entry returns to outbox, got {result}"
+    assert f2.is_dir()
+    assert not done.exists()
     assert ulid in store.waiting_ulids(a)
 
 

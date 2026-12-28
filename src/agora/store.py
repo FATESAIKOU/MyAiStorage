@@ -4251,71 +4251,77 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
     outbox entry goes away with it (spec「只有自己驗過的版本離開 outbox」). Returns the
     new ULID, or None when even that failed - then X stays, so nothing is lost.
     """
+    try:
+        index = Index(paths)
+    except (OSError, sqlite3.Error) as e:
+        say(f"{ulid} 開不了索引（{e}）；留在 outbox 下一輪再試")
+        return None
     budget = lock_timeout() if timeout is None else max(0.0, timeout)
     end = time.monotonic() + budget
     done = paths.outbox / f".done-{ulid}"
-    try:
-        with session_write_lock(paths, ulid, timeout=max(0.0, end - time.monotonic())):
+    with contextlib.ExitStack() as holding:
+        try:
+            holding.enter_context(session_write_lock(paths, ulid, timeout=max(0.0, end - time.monotonic())))
             kind = update_kind(folder)   # read before the claim: the marker goes with the folder
             folder.rename(done)          # V1: claim it before reading, like H1 does - what we
-    except (StoreError, OSError) as e:
-        say(f"{ulid} 寫入鎖拿不到或改名失敗，留在 outbox 下一輪再試：{e}")
-        return None             # rescue is whatever we took, never a version a `stage`
-                                # swaps in while we work (that one waits for the next round)
-    try:
-        text = (done / "session.md").read_text(encoding="utf-8")
-        hdr, body = h.split_document(text)
-        named = h.agora_of(hdr).get("raw")
-        name = raw_name(named) if named else None
-        raw = (done / name) if name else None      # the path: an 800 MB raw is not read into memory here
-    except (OSError, h.HeaderError, StoreError) as e:
-        say(f"{ulid} 雲端沒有，而且讀不出這筆（{e}）；留在 outbox 等你處理")
-        _put_back_locked(paths, ulid, done, folder, timeout=max(0.0, end - time.monotonic()))
-        return None
-    new_ulid = h.new_ulid()
-    new_hdr = copy.deepcopy(hdr)
-    # A continue is the one write that is a relation of its own; an edit is not, and
-    # keeps X's (spec「continue 另存的用 continue，其他沿用」, review G2)
-    if kind == "continue":
-        new_hdr["agora"]["relation"] = "continue"
-    new_hdr["id"] = f"agora:{new_ulid}"
-    # Y continues the line: X's own parents, then X (spec「parents 指向 X」, review V3)
-    new_hdr["agora"]["parents"] = [*(h.agora_of(hdr).get("parents") or []),
-                                   {"id": f"agora:{ulid}"}]
-    index = Index(paths)
-    agora = h.agora_of(hdr)
-    source = agora.get("source") or {}
-    if source.get("session_id"):
-        for child in index.children(ulid):
-            chdr = index.header(child) or {}
-            cagora = h.agora_of(chdr)
-            csource = cagora.get("source") or {}
-            if (cagora.get("relation") == "continue"
-                    and csource.get("agent") == source.get("agent")
-                    and csource.get("session_id") == source.get("session_id")
-                    and _holds(paths.mirror / child / "session.md", new_hdr, body)):
-                shutil.rmtree(done, ignore_errors=True)
-                line = f"{ulid} 已被別台刪除，這次的修改沿用已另存的 {child}"
-                if notices:
-                    _notice(paths, line)
-                say(line)
-                return child
-    new_hdr["agora"].pop("raw", None)           # stage names the raw and hashes it again
-    try:
-        y = stage(paths, new_hdr, body, raw)
-    except OSError as e:
-        say(f"{ulid} 另存新 Session 失敗（{e}）；留在 outbox 等你處理")
-        _put_back_locked(paths, ulid, done, folder, timeout=max(0.0, end - time.monotonic()))
-        return None
-    remember(paths, y)     # V2: Y is a session of this machine now - mirror and index,
-                           # or it would only exist on Drive (P1 all over again)
-    shutil.rmtree(done, ignore_errors=True)   # only the version we claimed; if an edit
-                                              # landed in `folder` it stays for the next round
-    line = f"{ulid} 已被別台刪除，這次的修改存成了 {new_ulid}"
-    if notices:
-        _notice(paths, line)
-    say(line)
-    return new_ulid
+        except (StoreError, OSError) as e:
+            say(f"{ulid} 寫入鎖拿不到或改名失敗，留在 outbox 下一輪再試：{e}")
+            return None             # rescue is whatever we took, never a version a `stage`
+                                    # swaps in while we work (that one waits for the next round)
+        try:
+            text = (done / "session.md").read_text(encoding="utf-8")
+            hdr, body = h.split_document(text)
+            named = h.agora_of(hdr).get("raw")
+            name = raw_name(named) if named else None
+            raw = (done / name) if name else None      # the path: an 800 MB raw is not read into memory here
+        except (OSError, UnicodeError, h.HeaderError, StoreError) as e:
+            say(f"{ulid} 雲端沒有，而且讀不出這筆（{e}）；留在 outbox 等你處理")
+            _put_back(done, folder)
+            return None
+        new_ulid = h.new_ulid()
+        new_hdr = copy.deepcopy(hdr)
+        # A continue is the one write that is a relation of its own; an edit is not, and
+        # keeps X's (spec「continue 另存的用 continue，其他沿用」, review G2)
+        if kind == "continue":
+            new_hdr["agora"]["relation"] = "continue"
+        new_hdr["id"] = f"agora:{new_ulid}"
+        # Y continues the line: X's own parents, then X (spec「parents 指向 X」, review V3)
+        new_hdr["agora"]["parents"] = [*(h.agora_of(hdr).get("parents") or []),
+                                       {"id": f"agora:{ulid}"}]
+        agora = h.agora_of(hdr)
+        source = agora.get("source") or {}
+        if source.get("session_id"):
+            for child in index.children(ulid):
+                chdr = index.header(child) or {}
+                cagora = h.agora_of(chdr)
+                csource = cagora.get("source") or {}
+                if (cagora.get("relation") == "continue"
+                        and csource.get("agent") == source.get("agent")
+                        and csource.get("session_id") == source.get("session_id")
+                        and _holds(paths.mirror / child / "session.md", new_hdr, body)
+                        and (name is None or (paths.mirror / child / name).is_file())):
+                    shutil.rmtree(done, ignore_errors=True)
+                    line = f"{ulid} 已被別台刪除，這次的修改沿用已另存的 {child}"
+                    if notices:
+                        _notice(paths, line)
+                    say(line)
+                    return child
+        new_hdr["agora"].pop("raw", None)           # stage names the raw and hashes it again
+        try:
+            y = stage(paths, new_hdr, body, raw)
+        except OSError as e:
+            say(f"{ulid} 另存新 Session 失敗（{e}）；留在 outbox 等你處理")
+            _put_back(done, folder)
+            return None
+        remember(paths, y)     # V2: Y is a session of this machine now - mirror and index,
+                               # or it would only exist on Drive (P1 all over again)
+        shutil.rmtree(done, ignore_errors=True)   # only the version we claimed; if an edit
+                                                  # landed in `folder` it stays for the next round
+        line = f"{ulid} 已被別台刪除，這次的修改存成了 {new_ulid}"
+        if notices:
+            _notice(paths, line)
+        say(line)
+        return new_ulid
 
 
 def _notice(paths: Paths, line: str) -> None:
