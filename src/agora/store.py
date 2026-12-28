@@ -4907,7 +4907,7 @@ class Index:
 
         return _val(src.get("agent")), _val(src.get("session_id"))
 
-    def _iter_sources(self):
+    def _iter_sources(self) -> Iterator[tuple[str, str | None, str | None]]:
         """Yield `(ulid, agent, source_id)` for live sessions, reading only `header`."""
         rows = self.db.execute(
             "SELECT ulid, CAST(header AS BLOB) FROM sessions "

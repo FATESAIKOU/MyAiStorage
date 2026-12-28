@@ -143,6 +143,7 @@ MyLinuxPool#3366：`index.sqlite` 約 2.7 GB、WAL 約 192 MB；容器 `memory.m
 
 - 省：每次 `by_source` 從讀整張 `sessions`（含全部 `body`）降到讀全部 `header`（每筆約一兩個 4 KB 頁，header 大就多）。一次 `import` 呼叫它一到兩次（`--as-new` 再多一次）。按假資料的比例外推（`sessions` 約占庫的兩成），現場每次約少讀數百 MB；**這是推算**，現場的筆數與各表大小沒有量。
 - 讀不出的列另外各讀一次欄位（要走過那一列的 `body`）。
+- body 很小（約 4 KB 以下）的庫，逐列解析 JSON 會比現行慢，審查實測 6000 筆約 9 → 18 ms，可接受。
 - 不省：等鎖、`export`、`digest`、Drive、`children`（本來就只讀 `header`，不是大讀取）、FTS 依 ulid 刪除。**不保證匯入因此能在 480 秒內完成**；要看那台部署 PR1 後的 tail。
 
 **另開單 #1027（不在本單）**：`_write_row` 更新既有 session 與 `drop` 的 `DELETE FROM fts WHERE ulid=?` 會讀整個 `fts_content`（上表 150.8 MB，依 rowid 只要 0.3 MB）。`sync` 下載到每一筆有更新的 session 都做一次，N 筆就讀 N 遍；按比例推算現場一遍約 0.5 GB，可能比 `by_source` 更重（推論，看 `fts_delete` 階段出現次數即可證實）。方向：另存 `ulid → fts rowid` 對照表，只在寫入時填（沒有建置步驟）；用之前核對 `SELECT ulid FROM fts WHERE rowid=?` 相符，不符或沒有就走現行全掃，舊版 agora 寫過也不會刪錯。

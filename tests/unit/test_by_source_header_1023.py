@@ -2,7 +2,6 @@ import _guard
 
 import json
 import sqlite3
-from pathlib import Path
 
 import pytest
 
@@ -55,21 +54,8 @@ def _sql_by_source(db: sqlite3.Connection, agent, source_id) -> list[str]:
     return [r[0] for r in rows]
 
 
-def _sql_sources(db: sqlite3.Connection) -> dict[tuple[str, str], list[str]]:
-    grouped: dict[tuple[str, str], list[str]] = {}
-    rows = db.execute(
-        "SELECT agent, source_id, ulid FROM sessions "
-        "WHERE ulid NOT IN (SELECT ulid FROM cloud_missing) ORDER BY ulid DESC"
-    )
-    for agent, source_id, ulid in rows:
-        if agent is None or source_id is None:
-            continue
-        grouped.setdefault((agent, source_id), []).append(ulid)
-    return grouped
-
-
 @pytest.mark.parametrize("call", ["by_source", "sources"])
-def test_t12_reads_only_ulid_and_header(tmp_path, call):
+def test_t12_reads_only_ulid_and_header(call):
     paths = _paths()
     idx = store.Index(paths)
     try:
@@ -99,7 +85,7 @@ def test_t12_reads_only_ulid_and_header(tmp_path, call):
     assert read_cols == {"ulid", "header"}
 
 
-def test_t13_values_sorting_and_legacy_shapes(tmp_path):
+def test_t13_values_sorting_and_legacy_shapes():
     paths = _paths()
     idx = store.Index(paths)
     try:
@@ -190,12 +176,14 @@ def test_t14_existing_db_unchanged_and_not_rebuilt(tmp_path, monkeypatch):
         rebuilt = True
         raise AssertionError("rebuild_from_mirror must not be called")
 
-    monkeypatch.setattr(store.Index, "rebuild_from_mirror", fail_rebuild)
-
-    idx = store.Index(paths)
+    with monkeypatch.context() as m:
+        m.setattr(store.Index, "rebuild_from_mirror", fail_rebuild)
+        idx = store.Index(paths)
     try:
-        assert idx.by_source("claude", "s1") == [_ulid(1)]
-        assert idx.sources() == {("claude", "s1"): [_ulid(1)]}
+        old_by_source = idx.by_source("claude", "s1")
+        old_sources = idx.sources()
+        assert old_by_source == [_ulid(1)]
+        assert old_sources == {("claude", "s1"): [_ulid(1)]}
         after_master = idx.db.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").fetchall()
         after_ver = idx.db.execute("PRAGMA user_version").fetchone()[0]
         after_rows = idx.db.execute("SELECT * FROM sessions ORDER BY ulid").fetchall()
@@ -207,28 +195,50 @@ def test_t14_existing_db_unchanged_and_not_rebuilt(tmp_path, monkeypatch):
     assert after_ver == before_ver
     assert after_rows == before_rows
 
+    fresh_root = tmp_path / "fresh"
+    fresh_paths = store.Paths(
+        config=fresh_root / "config",
+        cache=fresh_root / "cache",
+        state=fresh_root / "state",
+    )
+    fresh = store.Index(fresh_paths)
+    try:
+        fresh.put(_ulid(1), "m1", _hdr("claude", "s1"), "body")
+        assert fresh.by_source("claude", "s1") == old_by_source
+        assert fresh.sources() == old_sources
+    finally:
+        fresh.db.close()
+
 
 @pytest.mark.parametrize(
-    "name,raw_header",
+    "name,raw_header,sql_expr",
     [
-        ("null", None),
-        ("bad_json", b"{not json"),
-        ("top_not_obj", b"[1, 2, 3]"),
-        ("utf16_diff_source", json.dumps(_hdr("wrong", "other")).encode("utf-16")),
-        ("agora_not_obj", json.dumps({"agora": "oops"}).encode("utf-8")),
-        ("source_not_obj", json.dumps({"agora": {"source": []}}).encode("utf-8")),
-        ("huge_int", (b'{"agora":{"source":{"agent":"a","session_id":' + b"1" * 5000 + b"}}}")),
+        ("null", None, None),
+        ("bad_json", b"{not json", None),
+        ("top_not_obj", b"[1, 2, 3]", None),
+        ("utf16_diff_source", json.dumps(_hdr("wrong", "other")).encode("utf-16"), None),
+        ("text_non_utf8", None, "CAST(x'ff7b7d' AS TEXT)"),
+        ("agora_not_obj", json.dumps({"agora": "oops"}).encode("utf-8"), None),
+        ("source_not_obj", json.dumps({"agora": {"source": []}}).encode("utf-8"), None),
+        ("huge_int", (b'{"agora":{"source":{"agent":"a","session_id":' + b"1" * 5000 + b"}}}"), None),
     ],
 )
-def test_t15_unreadable_header_falls_back_to_columns(tmp_path, name, raw_header):
+def test_t15_unreadable_header_falls_back_to_columns(name, raw_header, sql_expr):
     paths = _paths()
     idx = store.Index(paths)
     try:
         idx.put(_ulid(1), "m1", _hdr("good", "g1"), "b1")
-        idx.db.execute(
-            "INSERT INTO sessions (ulid, md5, header, body, agent, source_id, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_ulid(2), "m2", raw_header, "b2", "fb", name, ""),
-        )
+        if sql_expr is not None:
+            idx.db.execute(
+                f"INSERT INTO sessions (ulid, md5, header, body, agent, source_id, created) "
+                f"VALUES (?, ?, {sql_expr}, ?, ?, ?, ?)",
+                (_ulid(2), "m2", "b2", "fb", name, ""),
+            )
+        else:
+            idx.db.execute(
+                "INSERT INTO sessions (ulid, md5, header, body, agent, source_id, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (_ulid(2), "m2", raw_header, "b2", "fb", name, ""),
+            )
         assert idx.by_source("fb", name) == [_ulid(2)]
         assert idx.by_source("good", "g1") == [_ulid(1)]
         assert idx.sources()[("fb", name)] == [_ulid(2)]
@@ -241,7 +251,7 @@ def test_t15_unreadable_header_falls_back_to_columns(tmp_path, name, raw_header)
         idx.db.close()
 
 
-def test_t15_fallback_query_only_for_broken_row(tmp_path):
+def test_t15_fallback_query_only_for_broken_row():
     paths = _paths()
     idx = store.Index(paths)
     try:
