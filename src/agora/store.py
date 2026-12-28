@@ -4875,39 +4875,89 @@ class Index:
         row = self.db.execute("SELECT header FROM sessions WHERE ulid=?", (ulid,)).fetchone()
         return h.upgrade(json.loads(row[0])) if row else None   # rows cached before v4 (V1)
 
+    @staticmethod
+    def _source_from_header(raw: bytes | None) -> tuple[str | None, str | None] | None:
+        """Return `(agent, source_id)` from raw header bytes, or `None` if unreadable."""
+        if raw is None:
+            return None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        hdr = h.upgrade(data)
+        if "agora" not in hdr:
+            return None, None
+        agora = hdr["agora"]
+        if not isinstance(agora, dict):
+            return None
+        if "source" not in agora:
+            return None, None
+        src = agora["source"]
+        if not isinstance(src, dict):
+            return None
+
+        def _val(v) -> str | None:
+            if isinstance(v, str):
+                return v
+            if isinstance(v, int) and not isinstance(v, bool):
+                return str(v)
+            return None
+
+        return _val(src.get("agent")), _val(src.get("session_id"))
+
+    def _iter_sources(self):
+        """Yield `(ulid, agent, source_id)` for live sessions, reading only `header`."""
+        rows = self.db.execute(
+            "SELECT ulid, CAST(header AS BLOB) FROM sessions "
+            "WHERE ulid NOT IN (SELECT ulid FROM cloud_missing)"
+        )
+        for ulid, raw in rows:
+            parsed = self._source_from_header(raw)
+            if parsed is None:
+                row = self.db.execute(
+                    "SELECT agent, source_id FROM sessions WHERE ulid=?",
+                    (ulid,),
+                ).fetchone()
+                if row is not None:
+                    yield ulid, row[0], row[1]
+            else:
+                yield ulid, parsed[0], parsed[1]
+
     def by_source(self, agent: str, source_id: str) -> list[str]:
         """Sessions imported from this agent session, newest first.
 
-        A session Drive no longer has is not among them (T1 3.4): importing that
-        agent session again has to make a new one rather than write over the copy
-        another machine deleted.
+        Reads `header` (`agora.source`) rather than the columns after `body`,
+        falling back to those columns only for unreadable headers. Sessions
+        Drive no longer has are excluded (T1 3.4).
         """
         with stage_timing.stage("by_source"):
-            rows = self.db.execute(
-                "SELECT ulid FROM sessions WHERE agent=? AND source_id=? "
-                "AND ulid NOT IN (SELECT ulid FROM cloud_missing) ORDER BY ulid DESC",
-                (agent, source_id))
-            return [r[0] for r in rows]
+            if agent is None or source_id is None:
+                return []
+            return sorted(
+                (ulid for ulid, a, s in self._iter_sources() if a == agent and s == source_id),
+                reverse=True,
+            )
 
     def sources(self) -> dict[tuple[str, str], list[str]]:
         """Every (agent, source_id) group at once, newest first.
 
-        What `by_source` answers, one query instead of one per listed agent
-        session (#486): the caller that wants them all (the import tab) must
-        not scan the whole table once per session. Sessions Drive no longer
-        has are left out here too (T1 3.4). A row whose agent or source id is NULL
-        gets no key, because `by_source` cannot find it either (`= NULL` matches
-        nothing); an empty string source id is a real value to SQL, so it is a key
+        What `by_source` answers, one pass over `header` instead of one per listed
+        agent session (#486): the caller that wants them all (the import tab) must
+        not scan the table once per session. Sessions Drive no longer has are left
+        out here too (T1 3.4). A row whose agent or source id is missing or
+        unsupported (not `str` or `int`, excluding `bool`) gets no key, because
+        `by_source` cannot find it either; an empty string source id is a real value
         here exactly as it is for `by_source`.
         """
         grouped: dict[tuple[str, str], list[str]] = {}
-        rows = self.db.execute(
-            "SELECT agent, source_id, ulid FROM sessions "
-            "WHERE ulid NOT IN (SELECT ulid FROM cloud_missing) ORDER BY ulid DESC")
-        for agent, source_id, ulid in rows:
+        for ulid, agent, source_id in self._iter_sources():
             if agent is None or source_id is None:
-                continue        # NULL: `by_source` finds nothing for it either
+                continue
             grouped.setdefault((agent, source_id), []).append(ulid)
+        for ulids in grouped.values():
+            ulids.sort(reverse=True)
         return grouped
 
     def children(self, ulid: str) -> list[str]:

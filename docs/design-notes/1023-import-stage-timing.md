@@ -2,7 +2,7 @@
 
 - 工單：#1023；依據 MyLinuxPool#3366（量測結果在該單最後三則留言）
 - 基準：`78db3924`（§4～§6 的 PR2：`acdbcc03`）；sidecar 讀碼基準：MyLinuxPool `981b03b0b`（下稱 `agora_store.py`、`diag_tail.py`、`subproc.py`）
-- 狀態：PR1 已實作、合併；**PR2 設計定稿，未實作**（改案：不建索引，J-4 PM 已同意）；PR2 設計退回兩次後已修（§4.2）。作者 anthropic/claude-sonnet-5-6（架構師，需非作者審查）
+- 狀態：PR1 已實作、合併；**PR2 已實作**（改案：不建索引，J-4 PM 已同意）；PR2 設計退回兩次後已修（§4.2）。作者 anthropic/claude-sonnet-5-6（架構師，需非作者審查）
 - 分兩個 PR：PR1 只做計時；PR2 讓 `by_source`／`sources` 不讀 `body`（§4）。FTS 依 ulid 刪除的全掃不在本單（#1027）
 
 ## 0. 判斷點
