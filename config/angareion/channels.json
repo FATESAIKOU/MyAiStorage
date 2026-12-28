@@ -168,11 +168,15 @@
     },
     "team-mylinuxpool-w2": {
       "backend": "aicompany-channel",
-      "issue": 41,
+      "issue": 72,
       "retired": [
         {
           "issue": 28,
           "until": "2026-11-27T01:35:40Z"
+        },
+        {
+          "issue": 41,
+          "until": "2026-12-28T07:38:34Z"
         }
       ]
     },
