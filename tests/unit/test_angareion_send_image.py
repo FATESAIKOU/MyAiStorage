@@ -354,6 +354,24 @@ def test_upload_timeout_or_5xx_exits_6_no_retry(
     assert tr.comment_posts() == []
 
 
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_upload_auth_error_exits_2_no_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, status
+):
+    _setup_env(tmp_path, monkeypatch)
+    img = _make_png(tmp_path)
+    tr = FakeTransport(_default_handler(upload_resps=[_json_resp(status, {"message": "denied"})]))
+    code, _, err = _run_cli(
+        ["send", "--channel", "general", "--body", "hi", "--image", str(img)],
+        tr,
+        monkeypatch,
+        capsys,
+    )
+    assert code == 2
+    assert "權限問題" in err
+    assert tr.comment_posts() == []
+
+
 def test_upload_second_422_or_bad_url_exits_2_no_post_reports_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
@@ -671,13 +689,16 @@ def test_secondary_ratelimit_body_only_exits_2_no_permission_label(
     body_only_403 = _json_resp(403, {"message": "You have exceeded a secondary rate limit."})
 
     tr_repo = FakeTransport(_default_handler(repo_resp=body_only_403))
-    code, _, _ = _run_cli(
+    code, _, err = _run_cli(
         ["send", "--channel", "general", "--body", "hi", "--image", str(img)],
         tr_repo,
         monkeypatch,
         capsys,
     )
     assert code == 2
+    assert "權限問題" not in err
+    assert "Unexpected error" not in err
+    assert "限流" in err
     assert tr_repo.uploads() == []
 
     tr_up = FakeTransport(_default_handler(upload_resps=[body_only_403]))
