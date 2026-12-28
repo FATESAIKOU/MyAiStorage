@@ -228,6 +228,10 @@
       "backend": "aicompany-channel",
       "issue": 39
     },
+    "team-mypublicrelations-m1": {
+      "backend": "aicompany-channel",
+      "issue": 74
+    },
     "team-mypublicrelations-w1": {
       "backend": "aicompany-channel",
       "issue": 65
