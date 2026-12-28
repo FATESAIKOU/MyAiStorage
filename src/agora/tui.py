@@ -2280,7 +2280,7 @@ class AgoraApp(App):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",   # review L6: a bad byte must not wedge the window
             bufsize=1, start_new_session=True,
-            env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"})
+            env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "AGORA_STAGE_TIMING": "0"})
 
     async def act(self, title: str, argv: list[str], sent: list[str] | None = None) -> bool:
         """One command in a child process, under a window with its progress and Esc.

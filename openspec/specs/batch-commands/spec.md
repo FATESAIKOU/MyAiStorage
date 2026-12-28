@@ -6,6 +6,8 @@ import、delete、merge 一次處理多個 Session，逐一顯示進度，被中
 ### Requirement: import 一次多個
 `agora import session --external-session-id <id>[,<id>…]` MUST 接受多個 agent session id（`--external-session-id` 可以給多次，也可以用逗號分隔）。MUST 先同步一次（受 5 分鐘節流：5 分鐘內同步過就沿用本機索引），再逐一匯入；某一個失敗 MUST 照樣做下一個，最後 exit code 是第一個非零的（全部成功是 0；存進本機、交給背景上傳算成功，見 `local-first-writes`）。只給一個 id 時，行為與 exit code 和給多個時相同。
 
+`import` 在 stderr 非終端機且 `AGORA_STAGE_TIMING` 不為 `0` 時，MUST 在 stderr 印出各階段的開始與結束計時行。
+
 重新匯入一個**已經在 store 裡**的來源時，新的匯出的 user／assistant 對話數——**只算至少有一行內容的 turn**（undo／rewind 讓空 turn 消失不算變少）——比 store 裡那版**少**時 MUST NOT 原地更新：MUST 拒絕（exit 非 0）並**寫明下一步**（改用跨 agent 接續，或先讓這個 Session 分支再重新匯入、依分支規則另存），原本的版本 MUST NOT 被覆蓋；不變或變多時照現行規則（原地更新，或依分支規則另存成新的 Session）。
 
 #### Scenario: 其中一個失敗

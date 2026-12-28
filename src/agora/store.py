@@ -39,7 +39,7 @@ from typing import Literal
 
 import yaml
 
-from agora import backoff, inflight, remote_words
+from agora import backoff, inflight, remote_words, stage_timing
 from agora import header as h
 from agora.deadline import Deadline
 from agora.errors import InputError
@@ -2310,18 +2310,19 @@ def session_write_lock(paths: Paths, ulid: str, *, timeout: float | None = None)
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock = open(lock_dir / f"{ulid}.lock", "a+", encoding="utf-8")
     try:
-        deadline = time.monotonic() + budget
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as e:
-                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    raise StoreError(f"寫入鎖失敗（errno {e.errno}）：{e}") from e
-                if time.monotonic() >= deadline:
-                    raise EditLockTimeout(
-                        f"agora:{ulid} 的寫入鎖被別的寫入占住超過 {budget:g} 秒，這次沒有寫入") from None
-                time.sleep(LOCK_POLL_S)
+        with stage_timing.stage("session_lock"):
+            deadline = time.monotonic() + budget
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as e:
+                    if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise StoreError(f"寫入鎖失敗（errno {e.errno}）：{e}") from e
+                    if time.monotonic() >= deadline:
+                        raise EditLockTimeout(
+                            f"agora:{ulid} 的寫入鎖被別的寫入占住超過 {budget:g} 秒，這次沒有寫入") from None
+                    time.sleep(LOCK_POLL_S)
         try:
             yield
         finally:
@@ -4473,7 +4474,8 @@ def _write_row(db: sqlite3.Connection, ulid: str, md5: str, header: dict, body: 
     fts = db.execute("SELECT 1 FROM sessions WHERE ulid=?", (ulid,)).fetchone() is not None
     db.execute("DELETE FROM sessions WHERE ulid=?", (ulid,))
     if fts:
-        db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
+        with stage_timing.stage("fts_delete"):
+            db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
     db.execute("DELETE FROM cloud_missing WHERE ulid=?", (ulid,))
     db.execute(
         "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
@@ -4634,51 +4636,55 @@ class Index:
     listing: "_Listing | None" = None
 
     def __init__(self, paths: Paths):
-        paths.cache.mkdir(parents=True, exist_ok=True)
-        self._paths = paths
-        self._building = False
-        self._file: tuple[int, int] | None = None
-        path = paths.cache / "index.sqlite"
-        if path.exists():
-            with open(paths.cache / "index.lock", "a") as shared:
-                fcntl.flock(shared, fcntl.LOCK_SH)
+        with stage_timing.stage("index_open"):
+            paths.cache.mkdir(parents=True, exist_ok=True)
+            self._paths = paths
+            self._building = False
+            self._file: tuple[int, int] | None = None
+            path = paths.cache / "index.sqlite"
+            if path.exists():
+                with open(paths.cache / "index.lock", "a") as shared:
+                    with stage_timing.stage("index_lock"):
+                        fcntl.flock(shared, fcntl.LOCK_SH)
+                    try:
+                        self._connect(path)
+                        if self._ready():
+                            return
+                    except sqlite3.DatabaseError as e:
+                        if not (_is_corrupt(e) or _is_ioerr(e)):
+                            raise
+                    self._drop_connection()
+            # Setting up - and filling a new index from the mirror - is one step under the lock, and
+            # `user_version` is written last: a second process either waits here or sees an index
+            # that is not ready yet, never a half-filled one that looks done.
+            with open(paths.cache / "index.lock", "a") as lock:
+                with stage_timing.stage("index_lock"):
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                existed = path.exists()
                 try:
-                    self._connect(path)
-                    if self._ready():
-                        return
+                    bumped = self._setup_again_on_ioerr(path)
                 except sqlite3.DatabaseError as e:
-                    if not (_is_corrupt(e) or _is_ioerr(e)):
+                    # A confirmed-corrupt file (CORRUPT / NOTADB, nothing else) is a cache: delete it
+                    # and take the version-bump road. Re-probed under the lock, so a process that lost
+                    # the race finds the good index the winner built. One retry: a new file that
+                    # fails again is raised as it is (#872).
+                    if not (existed and _is_corrupt(e)):
                         raise
-                self._drop_connection()
-        # Setting up - and filling a new index from the mirror - is one step under the lock, and
-        # `user_version` is written last: a second process either waits here or sees an index
-        # that is not ready yet, never a half-filled one that looks done.
-        with open(paths.cache / "index.lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            existed = path.exists()
-            try:
-                bumped = self._setup_again_on_ioerr(path)
-            except sqlite3.DatabaseError as e:
-                # A confirmed-corrupt file (CORRUPT / NOTADB, nothing else) is a cache: delete it
-                # and take the version-bump road. Re-probed under the lock, so a process that lost
-                # the race finds the good index the winner built. One retry: a new file that
-                # fails again is raised as it is (#872).
-                if not (existed and _is_corrupt(e)):
-                    raise
-                self._drop_connection()
-                path.unlink()
-                warn(f"索引檔損壞（{e.sqlite_errorname}），已刪除並從 mirror 重建")
-                bumped = self._setup_again_on_ioerr(path)
-            if bumped is None:      # another process finished while we waited
-                return
-            if bumped:
-                self._building = True
-                try:
-                    self.rebuild_from_mirror(paths)
-                finally:
-                    self._building = False
-            with self._tx():
-                self.db.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+                    self._drop_connection()
+                    path.unlink()
+                    warn(f"索引檔損壞（{e.sqlite_errorname}），已刪除並從 mirror 重建")
+                    bumped = self._setup_again_on_ioerr(path)
+                if bumped is None:      # another process finished while we waited
+                    return
+                if bumped:
+                    self._building = True
+                    try:
+                        with stage_timing.stage("index_rebuild"):
+                            self.rebuild_from_mirror(paths)
+                    finally:
+                        self._building = False
+                with self._tx():
+                    self.db.execute(f"PRAGMA user_version = {INDEX_VERSION}")
 
     def _drop_connection(self) -> None:
         if hasattr(self, "db"):
@@ -4769,7 +4775,8 @@ class Index:
         Taking the lock before the first read is what makes delete-then-insert one step: two
         processes indexing the same ulid cannot interleave into a UNIQUE failure.
         """
-        self.db.execute("BEGIN IMMEDIATE")
+        with stage_timing.stage("db_lock") if not self._building else contextlib.nullcontext():
+            self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
         except BaseException:
@@ -4869,11 +4876,12 @@ class Index:
         agent session again has to make a new one rather than write over the copy
         another machine deleted.
         """
-        rows = self.db.execute(
-            "SELECT ulid FROM sessions WHERE agent=? AND source_id=? "
-            "AND ulid NOT IN (SELECT ulid FROM cloud_missing) ORDER BY ulid DESC",
-            (agent, source_id))
-        return [r[0] for r in rows]
+        with stage_timing.stage("by_source"):
+            rows = self.db.execute(
+                "SELECT ulid FROM sessions WHERE agent=? AND source_id=? "
+                "AND ulid NOT IN (SELECT ulid FROM cloud_missing) ORDER BY ulid DESC",
+                (agent, source_id))
+            return [r[0] for r in rows]
 
     def sources(self) -> dict[tuple[str, str], list[str]]:
         """Every (agent, source_id) group at once, newest first.
@@ -4903,11 +4911,12 @@ class Index:
         a delete here, and it must not make the import tab think this one already
         branched.
         """
-        target = f"agora:{ulid}"
-        rows = self.db.execute("SELECT ulid, header FROM sessions")
-        return [u for u, hdr in rows if self.cloud_has(u)
-                and any(isinstance(p, dict) and p.get("id") == target
-                        for p in h.agora_of(h.upgrade(json.loads(hdr))).get("parents") or [])]
+        with stage_timing.stage("children"):
+            target = f"agora:{ulid}"
+            rows = self.db.execute("SELECT ulid, header FROM sessions")
+            return [u for u, hdr in rows if self.cloud_has(u)
+                    and any(isinstance(p, dict) and p.get("id") == target
+                            for p in h.agora_of(h.upgrade(json.loads(hdr))).get("parents") or [])]
 
     def search(self, filters: list[tuple[tuple[str, ...], str, str]],
                *, sort: str = "date") -> list[tuple[str, dict, str]]:
