@@ -4251,7 +4251,11 @@ def _rescue_deleted(paths: Paths, folder: Path, ulid: str, say, notices: bool = 
     outbox entry goes away with it (spec「只有自己驗過的版本離開 outbox」). Returns the
     new ULID, or None when even that failed - then X stays, so nothing is lost.
     """
-    index = Index(paths)
+    try:
+        index = Index(paths)
+    except (OSError, sqlite3.Error) as e:
+        say(f"{ulid} 開不了索引（{e}）；留在 outbox 下一輪再試")
+        return None
     budget = lock_timeout() if timeout is None else max(0.0, timeout)
     end = time.monotonic() + budget
     done = paths.outbox / f".done-{ulid}"

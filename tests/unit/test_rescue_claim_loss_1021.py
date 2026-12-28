@@ -2,6 +2,7 @@ import _guard
 
 import contextlib
 import shutil
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -264,3 +265,21 @@ def test_10_index_rebuild_is_not_under_x_lock(env, monkeypatch):
     new_ulid = store._rescue_deleted(paths, paths.outbox / x, x, lambda _: None)
     assert called, 'Index.rebuild_from_mirror was not called'
     assert new_ulid is not None and new_ulid != x
+
+
+@pytest.mark.parametrize('exc_cls', [OSError, sqlite3.OperationalError])
+def test_10_index_open_failure_leaves_entry(env, monkeypatch, exc_cls):
+    paths = store.Paths.from_env()
+    x = _stage(paths)
+    doc = paths.outbox / x / 'session.md'
+    before = doc.read_bytes()
+    entries_before = sorted(p.name for p in paths.outbox.iterdir())
+    def broken_index(*args, **kwargs):
+        raise exc_cls('index unavailable')
+    monkeypatch.setattr(store, 'Index', broken_index)
+    said = []
+    assert store._rescue_deleted(paths, paths.outbox / x, x, said.append) is None
+    assert doc.read_bytes() == before
+    assert not (paths.outbox / f'.done-{x}').exists()
+    assert sorted(p.name for p in paths.outbox.iterdir()) == entries_before
+    assert said

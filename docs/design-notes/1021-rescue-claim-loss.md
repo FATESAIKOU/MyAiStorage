@@ -32,8 +32,8 @@
 - `store._rescue_deleted`（簽名不變）：取鎖＋改名之後不放鎖，整個函式本體在鎖內。
   - 本體裡的兩處放回改用不取鎖的 `_put_back`（同一行程再取同一把 flock 會逾時），`OSError` 照舊吞掉。
   - 認領取鎖的等待照舊是剩餘預算 `max(0, end - time.monotonic())`（#959 低-2a）。
-  - `index = Index(paths)` 放在函式開頭、`budget = …` 之前（不在鎖內，也不吃取鎖預算）；`children`／`header` 的查詢仍在鎖內。開索引丟例外時條目還沒認領，原樣留在 `outbox/X`。
-  - 只有「取鎖／認領改名」的失敗回 `None` 並印原訊息；本體丟的例外照舊往外丟，不得被取鎖的 `except` 吃掉。
+  - `index = Index(paths)` 放在函式開頭、`budget = …` 之前（不在鎖內，也不吃取鎖預算）；`children`／`header` 的查詢仍在鎖內。開索引丟 `OSError`／`sqlite3.Error` 時 `say` 原因並回 `None`：此時還沒取鎖、沒認領，條目原樣留在 `outbox/X` 下一輪再試，這一輪的其他條目照常處理。不採「當成沒有索引、照樣另存」：之後 `remember` 開索引也會失敗，認領放回後每輪多一份。
+  - 認領階段只有「取鎖／認領改名」的失敗回 `None` 並印原訊息；本體丟的例外照舊往外丟，不得被取鎖的 `except` 吃掉。
   - 沿用子 session 的條件加一項：認領條目有 raw 時，該子 session 的鏡像目錄要有同名 raw 檔。只看存在，不讀內容（`remember` 用 `copy_atomic`，不會有半個檔）。`_holds` 不改。
   - `except` 清單加 `UnicodeError`。
 - `cli._claim_rescue_entry(paths, ulid, holding: contextlib.ExitStack)`：回 `claimed` 時把鎖交給 `holding`；回 `busy`／`locked`／`empty` 時回傳前已放鎖。`folder`、`.tmp-` 都不在時照舊不取鎖（上傳端持鎖救援中，前景要立刻得到 `busy`）。
@@ -79,7 +79,7 @@ S：認領的獨占由認領者自己負責，`restore_done` 與寫入方不需�
 | C-1021-7 | 認領條目 `session.md` 不是 UTF-8：`_rescue_deleted` 回 `None`，位元組原樣回到 `outbox/X`，不丟例外 | `test_6…` 照原樣；`test_upload_batch.py` 的 `utf8` 損壞案（現斷言丟 `UnicodeDecodeError`，約 :2279）改成本契約，即取代 C-1013-5 的壞 UTF-8 一句 | 拿掉 `UnicodeError` |
 | C-1021-8 | 重複中斷後認領內容一定還在（至少一份另存，可多份） | `test_4…` 斷言改成：副本 ≥1，且每份含 `recover-body` | `rmtree(done)` 移到 `stage` 之前 |
 | C-1021-9 | 沒有持有者的 `.done-X`（崩潰、舊版殘留）照舊由 `restore_done` 放回 | `test_5_lock_failure…` 與既有 `restore_done` 測試 | `restore_done` 略過 `.done-` |
-| C-1021-10 | 上傳端救援時索引不存在：重建發生在取 X 鎖之前 | 新增 `test_10_index_rebuild_is_not_under_x_lock`：刪 `index.sqlite`，把 `Index.rebuild_from_mirror` 包一層，裡面 `session_write_lock(X, timeout=0)` 要拿得到；回傳新 ULID | `index = Index(paths)` 搬回鎖內 |
+| C-1021-10 | 上傳端救援在取 X 鎖之前開索引：索引不存在時重建不在鎖內；開索引丟 `OSError`／`sqlite3.Error` 時回 `None`、印原因、不丟例外，`outbox/X` 位元組不變、沒有 `.done-X`、不多出條目 | `test_10_index_rebuild_is_not_under_x_lock`：刪 `index.sqlite`，把 `Index.rebuild_from_mirror` 包一層，裡面 `session_write_lock(X, timeout=0)` 要拿得到；回傳新 ULID。`test_10_index_open_failure_leaves_entry`（兩種例外各一）：`store.Index` 換成丟例外的替身 | `index = Index(paths)` 搬回鎖內；拿掉開索引的 `try` |
 
 `test_2_child_changed_after_comparison` 刪掉（J-1021-1）；「比對前已改版就另存」由 #1013 的 T-4 守。
 
