@@ -23,13 +23,15 @@ def _put(i, ulid, word, md5="m"):
 
 
 def _old_write(db, ulid, word, md5="m"):
-    """Old-style write: delete by ulid, insert into fts without explicit rowid."""
+    """Old-style write (80f192f3): delete fts by ulid only if sessions had the row, insert without explicit rowid."""
     header = _header(word)
     text = store.normalize("\n".join([header["title"], "", "", "", f"body {word}"]))
     db.execute("BEGIN IMMEDIATE")
     try:
+        has_row = db.execute("SELECT 1 FROM sessions WHERE ulid=?", (ulid,)).fetchone() is not None
         db.execute("DELETE FROM sessions WHERE ulid=?", (ulid,))
-        db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
+        if has_row:
+            db.execute("DELETE FROM fts WHERE ulid=?", (ulid,))
         db.execute("DELETE FROM cloud_missing WHERE ulid=?", (ulid,))
         db.execute(
             "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
@@ -56,8 +58,8 @@ def _fts_rows(db, ulid):
     return db.execute("SELECT rowid, text FROM fts WHERE ulid=?", (ulid,)).fetchall()
 
 
-def _has_ulid_delete(sqls):
-    return any("DELETE FROM fts WHERE ulid" in s for s in sqls)
+def _has_ulid_scan(sqls):
+    return any("FROM fts WHERE ulid" in s for s in sqls)
 
 
 def _has_any_fts_delete(sqls):
@@ -71,7 +73,7 @@ def test_c_1027_1_t1_put_updates_old_row_without_ulid_scan():
 
     sqls = _trace(i.db, lambda: _put(i, U1, "bravo", "m3"))
 
-    assert not _has_ulid_delete(sqls), sqls
+    assert not _has_ulid_scan(sqls), sqls
     rows = _fts_rows(i.db, U1)
     assert len(rows) == 1
     assert "bravo" in rows[0][1] and "alpha" not in rows[0][1]
@@ -85,7 +87,7 @@ def test_c_1027_2_t2_drop_old_row_without_ulid_scan():
 
     sqls = _trace(i.db, lambda: i.drop(U1))
 
-    assert not _has_ulid_delete(sqls), sqls
+    assert not _has_ulid_scan(sqls), sqls
     assert _fts_rows(i.db, U1) == []
     assert i.db.execute("SELECT count(*) FROM sessions WHERE ulid=?", (U1,)).fetchone()[0] == 0
     assert len(_fts_rows(i.db, U2)) == 1
@@ -193,10 +195,25 @@ def test_c_1027_7_t7_existing_db_keeps_schema_and_version_without_rebuild(monkey
     p = store.Paths.from_env()
     i = store.Index(p)
     _old_write(i.db, U1, "alpha")
+    i.db.execute("PRAGMA user_version = 2")
+    i.db.commit()
+    expected_tables = {
+        "cloud_missing",
+        "fts",
+        "fts_config",
+        "fts_content",
+        "fts_data",
+        "fts_docsize",
+        "fts_idx",
+        "sessions",
+    }
     schema_before = i.db.execute(
         "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
     ).fetchall()
-    version_before = i.db.execute("PRAGMA user_version").fetchone()[0]
+    tables_before = {
+        row[0] for row in i.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    assert tables_before == expected_tables
     i.db.close()
 
     def no_rebuild(*a, **kw):
@@ -213,4 +230,4 @@ def test_c_1027_7_t7_existing_db_keeps_schema_and_version_without_rebuild(monkey
     i2.db.close()
 
     assert schema_after == schema_before
-    assert version_after == version_before
+    assert version_after == 2

@@ -32,10 +32,12 @@ DROP_ENV = (
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
     "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
     "CLAUDE_CONFIG_DIR",
     "OPENCODE_CONFIG_CONTENT",
     "CODEX_HOME",
 )
+COLD_MIN_READ_BYTES = 64 * 1024
 WORDS = (
     "agora", "session", "index", "sqlite", "fts", "rowid", "memory", "storage",
     "search", "update", "delete", "mirror", "drive", "upload", "batch", "token",
@@ -125,13 +127,33 @@ def _write_fake_rclone_wrapper(path: Path) -> Path:
     return wrapper
 
 
+def _resolve_sha(ref: str) -> str:
+    git_ref = "HEAD" if ref == "head" else ref
+    return subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", git_ref],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _check_src_clean() -> None:
+    dirty = subprocess.run(
+        ["git", "-C", str(REPO), "status", "--porcelain", "src"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if dirty:
+        raise RuntimeError(f"src/ has uncommitted changes:\n{dirty}")
+
+
 def _extract_ref(ref: str, dest: Path) -> Path:
-    if ref == "head":
-        return REPO / "src"
+    git_ref = "HEAD" if ref == "head" else ref
     out = dest / ref
     out.mkdir(parents=True, exist_ok=True)
     archive = subprocess.run(
-        ["git", "-C", str(REPO), "archive", ref, "src"],
+        ["git", "-C", str(REPO), "archive", git_ref, "src"],
         check=True,
         capture_output=True,
     )
@@ -332,9 +354,25 @@ result = {{"count": {count}, "target_ulid": {target_ulid!r}}}
     if not imported_ulid:
         raise RuntimeError(f"seed import returned empty ulid: {imp}")
     _verify_import_state(env, src_dir, snap, count + 1, imported_ulid)
+    align = _run_probe(
+        env,
+        src_dir,
+        snap,
+        """
+idx = store.Index(p)
+total = idx.db.execute("SELECT count(*) FROM sessions").fetchone()[0]
+aligned = idx.db.execute(
+    "SELECT count(*) FROM sessions s JOIN fts f ON s.rowid = f.rowid AND s.ulid = f.ulid"
+).fetchone()[0]
+idx.db.close()
+assert aligned == total, f"rowid misalignment in snapshot: aligned={aligned} total={total}"
+result = {"total": total, "aligned": aligned}
+""",
+    )
     db_path = snap / "cache" / "index.sqlite"
     res["index_bytes"] = db_path.stat().st_size
     res["imported_ulid"] = imported_ulid
+    res["aligned_rows"] = align["aligned"]
     return res
 
 
@@ -347,18 +385,23 @@ def _stats(values: list[float]) -> dict:
 
 
 def _print_comparison_table(report: dict) -> None:
-    print("\n=== Comparison Table (median seconds) ===")
+    print("\n=== Comparison Table (median seconds; fts_delete in ms) ===")
     items = [
-        ("put_first", "first_s"),
-        ("put_second", "second_s"),
-        ("drop", "op_s"),
-        ("by_source", "op_s"),
-        ("import", "op_s"),
+        ("put_first", "put_first_second", "first_s"),
+        ("put_first_fts", "put_first_second", "fts_delete_first_ms"),
+        ("put_second", "put_first_second", "second_s"),
+        ("put_second_fts", "put_first_second", "fts_delete_second_ms"),
+        ("drop", "drop", "op_s"),
+        ("by_source", "by_source", "op_s"),
+        ("import", "import", "op_s"),
+        ("mismatch_1st", "mismatch_put_twice", "first_s"),
+        ("mismatch_1st_fts", "mismatch_put_twice", "fts_delete_first_ms"),
+        ("mismatch_2nd", "mismatch_put_twice", "second_s"),
+        ("mismatch_2nd_fts", "mismatch_put_twice", "fts_delete_second_ms"),
     ]
-    print(f"{'item':<16} {'mode':<6} {'acdbcc03':>12} {'80f192f3':>12} {'head':>12}")
-    print("-" * 62)
-    for item_label, field in items:
-        base_key = "put_first_second" if item_label.startswith("put_") else item_label
+    print(f"{'item':<18} {'mode':<6} {'acdbcc03':>12} {'80f192f3':>12} {'head':>12}")
+    print("-" * 64)
+    for item_label, base_key, field in items:
         for mode in ("cold", "warm"):
             vals = []
             for ref in REFS:
@@ -368,7 +411,7 @@ def _print_comparison_table(report: dict) -> None:
                     vals.append(f"{entry[field]['median']:.6f}{flag}")
                 else:
                     vals.append("n/a")
-            print(f"{item_label:<16} {mode:<6} {vals[0]:>12} {vals[1]:>12} {vals[2]:>12}")
+            print(f"{item_label:<18} {mode:<6} {vals[0]:>12} {vals[1]:>12} {vals[2]:>12}")
 
 
 def main() -> int:
@@ -383,8 +426,10 @@ def main() -> int:
 
     work = Path(tempfile.mkdtemp(prefix="agora-1027-"))
     try:
+        _check_src_clean()
         _check_resources(work, args.min_disk_gb, args.min_mem_gb)
         fake_rclone_sh = _write_fake_rclone_wrapper(work)
+        ref_shas = {ref: _resolve_sha(ref) for ref in REFS}
         srcs = {ref: _extract_ref(ref, work / "refs") for ref in REFS}
         snap = work / "snapshot"
         built = _build_snapshot(snap, srcs["acdbcc03"], fake_rclone_sh, args.count, args.body_kb, args.seed)
@@ -400,10 +445,13 @@ def main() -> int:
             "count": args.count,
             "body_kb": args.body_kb,
             "runs": args.runs,
+            "refs": ref_shas,
+            "aligned_rows": built["aligned_rows"],
+            "cold_min_read_bytes": COLD_MIN_READ_BYTES,
             "index_bytes": built["index_bytes"],
             "index_mb": round(built["index_bytes"] / (1024 ** 2), 2),
             "index_size_in_range": size_in_range,
-            "results": {},
+            "results": {ref: {} for ref in REFS},
         }
 
         pg = work / "pg"
@@ -454,23 +502,24 @@ result = {{"put_first_s": t2 - t1, "put_second_s": t3 - t2}}
 """,
         }
 
-        for ref in REFS:
-            ref_res: dict = {}
-            for op_name in ("put_first_second", "drop", "by_source", "import", "mismatch_put_twice"):
-                if op_name == "mismatch_put_twice" and ref != "head":
-                    continue
-                for mode in ("cold", "warm"):
-                    _log(f"running ref={ref} op={op_name} mode={mode} ({args.runs} runs)")
-                    times_1: list[float] = []
-                    times_2: list[float] = []
-                    reads: list[float] = []
-                    fts_1_list: list[float] = []
-                    fts_2_list: list[float] = []
-                    stages_acc: dict[str, list[float]] = {}
-                    invalid_runs = 0
-                    for run_idx in range(args.runs):
+        for op_name in ("put_first_second", "drop", "by_source", "import", "mismatch_put_twice"):
+            active_refs = ("head",) if op_name == "mismatch_put_twice" else REFS
+            for mode in ("cold", "warm"):
+                _log(f"running op={op_name} mode={mode} ({args.runs} runs x {len(active_refs)} refs interleaved)")
+                acc = {
+                    ref: {
+                        "times_1": [], "times_2": [], "reads": [],
+                        "fts_1": [], "fts_2": [], "stages": {}, "invalid_runs": 0,
+                    }
+                    for ref in active_refs
+                }
+                for run_idx in range(args.runs):
+                    shift = run_idx % len(active_refs)
+                    order = active_refs[shift:] + active_refs[:shift]
+                    for ref in order:
                         _restore_snapshot(snap, pg)
                         env = _isolated_env(pg, srcs[ref], fake_rclone_sh)
+                        slot = acc[ref]
                         if op_name == "import":
                             sfile = _claude_session_path(pg)
                             with open(sfile, "a", encoding="utf-8") as f:
@@ -483,49 +532,50 @@ result = {{"put_first_s": t2 - t1, "put_second_s": t3 - t2}}
                             _verify_import_state(env, srcs[ref], pg, args.count + 1, imported_ulid)
                             if "fts_delete" not in r["stages"]:
                                 raise RuntimeError(f"import did not trigger fts_delete: {r['stages']}")
-                            times_1.append(r["elapsed_s"])
-                            reads.append(float(r["ru_inblock"]))
-                            if mode == "cold" and r["ru_inblock"] == 0:
-                                invalid_runs += 1
+                            slot["times_1"].append(r["elapsed_s"])
+                            slot["reads"].append(float(r["ru_inblock"]))
+                            if mode == "cold" and r["ru_inblock"] * 512 < COLD_MIN_READ_BYTES:
+                                slot["invalid_runs"] += 1
                             for st_name, st_vals in r["stages"].items():
-                                stages_acc.setdefault(st_name, []).extend(st_vals)
+                                slot["stages"].setdefault(st_name, []).extend(st_vals)
                         else:
                             if mode == "cold":
                                 _drop_page_cache(pg)
                             else:
                                 _warm_index(pg)
                             r = _run_probe(env, srcs[ref], pg, ops[op_name])
-                            reads.append(float(r["read_bytes"]))
-                            if mode == "cold" and r["read_bytes"] == 0:
-                                invalid_runs += 1
+                            slot["reads"].append(float(r["read_bytes"]))
+                            if mode == "cold" and r["read_bytes"] < COLD_MIN_READ_BYTES:
+                                slot["invalid_runs"] += 1
                             if "put_first_s" in r:
-                                times_1.append(r["put_first_s"])
-                                times_2.append(r["put_second_s"])
+                                slot["times_1"].append(r["put_first_s"])
+                                slot["times_2"].append(r["put_second_s"])
                                 fts_vals = _parse_stages(r["stderr"]).get("fts_delete", [])
                                 if len(fts_vals) >= 1:
-                                    fts_1_list.append(fts_vals[0])
+                                    slot["fts_1"].append(fts_vals[0])
                                 if len(fts_vals) >= 2:
-                                    fts_2_list.append(fts_vals[1])
+                                    slot["fts_2"].append(fts_vals[1])
                             else:
-                                times_1.append(r["op_s"])
-                    read_key = "ru_inblock" if op_name == "import" else "read_bytes"
-                    entry: dict = {read_key: _stats(reads)}
-                    if invalid_runs:
+                                slot["times_1"].append(r["op_s"])
+                read_key = "ru_inblock" if op_name == "import" else "read_bytes"
+                for ref in active_refs:
+                    slot = acc[ref]
+                    entry: dict = {read_key: _stats(slot["reads"])}
+                    if slot["invalid_runs"]:
                         entry["invalid"] = True
-                        entry["invalid_runs"] = invalid_runs
-                    if times_2:
-                        entry["first_s"] = _stats(times_1)
-                        entry["second_s"] = _stats(times_2)
-                        if fts_1_list:
-                            entry["fts_delete_first_ms"] = _stats(fts_1_list)
-                        if fts_2_list:
-                            entry["fts_delete_second_ms"] = _stats(fts_2_list)
+                        entry["invalid_runs"] = slot["invalid_runs"]
+                    if slot["times_2"]:
+                        entry["first_s"] = _stats(slot["times_1"])
+                        entry["second_s"] = _stats(slot["times_2"])
+                        if slot["fts_1"]:
+                            entry["fts_delete_first_ms"] = _stats(slot["fts_1"])
+                        if slot["fts_2"]:
+                            entry["fts_delete_second_ms"] = _stats(slot["fts_2"])
                     else:
-                        entry["op_s"] = _stats(times_1)
-                    if stages_acc:
-                        entry["stages_ms"] = {k: _stats(v) for k, v in sorted(stages_acc.items())}
-                    ref_res[f"{op_name}_{mode}"] = entry
-            report["results"][ref] = ref_res
+                        entry["op_s"] = _stats(slot["times_1"])
+                    if slot["stages"]:
+                        entry["stages_ms"] = {k: _stats(v) for k, v in sorted(slot["stages"].items())}
+                    report["results"][ref][f"{op_name}_{mode}"] = entry
 
         print(json.dumps(report, indent=2, ensure_ascii=False))
         _print_comparison_table(report)
