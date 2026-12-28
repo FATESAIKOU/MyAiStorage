@@ -21,6 +21,7 @@ ASSET_UUID = "12345678-1234-5678-1234-567812345678"
 ASSET_URL = f"https://github.com/user-attachments/assets/{ASSET_UUID}"
 SIGNED_URL = "https://private-user-images.githubusercontent.com/1/2.png?jwt=secret-sig&a=1"
 SIGNED_URL_HTML = SIGNED_URL.replace("&", "&amp;")
+BODY_LEAK_MARKER = "secret-response-body-1030"
 
 
 class _FakeResp:
@@ -64,7 +65,7 @@ def _patch_auth(monkeypatch):
 def _assert_no_leaks(capsys):
     out = capsys.readouterr()
     combined = out.out + out.err
-    for secret in (FAKE_TOKEN, ASSET_URL, ASSET_UUID, SIGNED_URL, "secret-sig", FAKE_REPO):
+    for secret in (FAKE_TOKEN, ASSET_URL, ASSET_UUID, SIGNED_URL, "secret-sig", FAKE_REPO, BODY_LEAK_MARKER):
         assert secret not in combined, f"leaked {secret!r} in output: {combined!r}"
     return combined
 
@@ -134,6 +135,13 @@ def test_happy_path(monkeypatch, capsys):
     assert up_body == png
     assert up_timeout is not None and up_timeout > 0
 
+    # Check authorization on repo check, comment post, readback, and html fetch
+    for idx in (0, 2, 3, 5):
+        assert opener.calls[idx][2]["authorization"] == f"token {FAKE_TOKEN}"
+    # Check posted comment body
+    assert json.loads(opener.calls[2][3].decode("utf-8")) == {
+        "body": f"上傳測試，可忽略\n\n![圖片 1]({ASSET_URL})"
+    }
     # Check step 5a and 5b image fetch have NO Authorization
     assert "authorization" not in opener.calls[4][2]
     assert opener.calls[5][2]["accept"] == "application/vnd.github.html+json"
@@ -142,11 +150,11 @@ def test_happy_path(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("result", [
-    (200, json.dumps({"private": False, "id": 99}).encode()),
-    (200, json.dumps({"id": 99}).encode()),
-    (200, json.dumps({"private": "true", "id": 99}).encode()),
-    (404, b""),
-    (500, b""),
+    (200, json.dumps({"private": False, "id": 99, "note": BODY_LEAK_MARKER}).encode()),
+    (200, json.dumps({"id": 99, "note": BODY_LEAK_MARKER}).encode()),
+    (200, json.dumps({"private": "true", "id": 99, "note": BODY_LEAK_MARKER}).encode()),
+    (404, BODY_LEAK_MARKER.encode()),
+    (500, BODY_LEAK_MARKER.encode()),
     TimeoutError(f"timeout {FAKE_TOKEN} {SIGNED_URL}"),
 ])
 def test_repo_check_stops_before_upload(monkeypatch, capsys, result):
@@ -161,13 +169,13 @@ def test_repo_check_stops_before_upload(monkeypatch, capsys, result):
 
 
 @pytest.mark.parametrize("result", [
-    (404, b""),
-    (422, b""),
-    (302, b""),
-    (500, b""),
+    (404, BODY_LEAK_MARKER.encode()),
+    (422, BODY_LEAK_MARKER.encode()),
+    (302, BODY_LEAK_MARKER.encode()),
+    (500, BODY_LEAK_MARKER.encode()),
     TimeoutError(f"secret {FAKE_TOKEN} {SIGNED_URL}"),
-    (201, json.dumps({"url": "https://github.com/user-attachments/assets/NOT-A-UUID"}).encode()),
-    (201, json.dumps({"url": ASSET_URL + "\n"}).encode()),
+    (201, json.dumps({"url": "https://github.com/user-attachments/assets/NOT-A-UUID", "note": BODY_LEAK_MARKER}).encode()),
+    (201, json.dumps({"url": ASSET_URL + "\n", "note": BODY_LEAK_MARKER}).encode()),
 ])
 def test_upload_failure_no_retry_no_comment(monkeypatch, capsys, result):
     _patch_auth(monkeypatch)
@@ -194,7 +202,7 @@ def test_comment_failure_no_retry_no_reupload(monkeypatch, capsys):
             return 200, json.dumps({"private": True, "id": 99}).encode()
         if "uploads.github.com" in url:
             return 201, json.dumps({"url": ASSET_URL}).encode()
-        return 500, b"boom"
+        return 500, BODY_LEAK_MARKER.encode()
 
     opener = _FakeOpener(handler)
     rc = probe.run_probe(FAKE_REPO, FAKE_ISSUE, opener=opener)
@@ -264,7 +272,7 @@ def test_5a_non_404_stops_no_followup(monkeypatch, capsys, status_5a):
         if method == "GET" and url.endswith("/comments/777"):
             return 200, json.dumps({"body": f"上傳測試，可忽略\n\n![圖片 1]({ASSET_URL})"}).encode()
         if method == "GET" and url == ASSET_URL:
-            return status_5a, b""
+            return status_5a, BODY_LEAK_MARKER.encode()
         raise AssertionError(f"unexpected request: {method} {url}")
 
     opener = _FakeOpener(handler)
@@ -446,4 +454,78 @@ def test_default_opener_does_not_follow_redirects(monkeypatch, capsys):
     out = _assert_no_leaks(capsys)
     assert "status=302" in out
     assert "3-upload" in out
+
+
+def test_default_opener_5a_does_not_follow_redirects(monkeypatch, capsys):
+    import email.message
+    import io
+    import urllib.request
+
+    _patch_auth(monkeypatch)
+    seen: list[str] = []
+
+    class _FakeRespWithMeta:
+        def __init__(self, url, status, body, headers=None):
+            self.url = url
+            self.code = status
+            self.status = status
+            self.msg = "MSG"
+            self._body = io.BytesIO(body)
+            hdr = email.message.Message()
+            for k, v in (headers or {}).items():
+                hdr[k] = v
+            self.headers = hdr
+
+        def info(self):
+            return self.headers
+
+        def geturl(self):
+            return self.url
+
+        def getcode(self):
+            return self.status
+
+        def read(self, n=-1):
+            return self._body.read(n)
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            seen.append(req.full_url)
+            if req.full_url == f"https://api.github.com/repos/{FAKE_REPO}":
+                return _FakeRespWithMeta(req.full_url, 200, json.dumps({"private": True, "id": 99}).encode())
+            if "uploads.github.com" in req.full_url:
+                return _FakeRespWithMeta(req.full_url, 201, json.dumps({"url": ASSET_URL}).encode())
+            if req.get_method() == "POST":
+                return _FakeRespWithMeta(req.full_url, 201, json.dumps({"id": 777}).encode())
+            if req.full_url.endswith("/comments/777"):
+                return _FakeRespWithMeta(
+                    req.full_url, 200, json.dumps({"body": f"上傳測試，可忽略\n\n![圖片 1]({ASSET_URL})"}).encode()
+                )
+            if req.full_url == ASSET_URL:
+                return _FakeRespWithMeta(
+                    req.full_url,
+                    302,
+                    BODY_LEAK_MARKER.encode(),
+                    {"Location": "https://evil.example.com/steal"},
+                )
+            raise AssertionError(f"unexpected redirect target: {req.full_url}")
+
+    orig_build = urllib.request.build_opener
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: orig_build(*handlers, _FakeHTTPSHandler()))
+    rc = probe.run_probe(FAKE_REPO, FAKE_ISSUE)
+    assert rc == 2
+    assert seen.count(ASSET_URL) == 1
+    assert len(seen) == 5
+    out = _assert_no_leaks(capsys)
+    assert "status=302" in out
+    assert "5a-asset-unauth" in out
 
