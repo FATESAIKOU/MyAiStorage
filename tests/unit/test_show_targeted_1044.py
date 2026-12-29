@@ -143,6 +143,26 @@ def test_c4_show_stale_and_never_synced_warnings(world, env, monkeypatch, run):
     assert code == 0 and "上次完整同步在" not in err and "從未完成過" not in err
 
 
+def test_c4_show_exactly_at_the_limit_is_not_stale_and_one_second_past_is(world, env, monkeypatch, run):
+    """A5: the boundary is `>` (`store.BACKGROUND_MAX_AGE_S`), on a pinned clock - never wall time."""
+    (ulid,) = world(1, local=True)
+    paths = store.Paths.from_env()
+    paths.state.mkdir(parents=True, exist_ok=True)
+    pinned = 1_900_000_000
+    monkeypatch.setenv("AGORA_NOW", str(pinned))
+    monkeypatch.setattr(store, "refresh_one", lambda p, idx, u, **kw: "current")
+    monkeypatch.setattr(store, "_spawn_background_sync", lambda p: True)
+
+    store.write_atomic(paths.state / "last-sync", str(pinned - store.BACKGROUND_MAX_AGE_S))   # exactly 3600
+    code, out, err = run("show", "session", _id(ulid))
+    assert code == 0
+    assert "上次完整同步在" not in err and "從未完成過" not in err, "3600 s is not older than the limit"
+
+    store.write_atomic(paths.state / "last-sync", str(pinned - store.BACKGROUND_MAX_AGE_S - 1))
+    code, out, err = run("show", "session", _id(ulid))
+    assert code == 0 and "上次完整同步在 60 分鐘前" in err, "one second past it is"
+
+
 def test_c5_offer_background_sync_throttle_and_inline(world, env, monkeypatch):
     world(1, local=True)
     paths = store.Paths.from_env()
@@ -439,3 +459,116 @@ def test_c5_sync_or_defer_stops_at_the_interval_and_spawns_after_it(world, env, 
     os.utime(attempt, (old, old))
     store._sync_or_defer(paths, lambda s: None)
     assert len(spawned) == 1
+
+
+# ---- A1: a missing local row with a general failure still hands over the due round ----------------
+
+def _failing_refresh(*, message: str = "internal boom", state: str = "failed"):
+    """`refresh_one` that reports one general (non-offline) failure through `on_failed`."""
+    def fake(p, idx, u, **kw):
+        cb = kw.get("on_failed")
+        if cb:
+            cb(store.StoreError(message, returncode=1))
+        return state
+    return fake
+
+
+def test_c5_a_due_show_absent_with_a_general_failure_offers_before_the_refusal(
+        world, env, monkeypatch, run, background):
+    """A1: exit 2 and the same words, but the due round is handed over first (#1044 C-5)."""
+    (ulid,) = world(1)                     # on Drive, never pulled here: no local row
+    paths = store.Paths.from_env()
+    _due(paths)
+    spawned = []
+    monkeypatch.setattr(store, "_spawn_background_sync", _a_spawn(spawned))
+    monkeypatch.setattr(store, "refresh_one", _failing_refresh())
+    code, out, err = run("show", "session", _id(ulid))
+    assert code == 2 and out == ""
+    assert "讀不到 Drive 的列表，本機也沒有" in err
+    assert len(spawned) == 1 and spawned[0] == paths, "the due round is offered before the exit"
+    assert (paths.state / "bg-sync-attempt").exists()
+
+
+def test_c5_a_due_show_absent_with_an_empty_folder_offers_before_the_refusal(
+        world, env, monkeypatch, run, background):
+    """A1: an empty folder on Drive is the same shape - exit 2, and the round is offered."""
+    (ulid,) = world(1)
+    paths = store.Paths.from_env()
+    _due(paths)
+    spawned = []
+    monkeypatch.setattr(store, "_spawn_background_sync", _a_spawn(spawned))
+    monkeypatch.setattr(store, "refresh_one", _failing_refresh(state="empty"))
+    code, out, err = run("show", "session", _id(ulid))
+    assert code == 2 and out == ""
+    assert len(spawned) == 1 and spawned[0] == paths
+
+
+def test_c5_a_due_show_absent_while_offline_starts_nothing(world, env, monkeypatch, run, background):
+    """A1: offline is the one failure that keeps its 13 and starts no round."""
+    (ulid,) = world(1)
+    paths = store.Paths.from_env()
+    _due(paths)
+    monkeypatch.setattr(store, "_spawn_background_sync", lambda p: pytest.fail("offline must not start a child"))
+
+    def offline(p, idx, u, **kw):
+        cb = kw.get("on_failed")
+        if cb:
+            cb(store.StoreError("dial tcp: no such host", returncode=1))
+        return "failed"
+
+    monkeypatch.setattr(store, "refresh_one", offline)
+    code, out, err = run("show", "session", _id(ulid))
+    assert code == cli.EXIT_REMOTE_OFFLINE == 13 and out == ""
+    assert f"agora-remote-offline {_id(ulid)} rc=1" in err
+    assert not (paths.state / "bg-sync-attempt").exists()
+
+
+@pytest.mark.parametrize("argv,inline", [((), True), (("--no-sync",), False)], ids=["inline", "no-sync"])
+def test_c5_a_due_show_absent_without_the_background_path_starts_nothing(
+        world, env, monkeypatch, run, background, argv, inline):
+    """A1: `AGORA_SYNC=inline` and `--no-sync` still look once (success here) and start nothing."""
+    (ulid,) = world(1)
+    paths = store.Paths.from_env()
+    _due(paths)
+    if inline:
+        monkeypatch.setenv("AGORA_SYNC", "inline")
+    monkeypatch.setattr(store, "_spawn_background_sync", lambda p: pytest.fail("nothing may be started here"))
+    code, out, err = run("show", "session", _id(ulid), *argv)
+    assert code == 0 and ulid in out, "the directed look found it: the local row is there now"
+    assert not (paths.state / "bg-sync-attempt").exists()
+
+
+# ---- R1: a marker confirmed earlier still warns; this gone adds nothing ----------------------------
+
+def test_c6_show_gone_with_an_earlier_marker_still_warns_and_adds_no_marker(
+        world, env, monkeypatch, run):
+    """R1 (PM ruling): the program is unchanged - an id already marked `cloud_missing` keeps
+    warning `cloud_lost`, and this round's gone/orphans neither adds a marker nor removes one."""
+    (ulid,) = world(1, local=True)
+    paths = store.Paths.from_env()
+    index = store.Index(paths)
+    index.add_missing([ulid])                       # an earlier complete listing confirmed the delete
+    assert index.cloud_has(ulid) is False and index.missing_in_cloud() == [ulid]
+    _due(paths)
+    monkeypatch.setattr(store, "refresh_one", lambda p, idx, u, **kw: "gone")
+    monkeypatch.setattr(store, "_spawn_background_sync", lambda p: True)
+    code, out, err = run("show", "session", _id(ulid))
+    assert code == 0 and ulid in out, "the local copy is still the answer"
+    assert "雲端沒有（別台機器刪掉了）" in err, "the earlier marker is still reported"
+    after = store.Index(paths)
+    assert after.missing_in_cloud() == [ulid], "this gone adds no second marker"
+    assert after.cloud_has(ulid) is False
+
+
+def test_c6_show_gone_without_a_marker_warns_nothing_and_adds_none(world, env, monkeypatch, run):
+    """R1: without an earlier marker, this round's gone says nothing and marks nothing."""
+    (ulid,) = world(1, local=True)
+    paths = store.Paths.from_env()
+    _due(paths)
+    monkeypatch.setattr(store, "refresh_one", lambda p, idx, u, **kw: "gone")
+    monkeypatch.setattr(store, "_spawn_background_sync", lambda p: True)
+    code, out, err = run("show", "session", _id(ulid))
+    assert code == 0 and ulid in out
+    assert "雲端沒有" not in err
+    after = store.Index(paths)
+    assert after.missing_in_cloud() == [] and after.cloud_has(ulid) is True

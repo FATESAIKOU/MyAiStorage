@@ -625,7 +625,7 @@ def cmd_search(args, paths: store.Paths) -> int:
         except store.RateLimited:
             raise
         except store.StoreError as e:
-            if store.classify(e) not in ("offline", "rate-limited"):
+            if store.classify(e) != "offline":
                 store.offer_background_sync(paths)
             raise
     else:
@@ -3867,16 +3867,15 @@ def cmd_show(args, paths: store.Paths) -> int:
     has_local = index.header(ulid) is not None
     if not has_local and state in ("failed", "empty"):
         err = failed_err or store.StoreError(f"讀不到 {agora_id} 在雲端的狀態")
-        kind = store.classify(err)
-        if kind == "rate-limited":
-            code = remote_exit.emit(err, "show", agora_id)
-            print(f"[agora] 遠端限流中，本機也沒有 {agora_id}", file=sys.stderr)
-            return code
-        if kind == "offline":
+        if store.classify(err) == "offline":
             print(f"agora-remote-offline {agora_id} rc={err.returncode if err.returncode is not None else -1}",
                   file=sys.stderr)
             print(f"[agora] 連不上 Drive，本機也沒有 {agora_id}", file=sys.stderr)
             return EXIT_REMOTE_OFFLINE
+        # C-5: a due round is handed over before the refusal, so a general failure (or an empty
+        # folder) here does not cost the workflow its catch-up round. Exit 2 and the words stay.
+        if due and not getattr(args, "no_sync", False):
+            store.offer_background_sync(paths)
         raise store.StoreError(f"讀不到 Drive 的列表，本機也沒有 {agora_id}：{err}")
     if state == "unfinished":
         print(f"[agora] {ulid} 還沒寫完（raw 不在或 md5 不符），下次再試", file=sys.stderr)

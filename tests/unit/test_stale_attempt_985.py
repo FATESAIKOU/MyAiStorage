@@ -331,6 +331,11 @@ def test_c985_8_overlapping_strict_timeouts_then_background(world, children, mon
                              # child of its own; this test counts the parent's children only, so keep the
                              # two strict guests from starting theirs (the offer itself is
                              # test_show_targeted_1044.test_c5_search_strict_offers_background_sync_on_stop).
+                             # R3 (PM ruling): no separate real-child integration test - the unstable timing is
+                             # not worth it. The default-mode shape is already held by
+                             # test_slow_remote_search_870.py::test_c870_6_the_child_holds_inflight_while_it_lists_and_a_search_meanwhile_starts_no_second_one
+                             # (a real child holds `inflight` while it lists; a plain `search` meanwhile prints
+                             # the "另一個 agora" line, answers from the local index, exits 0 and starts nothing).
                              AGORA_SYNC='inline')
             proc = subprocess.Popen([sys.executable, '-m', 'agora.cli', 'search', 'session', '--strict'],
                                     env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)

@@ -6,10 +6,10 @@
 
 ## 0. 結論
 
-1. **`show session <id>`（非 `--local-only`／`--remote`）不再跑整輪同步**：節流窗內零次 Drive 呼叫；到期、本機沒有該 id、或該 id 有 `skipped` 記號時，重用 `store.refresh_one` 做一次定向查（`lsjson sessions/<ulid>`，需要時一次 `copyto`）。`last-sync`、`cloud_missing`、`inflight` 一概不碰。
-2. **背景整輪同步由 `store.offer_background_sync` 統一觸發**：重用 `_spawn_background_sync`、`inflight` 鎖與 `sync_child --background`（900 s 期限）。重試間隔＝`max(BG_SYNC_RETRY_S, sync_throttle_seconds())`。`show` 與 `search --strict`（整輪沒完成時）都呼叫同一個 helper，且都不等它。
+1. **`show session <id>`（非 `--local-only`／`--remote`）不再跑整輪同步**：節流窗內零次 Drive 呼叫；到期、本機沒有該 id、或該 id 有 `skipped` 記號時，重用 `store.refresh_one` 做一次定向查（`lsjson sessions/<ulid>`，需要時一次 `copyto`）。`last-sync` 與 `inflight` 不碰；`cloud_missing` 只有兩種情形會動：定向查成功且下載了新版時，`index.put` 會清掉一個錯的標記（雲端其實有），而 `gone`／`orphans` **不新增**標記（詳見 §3、§6）。
+2. **背景整輪同步由 `store.offer_background_sync` 統一觸發**：重用 `_spawn_background_sync`、`inflight` 鎖與 `sync_child --background`（900 s 期限）。重試間隔＝`max(BG_SYNC_RETRY_S, sync_throttle_seconds())`。兩個呼叫端共用同一個 helper，且都不等它，但**起不起得來的情形不同**：`show`（到期、本機沒有該 id 且定向查一般失敗或 `empty` 時也算）**期限用完不起**；`search --strict` 的整輪**期限用完會起**。兩者的限流（`RateLimited`）與離線一律不起。
 3. **`refresh_one` 加可選 `on_failed` 掛勾**：交出造成 `"failed"` 的 `StoreError`，供 `show` 維持 `#744 C-7` 的 exit 11／12／13／1／2 對映。
-4. **整輪同步分批接續（PR-2）**：留在 `_sync_round` 呼叫端（`download_many` 不改），批次上限 `BULK_BATCH_SIZE = 200`，實際大小跟剩餘期限算（`BULK_FILE_SECONDS = 0.64` 秒／檔），ULID 反向（新在前）。
+4. **整輪同步分批接續（PR-2）**：留在 `_sync_round` 呼叫端（`download_many` 不改），批次上限 `BULK_BATCH_SIZE = 200`，實際大小跟剩餘期限算（`BULK_FILE_SECONDS = 1.0` 秒／檔，**估算值**：Mac 復原實測約 1.02 秒／檔，這個值只決定一批排幾筆，**不保證每一批都在期限內做完**；切斷由 #744 的既有行為收斂），ULID 反向（新在前）。
 5. **背景失敗紀錄（PR-2）**：`sync_child --background` 在本輪結束時 `last-sync` 沒前進就原子寫入 `<state>/bg-sync-error`（僅類別與 UTC 時刻，不含 id／路徑／rclone 原文）；`_sync_round` 完成處刪除它。
 
 ## 1. 誰會讓 `last-sync` 前進與殘留語意
@@ -42,12 +42,12 @@
 
 - **呼叫規則**：`sync_due(paths)` 為 False（節流窗內）時，且本機有該 id、無 `skipped` 記號 → **零次 Drive 呼叫**。到期、本機沒有、或有 `skipped` 記號時才呼叫 `refresh_one`。
 - **呼叫順序**：`Index`＋`index_pending` →（條件成立時）一次 `refresh_one` →（到期、非離線、非 inline、間隔到了）`offer_background_sync` → 印文件／警告。
-- **界線**：`show` **不取 `inflight`、不寫 `last-sync`、不改任何 `cloud_missing` 標記、不 kick 上傳器、不 `_index_outbox`**。`show` 的定向查與背景輪可以重疊，防護沿用 #824（`_local_ahead` 與 `refresh_one` 的最後一次本機重讀）。
+- **界線**：`show` **不取 `inflight`、不寫 `last-sync`、不 kick 上傳器、不 `_index_outbox`**。`cloud_missing` 不是一概不碰：定向查成功且下載了新版時，`index.put` 會清掉一個**錯的**標記（雲端其實有，這是好的副作用，`store.py:2754`）；`gone`／`orphans` **不新增**標記（本次定向查的「不在」不是完整列表的證據）。先前已由完整列表標記的 id 照舊警告，見 §6。`show` 的定向查與背景輪可以重疊，防護沿用 #824（`_local_ahead` 與 `refresh_one` 的最後一次本機重讀）。
 - **整庫列表次數與多行程並發**：穩態每 `SYNC_THROTTLE_S`（300 s）最多 1 次；背景重試間隔為 `max(BG_SYNC_RETRY_S, sync_throttle_seconds())`。並發多起一個短命 `sync_child` 時，因子行程的 `sync` 是 `throttle=True`，遇 `busy` 會立即返回（0 次 rclone）。
 - **已知限制**：
   - `show --no-sync` 仍會定向查這一個 session（不改 #744 C-2）。
   - `refresh_one` 的 `os.replace` 與 `index.put` 不是跨檔原子（#824 K1）。
-  - `refresh_one` 對「索引列有、但 `cloud_missing` 標記在，而雲端其實有」的 id 會下載並 `index.put`（`store.py:2754`），順帶清掉一個錯的「雲端沒有」標記，這是好的副作用。
+  - `refresh_one` 對「索引列有、但 `cloud_missing` 標記在，而雲端其實有」的 id 會下載並 `index.put`（`store.py:2754`），順帶清掉一個錯的「雲端沒有」標記；這與「`gone` 不新增標記」是同一個界線的兩面（只清錯的、不新增未經完整列表確認的）。
 
 ## 4. 呼叫端需求對照
 
@@ -69,12 +69,12 @@
 | 情況 | 結果 |
 |---|---|
 | 本機有列，回 `local`／`current`／`updated`／`unfinished`／`failed`／`empty` | **0**，印本機版本；`failed` 依 `on_failed` 分類印一行 |
-| 本機有列，回 `gone`／`orphans` | **0**，印本機版本；**不印 `cloud_lost`、不寫 `cloud_missing`** |
+| 本機有列，回 `gone`／`orphans` | **0**，印本機版本；**這次的 gone／orphans 不新增標記，也不因此印 `cloud_lost`；先前已標記 `cloud_missing` 的照舊印**（那個標記是先前完整列表加定向查確認過的，警告仍然正確，與改動前相同） |
 | 本機沒有，回 `updated`／`current` | **0** |
 | 本機沒有，回 `local` | **1**「找不到」 |
 | 本機沒有，回 `gone`／`orphans` | **1**「找不到」 |
 | 本機沒有，回 `unfinished` | **1**「找不到」＋`[agora] <ulid> 還沒寫完（raw 不在或 md5 不符），下次再試` |
-| 本機沒有，回 `failed`／`empty` | `classify`＝offline ⇒ **13**＋`agora-remote-offline <id> rc=<n>`；其他 ⇒ **2**＋`[agora]`（不是 1） |
+| 本機沒有，回 `failed`／`empty` | `classify`＝offline ⇒ **13**＋`agora-remote-offline <id> rc=<n>`；其他 ⇒ **2**＋`[agora]`（不是 1），**先 offer 一次到期背景輪再回報**（離線、限流、期限、inline、`--no-sync` 不 offer） |
 | 期限用完／限流（`RemoteStop`） | 本機有 ⇒ **0**＋`agora-deadline show <id> …` 或 `agora-rate-limited …`；本機沒有 ⇒ **11／12**，stdout 空 |
 | `--local-only`、`--remote` | **不變**（exit 9／10、14、`--local-only` 零 Drive 呼叫） |
 
@@ -86,7 +86,7 @@
 | C-2 | 本機沒有的新 id 定向查＋必要時一次 `copyto`，無 `-R`，索引收進它 | 假 Drive 有該 id、本機無；exit 0 |
 | C-3 | §6 結束碼表（11/12/13/1/2/0 與 `agora-*` 標記） | 涵蓋有本機／無本機 × 離線／其他、期限、限流、gone、unfinished |
 | C-4 | `sync_age > 3600 s` 或從未同步時 `show` 印一句過舊警告（結束碼不變）；`≤ 3600 s` 不印；PR-2 另在句尾帶 `bg-sync-error` | 設 `last-sync` 7200 s 前、無 `last-sync`、3000 s 前各一格 |
-| C-5 | `show`（先查後起）與 `search --strict`（僅期限用完與其他非離線失敗；`RateLimited`／`classify == "rate-limited"` 不起）都透過 `offer_background_sync` 觸發背景；離線、限流、期限用完、inline、間隔 `max(BG_SYNC_RETRY_S, sync_throttle_seconds())` 內不起 | monkeypatch `_spawn_background_sync` |
+| C-5 | `show`（先查後起；含本機沒有該 id 而定向查一般失敗或 `empty` 的那一次）與 `search --strict`（整輪失敗後）都透過 `offer_background_sync` 觸發背景。**分開寫**：`show` **期限用完不起**；`search --strict` **期限用完會起**（那是它收斂的唯一入口）；**兩者的限流（`RateLimited`）與離線都不起**。另外 inline、`--no-sync`、間隔 `max(BG_SYNC_RETRY_S, sync_throttle_seconds())` 內、鎖被占時不起 | monkeypatch `_spawn_background_sync`；限流、離線、期限、inline、`--no-sync` 各一格不啟動 |
 | C-6（PR-2） | 分批接續：上限 200、跟剩餘期限算、ULID 反向（新在前）；期限切斷留 mirror 與索引；SIGKILL 留 mirror／staging，下一輪無 copy 補齊索引 | 假 rclone 驗證兩格 |
 | C-7（PR-2） | `sync_child --background` 結束時 `last-sync` 沒前進就寫 `bg-sync-error`（僅類別＋UTC）；`_sync_round` 完成處刪除 | 行程內呼叫 `sync_child.main(["--background"])` |
 
