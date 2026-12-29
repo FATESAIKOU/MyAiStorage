@@ -4544,8 +4544,6 @@ def _prepare_deadlines(args, cas: bool) -> None:
     fresh, where they are used: their budget starts at that step, not here.
     """
     args.deadline = None
-    if getattr(args, "ids_file", None) is not None and args.action != "search":
-        raise InputError("--ids-file 只能和 search 一起用")
     args.upload_deadline = _writeback_deadline if args.action in _WRITEBACK_ACTIONS else None
     try:
         store.rclone_call_limit(None)       # #777 C-8: every command may call Drive; a bad per-call limit is an input error here
@@ -4700,11 +4698,11 @@ def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_intermixed_args(argv)
     args.agent_arg = [*args.agent_arg, *agent_arg_dash]
     args.agent_arg_dash = agent_arg_dash
-    if args.all and (rc := _begin_drain(args)) is not None:
-        return rc
     if getattr(args, "ids_file", None) is not None and args.action != "search":
         print("[agora] --ids-file 只能和 search 一起用", file=sys.stderr)
         return EXIT_INPUT
+    if args.all and (rc := _begin_drain(args)) is not None:
+        return rc
     if args.local_only:
         # #744 M2: before everything that recovers, notifies or repairs (the `lease`／`migrate`／
         # `capabilities` seam): this mode only reads, and waits for nothing.

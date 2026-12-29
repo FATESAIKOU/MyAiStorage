@@ -156,14 +156,6 @@ def _stat_sig(path: Path) -> list | None:
     return [str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 
-def _pick_session_doc(paths: store.Paths, ulid: str) -> tuple[Path, list] | None:
-    for path in (paths.outbox / ulid / "session.md", paths.mirror / ulid / "session.md"):
-        sig = _stat_sig(path)
-        if sig is not None:
-            return path, sig
-    return None
-
-
 class RowFingerprints:
     """Stat-keyed cache of `search --json --fingerprint` values in `<cache>/fingerprints.json`."""
 
