@@ -31,7 +31,8 @@ def test_c13_exit_codes_are_distinct_and_as_designed():
 
 def test_c7_1_local_copy_is_shown_when_the_budget_runs_out(world, env, monkeypatch, run):
     (ulid,) = world(1, local=True)
-    slow(monkeypatch, LIST, 8)
+    slow(monkeypatch, f"sessions/{ulid}", 8)
+    (store.Paths.from_env().state / "last-sync").unlink(missing_ok=True)
     budget(monkeypatch, 1)
     t0 = time.monotonic()
     code, out, err = run("show", "session", _id(ulid))
@@ -45,7 +46,7 @@ def test_c7_1_local_copy_is_shown_when_the_budget_runs_out(world, env, monkeypat
 
 def test_c7_2_cold_start_without_the_id_is_exit_11_not_1(world, env, monkeypatch, run):
     (ulid,) = world(1)                                   # Drive has it, this machine never synced
-    slow(monkeypatch, LIST, 8)
+    slow(monkeypatch, f"sessions/{ulid}", 8)
     budget(monkeypatch, 1)
     paths = store.Paths.from_env()
     before = machine_state(paths)
@@ -91,45 +92,55 @@ def test_c7_3b_other_listing_failure_is_exit_2(world, env, monkeypatch, run):
     assert code == cli.EXIT_ERROR and out == "" and marker_lines(err) == []
 
 
-def test_c7_4_second_sync_is_not_started_after_the_budget(world, env, monkeypatch):
-    """The first sync used everything and the id is still unknown: no second sync, exit 11 material."""
-    (ulid,) = world(1)
+def test_c7_4_show_after_the_budget_makes_one_directed_look_and_starts_nothing(world, env, monkeypatch, run):
+    """#1044: the budget runs out inside the one directed look, so there is no second look and
+    no whole round behind it - no background child, no uploader. An id that is still unknown is
+    exit 11, never "not found"."""
+    (ulid,) = world(1)                                  # Drive has it, this machine never synced
     paths = store.Paths.from_env()
-    clock = [0.0]
-    d = dl.Deadline(10, clock=lambda: clock[0])
+    slow(monkeypatch, f"sessions/{ulid}", 8)
+    budget(monkeypatch, 1)
     seen = []
-    real = store.sync
+    real = store.refresh_one
 
-    def first(paths_, *a, **kw):
-        seen.append(kw)
-        clock[0] += 10                                    # the whole budget went on this one
-        return store.Index(paths_)                        # and the id is not in it
+    def spy(paths_, idx, u, **kw):
+        seen.append((paths_, idx, u, kw))
+        return real(paths_, idx, u, **kw)
 
-    monkeypatch.setattr(store, "sync", first)
-    monkeypatch.setattr(store, "kick_uploader", lambda *a, **k: pytest.fail("uploader started"))
-    with pytest.raises(store.DeadlineExceeded):
-        cli._sync_for(paths, [_id(ulid)], deadline=d, kick=False)
-    assert len(seen) == 1 and seen[0]["kick"] is False and seen[0]["deadline"] is d
+    monkeypatch.setattr(store, "refresh_one", spy)
+    monkeypatch.setattr(store, "_spawn_background_sync",
+                        lambda p: pytest.fail("a whole round was started after the budget ran out"))
+    monkeypatch.setattr(store, "kick_uploader", lambda *a, **k: pytest.fail("the uploader was started"))
+    before = machine_state(paths)
+    code, out, err = run("show", "session", _id(ulid))
+    assert code == cli.EXIT_DEADLINE == 11 and out == ""
+    assert len(seen) == 1, "one directed look, not a second round"
+    looks = [c for c in calls(env) if "lsjson" in c]
+    assert len(looks) == 1 and LIST not in looks[0] and "-R" not in looks[0], looks
+    assert any(f"sessions/{ulid}" in x for x in looks[0])
+    marks = marker_lines(err)
+    assert len(marks) == 1 and DEADLINE_RE.match(marks[0]) and f"show {_id(ulid)} " in marks[0], marks
+    assert machine_state(paths) == before, "nothing half-written by the round that ran out"
+    assert not (paths.state / "bg-sync-attempt").exists(), "no background child, so no attempt stamp"
 
 
-def test_c7_4_show_path_passes_kick_false_to_both_syncs(world, env, monkeypatch, run):
+def test_c7_4_show_path_passes_deadline_to_refresh_one_without_kick(world, env, monkeypatch, run):
     (ulid,) = world(1)
     paths = store.Paths.from_env()
     paths.state.mkdir(parents=True, exist_ok=True)
     store.write_atomic(paths.state / "last-sync", str(store.now()))      # a fresh sync: the first one is throttled
     seen = []
-    real = store.sync
+    real = store.refresh_one
 
-    def spy(paths, *a, **kw):
+    def spy(paths, idx, u, **kw):
         seen.append(kw)
-        return real(paths, *a, **kw)
+        return real(paths, idx, u, **kw)
 
-    monkeypatch.setattr(store, "sync", spy)
+    monkeypatch.setattr(store, "refresh_one", spy)
     monkeypatch.setattr(store, "kick_uploader", lambda *a, **k: pytest.fail("uploader started"))
     code, out, err = run("show", "session", _id(ulid))
-    assert code == 0 and len(seen) == 2
-    assert all(kw.get("kick") is False and isinstance(kw.get("deadline"), dl.Deadline) for kw in seen)
-    assert seen[0]["deadline"] is seen[1]["deadline"]
+    assert code == 0 and len(seen) == 1
+    assert isinstance(seen[0].get("deadline"), dl.Deadline)
 
 
 def test_c7_5_raw_download_is_under_the_same_deadline(world, env, monkeypatch, run):
@@ -145,12 +156,12 @@ def test_c7_5_raw_download_is_under_the_same_deadline(world, env, monkeypatch, r
     assert len(marks) == 1 and DEADLINE_RE.match(marks[0]), marks
 
 
-def test_c7_other_sync_for_call_sites_get_no_deadline(world, env, monkeypatch, run):
-    """C-20: `_sync_for` callers that are not show or a write-back pre-sync stay as they were."""
+def test_c7_plain_search_does_not_call_refresh_one(world, env, monkeypatch, run):
+    """C-20: `store.refresh_one` is not called by plain `search`."""
     (ulid,) = world(1, local=True)
     seen = []
-    real = cli._sync_for
-    monkeypatch.setattr(cli, "_sync_for", lambda paths, ids, **kw: (seen.append(kw), real(paths, ids, **kw))[1])
+    real = store.refresh_one
+    monkeypatch.setattr(store, "refresh_one", lambda paths, idx, u, **kw: (seen.append(kw), real(paths, idx, u, **kw))[1])
     run("search", "session")                              # search (not strict) does not use it at all
     assert seen == []
 

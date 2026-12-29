@@ -38,7 +38,7 @@ def guarded(tmp_path, monkeypatch):
     for name in ("sync", "kick_uploader"):
         if hasattr(store, name):
             monkeypatch.setattr(store, name, _boom(f"store.{name}"))
-    for mod, name in ((cli, "kick_uploader"), (cli, "recover_pending"), (cli, "_sync_for"),
+    for mod, name in ((cli, "kick_uploader"), (cli, "recover_pending"), (store, "refresh_one"),
                       (publish, "kick_uploader")):
         if hasattr(mod, name):
             monkeypatch.setattr(mod, name, _boom(name))

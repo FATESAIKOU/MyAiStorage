@@ -481,17 +481,19 @@ def test_a_flags_value_in_the_merged_list_is_not_a_bare_value(agent_args):
 # --- ③b: the refusal really is before the sync and before the lock ----------------
 
 def test_a_refused_continue_never_reaches_the_drive_sync(arg_lab, capsys, monkeypatch):
-    """Review ③b: the refusal is before `_sync_for` as well as before the pending
-    record - a refused continue does not pull Drive first. (`_sync_for` is made to
-    raise, so reaching it would show as the generic error, exit 2.)"""
+    """Review ③b: the refusal is before the pre-write refresh (`refresh_one`) and before any
+    whole round (`store.sync`) as well as before the pending record - a refused continue does
+    not pull Drive first. (Both entries are made to raise, so reaching either would show as the
+    generic error, exit 2.)"""
     a = _seed_import(capsys)
     calls = []
 
-    def boom(paths_, ids):
-        calls.append(ids)
+    def boom(*args, **kw):
+        calls.append((args, kw))
         raise AssertionError("a refused continue must not sync")
 
-    monkeypatch.setattr(cli, "_sync_for", boom)
+    monkeypatch.setattr(store, "refresh_one", boom)
+    monkeypatch.setattr(store, "sync", boom)
 
     code, out, err = run(capsys, "continue", "session", a, "--agent", "claude",
                          "--dir", str(arg_lab["work"]), "--agent-arg=-p")

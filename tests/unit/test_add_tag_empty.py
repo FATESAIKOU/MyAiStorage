@@ -244,12 +244,19 @@ def test_add_tags_with_no_tags_is_a_no_op():
 
 
 def test_edit_add_tag_empty_refuses_before_sync(env, capsys, monkeypatch):
-    """A bad --add-tag is refused before edit syncs from Drive (#303, rev 低-1)."""
+    """A bad --add-tag is refused before edit syncs from Drive (#303, rev 低-1).
+
+    #1044: the write-back refresh reaches Drive through `store.refresh_one`; `store.sync` would be a
+    whole round. Both are blocked, so either entry fails the test."""
     _, sid, _ = _import(capsys, "--add-tag", "valid")
 
     def no_sync(*args, **kwargs):
-        raise AssertionError("_sync_for ran before the --add-tag check")
-    monkeypatch.setattr(cli, "_sync_for", no_sync)
+        raise AssertionError("refresh_one ran before the --add-tag check")
+
+    def no_round(*args, **kwargs):
+        raise AssertionError("store.sync ran before the --add-tag check")
+    monkeypatch.setattr(store, "refresh_one", no_sync)
+    monkeypatch.setattr(store, "sync", no_round)
     code, out, err = run(capsys, "edit", "session", sid, "--add-tag", "")
     assert code == cli.EXIT_INPUT
     assert out == ""

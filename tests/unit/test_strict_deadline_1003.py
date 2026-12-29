@@ -257,7 +257,8 @@ def test_c7_show_remote_deadline_unchanged(world, run, monkeypatch, capsys):
 
 def test_c7_show_real_deadline_has_no_new_hint(world, run, monkeypatch, capsys):
     (u,) = world(1); capsys.readouterr()
-    slow(monkeypatch, '--fast-list'); budget(monkeypatch, 2)
+    # #1044 D-1044-1: `show` asks Drive about this one session (no `-R --fast-list` to slow down).
+    slow(monkeypatch, f'sessions/{u}'); budget(monkeypatch, 2)
     code, out, err = run('show', 'session', u)
     assert code == 11 and out == '' and err.startswith('agora-deadline show ')
     assert ADVICE not in err and '沒抓到' not in err and '再跑一次接著做' not in err

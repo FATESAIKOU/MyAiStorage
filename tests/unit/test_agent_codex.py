@@ -131,7 +131,10 @@ def test_c6_boundary_has_no_side_effects(lab, tmp_path, capsys, monkeypatch, act
     def forbidden(*a, **kw):
         pytest.fail("refused codex operation accessed a source or agent arguments")
     monkeypatch.setattr(cli, "_refuse_agent_args", forbidden)
-    monkeypatch.setattr(cli, "_sync_for", forbidden)
+    # #1044: the write-back refresh is `store.refresh_one`; `store.sync` would be a whole round. The
+    # refused codex operation must reach neither (both are made to fail the test).
+    monkeypatch.setattr(store, "refresh_one", forbidden)
+    monkeypatch.setattr(store, "sync", forbidden)
     monkeypatch.setattr(cli.private_tmp, "sweep", forbidden)
     code, out, err = run(capsys, action, "session", "not-even-an-id", "--agent", "codex", *extra)
     assert code == 1 and not out

@@ -49,8 +49,8 @@ def test_c20_sync_calls_carry_no_deadline(world, env, monkeypatch, run, argv_of)
     real = store.sync
     monkeypatch.setattr(store, "sync", lambda p, *a, **kw: (seen.append(kw), real(p, *a, **kw))[1])
     seen_for = []
-    real_for = cli._sync_for
-    monkeypatch.setattr(cli, "_sync_for", lambda p, ids, **kw: (seen_for.append(kw), real_for(p, ids, **kw))[1])
+    real_for = store.refresh_one
+    monkeypatch.setattr(store, "refresh_one", lambda p, idx, u, **kw: (seen_for.append(kw), real_for(p, idx, u, **kw))[1])
     run(*argv_of(ulid))
     assert all("deadline" not in kw for kw in seen + seen_for)
 

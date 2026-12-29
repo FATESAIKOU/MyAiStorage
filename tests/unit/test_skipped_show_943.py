@@ -132,7 +132,11 @@ def test_refresh_results(drive, monkeypatch, capsys, result):
     monkeypatch.setattr(store, "refresh_one", lambda *a, **kw: result)
     capsys.readouterr()
     assert cli.main(["show", "session", "agora:" + ulid]) == 0
-    assert ("讀不到，先跳過" in capsys.readouterr().err) == (result in ("failed", "unfinished", "gone", "orphans", "empty"))
+    err = capsys.readouterr().err
+    if result == "unfinished":
+        assert "還沒寫完" in err
+    else:
+        assert ("讀不到，先跳過" in err) == (result in ("failed", "empty"))
 
 
 def test_parse_failure_and_repair(drive, monkeypatch, capsys):

@@ -2706,7 +2706,8 @@ def _mark_skipped(paths: Paths, index: "Index", ulid: str) -> None:
         pass
 
 
-def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline | None = None) -> RefreshState:
+def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline | None = None,
+                on_failed: Callable[[StoreError], None] | None = None) -> RefreshState:
     """The pre-write refresh of one session (#824): one directed look, and Drive's session.md only
     when it differs. Says nothing; the caller words the result.
 
@@ -2718,11 +2719,16 @@ def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline |
     gone, orphans, empty  what the look found (`folder_state`); nothing local moved
     failed      no answer from the look, or the download was not the version the look saw
 
-    A Drive failure is `failed`, never raised. `RemoteStop` goes up as it is; a bad
-    `AGORA_LOOK_TIMEOUT_SECONDS` raises `StoreError`; a local `OSError` raises (fail loud).
-    `mirror_one` is not used: on an unfinished raw it deletes the local file and the index row,
-    and the write's own target must not vanish.
+    A Drive failure is `failed`, never raised (and reported to `on_failed` when given). `RemoteStop`
+    goes up as it is; a bad `AGORA_LOOK_TIMEOUT_SECONDS` raises `StoreError`; a local `OSError`
+    raises (fail loud). `mirror_one` is not used: on an unfinished raw it deletes the local file and
+    the index row, and the write's own target must not vanish.
     """
+    def fail(err: StoreError) -> RefreshState:
+        if on_failed is not None:
+            on_failed(err)
+        return "failed"
+
     def pending() -> bool:
         return local_write_pending(paths, ulid) or continuing(paths, ulid)
 
@@ -2739,11 +2745,13 @@ def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline |
     before_row, before_mirror = index.md5(ulid), mirror_md5()
     try:
         drive = Drive(paths, deadline=deadline)
-    except (OSError, ValueError):
-        return "failed"
+    except (OSError, ValueError) as e:
+        return fail(StoreError(str(e)))
     look = _directed_look(drive, ulid)
     state = folder_state(look)
     if state != "alive":
+        if state == "failed":
+            return fail(look.error if isinstance(look.error, StoreError) else StoreError(str(look.error or "查看失敗")))
         return state
     md5 = look.files["session.md"]
     mirror = paths.mirror / ulid / "session.md"
@@ -2761,14 +2769,14 @@ def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline |
             drive.download(ulid, "session.md", tmp_dir / "session.md")
         except RemoteStop:
             raise
-        except StoreError:
-            return "failed"
+        except StoreError as e:
+            return fail(e)
         if md5_file(tmp_dir / "session.md") != md5:
-            return "failed"
+            return fail(StoreError(f"{ulid} 下載到的 session.md md5 與列表不符"))
         try:
             hdr, body = h.split_document((tmp_dir / "session.md").read_text(encoding="utf-8"))
-        except (h.HeaderError, UnicodeDecodeError):
-            return "failed"
+        except (h.HeaderError, UnicodeDecodeError) as e:
+            return fail(StoreError(f"{ulid} 的 session.md 無法解析：{e}"))
         if raw_state(h.agora_of(hdr).get("raw"), look.files) is False:
             return "unfinished"
         if pending() or index.md5(ulid) != before_row or mirror_md5() != before_mirror:
@@ -5368,6 +5376,32 @@ def sync_or_defer(paths: Paths, say=warn) -> Index:
     return index
 
 
+def background_sync_interval_seconds() -> int:
+    """Minimum gap between detached background sync launches (#1044 M-2)."""
+    return max(BG_SYNC_RETRY_S, sync_throttle_seconds())
+
+
+def offer_background_sync(paths: Paths) -> bool:
+    """Offer a due whole-round sync to the detached background child (#1044).
+
+    Returns True when a child was spawned. Never waits for it; does nothing when inline,
+    not due, another process holds `inflight`, or within `background_sync_interval_seconds()`.
+    """
+    if os.environ.get("AGORA_SYNC") == "inline" or not sync_due(paths):
+        return False
+    paths.state.mkdir(parents=True, exist_ok=True)
+    with inflight.hold(paths.state) as got:
+        if got == "busy":
+            return False
+    try:
+        recent = time.time() - (paths.state / "bg-sync-attempt").stat().st_mtime < background_sync_interval_seconds()
+    except OSError:
+        recent = False
+    if recent:
+        return False
+    return _spawn_background_sync(paths)
+
+
 def _sync_or_defer(paths: Paths, say=warn) -> Index:
     """`search`'s throttled sync (#870): a due round whose index is still fresh enough runs in the background.
 
@@ -5395,7 +5429,7 @@ def _sync_or_defer(paths: Paths, say=warn) -> Index:
             say("另一個 agora 正在列 Drive，這次用本機索引")     # #873's line, no child
             return index
     try:
-        recent = time.time() - (paths.state / "bg-sync-attempt").stat().st_mtime < BG_SYNC_RETRY_S
+        recent = time.time() - (paths.state / "bg-sync-attempt").stat().st_mtime < background_sync_interval_seconds()
     except OSError:
         recent = False
     if recent:
