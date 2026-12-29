@@ -381,6 +381,10 @@ def test_d6_a_timeout_after_the_request_is_exit_6(world, outbox, monkeypatch, ca
     local_agent(world)
     result = run(world, monkeypatch, capsys, argv_for())
     assert result.code == exit_codes.EXIT_UNKNOWN, result.err
+    # The client hung up on its own thread before this side parsed the request (that is what the
+    # timeout manufactures), so wait for the fake sidecar to have recorded it - an event, not a
+    # sleep - and fail here, not on the count, if it never comes (#1047).
+    assert world.sidecar.wait_for_poke(), "the fake sidecar never received the POST"
     assert len(posts(world)) == 1
     assert records(outbox)[0]["status"] == "unknown"
 

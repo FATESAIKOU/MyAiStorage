@@ -398,6 +398,9 @@ def test_a_poke_timeout_is_not_retried_and_does_not_change_the_exit_code(world, 
     world.sidecar.poke_delay = 2.0
     r = send(world, monkeypatch, capsys)
     assert r.code == 0
+    # The client gave up on its own thread (the timeout is the one this test sets), so wait
+    # for this side to have recorded the POST - an event, not a sleep (#1047).
+    assert world.sidecar.wait_for_poke(), "the fake sidecar never received the POST"
     assert len(world.sidecar.pokes()) == 1
     assert r.err == "wake: demo-pm-t1 unknown poke-timeout\n"
 
@@ -668,6 +671,9 @@ def test_c16_a_local_poke_timeout_is_unknown_and_is_not_retried(world, monkeypat
     r = send(world, monkeypatch, capsys)
     assert r.code == 0
     assert r.err == "wake: demo-pm-t1 unknown poke-timeout\n"
+    # The client gave up on its own thread (the timeout is the one this test sets), so wait
+    # for this side to have recorded the POST - an event, not a sleep (#1047).
+    assert world.sidecar.wait_for_poke(), "the fake sidecar never received the POST"
     assert len(world.sidecar.pokes()) == 1
 
 
@@ -2059,6 +2065,9 @@ def test_406_c10_a_local_poke_timeout_has_no_record(world, monkeypatch, capsys):
     r = send(world, monkeypatch, capsys)
     assert r.code == 0
     assert r.err == "wake: demo-pm-t1 unknown poke-timeout\n"
+    # The client gave up on its own thread (the timeout is the one this test sets), so wait
+    # for this side to have recorded the POST - an event, not a sleep (#1047).
+    assert world.sidecar.wait_for_poke(), "the fake sidecar never received the POST"
     assert len(world.sidecar.pokes()) == 1
 
 

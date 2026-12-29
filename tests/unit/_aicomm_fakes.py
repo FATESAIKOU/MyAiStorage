@@ -173,6 +173,7 @@ class FakeSidecar:
         self.poke_delay = 0.0
         self.get_delay = 0.0
         self.requests: list[dict] = []
+        self.posted = threading.Event()     # set once a POST is in `requests` (wait_for_poke)
         self._release = threading.Event()
         sidecar = self
 
@@ -206,6 +207,7 @@ class FakeSidecar:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(length).decode("utf-8", "replace")
                 sidecar.requests.append({"method": "POST", "path": self.path, "body": body})
+                sidecar.posted.set()        # after the append: a waiter sees the request too
                 if sidecar.poke_delay:
                     sidecar._release.wait(sidecar.poke_delay)
                 m = re.fullmatch(r"/agents/([^/]+)/poke", self.path)
@@ -234,6 +236,18 @@ class FakeSidecar:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(5)
+
+    def wait_for_poke(self, timeout: float = 5.0) -> bool:
+        """Block until one POST has been recorded; False when none arrived within `timeout`.
+
+        A client that hangs up after sending (a timeout or a reset the test manufactures on
+        the client side) is not evidence that this side has read the request yet: the answer
+        comes back on the caller's thread while this server's thread still has to parse it.
+        The event is the synchronisation point - a test waits on it instead of sleeping and
+        guessing. It is set after the request is in `requests`, so `pokes()` is populated
+        when this returns True.
+        """
+        return self.posted.wait(timeout)
 
     def pokes(self) -> list[dict]:
         """The decoded poke bodies, in order."""
