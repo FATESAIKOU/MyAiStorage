@@ -68,6 +68,9 @@ def test_c3_labels_and_json_contract():
 
 
 def test_c4_header_order_and_empty_warnings(indexed, capsys):
+    empty = retrieve.Found((), False, freshness=retrieve.FRESH_STALE)
+    assert retrieve.render_text(empty) == (f"{status.INDEX_STALE}\n{retrieve.NOTICE}\n"
+        "查詢沒有命中；索引可能缺漏，不能據此認定沒有相關結果（這不是記憶層故障）\n")
     for freshness in (retrieve.FRESH_STALE, retrieve.FRESH_UNKNOWN):
         for incomplete in (False, True):
             f = retrieve.Found((), incomplete, from_missing=ULID_B, index_scope="role:r", blocked_count=1, freshness=freshness)

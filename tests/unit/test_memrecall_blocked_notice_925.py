@@ -299,7 +299,7 @@ def test_c939_2_no_hits_fixed_lines_over_budget(world, q):
     world.store.set_meta(store.SCOPE_META, "role:r1")
     args = ("find", "zzz-nothing", "--scope", "role", "--role", "r1", "--from", U(77), "--max-tokens", "200")
     out = q(*args)
-    expected = "\n".join([retrieve.INDEX_INCOMPLETE, retrieve.from_missing_line(U(77)), SCOPED_LINE, retrieve.scope_line("role:r1"), retrieve.NOTICE, "查詢沒有命中；索引可能缺漏，不能據此認定沒有相關結果（但有 session 未索引全文（全索引計，不分範圍），不能據此認定沒有相關；這不是記憶層故障）"]) + "\n"
+    expected = "\n".join([retrieve.INDEX_INCOMPLETE, retrieve.from_missing_line(U(77)), SCOPED_LINE, retrieve.scope_line("role:r1"), retrieve.NOTICE, "查詢沒有命中；索引可能缺漏，且有 session 未索引全文（全索引計，不分範圍），不能據此認定沒有相關結果（這不是記憶層故障）"]) + "\n"
     assert retrieve.tokens_of(expected) > 200 and out == expected
     assert json.loads(q(*args, "--json"))["results"] == []
 

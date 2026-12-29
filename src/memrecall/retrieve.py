@@ -257,7 +257,8 @@ def render_text(found: Found, *, what: str = "結果") -> str:
         note = f"（{WHOLE_COUNT}）" if _ranged(found.index_scope, found.role_query) else ""
         why = f"但有 session 未索引全文{note}，不能據此認定沒有相關" if found.blocked_count else "查詢沒有命中"
         if found.incomplete or found.freshness != FRESH_OK or found.from_missing:
-            out.append(f"查詢沒有命中；索引可能缺漏，不能據此認定沒有相關{what}（{why}；這不是記憶層故障）")
+            blocked = f"，且有 session 未索引全文{note}" if found.blocked_count else ""
+            out.append(f"查詢沒有命中；索引可能缺漏{blocked}，不能據此認定沒有相關{what}（這不是記憶層故障）")
         else:
             out.append(f"沒有相關{what}（索引可用，{why}；這不是記憶層故障）")
     for n, hit in enumerate(found.hits, 1):
