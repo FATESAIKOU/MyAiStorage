@@ -292,6 +292,9 @@ def test_c870_9_a_deadline_that_runs_out_in_the_listing_moves_nothing_and_the_ne
     sync_child.main(["--background"])           # the exit code is not part of the contract
     capsys.readouterr()
     assert (p.state / "last-sync").read_text() == last, "an out-of-time round does not claim it synced"
+    record = p.state / "bg-sync-error"          # #1044 C-7: the one thing a stopped round writes
+    assert record.exists() and record.read_text(encoding="utf-8").startswith("DeadlineExceeded ")
+    record.unlink()
     assert machine_state(p) == before, "no half file in the mirror, the index or the state directory"
     attempt = p.state / "bg-sync-attempt"
     attempt.touch()

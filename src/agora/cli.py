@@ -3902,10 +3902,13 @@ def cmd_show(args, paths: store.Paths) -> int:
         age = store.sync_age(paths)
         if age is None or age > store.BACKGROUND_MAX_AGE_S:
             how = "已在背景啟動同步" if offered else "可在前景跑完整輪：AGORA_SYNC=inline agora search session"
+            # #1044 C-7: why the last background round did not finish, when it left a record.
+            note = store.bg_sync_error_note(paths)
             if age is None:
-                print(f"[agora] 從未完成過一輪完整同步，結果可能落後；{how}", file=sys.stderr)
+                print(f"[agora] 從未完成過一輪完整同步，結果可能落後；{how}{note}", file=sys.stderr)
             else:
-                print(f"[agora] 上次完整同步在 {int(age // 60)} 分鐘前，結果可能落後；{how}", file=sys.stderr)
+                print(f"[agora] 上次完整同步在 {int(age // 60)} 分鐘前，結果可能落後；{how}{note}",
+                      file=sys.stderr)
         return code
 
     if args.fingerprint:

@@ -116,8 +116,10 @@ def test_c2_current_mirror_excluded_old_mirror_counted(world, env, run, monkeypa
 def test_c2_invalid_header_and_missing_raw_are_not_unfetched(world, env, run, monkeypatch, capsys):
     ids = world(12); capsys.readouterr()
     root = env / 'agora' / 'sessions'
-    (root / ids[0] / 'session.md').write_text('invalid header')
-    for raw in (root / ids[1]).iterdir():
+    # #1044 C-6: the first batch is the newest ten, so the two the partial copy lands are the newest
+    # two - the broken pair goes there, or the round never fetches them at all.
+    (root / ids[-1] / 'session.md').write_text('invalid header')
+    for raw in (root / ids[-2]).iterdir():
         if raw.name != 'session.md':
             raw.unlink()
     monkeypatch.setenv('FAKE_RCLONE_FILES_FROM_PARTIAL', '2')
@@ -126,8 +128,8 @@ def test_c2_invalid_header_and_missing_raw_are_not_unfetched(world, env, run, mo
     code, out, err = run('search', 'session', '--strict')
     assert code == 11 and out == '' and '還有 10 個沒抓到' in err
     assert '讀不到' in err and '還沒寫完' in err
-    assert store.Index(store.Paths.from_env()).header(ids[0]) is None
-    assert store.Index(store.Paths.from_env()).header(ids[1]) is None
+    assert store.Index(store.Paths.from_env()).header(ids[-1]) is None
+    assert store.Index(store.Paths.from_env()).header(ids[-2]) is None
 
 
 def test_c3_resume_crosses_to_small_batch(world, env, run, monkeypatch, capsys):
@@ -198,7 +200,9 @@ def test_c4_json_lease_read_timeout(world, run, monkeypatch, capsys):
 
 
 def test_c4_batch_stopped_but_n_zero(world, env, run, monkeypatch, capsys):
-    ids = world(12); capsys.readouterr()
+    # #1044 C-6: ten names stay inside one batch, so the stop still publishes all of them from
+    # staging; with twelve, the second batch is never attempted and its two are "not fetched".
+    ids = world(10); capsys.readouterr()
     paths = store.Paths.from_env()
     for u in ids:
         target = paths.staging / u / 'session.md'
