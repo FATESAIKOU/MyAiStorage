@@ -193,6 +193,9 @@ def test_a_poke_timeout_is_unknown_and_never_resent(world, monkeypatch, capsys):
     monkeypatch.setattr(cli, "POKE_TIMEOUT", real)
     assert r.code == 0
     assert r.err == f"wake: {TARGET} unknown poke-timeout\n"
+    # The client gave up on its own thread (the timeout is the one this test sets), so wait
+    # for this side to have recorded the POST - an event, not a sleep (#1047).
+    assert world.sidecar.wait_for_poke(), "the fake sidecar never received the POST"
     assert len(world.sidecar.pokes()) == 1
     assert world.calls() == []
 
