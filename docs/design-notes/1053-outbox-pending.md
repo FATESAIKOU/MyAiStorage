@@ -18,7 +18,7 @@
 
 ## 2. 對外契約
 
-`agora outbox status --json` 保留原有物件、鍵次序與值，在 `sources` 的原有鍵之後加入 `pending`，在頂層原有鍵之後加入 `pending`。原 `v: 1`。固定時間、相同來源下，刪除這兩個新增鍵再序列化，原 JSON 位元組與現行一致；正常文字輸出與 stderr／exit 不變。能力加 `cli.outbox_status_pending: true`，`capabilities.version` 由 22 升 23（以實作時最新版本遞增）；`schema_version` 不變。
+`agora outbox status --json` 保留原有物件、鍵次序與值，在 `sources` 的原有鍵之後加入 `pending`，在頂層原有鍵之後加入 `pending`。原 `v: 1`。固定時間、相同來源下，刪除這兩個新增鍵再序列化，原 JSON 位元組與現行一致；非 JSON 指令沿用原 snapshot 路徑，不掃描 pending 或探其鎖；正常文字輸出與 stderr／exit 不變。能力加 `cli.outbox_status_pending: true`，`capabilities.version` 由 22 升 23（以實作時最新版本遞增）；`schema_version` 不變。
 
 ```json
 {"sources":{"pending":"ok"},"pending":[{"id":"agora:01ARZ3NDEKTSV4RRFFQ69G5FAV","live":true,"since":"2026-01-01T00:00:00Z","failing_since":null,"failures":0,"error_kind":null}]}
@@ -26,22 +26,27 @@
 
 範例只展示新增欄位；既有欄位仍完整輸出。
 
-- 一筆是 `pending/*.json` 中一個有效的持久 record，以目前檔名的 ULID 輸出 `agora:<ULID>`（移名後為新名稱，內容 `agora_id` 可是舊值）。依 id ASCII 遞增。短暫 link 移名的相同 device/inode 去重：保留字典序最小名稱；掃描後重查名稱與 inode，消失或改變就省略該筆，下一輪重讀。避免假裝是原子快照。
+- 一筆是 `pending/*.json` 中一個有效的持久 record，以目前檔名的 ULID 輸出 `agora:<ULID>`（移名後為新名稱，內容 `agora_id` 可是舊值）。依 id ASCII 遞增。移名透過先 link 再 unlink（`src/agora/cli.py:1575`），掃到同一 device/inode 的兩個名稱時只列一筆，以仍存在的字典序最小名稱為準；輸出前重查名稱是否仍指向該 inode，消失或替換則略過，下一輪重讀。
 - 所有有效記錄都列，包括正常運行、從未失敗、之前一版已在 entries 的工作；entries 是已 staging 的版本，pending 是尚未收尾的工作，兩者不互斥，不能用 id 去重。成功定期寫回不刪 pending；最終成功收尾／成功補存後才消失。正常關閉時檔案已刪再釋鎖，所以不會由正常次序產生持久 `live:false`；快照跨越刪除／釋鎖或異常則可能短暫看見，呼叫者應按時間門檻判斷。
-- `id` 為非 null、嚴格 ULID 格式字串；`live` 為 boolean 或 null。`since` 為有效 `started_at` 的 UTC `YYYY-MM-DDTHH:MM:SSZ` 字串；舊檔缺失或時間無效時用 pending 檔 mtime 轉 UTC，無法轉換為 null。這是開始時間的近似替代，並非失敗時間。`failing_since` 同格式或 null；`failures` 非負整數；`error_kind` 固定代號或 null。未記到失敗或舊檔：null、0、null；這表示未知／未觀測，不證明沒有失敗。時間受本機時鐘調整影響。
-- `sources.pending` 為 `ok` 或 `unreadable`。目錄不存在視為空且 `ok`；無法列目錄、任何候選檔無法讀／JSON 壞／必要 id 或紀錄型別無效／診斷檔壞或不可讀，回 `unreadable`；有效筆仍可列，不輸出錯誤原文，不隔離、不修復。檔案在掃描中消失或改名重試一次，仍競態就略過並標 unreadable。診斷檔不存在是正常舊格式；診斷檔不合格時該筆失敗欄位回 null、0、null 並標 unreadable。上傳 sources 與 entries 原樣獨立。
+- `id` 為非 null、嚴格 ULID 格式字串；`live` 為 boolean 或 null。`since` 為有效 `started_at` 的 UTC `YYYY-MM-DDTHH:MM:SSZ` 字串；舊檔缺失或時間無效時用 pending 檔 mtime 轉 UTC，無法轉換為 null。這是開始時間的近似替代，並非失敗時間。`failing_since` 同格式或 null；`failures` 非負整數，是這段連續未解決期間實際寫回嘗試失敗的次數，skip 不加；不代表經過幾個定期間隔。`error_kind` 固定代號或 null。未記到失敗或舊檔：null、0、null；這表示未知／未觀測，不證明沒有失敗。時間受本機時鐘調整影響。
+- `sources.pending` 為 `ok` 或 `unreadable`。目錄不存在視為空且 `ok`；無法列目錄、任何候選檔無法讀／JSON 壞／必要 id 或紀錄型別無效／診斷檔壞或不可讀，回 `unreadable`；有效筆仍可列，不輸出錯誤原文，不隔離、不修復。掃描中檔案消失或改名屬正常競態，略過該筆並在下一輪重讀；無法判斷是否仍為同一檔時標 unreadable。診斷檔不存在是正常舊格式；診斷檔不合格時該筆失敗欄位回 null、0、null 並標 unreadable。上傳 sources 與 entries 原樣獨立。
 - 驗收依 PM 裁定改為「既有欄位不變；沒有 pending 時清單是空的」。正常對話在進行時即使沒有失敗，清單也非空。只加欄位的舊 sidecar 可忽略；需以 capability 辨認舊版而非將缺欄當作空清單。
 
 ## 3. 活性與落檔
 
-不得 `flock` 探測：即使非阻塞取鎖，取到時也會短暫阻止真正寫入或 recovery。一次讀 `/proc/locks`，一次解析 FLOCK 持有者（排除 waiter），以每筆 opened fd 的 `fstat` 的 device/inode 比對；開檔前後及掃描後核對名稱仍是同一 inode。無可用／可解析鎖表、stat 錯誤、無法確認同一 inode 或環境無法可靠觀察鎖（例如其他 PID namespace）時回 null；能可信觀察且有鎖 true、無鎖 false。不是 PID 是否仍在：父死後 agent／round child 仍可能持鎖，故可先 true，最後釋鎖變 false；讀表與死亡同時發生是時間快照，不保證線性化。macOS 無 `/proc/locks` 時為 null；不假裝 false。保留既有 uploader probe 語意，不重讀表 N 次。唯讀、不連網、不建立目錄，單次列舉加一次 lock table，O(N+鎖表大小)，不逐筆等鎖。
+對每筆候選檔 open 後以 `flock(LOCK_EX | LOCK_NB)` 探測，若被占用即 `live: true`；取得時立即 `LOCK_UN`，再讀取內容，為 `false`；open、flock 或 unlock 發生非「鎖被占」錯誤回 `null`。不阻塞、不建立或更改檔案，close 確保釋放。只信認是鎖競爭的 errno，其他錯誤不誤判成有持有人。探測的是原 inode；以 fd stat 和輸出前 path stat 比對，不同或消失就略過，避免把舊 inode 的結果套到新檔。這是瞬時快照，探測後狀態仍可改變。Linux 和 macOS 共用此路徑，不依賴 `/proc/locks`；原 outbox uploader probe 不變。
 
-失敗資訊獨立於鎖住的 pending inode，避免 atomic replace 換掉鎖及汙染版本安全用 continue-state。新目錄 `<state>/pending-observations/` 每 record 一個小 JSON，key 為 continue_id 的 SHA-256；舊 record 無 continue_id 時用 `legacy:<device>:<inode>:<started_at>` 的 SHA-256，`started_at` 缺失用空字串。只做純計算，不呼叫會 mkdir/link 的 `continue_state_path`。檔內容只含版本、該組 failure 欄位，不含路徑或原文；狀態以臨時檔＋原子 replace 寫。record 還存在時唯一持有其鎖的 parent／recovery 寫；child 只回固定分類，不能另寫診斷檔。父在 `_repair_pending` 後記錄 child death／timeout；round child 對 collect 和 write 階段以固定分類擴充 payload，保留原本 err 與控制流；parent 在已有 outcome 分支做 best effort 更新，`_final_write` 的 caller 和 recovery 同樣在實際結果決定後更新。復原持鎖但 `_Run.lock` 為 None，以 caller 的既有檔鎖作序列化。
+這個探測不會從已持鎖的寫回者奪鎖；父死而 agent／round child 繼承的鎖仍持有時應是 true。代價是原本無主時，status 取鎖與立即釋鎖之間可能撞上其他非阻塞探測：`recover_pending` 因 `BlockingIOError` 跳過，待下一次指令再補存（`src/agora/cli.py:2938`–`:2946`）；`store.continuing` 可能誤判忙、令新 `continue` 該次以 locked 拒絕（`src/agora/store.py:5182`–`:5198`; `src/agora/cli.py:3249`–`:3256`），也可能令其他讀此狀態的操作暫時跳過。status 只持鎖做一次系統呼叫後立即釋放，已執行的寫回不受影響；這個短暫、可重試的誤判依 PM 修訂指示接受。進程在持鎖瞬間被暫停或殺死時，時間不保證有界；OS 在 fd 關閉／行程退出時釋鎖。
 
-一個實際嘗試在 staging 前拋錯或明確 kept 算一次：第一筆寫當下 UTC，之後保留起始、累加並替換 kind。定期 lock busy 明確是 skip，不算失敗；fingerprint 未變、沒有新內容的 skip 不清除先前失敗。這個 skip 不能證明內容等於上次成功存入的版本：`_collect_new` 在 collect 成功後就更新 fingerprint（`src/agora/cli.py:2506`–`:2521`），但之後 `_write_one` 仍可能因目標不可確認而 kept（`:2104`, `:2132`）；下一輪相同 fingerprint 便可跳過 collect（`:2507`），`exported is None` 的分支也沒有做 raw digest 比對（`:2114`–`:2116`）。因此失敗紀錄可能在閒置期間一直留著並造成誤報；不能把這種 skip 當成成功。確實 staging 成功清為 null／0／null；最終乾淨收尾即使無新內容，也刪 pending 並盡力刪診斷。只上傳失敗不算前段失敗；staging 成功但上傳失敗仍清前段錯誤。父子同時被殺、寫入落檔失敗、寫成後 crash 前清理等只保證 best effort：可缺記或殘留舊值，不能讓監看把此數字當精確帳本。每個診斷操作及序列化、目錄建立、替換、清除的例外都吞掉，不改返回值、原例外、重試、原日誌或結束碼。狀態讀寫不同步於主操作的短窗也可能讀到舊值。成功刪 pending 才清診斷，崩潰可能留下孤兒；status 只依現存 pending 查，不列孤兒。新 continue_id 不會讀到前一次紀錄；legacy inode 重用且 started_at 相同時仍有極小誤關聯風險，不能把診斷視為權威；不加入清掃以免影響現有流程。
+失敗資訊獨立於鎖住的 pending inode，避免 atomic replace 換掉鎖或影響版本安全用 continue-state。`<state>/pending-observations/<continue_id>.json` 只接受嚴格 ULID `continue_id`，防路徑注入；沒有或不合法的舊 record 不記失敗，仍列 pending，失敗欄位為 null、0、null。不另做 legacy key。診斷檔只含版本及 failure 欄位，不含路徑或原文，臨時檔加原子 replace；parent／持鎖的 recovery 是唯一寫者，child 只回分類。父在 `_repair_pending` 後記 child death／timeout；收尾及 recovery 的 caller 也按結果盡力記錄。診斷操作任何例外不改寫回結果、重試、日誌、原例外或結束碼。成功刪 pending 後盡力刪診斷；孤兒不列。寫檔失敗或行程突然死亡可能漏記／留舊值；舊版不認得診斷檔，接手後無法清舊值。
 
-舊版只讀 pending 的既有欄位且忽略另存檔；新版讀舊 record 沒診斷檔按預設顯示。若舊版接手並成功 staging 但仍運行，不會清新版診斷，會顯示過期失敗直到新版本成功或收尾刪除 pending；這是降版限制。若新的觀測紀錄寫失敗，原有寫回行為仍照常，且可能看見過期紀錄。
+`failures` 是連續未解決期間的實際失敗次數，第一次記 UTC，後續加一並更新 kind；只有上傳失敗不算。實際 staging 成功清除（即使上傳失敗）；定期寫鎖忙是既有 skip，不加亦不清。下列三類 `saved=None` 必須分開，不能以它本身判斷：
 
+1. **fingerprint skip**：`_collect_new` 在 collect 成功就更新 fingerprint（`src/agora/cli.py:2506`–`:2521`），隨後 `_write_one` 仍可能 kept；下一輪相同 fingerprint 跳過 collect，不能證明已存，不清。此時 failures 可一直停在 1，但內容真的未存；因此 sidecar 不應要求 failures ≥ 2 才按 failing_since 告警。
+2. **digest 相等 skip**：`_write_one` 的 `md5 == run.last_md5 and not is_new and not moved_here`（`:2124`–`:2131`）證明同一目標的這份 raw 與最後成功 staging 的版本或載入基底相同，清失敗。不改原有條件或返回值。兩處相同的 digest 分支都標記（含碰撞後重試 `:2159`–`:2162`）。
+3. **collect 已執行但回 None**：不清。雖然 store 的 cursor 確實在 outbox swap 之後才寫（`src/agora/store.py:1551`–`:1564`），`collect_increment` 可委派一般 `collect`（`src/agora/agents/base.py:224`–`:231`），而 Claude 即使做完整 export，也依 `message_count <= launch.before_count` 回 None（`src/agora/agents/claude.py:965`–`:973`），不是依 cursor 比較出與最後成功版本相同；其他 adapter 的 None 也沒有共同的已存證明。
+
+為不改寫回控制流，`_collect_new` 增加僅供觀測的 transient 原因（fingerprint skip / collect-none / exported），`_write_one` 在原有 digest 相等分支標記 `already_saved`、在 kept／lock skip 分別標記結果；它們不影響現有 tuple、日誌及 retry。`round_child.run_round` 額外回傳固定小型 outcome，父按 outcome 而非 `saved is None` 更新診斷。需區分已取得 `already_saved` 後才清；一旦拋錯或 kept 優先記失敗，不能只憑 collect 階段的結果清掉。保留原 protocol 欄位，新增 outcome 必須正確驗證；損壞答覆沿用原 child failure 行為。最終乾淨收尾刪 pending，自然不再列。
 固定 `error_kind`：`timeout`（round child communicate timeout；必須用 typed reason 而不是解析訊息），`child_died`（非零、無效／缺欄 payload、啟動子行程失敗），`export_failed`（collect／agent 匯出或讀取階段的例外，無法可靠分辨讀檔與匯出時一律此類），`target_unavailable`（目標／版本不明、碰撞、最後寫鎖逾時而 kept），`write_failed`（staging／其他寫入階段例外，包括 strict Drive 確認例外），`other`（無法可靠歸類）。不輸出 exception、訊息、路徑、內容；上傳問題維持 entries 原機制。為免變動原行為，不依文字推斷 exception 種類，也不將 periodic 的 lock skip 改成錯誤。
 
 ## 4. 契約與測試（每項含會轉紅的改壞方式）
@@ -54,11 +59,11 @@
 - C-1053-4：固定時間與來源，比較舊 JSON 的序列化位元組和新結果移除兩個新增鍵後的位元組，無 pending 時是空清單；文字／stderr／exit 原樣；改舊欄或排序會轉紅。
 - C-1053-5：在 record、exception 與路徑放測試用私人字樣，檢查新增 JSON 與來源錯誤不含其內容；把 err／路徑直印會轉紅。既有 entries 欄位不擴張此單範圍。
 - C-1053-6：同樣的假 agent／Drive 注入成功、失敗、跳過與重試，比對本單前後寫回次數、staging 結果、回傳碼、日誌及 retry；強迫診斷寫／清除失敗也相同。令診斷例外上拋或修改重試會轉紅。
-- C-1053-7：持鎖 agent／child、釋鎖、鎖表不可用、等待者及改名競態；同時持續觸發真寫入確認 status 不獲取任何鎖，殺父後孩子尚持鎖為 true、最後 false；改為 flock 探測或不可觀察當 false 會轉紅。
-- C-1053-8：連續失敗、成功 staging 清除、skip 不清、上傳失敗不算前段失敗；改成使用 `run.failures` 或每個 skip 清除會轉紅。
-- C-1053-9：舊格式、舊版讀新記錄、缺時間 fallback、格式壞／不可讀、消失／改名、硬連結去重與孤兒診斷；把壞檔默認空且 source ok、把孤兒列入或按原內容 id 顯示會轉紅。
-- C-1053-10：capability true、版本遞增、v 仍為 1；大量本機 pending 的測試統計鎖表只讀一次、沒有網路和逐筆等待；取消能力或每筆讀鎖表會轉紅。30 秒門檻還需在目標系統以代表性規模量測，不能由複雜度保證。
+- C-1053-7：持鎖 agent／child、釋鎖、探鎖錯誤及改名競態；父取鎖後把 fd 傳子行程，再殺父，確認子仍持鎖時 live 為 true、子結束後 false；同時驗證 status 探測不打斷持鎖中的寫回、無主時短暫持鎖可能使 recovery 跳過或 continue 拒絕一次；依 `/proc/locks` 判 false 或錯誤當 false 會轉紅。
+- C-1053-8：連續失敗、成功 staging 清除、fingerprint skip 不清且不增加、digest 相等 skip 清除、collect-none 不清、寫鎖忙不清、上傳失敗不算前段失敗；在目標 kept 後連續 fingerprint skip 驗證 failures 停在 1 且 failing_since 保留；改成使用 `run.failures`、把所有 skip 清除或 digest 相等不清都會轉紅。
+- C-1053-9：舊格式、舊版讀新記錄、缺 continue_id 不寫診斷且狀態預設、缺時間 fallback、格式壞／不可讀、消失／改名、硬連結去重與孤兒診斷；把壞檔默認空且 source ok、把孤兒列入或按原內容 id 顯示會轉紅。
+- C-1053-10：capability true、版本遞增、v 仍為 1；大量本機 pending 的測試確認沒有網路及逐筆阻塞等鎖；取消能力或探測改成阻塞會轉紅。30 秒門檻還需在目標系統以代表性規模量測，不能由複雜度保證。
 
 ## 5. 取捨與交付
 
-一個實作 PR：先加觀測模組與分類 protocol，再接 periodic／final／recovery 和 JSON、capability，最後以上契約測試；不改主 spec 與其他指令行為。捨棄覆寫 pending（會換 inode 破鎖）、使用 `continue-state`（安全關鍵，原子寫失敗會影響寫回）、flock 探測（會干擾）、讀 log 推測（含私人字串且不可靠）、依 entries 排除（舊版與新內容可能並存）。與本單無關：link 前 crash 無可見 pending、跨 namespace 活性不可知、只留下的 tmp、舊版接手診斷過期；只列限制，不在本單改寫回。
+一個實作 PR：先加觀測模組與分類 protocol，再接 periodic／final／recovery 和 JSON、capability，最後以上契約測試；不改主 spec 與其他指令行為。捨棄覆寫 pending（會換 inode 破鎖）、使用 `continue-state`（安全關鍵，原子寫失敗會影響寫回）、`/proc/locks`（父死子持鎖時可漏列，macOS 不適用）、讀 log 推測（含私人字串且不可靠）、依 entries 排除（舊版與新內容可能並存）。與本單無關：link 前 crash 無可見 pending、只留下的 tmp、舊版接手診斷過期；只列限制，不在本單改寫回。
