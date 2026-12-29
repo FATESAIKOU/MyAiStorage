@@ -14,6 +14,7 @@ from memrecall import indexer, retrieve, scope as scope_mod, status, store
 from memrecall.agora_cli import AgoraCli, Unavailable
 
 EXIT_OK, EXIT_USAGE, EXIT_UNAVAILABLE = 0, 2, 3
+LOCK_WAIT_S = 60
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -155,9 +156,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         state_dir = store.resolve_state_dir()
         if args.cmd == "index":
             lock = store.IndexLock(state_dir)
-            if not lock.acquire():                     # nothing is opened, listed or written (C-28)
+            if not lock.acquire(wait_s=LOCK_WAIT_S):      # nothing is opened, listed or written (C-28)
                 print("memrecall: another index run is in progress; this one does nothing", file=sys.stderr)
                 return EXIT_OK
+            lock.mark_open()
         st = store.Store(state_dir, create=args.cmd == "index", readonly=args.cmd != "index",
                          scope=(scope.canonical(), scope.rule()) if args.cmd == "index" else None)
     except store.StateDirError as exc:
@@ -185,6 +187,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             except store.StateDirError as exc:   # e.g. the rebuilt file could not be swapped in (C-26)
                 print(f"memrecall: memory layer unavailable (old index left as it was): {exc}", file=sys.stderr)
                 return EXIT_UNAVAILABLE
+            try:
+                lock.mark_done()
+            except store.StateDirError as exc:
+                print(f"memrecall: memory layer unavailable: {exc}", file=sys.stderr)
+                return EXIT_UNAVAILABLE
             if not res.listed:
                 print(f"memrecall: agora unavailable: {res.error}", file=sys.stderr)
                 return EXIT_UNAVAILABLE
@@ -195,6 +202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"in_scope: {res.in_scope}\ndescoped: {res.descoped}")
             return EXIT_OK
         try:
+            open_before = store.IndexLock.unfinished(state_dir)
             with st.read_txn():
                 counts = st.counts()
                 last_at, last_ok = st.get_meta("last_run_at"), st.get_meta("last_run_ok")
@@ -206,8 +214,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if node["state"] == "deleted":
                         bridges[ulid] = status.DeletedBridge(node["deleted_at"], node["created_at"],
                             frozenset(st.roles_of(ulid)), tuple(st.derive_edges_of(ulid)))
-                snapshot = status.IndexSnapshot(counts, last_at, last_ok, index_scope, index_rule,
-                                                nodes, bridges)
+            open_after = store.IndexLock.unfinished(state_dir)
+            if open_before or open_after:
+                last_ok = "open"
+            snapshot = status.IndexSnapshot(counts, last_at, last_ok, index_scope, index_rule,
+                                            nodes, bridges)
         except sqlite3.Error as exc:
             print(f"memrecall: index unusable: {type(exc).__name__}: rerun memrecall index", file=sys.stderr)
             return EXIT_UNAVAILABLE

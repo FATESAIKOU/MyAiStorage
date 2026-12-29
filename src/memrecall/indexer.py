@@ -109,12 +109,13 @@ def dry_run_scope(cli: AgoraCli, scope: scope_mod.Scope) -> tuple[list[str], lis
 
 def _members(store: Store, nodes: dict[str, graph.NodeInfo], e1: list[graph.Edge], t: int,
              scope: scope_mod.Scope) -> set[str]:
-    """The scope over the listing plus the soft-deleted nodes still inside their retention: those
-    only bridge (a row that is briefly missing must not cut its subtree off); callers keep the listed ones."""
+    """The scope over the listing plus nodes absent from `nodes` that still bridge: ones that
+    just left the listing this round (not yet marked deleted) and soft-deleted ones inside their
+    retention; callers keep the listed ones."""
     nodes, e1 = dict(nodes), list(e1)
     for ulid in sorted(store.all_ulids() - nodes.keys()):
         node = store.node(ulid)
-        if node["state"] != "deleted" or t - (node["deleted_at"] or t) >= RETENTION_S:
+        if node["state"] == "deleted" and t - (node["deleted_at"] or t) >= RETENTION_S:
             continue
         nodes[ulid] = graph.NodeInfo(frozenset(store.roles_of(ulid)), node["created_at"])
         e1 += [graph.Edge(ulid, dst, graph.DERIVE, ev) for dst, ev in store.derive_edges_of(ulid)]
@@ -126,7 +127,7 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
     max_show = show_limit() if max_show is None else max_show
     try:
         credscan = credscan or CredScan(store.state_dir / "scratch")
-        rows = cli.list_sessions()
+        rows = cli.list_sessions() if scope.whole else cli.list_sessions(fingerprint=False)
     except Unavailable as exc:
         store.set_meta("last_run_at", str(int(now())))
         store.set_meta("last_run_ok", "0")
@@ -138,7 +139,28 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
     nodes, e1 = _listed_graph(by_ulid, scope)       # may raise ScopeError: nothing is written yet
     result.roles_unlisted, result.only_unlisted = _unlisted(scope, nodes)
 
-    # Deletion marks (C-D3): only from a listing that was read whole.
+    # What the scope covers (#833): computed before any writes so a Step 2 failure leaves the index intact.
+    covered = _members(store, nodes, e1, t, scope)
+    listed = covered & nodes.keys()
+    result.in_scope = len(listed)
+
+    # #1045 4.1b: scoped runs fetch fingerprints only for in-scope rows that are not in outbox/missing.
+    fp_map: dict[str, str | None] | None = None
+    need_fp: list[str] = []
+    if not scope.whole:
+        need_fp = [
+            u for u in listed
+            if by_ulid[u].get("missing_in_cloud") is not True and not by_ulid[u].get("in_outbox")
+        ]
+        if need_fp:
+            try:
+                fp_map = cli.list_fingerprints(need_fp)
+            except Unavailable as exc:
+                store.set_meta("last_run_at", str(int(now())))
+                store.set_meta("last_run_ok", "0")
+                return IndexResult(listed=False, error=str(exc))
+
+    # Deletion marks (C-D3): only from a listing that was read whole (and after Step 2 succeeded).
     for ulid in sorted(store.all_ulids()):
         node = store.node(ulid)
         row = by_ulid.get(ulid)
@@ -150,15 +172,18 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
             store.hard_delete(ulid)
             result.purged.append(ulid)
 
-    # What the scope covers (#833): marks first, so a row that just left the listing still bridges.
-    covered = _members(store, nodes, e1, t, scope)
-    listed = covered & nodes.keys()
-    result.in_scope = len(listed)
     for ulid in sorted(store.all_ulids()):
         if ulid in nodes and ulid not in listed:        # in the listing, outside the scope: not kept
             store.descope(ulid)
             result.descoped += 1
     by_ulid = {u: r for u, r in by_ulid.items() if u in listed}
+    if fp_map is not None:
+        for u in need_fp:
+            if u in fp_map:
+                by_ulid[u] = {**by_ulid[u], "content_fingerprint": fp_map[u]}
+            else:
+                # Step 2 missed this ULID: mark unverified so _needs_show won't fall back to updated_at.
+                by_ulid[u] = {**by_ulid[u], "_fp_missing": True}
 
     rnd = int(store.get_meta("round") or 0) + 1
     store.set_meta("round", str(rnd))
@@ -315,6 +340,8 @@ def _needs_show(node, row: dict, roles: Sequence[str]) -> bool:
     # a row in the outbox is stored with no list_fp and no updated_at (its fingerprint may be
     # newer than the mirror, C-20), so neither key matches and it is fetched until it leaves
     if node is None or node["state"] in ("deleted", "unindexed"):
+        return True
+    if row.get("_fp_missing"):
         return True
     fp = row.get("content_fingerprint")
     if fp is not None:

@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from typing import Callable
 
 from agora import backoff
 from agora import deadline
@@ -122,6 +127,102 @@ def session_fingerprint(paths: store.Paths, ulid: str) -> str:
     if fp is None:
         raise InputError(f"agora:{ulid} 的來源或標頭版本不支援計算指紋")
     return fp
+
+
+FINGERPRINT_CACHE_FILE = "fingerprints.json"
+FINGERPRINT_RACY_S = 2.0
+FINGERPRINT_FLUSH_EVERY = 200
+
+
+def _cache_version() -> dict:
+    return {
+        "fingerprint_reading_rev": CAPABILITIES_PAYLOAD["capabilities"]["fingerprint_reading_rev"],
+        "supported_agents": sorted(SUPPORTED_AGENTS),
+        "header_version": h.HEADER_VERSION,
+    }
+
+
+def _is_valid_fp(value: object) -> bool:
+    if not isinstance(value, str) or not value.startswith("sha256:") or len(value) != 7 + 64:
+        return False
+    return all(ch in "0123456789abcdef" for ch in value[7:])
+
+
+def _stat_sig(path: Path) -> list | None:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return [str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+class RowFingerprints:
+    """Stat-keyed cache of `search --json --fingerprint` values in `<cache>/fingerprints.json`."""
+
+    def __init__(self, paths: store.Paths, *, now: Callable[[], float] = time.time):
+        self.paths = paths
+        self._now = now
+        self.path = paths.cache / FINGERPRINT_CACHE_FILE
+        self._entries: dict[str, dict] = {}
+        self._dirty = 0
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(data, dict) or data.get("version") != _cache_version():
+            return
+        entries = data.get("entries")
+        if isinstance(entries, dict):
+            self._entries = entries
+
+    def get(self, ulid: str, hdr: dict) -> str | None:
+        if not is_supported_header(hdr):
+            return None
+        for path in (self.paths.outbox / ulid / "session.md", self.paths.mirror / ulid / "session.md"):
+            sig_before = _stat_sig(path)
+            if sig_before is None:
+                continue
+            cached = self._entries.get(ulid)
+            if (isinstance(cached, dict)
+                    and cached.get("sig") == sig_before
+                    and _is_valid_fp(cached.get("fp"))):
+                return cached["fp"]
+            try:
+                raw_bytes = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            try:
+                text = raw_bytes.decode("utf-8")
+                doc_hdr, body = h.split_document(text)
+                fp = content_fingerprint(doc_hdr, body)
+            except (UnicodeDecodeError, h.HeaderError):
+                return None
+            sig_after = _stat_sig(path)
+            if (fp is not None
+                    and sig_after is not None
+                    and sig_after == sig_before
+                    and self._now() - (sig_after[5] / 1e9) >= FINGERPRINT_RACY_S):
+                self._entries[ulid] = {"sig": sig_after, "fp": fp}
+                self._dirty += 1
+                if self._dirty >= FINGERPRINT_FLUSH_EVERY:
+                    self.flush()
+            return fp
+        return None
+
+    def flush(self) -> None:
+        if not self._dirty:
+            return
+        payload = json.dumps({"version": _cache_version(), "entries": self._entries}, ensure_ascii=False)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            store.write_atomic(self.path, payload)
+        except OSError:
+            pass
+        self._dirty = 0
 
 
 def row_fingerprint(paths: store.Paths, ulid: str, hdr: dict) -> str | None:

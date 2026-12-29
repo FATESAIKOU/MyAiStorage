@@ -142,7 +142,8 @@ def evaluate(snapshot: IndexSnapshot, plan: StatusPlan, *,
     freshness = time_freshness(snapshot.last_run_at, snapshot.last_run_ok, now=now)
     when, time_stale, time_unknown = freshness.when, freshness.stale, freshness.unknown
     shown = when.strftime("%Y-%m-%dT%H:%M:%SZ") if when else (
-        "未知（最近一輪失敗）" if snapshot.last_run_ok == "0" else "未知")
+        "未知（最近一輪失敗）" if snapshot.last_run_ok == "0" else
+        "未知（最近一輪沒跑完或還在跑）" if snapshot.last_run_ok == "open" else "未知")
     if spec is None:
         labels = ["scope"]
     elif spec.whole:

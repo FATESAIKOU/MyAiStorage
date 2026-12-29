@@ -648,7 +648,38 @@ def cmd_search(args, paths: store.Paths) -> int:
     outbox = store.waiting_ulids(paths)
     rows = []
     kept = 0                      # rows emitted so far, both forms (#302 --limit)
-    for ulid, hdr, snippet in index.search(filters, sort=args.sort or "date"):
+    ulids: list[str] | None = None
+    ids_file = getattr(args, "ids_file", None)
+    if ids_file is not None:
+        if not (args.json and args.fingerprint and args.no_sync):
+            raise InputError("--ids-file 只能和 search session --json --fingerprint --no-sync 一起用")
+        if any(path == (h.TEXT_KEY,) for path, _op, _val in filters):
+            raise InputError("--ids-file 不能和文字條件（text）一起用")
+        if ids_file != "-":
+            raise InputError("--ids-file 目前只接受 '-'（stdin）")
+        ulids = []
+        for raw_line in sys.stdin.read().splitlines():
+            token = raw_line.strip()
+            if not token:
+                continue
+            if not store._ULID_NAME.fullmatch(token):
+                raise InputError(f"--ids-file 含不合法 ULID：{token!r}")
+            ulids.append(token)
+    fp_cache = None
+    if args.json and args.fingerprint:
+        from agora import fingerprint
+        fp_cache = fingerprint.RowFingerprints(paths)
+    try:
+        return _search_rows(args, paths, index, filters, limit, seen, said,
+                            outbox, drive, listing, lines, unchecked, rows, kept, fp_cache, ulids=ulids)
+    finally:
+        if fp_cache is not None:
+            fp_cache.flush()
+
+
+def _search_rows(args, paths: store.Paths, index, filters, limit, seen, said,
+                 outbox, drive, listing, lines, unchecked, rows, kept, fp_cache, *, ulids=None) -> int:
+    for ulid, hdr, snippet in index.search(filters, sort=args.sort or "date", snippets=not args.json, ulids=ulids):
         agora = h.agora_of(hdr)
         source = agora.get("source") or {}
         key = (source.get("agent"), source.get("session_id"))
@@ -670,7 +701,8 @@ def cmd_search(args, paths: store.Paths) -> int:
         if args.json:
             row = _search_json_row(paths, ulid, hdr, locked=locked,
                                    in_outbox=in_outbox, missing=missing,
-                                   with_fingerprint=args.fingerprint)
+                                   with_fingerprint=args.fingerprint,
+                                   fp_cache=fp_cache)
             if drive is not None:
                 if len(rows) < SEARCH_LEASE_LIMIT:
                     _strict_lease(row, ulid, drive, listing)
@@ -748,7 +780,8 @@ def _created_at_utc(value):
 
 
 def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
-                     in_outbox: bool, missing: bool, with_fingerprint: bool = False) -> dict:
+                     in_outbox: bool, missing: bool, with_fingerprint: bool = False,
+                     fp_cache=None) -> dict:
     """One `--json` row (#301): the same session the text line would name, as fields.
 
     `updated_at` is the header's own RFC 3339 value, not the date cell's `YYYY-MM-DD`;
@@ -774,8 +807,11 @@ def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
         "checked_at": None,
     }
     if with_fingerprint:
-        from agora import fingerprint
-        row["content_fingerprint"] = fingerprint.row_fingerprint(paths, ulid, hdr)
+        if fp_cache is not None:
+            row["content_fingerprint"] = fp_cache.get(ulid, hdr)
+        else:
+            from agora import fingerprint
+            row["content_fingerprint"] = fingerprint.row_fingerprint(paths, ulid, hdr)
     row["parents"] = agora.get("parents") or []
     row["created_at"] = _created_at_utc(agora.get("created_at"))
     return row
@@ -4375,6 +4411,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "不同步、不寫本機）；逾時 exit 11、連不上 exit 13、遠端沒有 exit 14；"
                         "只和 show session <一個 id> 用，不能和 --local-only／--raw／--fingerprint／--json／--strict／--no-sync 同用")
     p.add_argument("--no-sync", action="store_true", help="search：不連 Drive，只查本機索引")
+    p.add_argument("--ids-file", default=None, metavar="FILE",
+                   help="search：從 stdin（'-'）讀取要查詢的 ULID（每行一個，嚴格 26 字元 ULID）")
     p.add_argument("--strict", action="store_true",
                    help="search：Drive 連不上或找不到 sessions/ 就 exit 2，不退回本機索引；不走 5 分鐘節流；"
                         "單筆讀不到不算失敗；不能和 --no-sync 同用")
@@ -4660,6 +4698,9 @@ def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_intermixed_args(argv)
     args.agent_arg = [*args.agent_arg, *agent_arg_dash]
     args.agent_arg_dash = agent_arg_dash
+    if getattr(args, "ids_file", None) is not None and args.action != "search":
+        print("[agora] --ids-file 只能和 search 一起用", file=sys.stderr)
+        return EXIT_INPUT
     if args.all and (rc := _begin_drain(args)) is not None:
         return rc
     if args.local_only:
