@@ -87,6 +87,28 @@ agora-read-source agora:<ULID> source=<cloud|local|none> reason=<reason>
 - **若該次檢查本身失敗（`offline`／`unreadable`／`deadline`／`rate_limited`）：絕不誤報為 `gone` 或 `no_sessions`，改依該失敗原因回對應 `reason`。**
 - `gone` 只代表「`sessions/` 在，這一筆不在」。
 
+### 3.2b `local_write` 語意修正：兩條 `return "local"` 路徑與 `show` 的定向檢查
+
+讀 `src/agora/store.py` 的 `refresh_one()` 共有兩處 `return "local"`：
+1. **`store.py:2768-2769`（未查 Drive）**：`if pending(): return "local"`（`local_write_pending` 或 `continuing` 成立），連 `Drive()` 都沒建就返回。
+2. **`store.py:2815-2816`（已查 Drive）**：`if pending() or index.md5(ulid) != before_row or mirror_md5() != before_mirror: return "local"`，已經完成 `_directed_look`、下載、md5 核對、標頭解析後，寫入鏡像前發現本機變動而保留本機。
+
+**為什麼只拆 `reason` 不夠（`mylinuxpool-arch-w5-84` 說明，PM 同意照此評估）**：
+PM 開著時，其 session 持續持有 `agora continue` 鎖，因此 `continuing()` 永遠為 True。若 `show` 在 `pending()` 時跳過 Drive 查詢，sidecar 換新對話前每次讀 PM 都會拿到「未查過」：放行就偵測不到 Drive 離線，擋下就永遠無法換 PM（退步於 `5449556a`）。
+
+**定案規則（只改 `show` 這條路，不動寫入前的 `refresh_one`）**：
+1. 到期、本機沒有該 id、或有 `skipped` 記號時，即使 `pending()` 成立（outbox 有該 id 或 `continue` 持鎖），`show` 仍對該 id 做一次定向 `_directed_look`（**不下載、不覆蓋本機**）：
+   - 查得答案（`alive`、`empty`、`orphans`，或 `gone` 且 `sessions/` 存在）→ 印本機副本、`source=local reason=local_write`（語意：查過 Drive，保留本機寫入）。
+   - `gone` 且 `sessions/` 不在 → `source=local reason=no_sessions`（並印 `[agora] Drive 上找不到 sessions/，`）。
+   - 查失敗 → `source=local reason=offline|unreadable|deadline|rate_limited`（照印三句舊前綴）。
+2. 還在節流時間內、未查 Drive → 一律 `source=local reason=throttled`（即使 `pending()` 成立也一樣）。因此「沒查過 Drive」只有 `throttled` 一種。
+3. 本機沒有副本（`has_local=False`）且 `pending()` 成立：
+   - 已在這台排入垃圾桶佇列且 Drive 查得答案 → `source=none reason=gone`（exit 1）。
+   - 其他（例如 `pending-index` 尚未補好）→ `source=none reason=unfinished`（exit 1）。
+   - 查失敗則照失敗原因回 `offline`／`unreadable`／`deadline`／`rate_limited`／`no_sessions`。
+   - 因此**絕不會出現 `source=none reason=local_write`**。
+4. 格式與 `reason` 集合完全不變（仍為 22 組 `source×reason` 合法向量）。
+
 ### 3.3 exit 2（`has_local=False`）的處理
 
 最小做法：不另發明新格式，直接在同一行 `agora-read-source` 回 `source=none reason=unreadable` 或 `source=none reason=empty`（~5 行程式碼）。
@@ -128,6 +150,7 @@ agora-read-source agora:<ULID> source=<cloud|local|none> reason=<reason>
 | C-1050-8 | `capabilities --json` 含 `capabilities.version >= 22` 與 `cli.show_read_source_line == true` | 呼叫 `cmd_capabilities(["--json"])` 驗證 | 漏鍵、非 `True` 或未升版 |
 | C-1050-9 | 標記行不含 session 內容、路徑或 rclone／例外原文；改動 `[agora]` 人讀句子後標記測試仍全綠，移除標記則轉紅 | 塞哨兵字串進 body 與 `StoreError`，驗證不含哨兵且只斷言標記行 | 把例外文字塞進 `reason` 或讓標記測試依賴中文字句 |
 | C-1050-10 | 測試載入共用向量檔 `tests/fixtures/read_source_vectors.json`（由實作 PR 落地），驗證所有合法 `source×reason` 與壞行 | 參數化讀取 JSON 向量，合法全過、壞行全拒 | 漏向量、改格式或放寬解析規則 |
+| C-1050-11 | `show` 到期且 `pending()` 成立（outbox 有該 id 或 `continue` 持鎖）仍做一次定向 `_directed_look`（不下載、不覆蓋）：Drive 不通 → `source=local reason=offline`＋`[agora] 連不上 Drive，改查本機索引：`；Drive 正常 → `source=local reason=local_write`；節流內 → 一律 `throttled` | 以 fake Drive 分別測「離線＋outbox」「離線＋continue 持鎖」「正常＋outbox」「正常＋continue 持鎖」「節流內＋outbox」 | 跳過查詢直接回 `local_write`、覆蓋本機、或在節流內回 `local_write` |
 
 ## 8. 共用測試向量檔規格
 
