@@ -5107,13 +5107,20 @@ class Index:
         # `cloud=no|yes` asks about the marker, which is not in the header (T1 3.4)
         clouds = {value for path, _op, value in filters if path == ("cloud",)}
         kw = texts[0] if texts else ""
-        if ulids is not None and not kw:
+        if ulids is not None:
+            if kw:
+                raise ValueError("ulids cannot be combined with a text query")
             id_list = list(ulids)
             if not id_list:
                 return []
             cols = "ulid, header, body" if snippets else "ulid, header, ''"
-            placeholders = ", ".join("?" for _ in id_list)
-            rows = self.db.execute(f"SELECT {cols} FROM sessions WHERE ulid IN ({placeholders})", id_list)
+            rows = []
+            for start in range(0, len(id_list), 500):
+                chunk = id_list[start:start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows.extend(self.db.execute(
+                    f"SELECT {cols} FROM sessions WHERE ulid IN ({placeholders})", chunk
+                ).fetchall())
         elif not kw:
             cols = "ulid, header, body" if snippets else "ulid, header, ''"
             rows = self.db.execute(f"SELECT {cols} FROM sessions")

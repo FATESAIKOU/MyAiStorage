@@ -190,35 +190,36 @@ class RowFingerprints:
     def get(self, ulid: str, hdr: dict) -> str | None:
         if not is_supported_header(hdr):
             return None
-        picked = _pick_session_doc(self.paths, ulid)
-        if picked is None:
-            return None
-        path, sig_before = picked
-        cached = self._entries.get(ulid)
-        if (isinstance(cached, dict)
-                and cached.get("sig") == sig_before
-                and _is_valid_fp(cached.get("fp"))):
-            return cached["fp"]
-        try:
-            raw_bytes = path.read_bytes()
-        except FileNotFoundError:
-            return None
-        try:
-            text = raw_bytes.decode("utf-8")
-            doc_hdr, body = h.split_document(text)
-            fp = content_fingerprint(doc_hdr, body)
-        except (UnicodeDecodeError, h.HeaderError):
-            return None
-        sig_after = _stat_sig(path)
-        if (fp is not None
-                and sig_after is not None
-                and sig_after == sig_before
-                and self._now() - (sig_after[5] / 1e9) >= FINGERPRINT_RACY_S):
-            self._entries[ulid] = {"sig": sig_after, "fp": fp}
-            self._dirty += 1
-            if self._dirty >= FINGERPRINT_FLUSH_EVERY:
-                self.flush()
-        return fp
+        for path in (self.paths.outbox / ulid / "session.md", self.paths.mirror / ulid / "session.md"):
+            sig_before = _stat_sig(path)
+            if sig_before is None:
+                continue
+            cached = self._entries.get(ulid)
+            if (isinstance(cached, dict)
+                    and cached.get("sig") == sig_before
+                    and _is_valid_fp(cached.get("fp"))):
+                return cached["fp"]
+            try:
+                raw_bytes = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            try:
+                text = raw_bytes.decode("utf-8")
+                doc_hdr, body = h.split_document(text)
+                fp = content_fingerprint(doc_hdr, body)
+            except (UnicodeDecodeError, h.HeaderError):
+                return None
+            sig_after = _stat_sig(path)
+            if (fp is not None
+                    and sig_after is not None
+                    and sig_after == sig_before
+                    and self._now() - (sig_after[5] / 1e9) >= FINGERPRINT_RACY_S):
+                self._entries[ulid] = {"sig": sig_after, "fp": fp}
+                self._dirty += 1
+                if self._dirty >= FINGERPRINT_FLUSH_EVERY:
+                    self.flush()
+            return fp
+        return None
 
     def flush(self) -> None:
         if not self._dirty:

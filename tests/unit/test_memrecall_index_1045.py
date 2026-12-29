@@ -509,7 +509,7 @@ def test_r1_outbox_permission_error_propagates_and_missing_after_stat(monkeypatc
     paths, hdr = _make_agora_env(tmp_path)
     ulid = _ulid(50)
     out_p = _write_session_md(paths.outbox, ulid, "outbox body\n")
-    _write_session_md(paths.mirror, ulid, "mirror body\n")
+    mirror_p = _write_session_md(paths.mirror, ulid, "mirror body\n")
     real_stat = os.stat
 
     def perm_stat(path, *a, **k):
@@ -524,12 +524,23 @@ def test_r1_outbox_permission_error_propagates_and_missing_after_stat(monkeypatc
     monkeypatch.setattr(os, "stat", real_stat)
     real_read_bytes = Path.read_bytes
 
-    def vanish_read(self):
+    def vanish_outbox(self):
         if self == out_p:
             raise FileNotFoundError("vanished")
         return real_read_bytes(self)
 
-    monkeypatch.setattr(Path, "read_bytes", vanish_read)
+    monkeypatch.setattr(Path, "read_bytes", vanish_outbox)
+    # outbox vanishes after stat -> falls back to mirror fingerprint
+    mirror_hdr, mirror_body = h.split_document(mirror_p.read_text(encoding="utf-8"))
+    expected_mirror = fingerprint.content_fingerprint(mirror_hdr, mirror_body)
+    assert fingerprint.RowFingerprints(paths).get(ulid, hdr) == expected_mirror
+
+    def vanish_both(self):
+        if self in (out_p, mirror_p):
+            raise FileNotFoundError("vanished")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", vanish_both)
     assert fingerprint.RowFingerprints(paths).get(ulid, hdr) is None
 
 
@@ -734,14 +745,14 @@ def test_c17_agora_search_ids_file_validation_and_subset(tmp_path):
 
     # invalid ULID via CLI returns exit 1 (EXIT_INPUT)
     r_bad = subprocess.run(
-        [sys.executable, "-m", "agora.cli", "search", "session", "--json", "--no-sync", "--ids-file", "-"],
+        [sys.executable, "-m", "agora.cli", "search", "session", "--json", "--fingerprint", "--no-sync", "--ids-file", "-"],
         input="not-a-ulid\n", capture_output=True, text=True,
     )
     assert r_bad.returncode == 1
 
     # non-empty valid subset via CLI
     r_ok = subprocess.run(
-        [sys.executable, "-m", "agora.cli", "search", "session", "--json", "--no-sync", "--ids-file", "-"],
+        [sys.executable, "-m", "agora.cli", "search", "session", "--json", "--fingerprint", "--no-sync", "--ids-file", "-"],
         input=f"{u1}\n{u_missing}\n", capture_output=True, text=True,
     )
     assert r_ok.returncode == 0
@@ -855,6 +866,188 @@ def test_c21_old_agora_without_ids_file_fails_closed(monkeypatch, tmp_path):
     rows = st.db.execute("SELECT kind, target, evidence FROM refs WHERE src=?", (u1,)).fetchall()
     assert [(r[0], r[1], r[2]) for r in rows] == [("ticket", "#1", "ev1")]
     st.close()
+
+
+# --- r4 tests ---
+
+def test_r4_ids_file_rejects_missing_flags_and_text_query(tmp_path):
+    _make_agora_env(tmp_path)
+    r_no_fp = subprocess.run(
+        [sys.executable, "-m", "agora.cli", "search", "session", "--json", "--no-sync", "--ids-file", "-"],
+        input="", capture_output=True, text=True,
+    )
+    assert r_no_fp.returncode == 1
+    assert "--ids-file" in r_no_fp.stderr
+
+    r_text = subprocess.run(
+        [sys.executable, "-m", "agora.cli", "search", "session", "--json", "--fingerprint", "--no-sync",
+         "--filter", "text~=hello", "--ids-file", "-"],
+        input="", capture_output=True, text=True,
+    )
+    assert r_text.returncode == 1
+    assert "text" in r_text.stderr
+
+    r_non_search = subprocess.run(
+        [sys.executable, "-m", "agora.cli", "show", "session", _ulid(1), "--local-only", "--ids-file", "-"],
+        input="", capture_output=True, text=True,
+    )
+    assert r_non_search.returncode == 1
+    assert "--ids-file" in r_non_search.stderr
+
+
+def test_r4_crockford_rejects_ilou(tmp_path):
+    _make_agora_env(tmp_path)
+    for bad_ch in ("I", "L", "O", "U"):
+        bad_ulid = "01K0000000000000000000000" + bad_ch
+        r = subprocess.run(
+            [sys.executable, "-m", "agora.cli", "search", "session", "--json", "--fingerprint", "--no-sync", "--ids-file", "-"],
+            input=f"{bad_ulid}\n", capture_output=True, text=True,
+        )
+        assert r.returncode == 1
+
+
+def test_r4_step2_failure_keeps_index_intact_and_just_gone_bridges(monkeypatch, tmp_path):
+    from memrecall import scope as mr_scope
+    from memrecall.agora_cli import Unavailable
+
+    u_parent, u_mid, u_child = _ulid(401), _ulid(402), _ulid(403)
+    u_gone, u_purge, u_descope = _ulid(404), _ulid(405), _ulid(406)
+
+    now_t = 1_700_000_000.0
+    st = _make_mr_store(monkeypatch, tmp_path / "r4-6")
+    # Seed index: parent (r1) <- mid (r1, will just leave listing) <- child (no role, bridged via mid)
+    st.upsert_node(u_parent, title="p", tags='["role:r1"]', roles=["r1"], state="active", list_fp="fp-p", created_at="2026-01-01T00:00:00Z")
+    st.upsert_node(u_mid, title="m", tags='["role:r1"]', roles=["r1"], state="active", list_fp="fp-m")
+    st.set_derive_edges(u_mid, [(u_parent, "ev")], int(now_t))
+    st.upsert_node(u_child, title="c", tags="[]", roles=[], state="active", list_fp="fp-c")
+    st.set_derive_edges(u_child, [(u_mid, "ev")], int(now_t))
+    st.upsert_node(u_gone, title="g", tags='["role:r1"]', roles=["r1"], state="active", list_fp="fp-g")
+    st.upsert_node(u_purge, title="old", tags='["role:r1"]', roles=["r1"], state="deleted", deleted_at=int(now_t) - indexer.RETENTION_S - 10)
+    st.upsert_node(u_descope, title="d", tags='["role:r1"]', roles=["r1"], state="active", list_fp="fp-d")
+    st.set_refs(u_descope, "body", [("ticket", "#5", "ev5")])
+
+    def snap():
+        return (
+            {u: (st.node(u)["state"], st.node(u)["title"], sorted(st.roles_of(u))) for u in sorted(st.all_ulids())},
+            st.db.execute("SELECT src, part, kind, target, evidence FROM refs ORDER BY src, part, kind, target").fetchall(),
+        )
+
+    before = snap()
+    listing = [
+        {"id": f"agora:{u_parent}", "tags": ["role:r1"], "parents": [], "updated_at": "2026-01-01T00:00:00Z", "in_outbox": False, "missing_in_cloud": False},
+        # u_mid is absent this round (just left listing) -> must still bridge u_child!
+        {"id": f"agora:{u_child}", "tags": [], "parents": [{"id": f"agora:{u_mid}"}], "updated_at": "2026-01-01T00:00:00Z", "in_outbox": False, "missing_in_cloud": False},
+        {"id": f"agora:{u_descope}", "tags": ["role:r2"], "parents": [], "updated_at": "2026-01-01T00:00:00Z", "in_outbox": False, "missing_in_cloud": False},
+    ]
+
+    class FailStep2:
+        def list_sessions(self, *, fingerprint=True, timeout=None):
+            return listing
+
+        def list_fingerprints(self, ulids, *, timeout=None):
+            raise Unavailable("step 2 boom")
+
+    class NoHitCredScan:
+        def scan(self, text):
+            return {}
+
+    # (a) Step 2 fails -> nothing in nodes, refs, roles changed
+    res = indexer.run_index(st, FailStep2(), scope=mr_scope.from_args(["r1"], [], False), now=lambda: now_t, credscan=NoHitCredScan())
+    assert res.listed is False
+    assert snap() == before
+
+    # (b) & (c) Step 2 succeeds -> u_child stays in scope (bridged via just-gone u_mid),
+    # u_gone/u_mid marked deleted, u_purge hard-deleted, u_descope descoped
+    class OkStep2:
+        def list_sessions(self, *, fingerprint=True, timeout=None):
+            return listing
+
+        def list_fingerprints(self, ulids, *, timeout=None):
+            assert u_child in ulids
+            return {u_parent: "fp-p", u_child: "fp-c"}
+
+    res2 = indexer.run_index(st, OkStep2(), scope=mr_scope.from_args(["r1"], [], False), now=lambda: now_t, credscan=NoHitCredScan())
+    assert res2.listed is True
+    assert st.node(u_child) is not None and st.node(u_child)["state"] == "active"
+    assert st.node(u_mid)["state"] == "deleted"
+    assert st.node(u_gone)["state"] == "deleted"
+    assert st.node(u_purge) is None
+    assert st.node(u_descope) is None
+    st.close()
+
+
+def test_r4_index_search_batches_ulids_over_500(tmp_path):
+    paths, _hdr = _make_agora_env(tmp_path)
+    ulids = [_ulid(1000 + i) for i in range(520)]
+    for u in (ulids[0], ulids[250], ulids[519]):
+        p = _write_session_md(paths.mirror, u, f"body {u}\n")
+        _index_session_in_agora(paths, u, p)
+
+    idx = agora_store.Index(paths)
+    batched = [u for u, _h, _s in idx.search([], snippets=False, ulids=ulids)]
+    unbatched = [u for u, _h, _s in idx.search([], snippets=False)]
+    assert batched == unbatched
+    assert set(batched) == {ulids[0], ulids[250], ulids[519]}
+
+
+def test_r4_real_agora_role_scope_integration(monkeypatch, tmp_path):
+    from memrecall import scope as mr_scope
+
+    fake_rclone = Path(__file__).resolve().parent.parent / "fakes" / "fake_rclone.py"
+    remote = tmp_path / "remote"
+    (remote / "root" / "sessions").mkdir(parents=True)
+    wrapper = tmp_path / "rclone"
+    wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} {fake_rclone} "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    paths = agora_store.Paths.from_env()
+    paths.config.mkdir(parents=True, exist_ok=True)
+    (paths.config / "config.json").write_text(json.dumps({"folders": {"agora": "root"}}), encoding="utf-8")
+    monkeypatch.setenv("FAKE_REMOTE", str(remote))
+    monkeypatch.setenv("AGORA_RCLONE", str(wrapper))
+    monkeypatch.setenv("AGORA_UPLOAD", "inline")
+    monkeypatch.setattr(mr_store, "FORBIDDEN_ROOTS", (str(tmp_path / "forbidden"),))
+
+    def stage_one(tag: str, body: str) -> str:
+        u = h.new_ulid()
+        hdr = {
+            "type": "Session", "title": f"s-{tag}", "description": "r4",
+            "tags": [f"role:{tag}"], "id": f"agora:{u}", "refs": [], "case": None,
+            "agora": {
+                "header": h.HEADER_VERSION, "created_at": "2026-10-01T09:00:00Z",
+                "updated_at": "2026-10-20T09:00:00Z", "relation": "import", "parents": [],
+                "source": {"agent": "opencode", "session_id": f"ses_{u}", "created_at": "2026-10-01T09:00:00Z"},
+            },
+        }
+        folder = agora_store.stage(paths, hdr, body, b'{"x": 1}')
+        agora_store.remember(paths, folder)
+        return u
+
+    u1 = stage_one("r1", "## user\nin scope 1\n")
+    _u2 = stage_one("r1", "## user\nin scope 2\n")
+    _u_out = stage_one("r2", "## user\nout of scope\n")
+    assert agora_store.upload_batch(agora_store.Drive(paths), paths) == []
+
+    st = mr_store.Store(tmp_path / "mr-r4", create=True)
+    cli = AgoraCli([sys.executable, "-m", "agora.cli"], timeout=60)
+    sc = mr_scope.from_args(["r1"], [], False)
+
+    r1 = indexer.run_index(st, cli, scope=sc, max_show=10)
+    assert r1.listed and r1.fetched == 2 and r1.deferred == 0
+
+    r2 = indexer.run_index(st, cli, scope=sc, max_show=10)
+    assert r2.listed and r2.fetched == 0
+
+    doc = paths.mirror / u1 / "session.md"
+    tmp_doc = doc.with_suffix(".tmp")
+    tmp_doc.write_text(doc.read_text(encoding="utf-8").replace("in scope 1", "in scope 1 modified"), encoding="utf-8")
+    os.replace(tmp_doc, doc)
+    agora_store.remember(paths, paths.mirror / u1)
+
+    r3 = indexer.run_index(st, cli, scope=sc, max_show=10)
+    assert r3.listed and r3.fetched == 1
+    st.close()
+
 
 
 

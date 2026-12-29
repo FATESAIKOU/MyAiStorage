@@ -27,6 +27,7 @@ LIST_IDS_ARGS = ("search", "session", "--json", "--fingerprint", "--no-sync", "-
 TIMEOUT_S = 120
 CREDSCAN_CMD_ENV = "MEMRECALL_CREDSCAN_CMD"
 _REV = re.compile(r"^[0-9a-f]{12}$")
+_ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 _HIT_LINE = re.compile(r"^  ([a-z0-9-]+): (\d+)$")
 _ISO_STAMP = re.compile(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
 
@@ -137,7 +138,7 @@ class AgoraCli:
         cleaned = []
         for u in ulids:
             parsed = ulid_of(u)
-            if len(parsed) != 26 or not parsed.isascii() or not parsed.isalnum():
+            if not _ULID.fullmatch(parsed):
                 raise ValueError(f"invalid ULID for list_fingerprints: {u!r}")
             cleaned.append(parsed)
         if not cleaned:

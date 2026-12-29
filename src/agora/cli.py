@@ -651,6 +651,10 @@ def cmd_search(args, paths: store.Paths) -> int:
     ulids: list[str] | None = None
     ids_file = getattr(args, "ids_file", None)
     if ids_file is not None:
+        if not (args.json and args.fingerprint and args.no_sync):
+            raise InputError("--ids-file 只能和 search session --json --fingerprint --no-sync 一起用")
+        if any(path == (h.TEXT_KEY,) for path, _op, _val in filters):
+            raise InputError("--ids-file 不能和文字條件（text）一起用")
         if ids_file != "-":
             raise InputError("--ids-file 目前只接受 '-'（stdin）")
         ulids = []
@@ -658,7 +662,7 @@ def cmd_search(args, paths: store.Paths) -> int:
             token = raw_line.strip()
             if not token:
                 continue
-            if len(token) != 26 or not token.isascii() or not token.isalnum():
+            if not store._ULID_NAME.fullmatch(token):
                 raise InputError(f"--ids-file 含不合法 ULID：{token!r}")
             ulids.append(token)
     fp_cache = None
@@ -4540,6 +4544,8 @@ def _prepare_deadlines(args, cas: bool) -> None:
     fresh, where they are used: their budget starts at that step, not here.
     """
     args.deadline = None
+    if getattr(args, "ids_file", None) is not None and args.action != "search":
+        raise InputError("--ids-file 只能和 search 一起用")
     args.upload_deadline = _writeback_deadline if args.action in _WRITEBACK_ACTIONS else None
     try:
         store.rclone_call_limit(None)       # #777 C-8: every command may call Drive; a bad per-call limit is an input error here
@@ -4696,6 +4702,9 @@ def _main(argv: list[str] | None = None) -> int:
     args.agent_arg_dash = agent_arg_dash
     if args.all and (rc := _begin_drain(args)) is not None:
         return rc
+    if getattr(args, "ids_file", None) is not None and args.action != "search":
+        print("[agora] --ids-file 只能和 search 一起用", file=sys.stderr)
+        return EXIT_INPUT
     if args.local_only:
         # #744 M2: before everything that recovers, notifies or repairs (the `lease`／`migrate`／
         # `capabilities` seam): this mode only reads, and waits for nothing.
