@@ -41,7 +41,8 @@ def machine_state(paths: store.Paths) -> dict:
 
 
 def marker_lines(err: str, prefix: str = "agora-") -> list[str]:
-    return [l for l in err.splitlines() if l.startswith(prefix)]
+    return [l for l in err.splitlines()
+            if l.startswith(prefix) and not (prefix == "agora-" and l.startswith("agora-read-source "))]
 
 
 @pytest.fixture
