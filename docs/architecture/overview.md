@@ -99,7 +99,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 3. `tui → cli` 只能 lazy。
 4. 新增雙向依賴時，要在這裡記一筆，並寫明哪一邊是 lazy。
 
-**`memrecall`（#738、#833，已實作；邊以 `tests/unit/test_memrecall_deps.py` 的 `ALLOWED` 守門）**：與 `agora` 之間只有**子行程（CLI）邊界**，沒有 import；`agora`、`aicomm` 與啟動管理程式不 import `memrecall`（C-17 以 AST 守門）。套件內部：`cli → {retrieve, indexer, store, agora_cli}`（`agora_cli` 僅為建構並注入 `indexer` 的組合根；`cli` 不 import `graph`，本總圖舊版多列的 `cli → graph` 不存在，設計 `738-memrecall.md:45` 與守門的 `ALLOWED` 也都沒有）；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；#833 加 `scope → graph`，`indexer`、`retrieve`、`cli` 各加 `→ scope`；`agora_cli` 只用標準庫＋pyyaml（解析 agora 的 yaml header；datetime 一律正規化成 `…T…Z` 字串）。無環。#1040 加 `status → {graph, scope}`、`cli → status`，由同一測試守門。
+**`memrecall`（#738、#833，已實作；邊以 `tests/unit/test_memrecall_deps.py` 的 `ALLOWED` 守門）**：與 `agora` 之間只有**子行程（CLI）邊界**，沒有 import；`agora`、`aicomm` 與啟動管理程式不 import `memrecall`（C-17 以 AST 守門）。套件內部：`cli → {retrieve, indexer, store, agora_cli}`（`agora_cli` 僅為建構並注入 `indexer` 的組合根；`cli` 不 import `graph`，本總圖舊版多列的 `cli → graph` 不存在，設計 `738-memrecall.md:45` 與守門的 `ALLOWED` 也都沒有）；`retrieve → {store, graph}`；`indexer → {agora_cli, store, graph}`；`graph`、`store` 無依賴；#833 加 `scope → graph`，`indexer`、`retrieve`、`cli` 各加 `→ scope`；`agora_cli` 只用標準庫＋pyyaml（解析 agora 的 yaml header；datetime 一律正規化成 `…T…Z` 字串）。無環。#1040 加 `status → {graph, scope}`、`cli → status`，由同一測試守門。#1042 加 retrieve → status（共用 STALE_AFTER_S 與時間新鮮度純判斷），無環。
 
 ## agora push 期限與 selected 過濾（#777；設計 `docs/design-notes/777-push-deadline.md`；決策 D-777-1～3）
 
@@ -112,6 +112,8 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 - **沒有的**：列表共用、分段續推（待決 P-18、P-19）。
 
 ## 公開介面清單（目前收錄的部分）
+
+#1042：find／neighbors 依索引內 last_run_at／last_run_ok 與單次注入時鐘判斷時間新鮮度（不呼叫 agora、不計落後數），JSON index 與文字輸出標示「索引過期」／「索引新鮮度未知」（含與「索引不完整」併列共 6 種），不新增 JSON 鍵；落後數仍看 memrecall status。
 
 - **指令**：`agora = "agora.cli:main"`；`pmo = "pmo.cli:main"`（PMO skill，見下節）；`memrecall = "memrecall.cli:main"`（#738，已實作：`find`／`neighbors`／`index`／`status`；退出碼 0 含空陣列／2 用法錯／3 記憶層不可用）；#833：`index` 必須明示範圍：`--role <id>`／`--only <ULID>`（可重複）或 `--all`，另有 `--dry-run`，環境變數 `MEMRECALL_INDEX_SCOPE`；`status`／`find` 標示 `index_scope`。#1040：`status` 以不含 fingerprint 的 `--no-sync` 本機列表及必要的 `show --local-only` 檢查新鮮度，Agora 呼叫共用 10 秒預算，追加 `last_success` 與 `freshness`；無索引 exit 3，stderr 含「沒有索引」與 `no index yet`。
 - **技能**：`skills/session-recall/SKILL.md`（#738 PR-4 #761，已合入）。

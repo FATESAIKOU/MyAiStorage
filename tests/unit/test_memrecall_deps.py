@@ -15,7 +15,7 @@ ALLOWED = {
     "graph": set(),
     "scope": {"graph"},
     "indexer": {"agora_cli", "store", "graph", "scope"},
-    "retrieve": {"store", "graph", "scope"},
+    "retrieve": {"store", "graph", "scope", "status"},
     "status": {"graph", "scope"},
     "cli": {"indexer", "retrieve", "store", "agora_cli", "scope", "status"},
     "__main__": {"cli"},
