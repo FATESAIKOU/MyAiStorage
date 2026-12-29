@@ -5087,7 +5087,8 @@ class Index:
                             for p in h.agora_of(h.upgrade(json.loads(hdr))).get("parents") or [])]
 
     def search(self, filters: list[tuple[tuple[str, ...], str, str]],
-               *, sort: str = "date", snippets: bool = True) -> list[tuple[str, dict, str]]:
+               *, sort: str = "date", snippets: bool = True,
+               ulids: list[str] | set[str] | tuple[str, ...] | None = None) -> list[tuple[str, dict, str]]:
         """[(ulid, header, snippet)] matching every filter, newest first.
 
         `sort="date"` (the default) orders by the conversation date, with the
@@ -5106,7 +5107,14 @@ class Index:
         # `cloud=no|yes` asks about the marker, which is not in the header (T1 3.4)
         clouds = {value for path, _op, value in filters if path == ("cloud",)}
         kw = texts[0] if texts else ""
-        if not kw:
+        if ulids is not None and not kw:
+            id_list = list(ulids)
+            if not id_list:
+                return []
+            cols = "ulid, header, body" if snippets else "ulid, header, ''"
+            placeholders = ", ".join("?" for _ in id_list)
+            rows = self.db.execute(f"SELECT {cols} FROM sessions WHERE ulid IN ({placeholders})", id_list)
+        elif not kw:
             cols = "ulid, header, body" if snippets else "ulid, header, ''"
             rows = self.db.execute(f"SELECT {cols} FROM sessions")
         elif len(kw) < 3:

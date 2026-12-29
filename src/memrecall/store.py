@@ -129,7 +129,6 @@ class IndexLock:
         if self._fd is None:
             raise StateDirError("cannot mark the index lock: not held")
         try:
-            os.ftruncate(self._fd, 0)
             os.lseek(self._fd, 0, os.SEEK_SET)
             os.write(self._fd, b"open\n")
         except OSError as exc:

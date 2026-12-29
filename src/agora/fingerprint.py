@@ -142,10 +142,16 @@ def _cache_version() -> dict:
     }
 
 
+def _is_valid_fp(value: object) -> bool:
+    if not isinstance(value, str) or not value.startswith("sha256:") or len(value) != 7 + 64:
+        return False
+    return all(ch in "0123456789abcdef" for ch in value[7:])
+
+
 def _stat_sig(path: Path) -> list | None:
     try:
         st = os.stat(path)
-    except OSError:
+    except FileNotFoundError:
         return None
     return [str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
@@ -191,17 +197,21 @@ class RowFingerprints:
         cached = self._entries.get(ulid)
         if (isinstance(cached, dict)
                 and cached.get("sig") == sig_before
-                and isinstance(cached.get("fp"), str)):
+                and _is_valid_fp(cached.get("fp"))):
             return cached["fp"]
         try:
             raw_bytes = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        try:
             text = raw_bytes.decode("utf-8")
             doc_hdr, body = h.split_document(text)
             fp = content_fingerprint(doc_hdr, body)
-        except (OSError, UnicodeDecodeError, h.HeaderError):
+        except (UnicodeDecodeError, h.HeaderError):
             return None
         sig_after = _stat_sig(path)
         if (fp is not None
+                and sig_after is not None
                 and sig_after == sig_before
                 and self._now() - (sig_after[5] / 1e9) >= FINGERPRINT_RACY_S):
             self._entries[ulid] = {"sig": sig_after, "fp": fp}

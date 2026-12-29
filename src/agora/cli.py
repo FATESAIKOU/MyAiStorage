@@ -648,63 +648,82 @@ def cmd_search(args, paths: store.Paths) -> int:
     outbox = store.waiting_ulids(paths)
     rows = []
     kept = 0                      # rows emitted so far, both forms (#302 --limit)
+    ulids: list[str] | None = None
+    ids_file = getattr(args, "ids_file", None)
+    if ids_file is not None:
+        if ids_file != "-":
+            raise InputError("--ids-file 目前只接受 '-'（stdin）")
+        ulids = []
+        for raw_line in sys.stdin.read().splitlines():
+            token = raw_line.strip()
+            if not token:
+                continue
+            if len(token) != 26 or not token.isascii() or not token.isalnum():
+                raise InputError(f"--ids-file 含不合法 ULID：{token!r}")
+            ulids.append(token)
     fp_cache = None
     if args.json and args.fingerprint:
         from agora import fingerprint
         fp_cache = fingerprint.RowFingerprints(paths)
     try:
-        for ulid, hdr, snippet in index.search(filters, sort=args.sort or "date", snippets=not args.json):
-            agora = h.agora_of(hdr)
-            source = agora.get("source") or {}
-            key = (source.get("agent"), source.get("session_id"))
-            if source.get("session_id") and key in seen:
-                first = seen[key]
-                # F2: not for a pair where one was rescued from the other (Y's parents point
-                # at N) - that is not two machines importing the same session - and not when
-                # either is cloud-missing, which that row already says.
-                both = (first.split(":", 1)[1], ulid)
-                if key not in said and all(index.cloud_has(u) for u in both) \
-                        and not _rescued_pair(index, first, f"agora:{ulid}"):
-                    said.add(key)
-                    print(f"[agora] {first} 與 agora:{ulid} 來自同一個來源 Session", file=sys.stderr)
-                continue
-            seen[key] = f"agora:{ulid}"
-            locked = store.continuing(paths, ulid)
-            in_outbox = ulid in outbox
-            missing = not index.cloud_has(ulid)     # T1 3.4: the row is here, Drive's copy is not
-            if args.json:
-                row = _search_json_row(paths, ulid, hdr, locked=locked,
-                                       in_outbox=in_outbox, missing=missing,
-                                       with_fingerprint=args.fingerprint,
-                                       fp_cache=fp_cache)
-                if drive is not None:
-                    if len(rows) < SEARCH_LEASE_LIMIT:
-                        _strict_lease(row, ulid, drive, listing)
-                    else:
-                        row["lock_authority"] = None
-                        unchecked += 1
-                rows.append(row)
-            else:
-                date = _updated_cell(hdr)
-                mark = "  (使用中)" if locked else ""
-                if in_outbox:
-                    mark += "  (未上傳)"
-                if missing:
-                    mark += "  (雲端沒有)"
-                text = snippet or str(hdr.get("title") or "")
-                line = f"agora:{ulid}  {date}  {source.get('agent') or agora.get('relation')}  {text}{mark}"
-                if args.strict:
-                    lines.append(line)
-                else:
-                    print(line)
-            kept += 1
-            if limit is not None and kept >= limit:
-                # --limit counts kept rows, both forms (#302): the dedupe above does not
-                # eat a slot, so the row after a held-back duplicate still comes through.
-                break
+        return _search_rows(args, paths, index, filters, limit, seen, said,
+                            outbox, drive, listing, lines, unchecked, rows, kept, fp_cache, ulids=ulids)
     finally:
         if fp_cache is not None:
             fp_cache.flush()
+
+
+def _search_rows(args, paths: store.Paths, index, filters, limit, seen, said,
+                 outbox, drive, listing, lines, unchecked, rows, kept, fp_cache, *, ulids=None) -> int:
+    for ulid, hdr, snippet in index.search(filters, sort=args.sort or "date", snippets=not args.json, ulids=ulids):
+        agora = h.agora_of(hdr)
+        source = agora.get("source") or {}
+        key = (source.get("agent"), source.get("session_id"))
+        if source.get("session_id") and key in seen:
+            first = seen[key]
+            # F2: not for a pair where one was rescued from the other (Y's parents point
+            # at N) - that is not two machines importing the same session - and not when
+            # either is cloud-missing, which that row already says.
+            both = (first.split(":", 1)[1], ulid)
+            if key not in said and all(index.cloud_has(u) for u in both) \
+                    and not _rescued_pair(index, first, f"agora:{ulid}"):
+                said.add(key)
+                print(f"[agora] {first} 與 agora:{ulid} 來自同一個來源 Session", file=sys.stderr)
+            continue
+        seen[key] = f"agora:{ulid}"
+        locked = store.continuing(paths, ulid)
+        in_outbox = ulid in outbox
+        missing = not index.cloud_has(ulid)     # T1 3.4: the row is here, Drive's copy is not
+        if args.json:
+            row = _search_json_row(paths, ulid, hdr, locked=locked,
+                                   in_outbox=in_outbox, missing=missing,
+                                   with_fingerprint=args.fingerprint,
+                                   fp_cache=fp_cache)
+            if drive is not None:
+                if len(rows) < SEARCH_LEASE_LIMIT:
+                    _strict_lease(row, ulid, drive, listing)
+                else:
+                    row["lock_authority"] = None
+                    unchecked += 1
+            rows.append(row)
+        else:
+            date = _updated_cell(hdr)
+            mark = "  (使用中)" if locked else ""
+            if in_outbox:
+                mark += "  (未上傳)"
+            if missing:
+                mark += "  (雲端沒有)"
+            text = snippet or str(hdr.get("title") or "")
+            line = f"agora:{ulid}  {date}  {source.get('agent') or agora.get('relation')}  {text}{mark}"
+            if args.strict:
+                lines.append(line)
+            else:
+                print(line)
+        kept += 1
+        if limit is not None and kept >= limit:
+            # --limit counts kept rows, both forms (#302): the dedupe above does not
+            # eat a slot, so the row after a held-back duplicate still comes through.
+            break
     if unchecked:
         print(f"[agora] --strict 只查前 {SEARCH_LEASE_LIMIT} 筆租約，另 {unchecked} 筆沒查"
               f"（lock_authority／checked_at 為 null）", file=sys.stderr)
@@ -4388,6 +4407,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "不同步、不寫本機）；逾時 exit 11、連不上 exit 13、遠端沒有 exit 14；"
                         "只和 show session <一個 id> 用，不能和 --local-only／--raw／--fingerprint／--json／--strict／--no-sync 同用")
     p.add_argument("--no-sync", action="store_true", help="search：不連 Drive，只查本機索引")
+    p.add_argument("--ids-file", default=None, metavar="FILE",
+                   help="search：從 stdin（'-'）讀取要查詢的 ULID（每行一個，嚴格 26 字元 ULID）")
     p.add_argument("--strict", action="store_true",
                    help="search：Drive 連不上或找不到 sessions/ 就 exit 2，不退回本機索引；不走 5 分鐘節流；"
                         "單筆讀不到不算失敗；不能和 --no-sync 同用")

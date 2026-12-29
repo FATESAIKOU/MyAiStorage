@@ -126,7 +126,7 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
     max_show = show_limit() if max_show is None else max_show
     try:
         credscan = credscan or CredScan(store.state_dir / "scratch")
-        rows = cli.list_sessions()
+        rows = cli.list_sessions() if scope.whole else cli.list_sessions(fingerprint=False)
     except Unavailable as exc:
         store.set_meta("last_run_at", str(int(now())))
         store.set_meta("last_run_ok", "0")
@@ -159,6 +159,26 @@ def run_index(store: Store, cli: AgoraCli, *, scope: scope_mod.Scope, now: Calla
             store.descope(ulid)
             result.descoped += 1
     by_ulid = {u: r for u, r in by_ulid.items() if u in listed}
+
+    # #1045 4.1b: scoped runs fetch fingerprints only for in-scope rows that are not in outbox/missing.
+    if not scope.whole:
+        need_fp = [
+            u for u, r in by_ulid.items()
+            if r.get("missing_in_cloud") is not True and not r.get("in_outbox")
+        ]
+        if need_fp:
+            try:
+                fp_map = cli.list_fingerprints(need_fp)
+            except Unavailable as exc:
+                store.set_meta("last_run_at", str(int(now())))
+                store.set_meta("last_run_ok", "0")
+                return IndexResult(listed=False, error=str(exc))
+            for u in need_fp:
+                if u in fp_map:
+                    by_ulid[u] = {**by_ulid[u], "content_fingerprint": fp_map[u]}
+                else:
+                    # Step 2 missed this ULID: mark unverified so _needs_show won't fall back to updated_at.
+                    by_ulid[u] = {**by_ulid[u], "_fp_missing": True}
 
     rnd = int(store.get_meta("round") or 0) + 1
     store.set_meta("round", str(rnd))
@@ -315,6 +335,8 @@ def _needs_show(node, row: dict, roles: Sequence[str]) -> bool:
     # a row in the outbox is stored with no list_fp and no updated_at (its fingerprint may be
     # newer than the mirror, C-20), so neither key matches and it is fetched until it leaves
     if node is None or node["state"] in ("deleted", "unindexed"):
+        return True
+    if row.get("_fp_missing"):
         return True
     fp = row.get("content_fingerprint")
     if fp is not None:

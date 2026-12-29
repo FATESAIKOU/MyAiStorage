@@ -187,7 +187,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             except store.StateDirError as exc:   # e.g. the rebuilt file could not be swapped in (C-26)
                 print(f"memrecall: memory layer unavailable (old index left as it was): {exc}", file=sys.stderr)
                 return EXIT_UNAVAILABLE
-            lock.mark_done()
+            try:
+                lock.mark_done()
+            except store.StateDirError as exc:
+                print(f"memrecall: memory layer unavailable: {exc}", file=sys.stderr)
+                return EXIT_UNAVAILABLE
             if not res.listed:
                 print(f"memrecall: agora unavailable: {res.error}", file=sys.stderr)
                 return EXIT_UNAVAILABLE

@@ -385,10 +385,10 @@ def test_c9_a_new_scope_rebuilds_beside_and_swaps_in_after_the_listing(world, ix
     seen = {}
     real = AgoraCli.list_sessions
 
-    def spy(self):
+    def spy(self, **kw):
         seen["sha"] = sha(ix.path())
         seen["new"] = (world.state / store.NEW_NAME).exists()
-        return real(self)
+        return real(self, **kw)
     monkeypatch.setattr(AgoraCli, "list_sessions", spy)
     assert ix.run("index", "--role", Q)[0] == 0
     assert seen == {"sha": before, "new": True}

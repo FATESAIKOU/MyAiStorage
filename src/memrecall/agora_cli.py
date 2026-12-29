@@ -23,6 +23,7 @@ import yaml
 AGORA_CMD_ENV = "MEMRECALL_AGORA_CMD"
 LIST_ARGS = ("search", "session", "--json", "--fingerprint", "--no-sync")
 LIST_PLAIN_ARGS = ("search", "session", "--json", "--no-sync")
+LIST_IDS_ARGS = ("search", "session", "--json", "--fingerprint", "--no-sync", "--ids-file", "-")
 TIMEOUT_S = 120
 CREDSCAN_CMD_ENV = "MEMRECALL_CREDSCAN_CMD"
 _REV = re.compile(r"^[0-9a-f]{12}$")
@@ -83,7 +84,7 @@ def _split_cmd(text: str) -> list[str]:
 
 def _is_allowed(args: tuple[str, ...]) -> bool:
     """C-859-3: only the allowed listings or `show session <id> --local-only` with a real id."""
-    if args in (LIST_ARGS, LIST_PLAIN_ARGS):
+    if args in (LIST_ARGS, LIST_PLAIN_ARGS, LIST_IDS_ARGS):
         return True
     return (len(args) == 4 and args[:2] == ("show", "session") and args[3] == "--local-only"
             and bool(args[2]) and not args[2].startswith("-"))
@@ -96,7 +97,8 @@ class AgoraCli:
         self.cmd = list(cmd)
         self.timeout = timeout
 
-    def _run(self, args: Sequence[str], *, timeout: float | None = None) -> str:
+    def _run(self, args: Sequence[str], *, timeout: float | None = None,
+             input_text: str | None = None) -> str:
         args = tuple(args)
         if not _is_allowed(args):
             raise ValueError(f"memrecall only sends the listing and `show --local-only`: {list(args)!r}")
@@ -104,7 +106,12 @@ class AgoraCli:
         if effective <= 0:
             raise Unavailable("agora timeout budget exhausted")
         try:
-            proc = subprocess.run([*self.cmd, *args], capture_output=True, timeout=effective)
+            proc = subprocess.run(
+                [*self.cmd, *args],
+                input=input_text.encode("utf-8") if input_text is not None else None,
+                capture_output=True,
+                timeout=effective,
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             raise Unavailable(f"cannot run agora: {type(exc).__name__}") from None
         if proc.returncode != 0:
@@ -124,6 +131,29 @@ class AgoraCli:
                 isinstance(r, dict) and isinstance(r.get("id"), str) for r in rows):
             raise Unavailable("agora search output is not a list of sessions")
         return rows
+
+    def list_fingerprints(self, ulids: Sequence[str], *, timeout: float | None = None) -> dict[str, str | None]:
+        """#1045 4.1b: ask agora for content_fingerprint of the given ULIDs via stdin."""
+        cleaned = []
+        for u in ulids:
+            parsed = ulid_of(u)
+            if len(parsed) != 26 or not parsed.isascii() or not parsed.isalnum():
+                raise ValueError(f"invalid ULID for list_fingerprints: {u!r}")
+            cleaned.append(parsed)
+        if not cleaned:
+            return {}
+        out = self._run(LIST_IDS_ARGS, timeout=timeout, input_text="\n".join(cleaned) + "\n")
+        try:
+            rows = json.loads(out)
+        except ValueError:
+            raise Unavailable("agora fingerprint output is not JSON") from None
+        if not isinstance(rows, list):
+            raise Unavailable("agora fingerprint output is not a list of sessions")
+        result: dict[str, str | None] = {}
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                result[ulid_of(row["id"])] = row.get("content_fingerprint")
+        return result
 
     def show_session(self, agora_id: str, *, timeout: float | None = None) -> tuple[dict, str]:
         """(header, body) of one session; body as plain `show` prints it (line ends already LF).

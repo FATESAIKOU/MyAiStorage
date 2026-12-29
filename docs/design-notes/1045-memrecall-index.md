@@ -30,6 +30,14 @@
 - 現行碼只把 `synchronous=OFF`（僅歸因用）：列完之後 5.0 秒（1350）、12.3 秒（5400），所以那段主要是 fsync。
 - 原型只含指紋快取查找、不選 body、沒變不寫；不含 racy／版本／分批落盤、鎖與記號。
 
+### 真實負載新證據（`MyLinuxPool#3513`，重建後的 worker 實測）
+
+- 總筆數約 **15,480 筆**，該角色範圍（`--role`）只有 **41 筆**。
+- 帶 `--fingerprint` 列整份清單：**142～145 秒**（超過 `TIMEOUT_S = 120` 秒，整輪失敗）。
+- 不帶 `--fingerprint` 列整份清單：**5 秒**。
+- **驗收新增**：重建後的機器不用人工處理，索引能跑到 `deferred: 0`，負載 40 以上也成立。只加大 120 秒不算解決。
+- **現設計缺口**：指紋快取靠逐輪落盤收斂，首輪在 15,480 筆上仍會逾時失敗一次以上，高負載時更多次。
+
 ### 仍然是 O(N) 的部分
 
 **這不是嚴格的「與總數無關」。** 改完後，讀內容、算指紋、寫索引只跟新增或改過的 session 成正比；列舉清單、每份文件兩次以內的 `stat`、memrecall 逐節點讀取仍跟總數成正比（5400 筆假庫約 2 秒列清單＋3 秒一輪）。裁定：算達標。要再降得做增量列清單，另開單。
@@ -63,6 +71,39 @@
 - 用 `store.write_atomic`（0600、唯一暫存名）。檔案缺、壞、不可寫：照現行計算，exit code 與輸出不變。
 - 內容只有 ulid、路徑、stat 值與雜湊，沒有 session 內文。
 - `show --fingerprint`（寫回的版本比對）不用快取，照舊實讀。
+
+**為什麼保留指紋快取（有了 4.1b 的範圍內指紋之後）**：
+1. `--all` 範圍仍要列全部，沒有快取則 15,480 筆每輪都要 142～145 秒。
+2. `--role`／`--only` 的第二步（4.1b）同樣重用 `RowFingerprints`，範圍內數十到數百筆在後續輪次不必重解 YAML。
+3. 快取實作已就緒（`fingerprint.py` 約 95 行）並有 C-1～C-6 覆蓋，保留成本極低。
+
+### 4.1b 範圍內算指紋（`--role`／`--only` 兩步列清單）
+
+**為什麼不能直接用 `agora search` 既有的 `--filter`**：
+1. 多個 `--filter` 是 **AND** 語意（`store.py:5075` `all(_matches(...))`），不能用多個 `--filter tags=role:<R>` 查多個角色，也不能一次查多個 `id`。
+2. `scope.members()` 會沿 `E1` `parents` 邊納進不含該 `role:<R>` tag 的祖先／後代節點，只靠 `--filter tags=role:<R>` 會漏掉它們。
+3. `cmd_search`（`cli.py:614`）明文拒絕位置參數 `args.ids`。
+
+**定案做法（一步整份＋一步指定 ULID，固定兩次子行程，不隨範圍筆數線性起行程）**：
+1. **Step 1（整份，不帶指紋）**：`memrecall` 先呼叫既有的 `LIST_PLAIN_ARGS = ("search", "session", "--json", "--no-sync")`（15,480 筆約 5 秒）。
+   - Step 1 是**唯一的拓撲與存活真相來源**：`_listed_graph`、刪除標記（`deleted`）、逾保留期清除（`hard_delete`）、`_members` 範圍展開、`descope` 全都只靠 Step 1。
+2. **Step 2（只對範圍內算指紋）**：從 `listed = covered & nodes.keys()` 篩出需要指紋的 ULID（`missing_in_cloud is not True` 且 `not in_outbox`；`in_outbox` 一律設 `list_fp=None` 並走 `show_session`）。
+   - 若清單為空，**跳過 Step 2**（零額外呼叫）。
+   - 否則呼叫新增的 `agora search session --json --fingerprint --no-sync --ids-file -`，把 ULID（每行一個，送出前以 `graph.parse_ulid` 驗過）從 **stdin** 傳入，無命令列長度上限。
+   - `agora` 端：`--ids-file -` 只在 `search` 接受（其他指令回 `EXIT_INPUT`）；每行嚴格驗證為合法 26 字元 ULID（不合法回 `EXIT_INPUT`）；`Index.search` 對這組 ULID 查 `WHERE ulid IN (...)`（不掃全表，重用 `RowFingerprints` 快取）。
+   - `memrecall` 端：`agora_cli.py` 新增固定常數 `LIST_IDS_ARGS = ("search", "session", "--json", "--fingerprint", "--no-sync", "--ids-file", "-")`，`_is_allowed()` 只額外放行這一個完全相符的 tuple（依然禁止 `--strict`、禁止缺 `--no-sync`、禁止任意路徑或旗標）。
+   - 合併時**只取 Step 2 的 `content_fingerprint` 欄位**，依 ULID 併回 Step 1 的 row dict，絕不覆蓋 Step 1 的 `tags`／`parents`／`title`／`relation`／`updated_at`／`in_outbox`／`missing_in_cloud`。
+
+**兩次列清單之間的競態處理**：
+- **Step 1～Step 2 之間新增**：不在 Step 1，Step 2 不查、不標刪、不索引，下一輪收。
+- **Step 1～Step 2 之間刪除（Step 2 未回該 ULID）**：
+  - **不可誤刪節點**（只有 Step 1 能標刪除）。
+  - **不可標成最新**：對 `not in_outbox` 且 `not missing_in_cloud` 的 `listed` 列，若 Step 2 沒回 `content_fingerprint`，**不允許 `_needs_show` 退回比對 `updated_at`**（`indexer.py:323`）；必須當成未核實（標 `unindexed` 交給下一輪重查）。
+- **Step 1～Step 2 之間換角色**：Step 2 只提供指紋，角色／`parents` 以 Step 1 為準，下一輪 Step 1 再反映換角色。
+
+**`--all` 與新舊版搭配**：
+- `--all` 照舊只呼叫一次 `LIST_ARGS`（靠 `RowFingerprints` 快取）。
+- `memrecall` 與 `agora` 位於同一個 repo／套件，正常一起安裝。若意外混用「新版 `memrecall` ＋ 不支援 `--ids-file` 的舊版 `agora`」，舊版回 exit 2 → `AgoraCli` 轉 `Unavailable` → `run_index` 回 `listed=False`、`last_run_ok="0"`、exit 3，**不動既有索引（fail-closed）**。
 
 改了一定重算的根據：寫入者用 `os.replace`（新 inode、新 ctime）；就地改寫也會動 ctime，而 ctime 在使用者空間設不回去。時鐘倒退、或檔案系統沒有可靠的 ctime／inode 時，這個保證不成立。重算出的指紋和節點的 `list_fp` 不同，`_needs_show` 才 `show`（既有，不改）。
 
@@ -119,6 +160,9 @@
 - `synchronous=OFF`：拿耐久性換速度，仍在寫沒必要寫的東西。
 - 記號另開新檔：鎖檔本來就在。
 - 跨工具的排隊鎖：其他工作不是同一個寫入者，靠降低成本解決。
+- 只加大 `TIMEOUT_S = 120`：不解決首輪 15,480 筆算指紋的浪費，高負載仍可能超時。
+- 對範圍內每一筆分別呼叫 `agora show session <id> --fingerprint --local-only`：41 筆即 41 次 Python 子行程啟動，負載 40 以上會把啟動開銷放大到數十秒；範圍擴大到數百筆時更容易逾時。
+- 用 `agora search --filter tags=role:<R>` 查範圍：`--filter` 為 AND 語意，且會漏掉沿 `parents` 納入但未帶 `role:<R>` tag 的祖先／後代節點。
 
 ## 8. 介面契約
 
@@ -139,6 +183,12 @@
 | C-13 | 正常回傳的一輪清掉記號；列清單失敗時仍不是完整、顯示「最近一輪失敗」 | 兩格 | 不清記號／失敗時保留記號 |
 | C-14 | 別人持鎖且有記號時，`status` 不被擋並顯示「沒跑完或還在跑」 | 持鎖子行程寫記號後跑 `status` | `status` 取鎖或不讀記號 |
 | C-15 | 真 agora CLI＋假 Drive：改內容 → `fetched: 1`；沒改 → `fetched: 0` | 照 `tests/unit/test_memrecall_agora_contract_852.py` | 快取鍵只用 ulid |
+| C-16 | `--role`／`--only` 範圍先呼叫不帶指紋的整份 `LIST_PLAIN_ARGS`，再呼叫一次 `LIST_IDS_ARGS` 只傳範圍內（`not in_outbox`、`not missing_in_cloud`）的 ULID | 記錄假 agora 收到的兩次 argv 與 stdin，確認 Step 1 無 `--fingerprint`、Step 2 stdin 恰為該 ULID 集合 | 仍帶 `--fingerprint` 列整份、或對每筆各起一次 `show` |
+| C-17 | `agora search --ids-file -` 只接受每行一個合法 26 字元 ULID，只查這些列（`WHERE ulid IN (...)`），非法輸入回 `EXIT_INPUT`（1），不存在的 ULID 靜默略過 | 測合法子集、含非法行、含不存在 ULID、以及非 `search` 指令帶 `--ids-file` | 仍掃全表、放過非法行、或因缺 ULID 失敗 |
+| C-18 | `memrecall/agora_cli.py` 的 `_is_allowed()` 只額外放行完全相符的 `LIST_IDS_ARGS`；其他 `--ids-file` 路徑或額外旗標拋 `ValueError` | 測合法 `LIST_IDS_ARGS` 通過；測 `--ids-file /tmp/x`、缺 `--no-sync`、加 `--strict` 皆拋 `ValueError` | 放寬成允許任意 `--ids-file` 參數 |
+| C-19 | 兩次列清單競態：Step 2 新增忽略；Step 2 缺某 `listed` ULID 時**不刪節點且不退回比對 `updated_at`**（標未核實／下一輪重查）；Step 2 角色不同仍以 Step 1 的 `tags`/`parents` 為準 | 假 agora 讓 Step 2 多一筆、少一筆（且 `updated_at` 與庫相同）、改另一筆的 `tags` | 用 Step 2 標刪、退回 `updated_at` 當成最新、或用 Step 2 覆蓋 `tags`/`parents` |
+| C-20 | `--all` 照舊只呼叫一次 `LIST_ARGS`；範圍內無需指紋的列（空集合、全 `in_outbox` 或全 `missing_in_cloud`）時跳過 Step 2 | 記錄假 agora 呼叫次數：兩種情境分別為 1 次與 1 次 | `--all` 也走兩步、或空清單仍叫 Step 2 |
+| C-21 | 新版 `memrecall` 配不支援 `--ids-file` 的舊版 `agora`：fail-closed（`listed=False`、`last_run_ok="0"`、exit 3），既有索引的節點、內容與參照不變（`meta.last_run_ok` 照規則寫成 `"0"`） | 假 agora 對 `--ids-file -` 回 exit 2，assert exit 3 且節點、內容與參照未改 | 吞掉 exit 2 或誤把空結果當成全部刪除 |
 
 測試策略：C-1～C-7 在 agora 單元層（假 Drive 不需要），C-8～C-14 在 memrecall 單元層（假 agora CLI），C-15 整合一格。秒數不進單元測試；完成判準的「改前／改後時間」用同一個大假庫、少量新 session、整個 `memrecall index` 指令量，貼在 PR，PR 並寫明剩下的 O(N)。
 
