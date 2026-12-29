@@ -43,9 +43,11 @@ agora-read-source agora:<ULID> source=<cloud|local|none> reason=<reason>
 
 - 全部小寫 ASCII 固定詞彙；**不含 session 內容、不含路徑、不含例外或 rclone 原文**。
 - 適用：`show session` 不帶 `--local-only`／`--remote`（含 `--fingerprint`、`--raw`、`--no-sync`）。
-- **每次結束恰好印一行**到 stderr：
-  - `source=cloud`／`source=local`（exit 0）：在 `session_fingerprint`／`ensure_raw_file`／`_body_for` **成功後**、`done()` 返回 0 前印出（避免 `--raw` 下載失敗卻誤印 `source=cloud`）。
+- **每次結束恰好印一行**到 stderr（例外見下條「來源未判定」）：
+  - `source=cloud`／`source=local`（exit 0）：來源判定後於 `done()` 返回 0 前印出。
+  - `--raw` 在來源判定後才失敗（例如無 raw 或 `ensure_raw_file` 失敗）：**仍印一行已判定的 `source`／`reason`**，結束碼照失敗（向量檔的 `exit_code` 指不帶 `--raw` 的情況）。
   - `source=none`（本機也沒有，exit 1/2/11/12/13）：在離開 `cmd_show` 前**一律印出**（exit 11/12/13 保留既有標記行並加上這一行；exit 1 與 exit 2 也必印，讓呼叫端分得出「真的沒有」（`gone`、`orphans`）與「沒查成」（`unfinished`、`no_sessions`、`unreadable`、`empty`））。
+  - **來源未判定就失敗**（例如 ID 格式錯、本機 I/O 錯）：印 **零行**。
 - `--local-only` 與 `--remote` 印 **零行**（各自已有 `agora-local-status`／`agora-remote-status`）。
 
 ### 3.1 固定 `reason` 集合與對映
