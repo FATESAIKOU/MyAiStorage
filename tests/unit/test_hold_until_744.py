@@ -325,8 +325,9 @@ def test_q1_the_machine_line_of_a_detached_delete_is_one_line_for_two_ids(world,
 #: D-h (1): the files and functions that may read a raw `.next_retry_at` / `.write_not_before` outside `backoff.py`.
 #: Empty: `outbox status --json` gets both timers through `StateView.at("read")` and `.writes_at`, never by name.
 RAW_TIMER_READERS: set[tuple[str, str]] = set()
-#: D-h (2): the `utc_stamp(` calls that format a moment which is no back-off timer (the snapshot's own clock).
-NOT_A_TIMER = {("outbox_status.py", "snapshot")}
+#: D-h (2): the `utc_stamp(` calls that format a moment which is no back-off timer (the snapshot's own clock,
+#: and #1044 C-7's record of when the background round gave up - the same "now", not a window).
+NOT_A_TIMER = {("outbox_status.py", "snapshot"), ("store.py", "note_bg_sync_error")}
 _RAW = ("next_retry_at", "write_not_before")
 
 

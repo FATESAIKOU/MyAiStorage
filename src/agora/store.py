@@ -59,6 +59,9 @@ BACKGROUND_MAX_AGE_S = 3600
 BG_SYNC_RETRY_S = 60
 #: The words sync's offline line starts with; the interactive mode tells "offline" by them (#491).
 OFFLINE_NOTE = "連不上 Drive"
+#: #1044 C-7: the one wording of "somebody else on this machine is listing"; `sync_child` reads it
+#: back to record why its round did nothing (the busy path returns without a listing).
+BUSY_NOTE = "另一個 agora 正在列 Drive"
 #: #364: bulk downloads of changed session.md. At or above this many still-needed
 #: sessions, one list-style `copy --include "*/session.md"` beats one rclone run that
 #: resolves each path (`--files-from --no-traverse`, about 0.64 s a file in the
@@ -68,6 +71,14 @@ BULK_DOWNLOAD_MIN = 10
 #: #835 M-1: up to this many still-needed sessions go into the shadow by one `--files-from`
 #: copy of just those names; more (a cold start) keep the list-style copy of the whole tree.
 BULK_FILES_FROM_MAX = 2000
+#: #1044 C-6: the ceiling of one batch, not its size. `download_many` publishes when it returns,
+#: so the size of a batch follows what is left of the deadline (`_bulk_batch_size`); 200 names on
+#: the `--files-from` path is about 200 s at `BULK_FILE_SECONDS`, which no 60 s round can finish.
+BULK_BATCH_SIZE = 200
+#: #1044 C-6: about one second per name on the `--files-from` path (an estimate: the 12-29 Mac
+#: recovery measured 1,370 s for 1,345 sessions, about 1.02 s a session). It only decides how many
+#: names a batch may carry; it does not promise that every batch finishes inside the budget.
+BULK_FILE_SECONDS = 1.0
 #: Parallelism of that one list-style run (142 s against 245 s at the default 4).
 BULK_TRANSFERS = 16
 BULK_CHECKERS = 16
@@ -2931,6 +2942,34 @@ def _recreated_by_us(drive: Drive, ulid: str, ours: set[str], say, blocked: list
     return False
 
 
+def _batches_apply(need: int) -> bool:
+    """#1044 C-6: whether a round with `need` names left is split into batches.
+
+    Only the band between `BULK_DOWNLOAD_MIN` and `BULK_FILES_FROM_MAX` is: fewer than ten names
+    take the per-file path (no staging, nothing to resume by batching, and making a batch just to
+    reach ten would waste what is left of the budget), and more than `BULK_FILES_FROM_MAX` is a
+    cold start whose one call copies the whole tree - splitting that would list the whole tree
+    once per batch (39.8 s each) and be slower than not splitting at all.
+    """
+    return BULK_DOWNLOAD_MIN <= need <= BULK_FILES_FROM_MAX
+
+
+def _bulk_batch_size(deadline: Deadline | None, left: int) -> int:
+    """#1044 C-6: how many names one batch may carry so that it can *return* inside the budget.
+
+    A batch publishes when it returns (`download_many`), so a batch that the deadline cuts lands
+    nothing of itself; the size therefore follows what is left of the budget instead of the fixed
+    ceiling. `BULK_BATCH_SIZE` is that ceiling, `BULK_DOWNLOAD_MIN` the floor (a smaller batch would
+    take the per-file path anyway, and the floor keeps the rclone launches down; a batch that still
+    does not finish is cut by the deadline exactly as before). Without a deadline the ceiling is
+    the answer. Never more than what is left.
+    """
+    if deadline is None:
+        return min(left, BULK_BATCH_SIZE)
+    fits = int(deadline.remaining() / BULK_FILE_SECONDS)
+    return min(left, max(BULK_DOWNLOAD_MIN, min(BULK_BATCH_SIZE, fits)))
+
+
 def _need(paths: Paths, changed: list[str], remote: dict[str, dict[str, str]]) -> list[str]:
     """The ones of `changed` the mirror does not already hold at the listed md5 (#364, C-14).
 
@@ -5235,6 +5274,60 @@ def sync_age(paths: Paths) -> float | None:
     return now() - last
 
 
+#: #1044 C-7: what the last background round that did not finish left behind (one line,
+#: `<kind> <UTC>` in the state directory). Written only by `sync_child --background`, deleted by
+#: `_sync_round` when a round completes, read by the stale warnings of `search` and `show`.
+BG_SYNC_ERROR_FILE = "bg-sync-error"
+_BG_SYNC_KIND = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,60}")
+_BG_SYNC_WHEN = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+
+
+def note_bg_sync_error(paths: Paths, kind: str) -> None:
+    """Record why the background round that just ended did not finish (#1044 C-7).
+
+    One atomic line, `<kind> <UTC>`: the category only (`offline`, `busy`, the exception's class
+    name), never an id, a path or rclone's own words - the file may sit in a state directory a
+    person reads. Best effort: a file that cannot be written must not change any exit code.
+    """
+    if not _BG_SYNC_KIND.fullmatch(kind):
+        return                       # a class name this file could not be read back from: do not write it
+    try:
+        paths.state.mkdir(parents=True, exist_ok=True)
+        write_atomic(paths.state / BG_SYNC_ERROR_FILE, f"{kind} {backoff.utc_stamp(now())}\n")
+    except OSError:
+        pass
+
+
+def clear_bg_sync_error(paths: Paths) -> None:
+    """A round completed: there is nothing left to report (#1044 C-7). Best effort."""
+    try:
+        (paths.state / BG_SYNC_ERROR_FILE).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def bg_sync_error_note(paths: Paths) -> str:
+    """The suffix a stale-sync warning ends with, when the last background round failed (C-7).
+
+    Empty when the file is absent, unreadable, or not exactly one `<kind> <UTC>` line - the value
+    is validated here and re-rendered by us, so what a person sees is never the file's own bytes.
+    """
+    try:
+        lines = (paths.state / BG_SYNC_ERROR_FILE).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if len(lines) != 1:
+        return ""
+    kind, _, when = lines[0].partition(" ")
+    if not (_BG_SYNC_KIND.fullmatch(kind) and _BG_SYNC_WHEN.fullmatch(when)):
+        return ""
+    try:
+        datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return ""
+    return f"；上次背景同步沒完成（{kind}，{when}）"
+
+
 def stale_sync_minutes() -> tuple[int, str | None]:
     """`AGORA_STALE_SYNC_MINUTES`, and the raw value when it was rejected (#611 C-5).
 
@@ -5313,7 +5406,7 @@ def sync(paths: Paths, drive: Drive | None = None, *, throttle: bool = False,
         paths.state.mkdir(parents=True, exist_ok=True)   # #873: a non-throttled round holds too, so the directory must exist
     with inflight.hold(paths.state) as got:
         if throttle and got == "busy":    # #873: only a throttled round gives way; strict / warm go on
-            say("另一個 agora 正在列 Drive，這次用本機索引")
+            say(f"{BUSY_NOTE}，這次用本機索引")
             return index
         if got == "held" and on_round is not None:
             on_round()
@@ -5372,7 +5465,8 @@ def sync_or_defer(paths: Paths, say=warn) -> Index:
     index = _sync_or_defer(paths, say)
     age = sync_age(paths)
     if age is not None and age > BACKGROUND_MAX_AGE_S and _stale_attempt(paths) is True:
-        say(f"上次完整同步在 {int(age // 60)} 分鐘前，之後的同步還沒完成，結果可能落後；要在前景跑完整輪：AGORA_SYNC=inline agora search session")
+        say(f"上次完整同步在 {int(age // 60)} 分鐘前，之後的同步還沒完成，結果可能落後；"
+            f"要在前景跑完整輪：AGORA_SYNC=inline agora search session{bg_sync_error_note(paths)}")
     return index
 
 
@@ -5426,7 +5520,7 @@ def _sync_or_defer(paths: Paths, say=warn) -> Index:
     index_pending(paths, index, say)    # local only, as `sync` does first (#222): not lost by answering early
     with inflight.hold(paths.state) as got:
         if got == "busy":
-            say("另一個 agora 正在列 Drive，這次用本機索引")     # #873's line, no child
+            say(f"{BUSY_NOTE}，這次用本機索引")     # #873's line, no child
             return index
     try:
         recent = time.time() - (paths.state / "bg-sync-attempt").stat().st_mtime < background_sync_interval_seconds()
@@ -5525,9 +5619,22 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
         # threshold is on `need`, not `changed`: what the mirror already holds is not
         # downloaded again (#364, C-14).
         need = _need(paths, changed, remote)
+        md5s = {u: remote[u]["session.md"] for u in need}
         try:
-            drive.download_many(need, paths.mirror,
-                                {u: remote[u]["session.md"] for u in need})
+            if _batches_apply(len(need)):
+                # #1044 C-6: a batch publishes when it returns, so its size follows the budget
+                # (`_bulk_batch_size`) and the newest come first: a 60 s round should land the
+                # sessions made last. A batch the deadline cuts stops the loop; what earlier
+                # batches published is in the mirror and the loop below indexes it, and the stop
+                # goes up unchanged (C-5 (2)).
+                left = sorted(need, reverse=True)         # ULID 反向：新的在前
+                while left and out_of_budget is None:
+                    batch = _bulk_batch_size(drive.deadline, len(left))
+                    drive.download_many(left[:batch], paths.mirror,
+                                        {u: md5s[u] for u in left[:batch]})
+                    left = left[batch:]
+            else:
+                drive.download_many(need, paths.mirror, md5s)
         except RemoteStop as e:
             # #744 C-5 (2): no per-file fallback after the budget is gone. What a bulk run's staging
             # copy already had right is in the mirror by now (C-6 (c)): the loop below indexes
@@ -5613,6 +5720,7 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
         # a failed or missing one leaves the file alone, like the cloud_missing marks.
         _write_unfinished(paths, still_unfinished)
     write_atomic(stamp, str(now()))   # a throttled sync reads it while another one writes
+    clear_bg_sync_error(paths)        # #1044 C-7: a round completed, nothing left to report
     return index
 
 
