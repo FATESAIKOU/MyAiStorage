@@ -8,6 +8,8 @@ from memrecall import graph, scope
 
 STALE_AFTER_S = 24 * 60 * 60
 STATUS_BUDGET_S = 10.0
+INDEX_STALE = "索引過期"
+INDEX_UNKNOWN = "索引新鮮度未知"
 
 
 @dataclass(frozen=True)
@@ -109,15 +111,17 @@ def plan(snapshot: IndexSnapshot, rows: Sequence[Mapping] | None, *, now: float,
     return StatusPlan(True, direct, tuple(verify))
 
 
-def evaluate(snapshot: IndexSnapshot, plan: StatusPlan, *,
-             verified: Mapping[str, str | None] | None = None, now: float) -> StatusReport:
-    try:
-        spec = scope.parse_canonical(snapshot.index_scope)
-    except (scope.ScopeArgError, TypeError):
-        spec = None
-    stamp = snapshot.last_run_at
+@dataclass(frozen=True)
+class TimeFreshness:
+    when: datetime | None
+    stale: bool
+    unknown: bool
+
+
+def time_freshness(last_run_at: str | None, last_run_ok: str | None, *, now: float) -> TimeFreshness:
+    stamp = last_run_at
     when = None
-    if snapshot.last_run_ok == "1" and isinstance(stamp, str) and stamp.isascii() and stamp.isdecimal():
+    if last_run_ok == "1" and isinstance(stamp, str) and stamp.isascii() and stamp.isdecimal():
         try:
             ts = int(stamp)
             if ts <= int(now):
@@ -126,6 +130,17 @@ def evaluate(snapshot: IndexSnapshot, plan: StatusPlan, *,
             pass
     time_unknown = when is None
     time_stale = when is not None and now - int(stamp) > STALE_AFTER_S
+    return TimeFreshness(when, time_stale, time_unknown)
+
+
+def evaluate(snapshot: IndexSnapshot, plan: StatusPlan, *,
+             verified: Mapping[str, str | None] | None = None, now: float) -> StatusReport:
+    try:
+        spec = scope.parse_canonical(snapshot.index_scope)
+    except (scope.ScopeArgError, TypeError):
+        spec = None
+    freshness = time_freshness(snapshot.last_run_at, snapshot.last_run_ok, now=now)
+    when, time_stale, time_unknown = freshness.when, freshness.stale, freshness.unknown
     shown = when.strftime("%Y-%m-%dT%H:%M:%SZ") if when else (
         "未知（最近一輪失敗）" if snapshot.last_run_ok == "0" else "未知")
     if spec is None:

@@ -90,5 +90,11 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_AGORA_SCENARIO", str(tmp_path / "scenario.json"))
     monkeypatch.setenv("FAKE_AGORA_LOG", str(tmp_path / "agora-argv.log"))
     w = World(tmp_path)
+    from memrecall import cli
+    query = cli._query
+    def query_with_fixture_clock(args, st, **kwargs):
+        kwargs.setdefault("clock", lambda: int(st.get_meta("last_run_at") or w.now))
+        return query(args, st, **kwargs)
+    monkeypatch.setattr(cli, "_query", query_with_fixture_clock)
     yield w
     w.store.close()

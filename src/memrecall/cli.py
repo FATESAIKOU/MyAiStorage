@@ -7,7 +7,7 @@ import os
 import sqlite3
 import sys
 import time
-from typing import Sequence
+from typing import Callable, Sequence
 
 from memrecall import __version__
 from memrecall import indexer, retrieve, scope as scope_mod, status, store
@@ -45,11 +45,12 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _query(args, st: store.Store) -> int:
+def _query(args, st: store.Store, *, clock: Callable[[], float] = time.time) -> int:
     """`find` / `neighbors`: exit 0 with results (an empty list is an answer), 2 for a bad
     argument, 3 when the memory layer cannot answer. Only stdout of an answered query is data."""
     try:
-        finder = retrieve.FtsGraph(st)
+        now = clock()
+        finder = retrieve.FtsGraph(st, clock=lambda: now)
         if args.cmd == "find":
             found = finder.find(retrieve.Query(args.query, args.scope, args.role, args.from_ulid,
                                                args.hops, args.limit, args.max_tokens))
