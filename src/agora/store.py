@@ -117,6 +117,7 @@ class RemoteStop(StoreError):
     """
     cli_op: str | None = None
     cli_id: str | None = None
+    cli_note: str | None = None
 
     def tag(self, op: str, agora_id: str | None = None) -> "RemoteStop":
         self.cli_op, self.cli_id = op, agora_id
@@ -2715,6 +2716,55 @@ def _mark_skipped(paths: Paths, index: "Index", ulid: str) -> None:
             pass
     except OSError:
         pass
+
+
+def sessions_root_exists(paths: Paths, *, deadline: Deadline | None = None) -> bool:
+    """Return True iff `sessions/` exists under the configured Drive root (#1050).
+
+    Only called when `refresh_one` returns `"gone"`. A missing root (rc=3 or directory not found)
+    returns False. Any other failure (including `RemoteStop`, offline, unreadable) raises so the
+    caller never misreports a failed probe as `gone` or `no_sessions`.
+    """
+    drive = Drive(paths, deadline=deadline)
+    try:
+        out = drive._run("lsjson", "gdrive:", "--dirs-only")
+    except RemoteStop:
+        raise
+    except StoreError as e:
+        if e.returncode == 3 or "directory not found" in str(e).lower():
+            return False
+        raise
+    try:
+        entries = json.loads(out or "[]")
+    except ValueError as e:
+        raise StoreError(f"rclone lsjson 回傳格式錯誤：{e}") from None
+    if not isinstance(entries, list):
+        raise StoreError("rclone lsjson 回傳格式不是陣列")
+    return any(isinstance(x, dict) and x.get("Name") == "sessions" and x.get("IsDir", True) for x in entries)
+
+
+def check_pending_for_show(paths: Paths, ulid: str, *, deadline: Deadline | None = None,
+                           on_failed: Callable[[StoreError], None] | None = None) -> RefreshState:
+    """Directed Drive look for `show` when `pending()` is True (#1050 §3.2b).
+
+    Never downloads and never overwrites local mirror or index.
+    """
+    def fail(err: StoreError) -> RefreshState:
+        if on_failed is not None:
+            on_failed(err)
+        return "failed"
+
+    try:
+        drive = Drive(paths, deadline=deadline)
+    except (OSError, ValueError) as e:
+        return fail(StoreError(str(e)))
+    look = _directed_look(drive, ulid)
+    state = folder_state(look)
+    if state == "failed":
+        return fail(look.error if isinstance(look.error, StoreError) else StoreError(str(look.error or "查看失敗")))
+    if state == "gone":
+        return "gone"
+    return "local"
 
 
 def refresh_one(paths: Paths, index: "Index", ulid: str, *, deadline: Deadline | None = None,
@@ -5461,12 +5511,13 @@ def _note_stale_attempt(paths: Paths, say) -> None:
         say("寫不進同步紀錄")
 
 
-def sync_or_defer(paths: Paths, say=warn) -> Index:
+def sync_or_defer(paths: Paths, say=warn, *, include_bg_error_note: bool = True) -> Index:
     index = _sync_or_defer(paths, say)
     age = sync_age(paths)
     if age is not None and age > BACKGROUND_MAX_AGE_S and _stale_attempt(paths) is True:
+        note = bg_sync_error_note(paths) if include_bg_error_note else ""
         say(f"上次完整同步在 {int(age // 60)} 分鐘前，之後的同步還沒完成，結果可能落後；"
-            f"要在前景跑完整輪：AGORA_SYNC=inline agora search session{bg_sync_error_note(paths)}")
+            f"要在前景跑完整輪：AGORA_SYNC=inline agora search session{note}")
     return index
 
 

@@ -48,6 +48,7 @@ from agora import fork_ops
 from agora import header as h
 from agora import lease
 from agora import orphan_guard
+from agora import read_source
 from agora import private_tmp, publish, session_writeback
 from agora import remote_exit, show_remote, store
 from agora import deadline as dl
@@ -629,7 +630,8 @@ def cmd_search(args, paths: store.Paths) -> int:
                 store.offer_background_sync(paths)
             raise
     else:
-        index = store.Index(paths) if args.no_sync else store.sync_or_defer(paths)
+        index = store.Index(paths) if args.no_sync else store.sync_or_defer(
+            paths, include_bg_error_note=not args.json)
     if args.no_sync:    # #611 PR-3 / C-4: only this path; other commands never read the threshold
         _warn_stale_sync(paths)
     pending = store.pending_index_count(paths)
@@ -3847,6 +3849,7 @@ def cmd_show(args, paths: store.Paths) -> int:
     timed_out: store.RemoteStop | None = None
     failed_err: store.StoreError | None = None
     state: store.RefreshState | None = None
+    was_local = False
     is_offline = False
     if due or index.header(ulid) is None or store.skipped_before(paths, index, ulid):
         def _on_failed(err: store.StoreError) -> None:
@@ -3855,19 +3858,51 @@ def cmd_show(args, paths: store.Paths) -> int:
 
         try:
             state = store.refresh_one(paths, index, ulid, deadline=d, on_failed=_on_failed)
+            if state == "local":
+                was_local = True
+                state = store.check_pending_for_show(paths, ulid, deadline=d, on_failed=_on_failed)
         except store.RemoteStop as e:
-            # C-7: the budget is gone (or Drive is rate limited). The local copy, if there is one, is the
-            # answer (and says so); without one this is exit 11 or 12 - never "not found".
-            if index.header(ulid) is None:
-                if isinstance(e, store.RateLimited):
-                    print(f"[agora] 遠端限流中，本機也沒有 {agora_id}", file=sys.stderr)
-                e.tag("show", agora_id)
-                raise
+            # C-7: handled centrally below so `none/deadline` and `none/rate_limited` always emit.
             timed_out = e
     has_local = index.header(ulid) is not None
+    # #1050: determine (source, reason) for the single `agora-read-source` line on stderr.
+    read_reason: str | None = None
+    if timed_out is None and state == "gone":
+        try:
+            has_sessions = store.sessions_root_exists(paths, deadline=d)
+        except store.RemoteStop as e:
+            timed_out = e
+        except store.StoreError as e:
+            failed_err = e
+            if store.classify(e) == "offline":
+                state = "failed"
+                read_reason = "offline"
+            else:
+                state = "failed"
+                read_reason = "unreadable"
+        else:
+            if has_sessions:
+                if was_local:
+                    read_reason = "local_write" if has_local else (
+                        "gone" if ulid in store.queued_for_trash(paths) else "unfinished"
+                    )
+                else:
+                    read_reason = "gone"
+            else:
+                read_reason = "no_sessions"
+
+    if not has_local and timed_out is not None:
+        probe_reason = "rate_limited" if isinstance(timed_out, store.RateLimited) else "deadline"
+        if isinstance(timed_out, store.RateLimited):
+            print(f"[agora] 遠端限流中，本機也沒有 {agora_id}", file=sys.stderr)
+        timed_out.tag("show", agora_id)
+        timed_out.cli_note = read_source.format_line(agora_id, "none", probe_reason)
+        raise timed_out
+
     if not has_local and state in ("failed", "empty"):
         err = failed_err or store.StoreError(f"讀不到 {agora_id} 在雲端的狀態")
         if store.classify(err) == "offline":
+            read_source.emit(agora_id, "none", "offline")
             print(f"agora-remote-offline {agora_id} rc={err.returncode if err.returncode is not None else -1}",
                   file=sys.stderr)
             print(f"[agora] 連不上 Drive，本機也沒有 {agora_id}", file=sys.stderr)
@@ -3876,29 +3911,59 @@ def cmd_show(args, paths: store.Paths) -> int:
         # folder) here does not cost the workflow its catch-up round. Exit 2 and the words stay.
         if due and not getattr(args, "no_sync", False):
             store.offer_background_sync(paths)
+        read_source.emit(agora_id, "none", "empty" if state == "empty" else "unreadable")
         raise store.StoreError(f"讀不到 Drive 的列表，本機也沒有 {agora_id}：{err}")
-    if state == "unfinished":
+
+    if read_reason is None:
+        if timed_out is not None:
+            read_reason = "rate_limited" if isinstance(timed_out, store.RateLimited) else "deadline"
+        elif state is None:
+            read_reason = "throttled"
+        elif state == "local":
+            if has_local:
+                read_reason = "local_write"
+            else:
+                # #1050 §3.2b: trash-queued -> gone, other pending -> unfinished; never none/local_write.
+                read_reason = "gone" if ulid in store.queued_for_trash(paths) else "unfinished"
+        elif state in ("current", "updated", "unfinished", "orphans", "empty"):
+            read_reason = state
+        elif state == "failed":
+            read_reason = "offline" if (failed_err is not None and store.classify(failed_err) == "offline") else "unreadable"
+
+    read_src = "cloud" if read_reason in ("current", "updated") else ("local" if has_local else "none")
+
+    if read_reason == "no_sessions":
+        print("[agora] Drive 上找不到 sessions/，可能是 folder ID 或 token 有問題，標記不動", file=sys.stderr)
+    elif state == "unfinished":
         print(f"[agora] {ulid} 還沒寫完（raw 不在或 md5 不符），下次再試", file=sys.stderr)
     elif has_local and state == "failed":
         if failed_err is not None and store.classify(failed_err) == "offline":
             is_offline = True
-            print("[agora] 連不上 Drive，顯示的是本機的版本", file=sys.stderr)
+            print(f"[agora] 連不上 Drive，改查本機索引：{failed_err}", file=sys.stderr)
         else:
-            print(f"[agora] {ulid} 讀不到，先跳過（這次沒拿到新版）", file=sys.stderr)
+            why = failed_err if failed_err is not None else "這次沒拿到新版"
+            print(f"[agora] {ulid} 讀不到，先跳過：{why}", file=sys.stderr)
     elif has_local and state == "empty":
-        print(f"[agora] {ulid} 讀不到，先跳過（這次沒拿到新版）", file=sys.stderr)
+        print(f"[agora] {ulid} 讀不到，先跳過：Drive 目錄是空的", file=sys.stderr)
     offered = False
     if due and not is_offline and timed_out is None and not getattr(args, "no_sync", False):
         offered = store.offer_background_sync(paths)
+    if not has_local:
+        read_source.emit(agora_id, "none", read_reason)
     hdr = _header_for(index, agora_id)
     if not index.cloud_has(ulid):
         print(f"[agora] {_cloud_lost(agora_id, index)}", file=sys.stderr)
 
+    emitted = False
+
     def done(code: int = 0) -> int:
+        nonlocal emitted
         if timed_out is not None:
             remote_exit.emit(timed_out, "show", agora_id)
             why = "遠端限流中" if isinstance(timed_out, store.RateLimited) else "同步超過期限"
             print(f"[agora] {why}，顯示的是本機的版本", file=sys.stderr)
+        read_source.emit(agora_id, read_src, read_reason)
+        emitted = True
         age = store.sync_age(paths)
         if age is None or age > store.BACKGROUND_MAX_AGE_S:
             how = "已在背景啟動同步" if offered else "可在前景跑完整輪：AGORA_SYNC=inline agora search session"
@@ -3911,22 +3976,29 @@ def cmd_show(args, paths: store.Paths) -> int:
                       file=sys.stderr)
         return code
 
-    if args.fingerprint:
-        from agora import fingerprint
-        print(fingerprint.session_fingerprint(paths, _ulid_of(agora_id)))
+    try:
+        if args.fingerprint:
+            from agora import fingerprint
+            print(fingerprint.session_fingerprint(paths, _ulid_of(agora_id)))
+            return done()
+        if args.raw:
+            _refuse_unreadable_raw(hdr)
+            if not h.agora_of(hdr).get("raw"):
+                raise InputError(f"{agora_id} 沒有 raw：merge 出來的 Session 沒有自己的 raw")
+            # The file, streamed (E.2.6): an 814 MB raw never sits in memory.
+            with open(store.ensure_raw_file(paths, store.Drive(paths, **_kw(deadline=d)), _ulid_of(agora_id), hdr),
+                      "rb") as f:
+                shutil.copyfileobj(f, sys.stdout.buffer)
+            sys.stdout.buffer.flush()
+            return done()
+        print(h.dump_document(hdr, _body_for(paths, agora_id)), end="")
         return done()
-    if args.raw:
-        _refuse_unreadable_raw(hdr)
-        if not h.agora_of(hdr).get("raw"):
-            raise InputError(f"{agora_id} 沒有 raw：merge 出來的 Session 沒有自己的 raw")
-        # The file, streamed (E.2.6): an 814 MB raw never sits in memory.
-        with open(store.ensure_raw_file(paths, store.Drive(paths, **_kw(deadline=d)), _ulid_of(agora_id), hdr),
-                  "rb") as f:
-            shutil.copyfileobj(f, sys.stdout.buffer)
-        sys.stdout.buffer.flush()
-        return done()
-    print(h.dump_document(hdr, _body_for(paths, agora_id)), end="")
-    return done()
+    except BaseException as e:
+        if not emitted:
+            if isinstance(e, store.RateLimited):
+                remote_exit.emit(e, "show", agora_id)
+            read_source.emit(agora_id, read_src, read_reason)
+        raise
 
 
 def cmd_show_remote(args) -> int:
@@ -4750,6 +4822,8 @@ def _main(argv: list[str] | None = None) -> int:
         # C-13 / C-33: the command's remote budget ran out, or Drive is rate limited, where nothing could
         # carry on without it: the first stderr line is the marker, the exit code is `remote_exit`'s
         code = remote_exit.emit(e, _default_deadline_op(args), _default_deadline_id(args))
+        if e.cli_note:
+            print(e.cli_note, file=sys.stderr)
         if isinstance(e, store.RateLimited):
             print(f"[agora] 遠端限流中，沒有完成（{e}）", file=sys.stderr)
         elif args.action == "push":

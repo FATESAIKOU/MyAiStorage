@@ -191,9 +191,14 @@ def test_c4_search_stale_warning_ends_with_the_note_when_there_is_a_record(world
     (paths.state / "stale-attempt").write_bytes((paths.state / "last-sync").read_bytes())
     monkeypatch.setattr(store, "_spawn_background_sync", lambda p: True)     # a child "runs": no foreground round
     _write_record(paths)
+    # #1050 C-1050-7: `search --json` omits bg_sync_error_note; non-json `search` keeps it.
     code, out, err = search(run)
     assert code == 0
-    assert SEARCH_STALE + note_shape("offline") in err.splitlines()
+    assert SEARCH_STALE in err.splitlines()
+    assert note_shape("offline") not in err
+    code_txt, out_txt, err_txt = run("search", "session")
+    assert code_txt == 0
+    assert SEARCH_STALE + note_shape("offline") in err_txt.splitlines()
 
 
 def test_c4_search_stale_warning_is_unchanged_without_a_record(world, monkeypatch, run, background):

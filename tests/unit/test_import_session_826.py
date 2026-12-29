@@ -1203,7 +1203,8 @@ CLI_CAPS = {"import_require_own_publish_flag": True, "import_exclude_session_fla
             "rate_limited_exit_code": 12,       # #744 C1c, C-39
             "remote_offline_exit_code": 13, "remote_miss_exit_code": 14,
             "outbox_status_command": True,      # #744 PR-D C-51
-            "push_all_flag": True}              # #874: `push session --all`
+            "push_all_flag": True,              # #874: `push session --all`
+            "show_read_source_line": True}      # #1050: `agora show session` prints `agora-read-source`
 
 
 def test_c13_capabilities_say_import_session_and_nothing_else_changed(capsys):
