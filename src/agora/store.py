@@ -5087,7 +5087,7 @@ class Index:
                             for p in h.agora_of(h.upgrade(json.loads(hdr))).get("parents") or [])]
 
     def search(self, filters: list[tuple[tuple[str, ...], str, str]],
-               *, sort: str = "date") -> list[tuple[str, dict, str]]:
+               *, sort: str = "date", snippets: bool = True) -> list[tuple[str, dict, str]]:
         """[(ulid, header, snippet)] matching every filter, newest first.
 
         `sort="date"` (the default) orders by the conversation date, with the
@@ -5107,7 +5107,8 @@ class Index:
         clouds = {value for path, _op, value in filters if path == ("cloud",)}
         kw = texts[0] if texts else ""
         if not kw:
-            rows = self.db.execute("SELECT ulid, header, body FROM sessions")
+            cols = "ulid, header, body" if snippets else "ulid, header, ''"
+            rows = self.db.execute(f"SELECT {cols} FROM sessions")
         elif len(kw) < 3:
             rows = self.db.execute(
                 "SELECT ulid, header, body FROM sessions WHERE instr(body, ?) > 0", (kw,))
@@ -5122,7 +5123,7 @@ class Index:
                 continue        # the marker says the other thing
             hdr = h.upgrade(json.loads(hdr_json))
             if all(t in body for t in texts[1:]) and all(_matches(hdr, *f) for f in others):
-                hits.append((ulid, hdr, _snippet(body, kw)))
+                hits.append((ulid, hdr, _snippet(body, kw) if (snippets or kw) else ""))
         if sort == "updated":
             # #302: what the header touched last comes first; the ULID breaks a tie.
             hits.sort(key=lambda hit: (str(h.agora_of(hit[1]).get("updated_at") or ""), hit[0]),

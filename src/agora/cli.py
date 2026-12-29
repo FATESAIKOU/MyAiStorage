@@ -648,54 +648,63 @@ def cmd_search(args, paths: store.Paths) -> int:
     outbox = store.waiting_ulids(paths)
     rows = []
     kept = 0                      # rows emitted so far, both forms (#302 --limit)
-    for ulid, hdr, snippet in index.search(filters, sort=args.sort or "date"):
-        agora = h.agora_of(hdr)
-        source = agora.get("source") or {}
-        key = (source.get("agent"), source.get("session_id"))
-        if source.get("session_id") and key in seen:
-            first = seen[key]
-            # F2: not for a pair where one was rescued from the other (Y's parents point
-            # at N) - that is not two machines importing the same session - and not when
-            # either is cloud-missing, which that row already says.
-            both = (first.split(":", 1)[1], ulid)
-            if key not in said and all(index.cloud_has(u) for u in both) \
-                    and not _rescued_pair(index, first, f"agora:{ulid}"):
-                said.add(key)
-                print(f"[agora] {first} 與 agora:{ulid} 來自同一個來源 Session", file=sys.stderr)
-            continue
-        seen[key] = f"agora:{ulid}"
-        locked = store.continuing(paths, ulid)
-        in_outbox = ulid in outbox
-        missing = not index.cloud_has(ulid)     # T1 3.4: the row is here, Drive's copy is not
-        if args.json:
-            row = _search_json_row(paths, ulid, hdr, locked=locked,
-                                   in_outbox=in_outbox, missing=missing,
-                                   with_fingerprint=args.fingerprint)
-            if drive is not None:
-                if len(rows) < SEARCH_LEASE_LIMIT:
-                    _strict_lease(row, ulid, drive, listing)
-                else:
-                    row["lock_authority"] = None
-                    unchecked += 1
-            rows.append(row)
-        else:
-            date = _updated_cell(hdr)
-            mark = "  (使用中)" if locked else ""
-            if in_outbox:
-                mark += "  (未上傳)"
-            if missing:
-                mark += "  (雲端沒有)"
-            text = snippet or str(hdr.get("title") or "")
-            line = f"agora:{ulid}  {date}  {source.get('agent') or agora.get('relation')}  {text}{mark}"
-            if args.strict:
-                lines.append(line)
+    fp_cache = None
+    if args.json and args.fingerprint:
+        from agora import fingerprint
+        fp_cache = fingerprint.RowFingerprints(paths)
+    try:
+        for ulid, hdr, snippet in index.search(filters, sort=args.sort or "date", snippets=not args.json):
+            agora = h.agora_of(hdr)
+            source = agora.get("source") or {}
+            key = (source.get("agent"), source.get("session_id"))
+            if source.get("session_id") and key in seen:
+                first = seen[key]
+                # F2: not for a pair where one was rescued from the other (Y's parents point
+                # at N) - that is not two machines importing the same session - and not when
+                # either is cloud-missing, which that row already says.
+                both = (first.split(":", 1)[1], ulid)
+                if key not in said and all(index.cloud_has(u) for u in both) \
+                        and not _rescued_pair(index, first, f"agora:{ulid}"):
+                    said.add(key)
+                    print(f"[agora] {first} 與 agora:{ulid} 來自同一個來源 Session", file=sys.stderr)
+                continue
+            seen[key] = f"agora:{ulid}"
+            locked = store.continuing(paths, ulid)
+            in_outbox = ulid in outbox
+            missing = not index.cloud_has(ulid)     # T1 3.4: the row is here, Drive's copy is not
+            if args.json:
+                row = _search_json_row(paths, ulid, hdr, locked=locked,
+                                       in_outbox=in_outbox, missing=missing,
+                                       with_fingerprint=args.fingerprint,
+                                       fp_cache=fp_cache)
+                if drive is not None:
+                    if len(rows) < SEARCH_LEASE_LIMIT:
+                        _strict_lease(row, ulid, drive, listing)
+                    else:
+                        row["lock_authority"] = None
+                        unchecked += 1
+                rows.append(row)
             else:
-                print(line)
-        kept += 1
-        if limit is not None and kept >= limit:
-            # --limit counts kept rows, both forms (#302): the dedupe above does not
-            # eat a slot, so the row after a held-back duplicate still comes through.
-            break
+                date = _updated_cell(hdr)
+                mark = "  (使用中)" if locked else ""
+                if in_outbox:
+                    mark += "  (未上傳)"
+                if missing:
+                    mark += "  (雲端沒有)"
+                text = snippet or str(hdr.get("title") or "")
+                line = f"agora:{ulid}  {date}  {source.get('agent') or agora.get('relation')}  {text}{mark}"
+                if args.strict:
+                    lines.append(line)
+                else:
+                    print(line)
+            kept += 1
+            if limit is not None and kept >= limit:
+                # --limit counts kept rows, both forms (#302): the dedupe above does not
+                # eat a slot, so the row after a held-back duplicate still comes through.
+                break
+    finally:
+        if fp_cache is not None:
+            fp_cache.flush()
     if unchecked:
         print(f"[agora] --strict 只查前 {SEARCH_LEASE_LIMIT} 筆租約，另 {unchecked} 筆沒查"
               f"（lock_authority／checked_at 為 null）", file=sys.stderr)
@@ -748,7 +757,8 @@ def _created_at_utc(value):
 
 
 def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
-                     in_outbox: bool, missing: bool, with_fingerprint: bool = False) -> dict:
+                     in_outbox: bool, missing: bool, with_fingerprint: bool = False,
+                     fp_cache=None) -> dict:
     """One `--json` row (#301): the same session the text line would name, as fields.
 
     `updated_at` is the header's own RFC 3339 value, not the date cell's `YYYY-MM-DD`;
@@ -774,8 +784,11 @@ def _search_json_row(paths: store.Paths, ulid: str, hdr: dict, *, locked: bool,
         "checked_at": None,
     }
     if with_fingerprint:
-        from agora import fingerprint
-        row["content_fingerprint"] = fingerprint.row_fingerprint(paths, ulid, hdr)
+        if fp_cache is not None:
+            row["content_fingerprint"] = fp_cache.get(ulid, hdr)
+        else:
+            from agora import fingerprint
+            row["content_fingerprint"] = fingerprint.row_fingerprint(paths, ulid, hdr)
     row["parents"] = agora.get("parents") or []
     row["created_at"] = _created_at_utc(agora.get("created_at"))
     return row

@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Mapping
@@ -96,7 +97,7 @@ class IndexLock:
         self.state_dir = Path(state_dir)
         self._fd: int | None = None
 
-    def acquire(self) -> bool:
+    def acquire(self, wait_s: float = 0) -> bool:
         try:
             self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(self.state_dir / LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
@@ -104,15 +105,54 @@ class IndexLock:
             raise StateDirError(f"cannot open the index lock: {type(exc).__name__}") from None
         try:
             os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return False
         except OSError as exc:
             os.close(fd)
             raise StateDirError(f"cannot take the index lock: {type(exc).__name__}") from None
-        self._fd = fd
-        return True
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    os.close(fd)
+                    return False
+                time.sleep(min(0.2, remaining))
+                continue
+            except OSError as exc:
+                os.close(fd)
+                raise StateDirError(f"cannot take the index lock: {type(exc).__name__}") from None
+            self._fd = fd
+            return True
+
+    def mark_open(self) -> None:
+        if self._fd is None:
+            raise StateDirError("cannot mark the index lock: not held")
+        try:
+            os.ftruncate(self._fd, 0)
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            os.write(self._fd, b"open\n")
+        except OSError as exc:
+            raise StateDirError(f"cannot write the index lock: {type(exc).__name__}") from None
+
+    def mark_done(self) -> None:
+        if self._fd is None:
+            raise StateDirError("cannot clear the index lock: not held")
+        try:
+            os.ftruncate(self._fd, 0)
+            os.lseek(self._fd, 0, os.SEEK_SET)
+        except OSError as exc:
+            raise StateDirError(f"cannot clear the index lock: {type(exc).__name__}") from None
+
+    @staticmethod
+    def unfinished(state_dir: Path) -> bool:
+        try:
+            st = os.stat(Path(state_dir) / LOCK_NAME)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return st.st_size > 0
 
     def release(self) -> None:
         if self._fd is not None:
@@ -281,13 +321,17 @@ class Store:
 
     def upsert_node(self, ulid: str, **fields) -> None:
         """`roles=[...]` replaces the node's rows in `node_roles` (and the display `role`)."""
-        if self.node(ulid) is None:
+        cur = self.node(ulid)
+        if cur is None:
             self.db.execute("INSERT INTO nodes (ulid, state) VALUES (?, 'unindexed')", (ulid,))
         if "roles" in fields:
             roles = sorted(set(fields.pop("roles")))
-            self.db.execute("DELETE FROM node_roles WHERE ulid=?", (ulid,))
-            self.db.executemany("INSERT INTO node_roles VALUES (?, ?)", [(ulid, r) for r in roles])
+            if cur is None or self.roles_of(ulid) != set(roles):
+                self.db.execute("DELETE FROM node_roles WHERE ulid=?", (ulid,))
+                self.db.executemany("INSERT INTO node_roles VALUES (?, ?)", [(ulid, r) for r in roles])
             fields["role"] = roles[0] if roles else None
+        if cur is not None:
+            fields = {k: v for k, v in fields.items() if cur[k] != v}
         if fields:
             cols = ", ".join(f"{k}=?" for k in fields)
             self.db.execute(f"UPDATE nodes SET {cols} WHERE ulid=?", (*fields.values(), ulid))
@@ -406,6 +450,11 @@ class Store:
 
     def set_refs(self, ulid: str, part: str, refs: list[tuple[str, str, str]]) -> None:
         """(kind, target, evidence) found in `part` ('title' or 'body') of a node."""
+        want = {(k, t): e for k, t, e in refs}
+        have = {(r["kind"], r["target"]): r["evidence"] for r in self.db.execute(
+            "SELECT kind, target, evidence FROM refs WHERE src=? AND part=?", (ulid, part))}
+        if have == want:
+            return
         self.db.execute("DELETE FROM refs WHERE src=? AND part=?", (ulid, part))
         self.db.executemany("INSERT OR REPLACE INTO refs VALUES (?, ?, ?, ?, ?)",
                             [(ulid, part, k, t, e) for k, t, e in refs])

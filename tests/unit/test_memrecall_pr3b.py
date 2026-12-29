@@ -147,7 +147,7 @@ def _start_holder(state, ready):
 def _index_subprocess(tmp_path, timeout=60):
     """`memrecall index` in its own process: a lock regression that blocks fails fast, not hangs."""
     try:
-        return subprocess.run([sys.executable, "-c", f"import sys; from memrecall import cli, store; store.FORBIDDEN_ROOTS = ({str(tmp_path / 'forbidden')!r},); sys.exit(cli.main(['index', '--all']))"],
+        return subprocess.run([sys.executable, "-c", f"import sys; from memrecall import cli, store; store.FORBIDDEN_ROOTS = ({str(tmp_path / 'forbidden')!r},); cli.LOCK_WAIT_S = 0; sys.exit(cli.main(['index', '--all']))"],
                               capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         pytest.fail(f"second index blocked for {timeout}s instead of returning at once (C-28)")
