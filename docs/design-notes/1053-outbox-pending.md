@@ -1,6 +1,6 @@
 # 1053：outbox status 的 pending
 
-設計基底：`863c98ef`；2026-12-29。PM 已裁定列所有 pending（含正常運行），納入 `since`、`sources.pending`、capability；status 的 `v` 維持 1。mylinuxpool-pm-w5 已確認欄位格式可以（#1053 留言 8202340108），並提醒 skip 可能導致誤報，見第 3 節。這是設計，尚未實作或實測。
+現況行號基底：`863c98ef`；2026-12-29。**實作前置條件：#1054 修復並合入後才實作本設計**；寫回未存成時清除 fingerprint，下一輪及收尾重新收集。下表是修復前讀碼，不是宣稱 #1054 已完成。PM 已裁定列所有 pending（含正常運行），納入 `since`、`sources.pending`、capability；status 的 `v` 維持 1。mylinuxpool-pm-w5 已確認欄位格式可以（#1053 留言 8202340108），並提醒 skip 可能導致誤報，見第 3 節。這是設計，尚未實作或實測。
 
 ## 1. 現況與界線（行號為基底）
 
@@ -12,9 +12,9 @@
 | 定期 child 死亡、壞回覆、逾時 | timeout 回收行程組並丟 `RoundChildDead`，非零與壞 JSON 同類（`src/agora/continue_shell.py:81`, `:89`, `:92`）；父行程修復被子行程移名後的路徑、加記憶體計數並記 continue.log（`src/agora/cli.py:2525`, `:2587`）。若 log 開啟或寫入失敗只加記憶體數（`:2594`）；父被殺時數字消失。子行程可能在死前已 staging，不能假定未寫入。 |
 | 定期未能決定目標／取鎖 | `_keep_pending`、`_collided` 留檔，原因在 child 的記憶體與 log；periodic 寫鎖逾時只是跳過（`:2037`, `:2052`, `:2062`, `:2104`, `:2132`）。child 的 protocol 未回傳 `pending_kept`（`src/agora/round_child.py:68`），父的 `saved is None` 可當成沒新內容，不能拿現有 `run.failures` 當這項功能的連續失敗計數。現有計數也把上傳失敗算入，且不在成功時歸零（`src/agora/cli.py:2571`）。 |
 | 成功 staging、上傳失敗 | `_save` 放入 outbox，再 `_uploaded`；`last_md5` 在返回後更新（`:2178`, `:2185`, `:2423`）。定期未上傳會計數、記 log（`:2582`）；outbox 的上傳失敗／backoff 是另外的紀錄，不等於前段寫回失敗（`src/agora/outbox_status.py:115`, `:239`; `src/agora/backoff.py:392`, `:445`）。pending 持續存在直至收尾，因此與 entries 可以同時存在。 |
-| 收尾、補存 | `_final_write` collect、等待、`_write_one`（`src/agora/cli.py:2866`）；拋錯或 `pending_kept` 還原名稱並留檔，成功或確認沒有新內容時刪檔、盡力刪 continue-state，之後釋鎖（`:3450`–`:3474`）。`recover_pending` 鎖住無主檔後做相同收尾；例外／RemoteStop／kept 保留，成功刪除（`:2931`–`:2996`）。原有 continue-state 保存 written／target、為版本安全所必需，不是失敗計數（`src/agora/store.py:6157`, `:6182`; `src/agora/cli.py:2225`）；它可能尚未建立，也可能先於 staging 留下，不能據其存在判定成功。壞 pending 被 recovery 移到 `.bad`（`src/agora/cli.py:2952`）。 |
+| 收尾、補存 | `_final_write` collect、等待、`_write_one`（`src/agora/cli.py:2866`）；拋錯或 `pending_kept` 還原名稱並留檔，成功或認為沒有新內容時刪檔、盡力刪 continue-state，之後釋鎖（`:3450`–`:3474`）。`recover_pending` 鎖住無主檔後做相同收尾；例外／RemoteStop／kept 保留，成功刪除（`:2931`–`:2996`）。原有 continue-state 保存 written／target、為版本安全所必需，不是失敗計數（`src/agora/store.py:6157`, `:6182`; `src/agora/cli.py:2225`）；它可能尚未建立，也可能先於 staging 留下，不能據其存在判定成功。壞 pending 被 recovery 移到 `.bad`（`src/agora/cli.py:2952`）。 |
 
-啟動前的失敗、SIGKILL 前剛發生但來不及寫紀錄的失敗、只留下 tmp 的 crash，都沒有可靠失敗時間；本設計不聲稱補回這些資訊。正常 continue 的 pending 代表接續工作尚未收尾，即使上一輪已存且目前沒有新字；不是精確的未儲存內容偵測器。
+基底有 #1054 的已重現 bug：匯出成功後寫回沒存成仍保留 fingerprint，收尾可能跳過而刪 pending、遺失未存內容；本設計依賴 #1054 先修復。啟動前的失敗、SIGKILL 前剛發生但來不及寫紀錄的失敗、只留下 tmp 的 crash，都沒有可靠失敗時間；本設計不聲稱補回這些資訊。正常 continue 的 pending 代表接續工作尚未收尾，即使上一輪已存且目前沒有新字；不是精確的未儲存內容偵測器。
 
 ## 2. 對外契約
 
@@ -42,11 +42,12 @@
 
 `failures` 是連續未解決期間的實際失敗次數，第一次記 UTC，後續加一並更新 kind；只有上傳失敗不算。實際 staging 成功清除（即使上傳失敗）；定期寫鎖忙是既有 skip，不加亦不清。下列三類 `saved=None` 必須分開，不能以它本身判斷：
 
-1. **fingerprint skip**：`_collect_new` 在 collect 成功就更新 fingerprint（`src/agora/cli.py:2506`–`:2521`），隨後 `_write_one` 仍可能 kept；下一輪相同 fingerprint 跳過 collect，不能證明已存，不清。此時 failures 可一直停在 1，但內容真的未存；因此 sidecar 不應要求 failures ≥ 2 才按 failing_since 告警。
-2. **digest 相等 skip**：`_write_one` 的 `md5 == run.last_md5 and not is_new and not moved_here`（`:2124`–`:2131`）證明同一目標的這份 raw 與最後成功 staging 的版本或載入基底相同，清失敗。不改原有條件或返回值。兩處相同的 digest 分支都標記（含碰撞後重試 `:2159`–`:2162`）。
-3. **collect 已執行但回 None**：不清。雖然 store 的 cursor 確實在 outbox swap 之後才寫（`src/agora/store.py:1551`–`:1564`），`collect_increment` 可委派一般 `collect`（`src/agora/agents/base.py:224`–`:231`），而 Claude 即使做完整 export，也依 `message_count <= launch.before_count` 回 None（`src/agora/agents/claude.py:965`–`:973`），不是依 cursor 比較出與最後成功版本相同；其他 adapter 的 None 也沒有共同的已存證明。
+1. **fingerprint skip**：#1054 合入後，匯出後寫回沒存成（含例外、kept、寫鎖忙等未完成情形）不保留該 fingerprint；因此只有已成功存好／確認無須再存的 fingerprint 才能命中 skip。當本輪後續目標解析也正常且目標未改變、不是新目標，沒有 kept 或其他失敗時，清除失敗；若本輪後續處理失敗或 kept，優先保留／更新失敗，不能只因 collect 時 skip 就清。這個結論是對 #1054 修復的不變式要求，非 `863c98ef` 的現況；實作 #1053 前必須驗證實際合入的 #1054 涵蓋寫鎖忙和全部未存路徑。
+2. **digest 相等 skip**：`_write_one` 的 `md5 == run.last_md5 and not is_new and not moved_here`（`:2124`–`:2131`）證明同一目標的這份 raw 與最後成功 staging 的版本或載入基底相同，清失敗。兩處相同的 digest 分支都標記（含碰撞後重試 `:2159`–`:2162`）。
+3. **collect 已執行但回 None**：不清。store cursor 確實在 outbox swap 之後才寫（`src/agora/store.py:1551`–`:1564`），但 `collect_increment` 可委派一般 `collect`（`src/agora/agents/base.py:224`–`:231`），Claude 的 None 依 `message_count <= launch.before_count`（`src/agora/agents/claude.py:965`–`:973`），agy 和 opencode 也依接續前訊息數（`src/agora/agents/agy.py:333`–`:336`; `src/agora/agents/opencode.py:1643`–`:1646`），不是與 cursor 比較。故 cursor 前進時機不足以證明所有 collect-none 均與上次存成的版本相同。
 
-為不改寫回控制流，`_collect_new` 增加僅供觀測的 transient 原因（fingerprint skip / collect-none / exported），`_write_one` 在原有 digest 相等分支標記 `already_saved`、在 kept／lock skip 分別標記結果；它們不影響現有 tuple、日誌及 retry。`round_child.run_round` 額外回傳固定小型 outcome，父按 outcome 而非 `saved is None` 更新診斷。需區分已取得 `already_saved` 後才清；一旦拋錯或 kept 優先記失敗，不能只憑 collect 階段的結果清掉。保留原 protocol 欄位，新增 outcome 必須正確驗證；損壞答覆沿用原 child failure 行為。最終乾淨收尾刪 pending，自然不再列。
+為不改寫回控制流，`_collect_new` 記錄僅供觀測的 transient 原因（fingerprint skip / collect-none / exported），`_write_one` 在原有 digest 相等分支標記 `already_saved`，在 kept／lock skip 分別標記結果；它們不影響現有 tuple、日誌及 retry。`round_child.run_round` 額外回傳固定小型 outcome，父按完整 outcome 而非單憑 `saved is None` 更新診斷。fingerprint skip 只有本輪後續成功且目標未改變、不是新目標時才清；一旦拋錯、kept 或寫鎖忙優先保留／更新失敗。保留原 protocol 欄位，新增 outcome 必須正確驗證；損壞答覆沿用原 child failure 行為。最終乾淨收尾刪 pending，自然不再列。
+
 固定 `error_kind`：`timeout`（round child communicate timeout；必須用 typed reason 而不是解析訊息），`child_died`（非零、無效／缺欄 payload、啟動子行程失敗），`export_failed`（collect／agent 匯出或讀取階段的例外，無法可靠分辨讀檔與匯出時一律此類），`target_unavailable`（目標／版本不明、碰撞、最後寫鎖逾時而 kept），`write_failed`（staging／其他寫入階段例外，包括 strict Drive 確認例外），`other`（無法可靠歸類）。不輸出 exception、訊息、路徑、內容；上傳問題維持 entries 原機制。為免變動原行為，不依文字推斷 exception 種類，也不將 periodic 的 lock skip 改成錯誤。
 
 ## 4. 契約與測試（每項含會轉紅的改壞方式）
@@ -60,10 +61,10 @@
 - C-1053-5：在 record、exception 與路徑放測試用私人字樣，檢查新增 JSON 與來源錯誤不含其內容；把 err／路徑直印會轉紅。既有 entries 欄位不擴張此單範圍。
 - C-1053-6：同樣的假 agent／Drive 注入成功、失敗、跳過與重試，比對本單前後寫回次數、staging 結果、回傳碼、日誌及 retry；強迫診斷寫／清除失敗也相同。令診斷例外上拋或修改重試會轉紅。
 - C-1053-7：持鎖 agent／child、釋鎖、探鎖錯誤及改名競態；父取鎖後把 fd 傳子行程，再殺父，確認子仍持鎖時 live 為 true、子結束後 false；同時驗證 status 探測不打斷持鎖中的寫回、無主時短暫持鎖可能使 recovery 跳過或 continue 拒絕一次；依 `/proc/locks` 判 false 或錯誤當 false 會轉紅。
-- C-1053-8：連續失敗、成功 staging 清除、fingerprint skip 不清且不增加、digest 相等 skip 清除、collect-none 不清、寫鎖忙不清、上傳失敗不算前段失敗；在目標 kept 後連續 fingerprint skip 驗證 failures 停在 1 且 failing_since 保留；改成使用 `run.failures`、把所有 skip 清除或 digest 相等不清都會轉紅。
+- C-1053-8：以 #1054 合入後為基底：連續失敗、成功 staging 清除、已存版本 fingerprint skip 在本輪其餘步驟成功後清除、digest 相等 skip 清除、collect-none 不清、寫鎖忙不清、上傳失敗不算前段失敗；模擬 kept／例外／寫鎖忙後 fingerprint 必須被清，下一輪重新 collect，失敗紀錄保留直到成功；fingerprint skip 後目標解析失敗不能清。拿掉 #1054 的清 fingerprint、把所有 collect-none 當成功、或不清已證實成功的 skip 都會轉紅。
 - C-1053-9：舊格式、舊版讀新記錄、缺 continue_id 不寫診斷且狀態預設、缺時間 fallback、格式壞／不可讀、消失／改名、硬連結去重與孤兒診斷；把壞檔默認空且 source ok、把孤兒列入或按原內容 id 顯示會轉紅。
 - C-1053-10：capability true、版本遞增、v 仍為 1；大量本機 pending 的測試確認沒有網路及逐筆阻塞等鎖；取消能力或探測改成阻塞會轉紅。30 秒門檻還需在目標系統以代表性規模量測，不能由複雜度保證。
 
 ## 5. 取捨與交付
 
-一個實作 PR：先加觀測模組與分類 protocol，再接 periodic／final／recovery 和 JSON、capability，最後以上契約測試；不改主 spec 與其他指令行為。捨棄覆寫 pending（會換 inode 破鎖）、使用 `continue-state`（安全關鍵，原子寫失敗會影響寫回）、`/proc/locks`（父死子持鎖時可漏列，macOS 不適用）、讀 log 推測（含私人字串且不可靠）、依 entries 排除（舊版與新內容可能並存）。與本單無關：link 前 crash 無可見 pending、只留下的 tmp、舊版接手診斷過期；只列限制，不在本單改寫回。
+#1054 合入並驗證其不變式後，一個實作 PR：先加觀測模組與分類 protocol，再接 periodic／final／recovery 和 JSON、capability，最後以上契約測試；不改主 spec 與其他指令行為。捨棄覆寫 pending（會換 inode 破鎖）、使用 `continue-state`（安全關鍵，原子寫失敗會影響寫回）、`/proc/locks`（父死子持鎖時可漏列，macOS 不適用）、讀 log 推測（含私人字串且不可靠）、依 entries 排除（舊版與新內容可能並存）。與本單無關：link 前 crash 無可見 pending、只留下的 tmp、舊版接手診斷過期；只列限制，不在本單改寫回。
