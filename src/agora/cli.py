@@ -3849,6 +3849,7 @@ def cmd_show(args, paths: store.Paths) -> int:
     timed_out: store.RemoteStop | None = None
     failed_err: store.StoreError | None = None
     state: store.RefreshState | None = None
+    was_local = False
     is_offline = False
     if due or index.header(ulid) is None or store.skipped_before(paths, index, ulid):
         def _on_failed(err: store.StoreError) -> None:
@@ -3858,6 +3859,7 @@ def cmd_show(args, paths: store.Paths) -> int:
         try:
             state = store.refresh_one(paths, index, ulid, deadline=d, on_failed=_on_failed)
             if state == "local":
+                was_local = True
                 state = store.check_pending_for_show(paths, ulid, deadline=d, on_failed=_on_failed)
         except store.RemoteStop as e:
             # C-7: handled centrally below so `none/deadline` and `none/rate_limited` always emit.
@@ -3880,24 +3882,21 @@ def cmd_show(args, paths: store.Paths) -> int:
                 read_reason = "unreadable"
         else:
             if has_sessions:
-                if has_local:
-                    pending_now = store.local_write_pending(paths, ulid) or store.continuing(paths, ulid)
-                    read_reason = "local_write" if pending_now else "gone"
+                if was_local:
+                    read_reason = "local_write" if has_local else (
+                        "gone" if ulid in store.queued_for_trash(paths) else "unfinished"
+                    )
                 else:
-                    trash_queued = ulid in store.queued_for_trash(paths)
-                    pending_now = store.local_write_pending(paths, ulid) or store.continuing(paths, ulid)
-                    read_reason = "gone" if trash_queued else ("unfinished" if pending_now else "gone")
+                    read_reason = "gone"
             else:
                 read_reason = "no_sessions"
 
     if not has_local and timed_out is not None:
         probe_reason = "rate_limited" if isinstance(timed_out, store.RateLimited) else "deadline"
         if isinstance(timed_out, store.RateLimited):
-            remote_exit.emit(timed_out, "show", agora_id)
-        read_source.emit(agora_id, "none", probe_reason)
-        if isinstance(timed_out, store.RateLimited):
             print(f"[agora] 遠端限流中，本機也沒有 {agora_id}", file=sys.stderr)
         timed_out.tag("show", agora_id)
+        timed_out.cli_note = read_source.format_line(agora_id, "none", probe_reason)
         raise timed_out
 
     if not has_local and state in ("failed", "empty"):
@@ -3955,12 +3954,16 @@ def cmd_show(args, paths: store.Paths) -> int:
     if not index.cloud_has(ulid):
         print(f"[agora] {_cloud_lost(agora_id, index)}", file=sys.stderr)
 
+    emitted = False
+
     def done(code: int = 0) -> int:
+        nonlocal emitted
         if timed_out is not None:
             remote_exit.emit(timed_out, "show", agora_id)
             why = "遠端限流中" if isinstance(timed_out, store.RateLimited) else "同步超過期限"
             print(f"[agora] {why}，顯示的是本機的版本", file=sys.stderr)
         read_source.emit(agora_id, read_src, read_reason)
+        emitted = True
         age = store.sync_age(paths)
         if age is None or age > store.BACKGROUND_MAX_AGE_S:
             how = "已在背景啟動同步" if offered else "可在前景跑完整輪：AGORA_SYNC=inline agora search session"
@@ -3973,12 +3976,12 @@ def cmd_show(args, paths: store.Paths) -> int:
                       file=sys.stderr)
         return code
 
-    if args.fingerprint:
-        from agora import fingerprint
-        print(fingerprint.session_fingerprint(paths, _ulid_of(agora_id)))
-        return done()
-    if args.raw:
-        try:
+    try:
+        if args.fingerprint:
+            from agora import fingerprint
+            print(fingerprint.session_fingerprint(paths, _ulid_of(agora_id)))
+            return done()
+        if args.raw:
             _refuse_unreadable_raw(hdr)
             if not h.agora_of(hdr).get("raw"):
                 raise InputError(f"{agora_id} 沒有 raw：merge 出來的 Session 沒有自己的 raw")
@@ -3987,14 +3990,15 @@ def cmd_show(args, paths: store.Paths) -> int:
                       "rb") as f:
                 shutil.copyfileobj(f, sys.stdout.buffer)
             sys.stdout.buffer.flush()
-        except BaseException as e:
+            return done()
+        print(h.dump_document(hdr, _body_for(paths, agora_id)), end="")
+        return done()
+    except BaseException as e:
+        if not emitted:
             if isinstance(e, store.RateLimited):
                 remote_exit.emit(e, "show", agora_id)
             read_source.emit(agora_id, read_src, read_reason)
-            raise
-        return done()
-    print(h.dump_document(hdr, _body_for(paths, agora_id)), end="")
-    return done()
+        raise
 
 
 def cmd_show_remote(args) -> int:
@@ -4818,6 +4822,8 @@ def _main(argv: list[str] | None = None) -> int:
         # C-13 / C-33: the command's remote budget ran out, or Drive is rate limited, where nothing could
         # carry on without it: the first stderr line is the marker, the exit code is `remote_exit`'s
         code = remote_exit.emit(e, _default_deadline_op(args), _default_deadline_id(args))
+        if e.cli_note:
+            print(e.cli_note, file=sys.stderr)
         if isinstance(e, store.RateLimited):
             print(f"[agora] 遠端限流中，沒有完成（{e}）", file=sys.stderr)
         elif args.action == "push":

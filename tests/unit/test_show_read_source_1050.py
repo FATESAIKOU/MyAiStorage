@@ -754,3 +754,103 @@ def test_r1_item6_cli_main_local_exit_codes_match_vectors(monkeypatch, capsys, r
     code = cli.main(["show", "session", AGORA_ID])
     assert code == 0
     assert _marker_lines(capsys.readouterr().err) == [f"agora-read-source {AGORA_ID} source=local reason={reason}"]
+
+
+# --- FIX-1050-r2: items 1, 2, 3 ---
+
+@pytest.mark.parametrize("has_local,expected_src,expected_reason,expected_exit", [
+    (True, "local", "local_write", 0),
+    (False, "none", "unfinished", 1),
+])
+def test_r2_item1_local_race_drive_gone_sessions_exist(
+    monkeypatch, capsys, has_local, expected_src, expected_reason, expected_exit
+):
+    """refresh_one returns 'local', pending immediately becomes False, Drive returns 'gone',
+    sessions/ exists -> local_write (with local) or unfinished (without local)."""
+    paths = store.Paths.from_env()
+    if has_local:
+        _write_local_session(paths, body="local-v1\n")
+    _set_last_sync(paths, 3600)
+    monkeypatch.setattr(store, "offer_background_sync", lambda *a, **k: False)
+    monkeypatch.setattr(store, "refresh_one", lambda *a, **k: "local")
+    monkeypatch.setattr(store, "check_pending_for_show", lambda *a, **k: "gone")
+    monkeypatch.setattr(store, "sessions_root_exists", lambda *a, **k: True)
+    monkeypatch.setattr(store, "local_write_pending", lambda p, u: False)
+    monkeypatch.setattr(store, "continuing", lambda p, u: False)
+    code = cli.main(["show", "session", AGORA_ID])
+    assert code == expected_exit
+    assert _marker_lines(capsys.readouterr().err) == [
+        f"agora-read-source {AGORA_ID} source={expected_src} reason={expected_reason}"
+    ]
+
+
+def test_r2_item2_fingerprint_and_body_failure_emit_marker_once(monkeypatch, capsys):
+    paths = store.Paths.from_env()
+    _write_local_session(paths, body="hello\n")
+    _set_last_sync(paths, 5)  # throttled -> source=local reason=throttled
+
+    # --fingerprint failure
+    monkeypatch.setattr(
+        fingerprint, "session_fingerprint",
+        lambda *a, **k: (_ for _ in ()).throw(store.StoreError("fp boom")),
+    )
+    code = cli.main(["show", "session", AGORA_ID, "--fingerprint"])
+    assert code == 2
+    assert _marker_lines(capsys.readouterr().err) == [
+        f"agora-read-source {AGORA_ID} source=local reason=throttled"
+    ]
+
+    # default body failure
+    monkeypatch.setattr(
+        cli, "_body_for",
+        lambda *a, **k: (_ for _ in ()).throw(store.StoreError("body boom")),
+    )
+    code = cli.main(["show", "session", AGORA_ID])
+    assert code == 2
+    assert _marker_lines(capsys.readouterr().err) == [
+        f"agora-read-source {AGORA_ID} source=local reason=throttled"
+    ]
+
+
+@pytest.mark.parametrize("kind,expected_none_exit", [
+    ("offline", 13),
+    ("unreadable", 2),
+    ("deadline", 11),
+    ("rate_limited", 12),
+])
+@pytest.mark.parametrize("has_local", [True, False])
+def test_r2_item3_probe_sessions_root_failure_matrix(
+    monkeypatch, capsys, kind, expected_none_exit, has_local
+):
+    """Real cmd_show -> refresh_one -> _directed_look -> sessions_root_exists call chain;
+    only Drive._run is replaced so single-item lsjson returns rc=3 (gone) and the root probe fails."""
+    paths = store.Paths.from_env()
+    if has_local:
+        _write_local_session(paths, body="local-v1\n")
+    _set_last_sync(paths, 3600)
+    monkeypatch.setattr(store, "offer_background_sync", lambda *a, **k: False)
+    hold = SimpleNamespace(until=time.time() + 60, retry_after=60)
+
+    def fake_run(self, *cmd, **kw):
+        if cmd[:2] == ("lsjson", f"gdrive:sessions/{ULID}"):
+            raise store.StoreError("directory not found", returncode=3)
+        if cmd[:3] == ("lsjson", "gdrive:", "--dirs-only"):
+            if kind == "offline":
+                raise store.StoreError("dial tcp: lookup www.googleapis.com: no such host", returncode=1)
+            if kind == "unreadable":
+                raise store.StoreError("500 internal error", returncode=1)
+            if kind == "deadline":
+                raise store.DeadlineExceeded("timeout", op="lsjson", budget=5.0, elapsed=6.0)
+            if kind == "rate_limited":
+                raise store.RateLimited(hold)
+        raise AssertionError(f"unexpected Drive._run call: {cmd}")
+
+    monkeypatch.setattr(store.Drive, "_run", fake_run)
+    code = cli.main(["show", "session", AGORA_ID])
+    expected_src = "local" if has_local else "none"
+    expected_exit = 0 if has_local else expected_none_exit
+    assert code == expected_exit
+    lines = _marker_lines(capsys.readouterr().err)
+    assert lines == [f"agora-read-source {AGORA_ID} source={expected_src} reason={kind}"]
+    assert "reason=gone" not in lines[0]
+    assert "reason=no_sessions" not in lines[0]

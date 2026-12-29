@@ -78,6 +78,7 @@ REMOTE_SITES = collections.Counter({
     ("store.py", "_sync_round"): 3, ("store.py", "delete_session"): 2, ("store.py", "_ensure_segmented"): 1,
     ("store.py", "_segments_gone"): 1, ("store.py", "read_raw_readonly"): 1,
     ("store.py", "refresh_one"): 1,                                            # #824 (C-824-5): the download's own re-raise
+    ("store.py", "sessions_root_exists"): 1,                                   # #1050: gone probe re-raise
     ("cache.py", "pull"): 1, ("cache.py", "push"): 2, ("cache.py", "_fresh_drive"): 1,
     ("drain.py", "run"): 1,                                                    # #874: `push --all`'s pure re-raise in front of its error capture
     ("cli.py", "_lost_in_cloud"): 1, ("cli.py", "_strict_lease"): 1,
@@ -86,7 +87,7 @@ REMOTE_SITES = collections.Counter({
     # C1c: ⑦-⑫ and ⑮⑯⑱ become the base (they print or map the kind they got), and the new ones
     ("cli.py", "_presync"): 1, ("cli.py", "_import_into_session"): 1,          # ⑦ ⑧
     ("cli.py", "_delete_sync"): 1, ("cli.py", "cmd_edit"): 1,                  # ⑨ ⑩
-    ("cli.py", "cmd_show"): 1, ("cli.py", "_main"): 1,                         # ⑪ ⑫; #1044: cmd_show 1 (cmd_search catches StoreError)
+    ("cli.py", "cmd_show"): 2, ("cli.py", "_main"): 1,                         # ⑪ ⑫; #1050: cmd_show 2 (refresh_one + gone probe)
     ("lease.py", "held"): 2,                                                   # ⑮ ⑯
     ("session_writeback.py", "check_lineage"): 1,                              # ⑱
     ("cli.py", "_import_one"): 1, ("cli.py", "cmd_import"): 1,                 # new: C-59
@@ -135,7 +136,7 @@ def _handlers() -> list[tuple[str, str, str, bool]]:
 
 def test_c70_the_table_covers_every_handler_and_none_is_missing():
     handlers = _handlers()
-    assert len(handlers) == 53 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())  # #1044: cmd_show 2->1
+    assert len(handlers) == 55 == sum(REMOTE_SITES.values()) + sum(DEADLINE_SITES.values())  # #1050: cmd_show 1->2, sessions_root_exists +1
 
 
 def test_c70_every_converted_site_catches_the_base_and_every_other_site_is_unchanged():
@@ -150,14 +151,14 @@ def test_c70_the_counts_are_29_plus_the_new_pure_ones_and_the_own_handling_ones(
     handlers = _handlers()
     pure = [h for h in handlers if h[2] == "RemoteStop" and h[3]]
     own = [h for h in handlers if h[2] == "RemoteStop" and not h[3]]
-    assert len(pure) == 32, pure                          # the 29 of C1b, `fork_ops`, `migrate._listing`, #824's `refresh_one` and #874's `drain.run`; #835 M-2 took cmd_search's out
+    assert len(pure) == 33, pure                          # #1050: +sessions_root_exists; prior 32
     by_module = collections.Counter(m for m, *_ in pure)
-    assert by_module == {"store.py": 20, "cache.py": 4, "cli.py": 3, "lease.py": 1, "background.py": 1,
+    assert by_module == {"store.py": 21, "cache.py": 4, "cli.py": 3, "lease.py": 1, "background.py": 1,
                          "fork_ops.py": 1, "migrate.py": 1, "drain.py": 1}
     assert sorted((m, f) for m, f, *_ in own) == sorted([
         ("cli.py", "recover_pending"), ("store.py", "_confirm_missing"), ("store.py", "_sync_round"),
         ("store.py", "_upload_batch"), ("cli.py", "_presync"), ("cli.py", "cmd_import"), ("cli.py", "_import_into_session"),
-        ("cli.py", "_import_one"), ("cli.py", "_delete_sync"), ("cli.py", "cmd_edit"), ("cli.py", "cmd_show"),
+        ("cli.py", "_import_one"), ("cli.py", "_delete_sync"), ("cli.py", "cmd_edit"), ("cli.py", "cmd_show"), ("cli.py", "cmd_show"),
         ("cli.py", "cmd_migrate"), ("cli.py", "_main"), ("lease.py", "held"), ("lease.py", "held"),
         ("session_writeback.py", "check_lineage")])
     assert sum(DEADLINE_SITES.values()) == 5
@@ -212,6 +213,7 @@ def test_c70_no_broad_handler_that_reaches_drive_is_left_without_a_stop_in_front
 REVIEWED_BROAD = collections.Counter({
     ("cli.py", "_refuse_unreadable_raw"): 1, ("cli.py", "_last_raw"): 1, ("cli.py", "_collect_new"): 1,
     ("cli.py", "_periodic_write"): 2, ("cli.py", "cmd_show_local_only"): 2, ("cli.py", "_prepare_deadlines"): 1,
+    ("cli.py", "cmd_show"): 1,                                                # #1050: local-only output/read-source emit then re-raise
     ("cli.py", "_load_for_launch"): 1, ("cli.py", "cmd_continue"): 2, ("cli.py", "take_down"): 1,
     ("cli.py", "_claim_rescue_entry"): 2,                                                     # #959: local-only (session_write_lock + folder.rename; no Drive call)
     ("cli.py", "_write_one"): 1, ("cli.py", "_remember_continue_raw"): 1,   # #1011: continue-state file only; no Drive call
@@ -951,6 +953,13 @@ def _(c, stop):
     assert lock is not None                                                  # the upload lock was let go
     lock.close()
     assert ulid in store.outbox_ulids(c.paths)
+
+
+@row("store.sessions_root_exists")
+def _(c, stop):
+    c.mp.setattr(store.Drive, "_run", boom(stop))
+    with raises_that_very_stop(stop):
+        store.sessions_root_exists(c.paths)
 
 
 @row("kept: cache.wait_upload_lock#0 (lock wait) (⑥)", only=("deadline",))

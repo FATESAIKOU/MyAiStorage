@@ -117,6 +117,7 @@ class RemoteStop(StoreError):
     """
     cli_op: str | None = None
     cli_id: str | None = None
+    cli_note: str | None = None
 
     def tag(self, op: str, agora_id: str | None = None) -> "RemoteStop":
         self.cli_op, self.cli_id = op, agora_id

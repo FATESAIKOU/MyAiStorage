@@ -328,7 +328,10 @@ def test_d_show_without_a_local_copy_emits_once_through_main(monkeypatch, run, e
     monkeypatch.setattr(store, "sync", lambda *a, **kw: pytest.fail("show does not run a whole round (#1044)"))
     code, out, err = run("show", "session", ULID)
     assert code == 11 and out == ""
-    assert _machine_lines(err) == [f"agora-deadline show {ID} budget_seconds=3 elapsed_seconds=3"]
+    assert _machine_lines(err) == [
+        f"agora-deadline show {ID} budget_seconds=3 elapsed_seconds=3",
+        f"agora-read-source {ID} source=none reason=deadline",
+    ]
     assert emits == [("show", ID, store.DeadlineExceeded)]
 
 
