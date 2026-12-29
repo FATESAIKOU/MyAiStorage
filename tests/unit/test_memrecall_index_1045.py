@@ -164,7 +164,7 @@ def test_c3_racy_ctime_is_not_cached(tmp_path):
     paths, hdr = _make_agora_env(tmp_path)
     ulid = _ulid(5)
     _write_session_md(paths.mirror, ulid, "fresh body\n")
-    now_t = time.time()
+    now_t = (paths.mirror / ulid / "session.md").stat().st_ctime + fingerprint.FINGERPRINT_RACY_S / 2
     c = fingerprint.RowFingerprints(paths, now=lambda: now_t)
     fp1 = c.get(ulid, hdr)
     c.flush()
