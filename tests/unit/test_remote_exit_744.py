@@ -323,7 +323,9 @@ def test_d_show_remote_deadline_emits_once(monkeypatch, run, emits):
 
 
 def test_d_show_without_a_local_copy_emits_once_through_main(monkeypatch, run, emits):
-    monkeypatch.setattr(store, "sync", lambda *a, **kw: (_ for _ in ()).throw(_expired()))
+    # #1044: plain `show` asks Drive through `refresh_one` (one directed look), not `store.sync`.
+    monkeypatch.setattr(store, "refresh_one", lambda *a, **kw: (_ for _ in ()).throw(_expired()))
+    monkeypatch.setattr(store, "sync", lambda *a, **kw: pytest.fail("show does not run a whole round (#1044)"))
     code, out, err = run("show", "session", ULID)
     assert code == 11 and out == ""
     assert _machine_lines(err) == [f"agora-deadline show {ID} budget_seconds=3 elapsed_seconds=3"]

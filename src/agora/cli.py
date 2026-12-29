@@ -427,25 +427,6 @@ def _emit(saved: tuple[str, bool], *, quiet: bool = False) -> int:
     return 0 if saved[1] else EXIT_IN_OUTBOX
 
 
-def _sync_for(paths: store.Paths, ids: list[str], *, deadline: dl.Deadline | None = None,
-              kick: bool = True) -> store.Index:
-    """A throttled sync, but a full one when any of ids is not known here yet.
-
-    Covers a session another machine just imported, and a deleted cache.
-
-    With a `deadline` (#744 C-7) both syncs share it. A first sync that used all of it does not
-    start the second: when an id is still unknown then, the answer is `DeadlineExceeded` - never
-    "not found", which is for a listing that came back whole.
-    """
-    index = store.sync(paths, throttle=True, **_kw(deadline=deadline, kick=kick))
-    if any(index.header(_ulid_of(i)) is None for i in ids):
-        if deadline is not None and deadline.expired():
-            raise store.DeadlineExceeded(f"遠端期限用完（sync，預算 {deadline.budget():g} 秒）", op="sync",
-                                         budget=deadline.budget(), elapsed=deadline.elapsed())
-        index = store.sync(paths, **_kw(deadline=deadline, kick=kick))
-    return index
-
-
 def _refuse_unreadable_raw(header: dict) -> None:
     """The clear refusal for a session whose raw this version does not read (C.3, 3.15)."""
     try:
@@ -637,9 +618,16 @@ def cmd_search(args, paths: store.Paths) -> int:
     if args.strict and args.no_sync:
         raise InputError("--strict 要連 Drive 確認，不能和 --no-sync 一起用")
     if args.strict:     # #441: Drive 連不上／找不到 sessions/ 要明確失敗（exit 2），不退回本機索引、不走節流
-        index = store.sync(paths, throttle=False, strict=True, strict_missing=True,
-                           keep_listing=args.json,       # #835 M-2: the leases read this round's listing
-                           **_kw(deadline=getattr(args, "deadline", None)))
+        try:
+            index = store.sync(paths, throttle=False, strict=True, strict_missing=True,
+                               keep_listing=args.json,       # #835 M-2: the leases read this round's listing
+                               **_kw(deadline=getattr(args, "deadline", None)))
+        except store.RateLimited:
+            raise
+        except store.StoreError as e:
+            if store.classify(e) not in ("offline", "rate-limited"):
+                store.offer_background_sync(paths)
+            raise
     else:
         index = store.Index(paths) if args.no_sync else store.sync_or_defer(paths)
     if args.no_sync:    # #611 PR-3 / C-4: only this path; other commands never read the threshold
@@ -3851,42 +3839,60 @@ def _edit_in_editor(old: dict) -> dict:
 
 def cmd_show(args, paths: store.Paths) -> int:
     agora_id = _the_id(args)
+    ulid = _ulid_of(agora_id)
     d = getattr(args, "deadline", None)        # `_main` built it before the recovery (C-21); None for --no-sync
+    index = store.Index(paths)
+    store.index_pending(paths, index, store.warn)
+    due = store.sync_due(paths)
     timed_out: store.RemoteStop | None = None
-    try:
-        index = _sync_for(paths, [agora_id], deadline=d, kick=False if d is not None else True)
-    except store.RemoteStop as e:
-        # C-7: the budget is gone (or Drive is rate limited). The local copy, if there is one, is the
-        # answer (and says so); without one this is exit 11 or 12 - never "not found", which needs a
-        # listing that came back whole.
-        index = store.Index(paths)
-        if index.header(_ulid_of(agora_id)) is None:
-            e.tag("show", agora_id)
-            raise
-        timed_out = e
-    if index.header(_ulid_of(agora_id)) is None and index.offline_error is not None:
-        # The sync fell back to the local index: that is not a listing, so not "找不到" (exit 1).
-        err = index.offline_error
-        if store.classify(err) == "rate-limited":       # C-34 v2: not 13, not 1
+    failed_err: store.StoreError | None = None
+    state: store.RefreshState | None = None
+    is_offline = False
+    if due or index.header(ulid) is None or store.skipped_before(paths, index, ulid):
+        def _on_failed(err: store.StoreError) -> None:
+            nonlocal failed_err
+            failed_err = err
+
+        try:
+            state = store.refresh_one(paths, index, ulid, deadline=d, on_failed=_on_failed)
+        except store.RemoteStop as e:
+            # C-7: the budget is gone (or Drive is rate limited). The local copy, if there is one, is the
+            # answer (and says so); without one this is exit 11 or 12 - never "not found".
+            if index.header(ulid) is None:
+                if isinstance(e, store.RateLimited):
+                    print(f"[agora] 遠端限流中，本機也沒有 {agora_id}", file=sys.stderr)
+                e.tag("show", agora_id)
+                raise
+            timed_out = e
+    has_local = index.header(ulid) is not None
+    if not has_local and state in ("failed", "empty"):
+        err = failed_err or store.StoreError(f"讀不到 {agora_id} 在雲端的狀態")
+        kind = store.classify(err)
+        if kind == "rate-limited":
             code = remote_exit.emit(err, "show", agora_id)
             print(f"[agora] 遠端限流中，本機也沒有 {agora_id}", file=sys.stderr)
             return code
-        if store.classify(err) == "offline":
+        if kind == "offline":
             print(f"agora-remote-offline {agora_id} rc={err.returncode if err.returncode is not None else -1}",
                   file=sys.stderr)
             print(f"[agora] 連不上 Drive，本機也沒有 {agora_id}", file=sys.stderr)
             return EXIT_REMOTE_OFFLINE
         raise store.StoreError(f"讀不到 Drive 的列表，本機也沒有 {agora_id}：{err}")
-    ulid = _ulid_of(agora_id)
-    if timed_out is None and index.offline_error is None and store.skipped_before(paths, index, ulid):
-        try:
-            result = store.refresh_one(paths, index, ulid, deadline=d)
-            if result in ("failed", "unfinished", "gone", "orphans", "empty"):
-                print(f"[agora] {ulid} 讀不到，先跳過（這次沒拿到新版）", file=sys.stderr)
-        except store.RemoteStop as e:
-            timed_out = e
+    if state == "unfinished":
+        print(f"[agora] {ulid} 還沒寫完（raw 不在或 md5 不符），下次再試", file=sys.stderr)
+    elif has_local and state == "failed":
+        if failed_err is not None and store.classify(failed_err) == "offline":
+            is_offline = True
+            print("[agora] 連不上 Drive，顯示的是本機的版本", file=sys.stderr)
+        else:
+            print(f"[agora] {ulid} 讀不到，先跳過（這次沒拿到新版）", file=sys.stderr)
+    elif has_local and state == "empty":
+        print(f"[agora] {ulid} 讀不到，先跳過（這次沒拿到新版）", file=sys.stderr)
+    offered = False
+    if due and not is_offline and timed_out is None and not getattr(args, "no_sync", False):
+        offered = store.offer_background_sync(paths)
     hdr = _header_for(index, agora_id)
-    if not index.cloud_has(_ulid_of(agora_id)):
+    if not index.cloud_has(ulid):
         print(f"[agora] {_cloud_lost(agora_id, index)}", file=sys.stderr)
 
     def done(code: int = 0) -> int:
@@ -3894,6 +3900,13 @@ def cmd_show(args, paths: store.Paths) -> int:
             remote_exit.emit(timed_out, "show", agora_id)
             why = "遠端限流中" if isinstance(timed_out, store.RateLimited) else "同步超過期限"
             print(f"[agora] {why}，顯示的是本機的版本", file=sys.stderr)
+        age = store.sync_age(paths)
+        if age is None or age > store.BACKGROUND_MAX_AGE_S:
+            how = "已在背景啟動同步" if offered else "可在前景跑完整輪：AGORA_SYNC=inline agora search session"
+            if age is None:
+                print(f"[agora] 從未完成過一輪完整同步，結果可能落後；{how}", file=sys.stderr)
+            else:
+                print(f"[agora] 上次完整同步在 {int(age // 60)} 分鐘前，結果可能落後；{how}", file=sys.stderr)
         return code
 
     if args.fingerprint:

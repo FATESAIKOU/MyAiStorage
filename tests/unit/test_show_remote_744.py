@@ -52,7 +52,7 @@ def test_c8_never_touches_sync_kick_recover_or_folder_id(world, env, monkeypatch
     def boom(name):
         return lambda *a, **k: pytest.fail(f"{name} must not run")
 
-    for obj, name in ((store, "sync"), (store, "kick_uploader"), (cli, "recover_pending"), (cli, "_sync_for"),
+    for obj, name in ((store, "sync"), (store, "kick_uploader"), (cli, "recover_pending"), (store, "refresh_one"),
                       (store, "take_notices"), (store, "outbox_count")):
         monkeypatch.setattr(obj, name, boom(name))
     code, out, err = run("show", "session", _id(ulid), "--remote")

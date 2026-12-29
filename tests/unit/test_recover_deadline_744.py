@@ -204,15 +204,17 @@ def test_c21_5_recovery_and_sync_share_the_same_deadline_object(world, env, monk
         t[0] += 3                                          # the recovery used 3 s
         return real_recover(p, **kw)
 
-    real_sync = cli._sync_for
+    real_sync = store.refresh_one
 
-    def sync_for(p, ids, **kw):
+    def refresh_one(p, idx, u, **kw):
         seen["sync"] = kw.get("deadline")
         seen["left"] = kw["deadline"].remaining()
-        return real_sync(p, ids, **kw)
+        return real_sync(p, idx, u, **kw)
 
     monkeypatch.setattr(cli, "recover_pending", recover)
-    monkeypatch.setattr(cli, "_sync_for", sync_for)
+    monkeypatch.setattr(store, "refresh_one", refresh_one)
+    # force refresh_one to run even if sync is fresh
+    (store.Paths.from_env().state / "last-sync").unlink(missing_ok=True)
     code, out, err = run("show", "session", _id(ulid))
     assert code == 0 and seen["recover"] is d and seen["sync"] is d and seen["left"] == 7
 

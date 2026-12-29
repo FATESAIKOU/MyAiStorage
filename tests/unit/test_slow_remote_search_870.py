@@ -239,7 +239,7 @@ def test_c870_6_the_child_holds_inflight_while_it_lists_and_a_search_meanwhile_s
     with inflight.hold(paths_().state) as got:
         assert got == "busy", "a detached round holds the state directory for as long as it lists"
     attempt = paths_().state / "bg-sync-attempt"
-    old = time.time() - store.BG_SYNC_RETRY_S - 5
+    old = time.time() - store.background_sync_interval_seconds() - 5   # #1044: max(BG_SYNC_RETRY_S, 節流秒數)
     os.utime(attempt, (old, old))
     code, out, err = search(run)
     assert code == 0 and BUSY_LINE in err.splitlines() and BG_WORDS not in err
@@ -247,7 +247,7 @@ def test_c870_6_the_child_holds_inflight_while_it_lists_and_a_search_meanwhile_s
     finish(children)
 
 
-# ---- C-870-7: one attempt per BG_SYNC_RETRY_S -------------------------------------------------------------------
+# ---- C-870-7: one attempt per max(BG_SYNC_RETRY_S, the throttle) -----------------------------------------------
 
 def test_c870_7_a_second_due_search_inside_the_retry_window_starts_no_second_child(due, env, monkeypatch, run, children):
     have, new = due
@@ -259,7 +259,7 @@ def test_c870_7_a_second_due_search_inside_the_retry_window_starts_no_second_chi
     assert code == 0 and BG_WORDS not in err and BUSY_LINE not in err
     assert len(children) == 1, "inside the retry window: no second child, and no second line"
     attempt = paths_().state / "bg-sync-attempt"
-    old = time.time() - store.BG_SYNC_RETRY_S - 5
+    old = time.time() - store.background_sync_interval_seconds() - 5   # #1044: the retry window is the throttle here
     os.utime(attempt, (old, old))
     code, out, err = search(run)
     assert code == 0 and BG_WORDS in err and len(children) == 2, "past the window it tries again"
@@ -295,22 +295,28 @@ def test_c870_9_a_deadline_that_runs_out_in_the_listing_moves_nothing_and_the_ne
     assert machine_state(p) == before, "no half file in the mirror, the index or the state directory"
     attempt = p.state / "bg-sync-attempt"
     attempt.touch()
-    old = time.time() - store.BG_SYNC_RETRY_S - 5
+    old = time.time() - store.background_sync_interval_seconds() - 5   # #1044: max(BG_SYNC_RETRY_S, 節流秒數)
     os.utime(attempt, (old, old))
     code, out, err = search(run)
     assert code == 0 and BG_WORDS in err and len(spawned) == 1
 
 
-# ---- C-870-10: other commands stay as they were --------------------------------------------------------------------
+# ---- C-870-10: other read commands: `--strict` starts no child, a due `show` starts exactly one (#1044) ---------
 
-def test_c870_10_strict_and_show_never_start_a_child(due, run, spawned):
+def test_c870_10_strict_starts_no_child_and_a_due_show_starts_exactly_one(due, run, spawned):
     have, new = due
     code, out, err = search(run, "--strict")
-    assert code == 0 and new in ids(out)
-    stamp(600)
+    assert code == 0 and new in ids(out) and spawned == []
+    stamp(4000)                     # due, and old enough for `show` to say the round is in the background
+    paths = paths_()
+    attempted = paths.state / "bg-sync-attempt"
+    attempted.unlink(missing_ok=True)
     code, out, err = run("show", "session", f"agora:{have[0]}")
     assert code == 0
-    assert spawned == [] and BG_WORDS not in err
+    assert len(spawned) == 1, "a due `show` offers the whole round to one background child (#1044 C-5)"
+    assert spawned[0] == paths, "the child is handed this machine's paths: it is the background sync's own entry"
+    assert [l for l in err.splitlines() if BG_WORDS in l] == [], "the #870 line belongs to plain `search`"
+    assert "已在背景啟動同步" in err, "the stale warning says the round was handed over"
 
 
 # ---- C-870-11: the limit is a constant --------------------------------------------------------------------------

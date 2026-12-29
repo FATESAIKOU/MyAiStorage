@@ -175,7 +175,7 @@ def test_c985_7_child_loses_lock_then_retry_after_window(world, spawned, env, ca
     store.sync_or_defer(paths, messages.append)
     assert len(spawned) == 1
     attempt = paths.state / 'bg-sync-attempt'
-    old = time.time() - store.BG_SYNC_RETRY_S - 1
+    old = time.time() - store.background_sync_interval_seconds() - 1     # #1044: max(BG_SYNC_RETRY_S, the throttle)
     os.utime(attempt, (old, old))
     store.sync_or_defer(paths, messages.append)
     assert len(spawned) == 2
@@ -326,7 +326,12 @@ def test_c985_8_overlapping_strict_timeouts_then_background(world, children, mon
             fds.append(fd)
             child_env = dict(os.environ)
             child_env.update(FAKE_RCLONE_DELAY_MATCH='-R', FAKE_RCLONE_DELAY_SECONDS='600',
-                             FAKE_RCLONE_READY_FIFO=str(fifo), AGORA_REMOTE_DEADLINE_SECONDS='20')
+                             FAKE_RCLONE_READY_FIFO=str(fifo), AGORA_REMOTE_DEADLINE_SECONDS='20',
+                             # #1044: a `--strict` round that stops offers the whole round to a background
+                             # child of its own; this test counts the parent's children only, so keep the
+                             # two strict guests from starting theirs (the offer itself is
+                             # test_show_targeted_1044.test_c5_search_strict_offers_background_sync_on_stop).
+                             AGORA_SYNC='inline')
             proc = subprocess.Popen([sys.executable, '-m', 'agora.cli', 'search', 'session', '--strict'],
                                     env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             processes.append(proc)
@@ -356,7 +361,7 @@ def test_c985_8_overlapping_strict_timeouts_then_background(world, children, mon
 
 
 @pytest.mark.parametrize('command', ['strict', 'show', 'show-no-sync', 'delete', 'edit', 'push', 'push-all', 'pull', 'search-no-sync', 'show-local'])
-def test_c985_10_other_commands_ignore_records(world, background, monkeypatch, run, env, tmp_path, command):
+def test_c985_10_other_commands_ignore_records(world, background, monkeypatch, run, env, tmp_path, command, spawned):
     import shutil
 
     ulid = world(1, local=True)[0]
@@ -391,7 +396,12 @@ def test_c985_10_other_commands_ignore_records(world, background, monkeypatch, r
             record.write_bytes((paths.state / 'last-sync').read_bytes())
         answers.append(run(*commands[command]))
         assert record.exists() is has_record
-        assert not (paths.state / 'bg-sync-attempt').exists()
+        if command == 'show':
+            # #1044 D-1044-1: a due `show` hands the whole round to the background child (and only `show`
+            # here); it still never reads or writes the stale-attempt record.
+            assert (paths.state / 'bg-sync-attempt').exists() and len(spawned) == len(answers)
+        else:
+            assert not (paths.state / 'bg-sync-attempt').exists() and not spawned
     assert answers[0][0] == 0, (command, answers[0])
     assert answers[0] == answers[1]
 
@@ -483,7 +493,7 @@ def test_c985_5_inline_offline_and_repeated_child_failure_warn(world, spawned, m
     for _ in range(2):
         attempt = paths.state / 'bg-sync-attempt'
         if attempt.exists():
-            old = time.time() - store.BG_SYNC_RETRY_S - 1
+            old = time.time() - store.background_sync_interval_seconds() - 1     # #1044: max(BG_SYNC_RETRY_S, the throttle)
             os.utime(attempt, (old, old))
         code, _, err = search(run)
         assert code == 0 and '還沒完成' in err
