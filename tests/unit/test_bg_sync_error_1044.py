@@ -72,6 +72,23 @@ def test_c7_a_round_that_raised_records_its_class(remote, monkeypatch, make, kin
     assert LINE.match(text) and text.startswith(f"{kind} "), text
 
 
+def test_c7_a_rate_limited_listing_reaches_the_child_as_RateLimited(remote, tmp_path, monkeypatch):
+    """A5 (rev2 L-A): the real path, not a patched `store.sync`. The child carries a deadline, so
+    `store.sync` lets the rate limit through instead of folding it into `offline_error`; the class
+    name is what the record says."""
+    publish(other_machine(tmp_path), 2)                  # due: the listing really is asked for
+    hold = backoff.Hold(next_retry_at=store.now() + 60, retry_after=60, consecutive=1, scope="ab12cd34")
+
+    def limited(self, *a, **kw):
+        raise store.RateLimited(hold)
+    monkeypatch.setattr(store.Drive, "list_sessions", limited)      # the Drive listing itself, not store.sync
+    paths = store.Paths.from_env()
+    assert sync_child.main(["--background"]) == 2
+    text = record_file(paths).read_text(encoding="utf-8").strip()
+    assert LINE.match(text) and text.startswith("RateLimited "), text
+    assert not (paths.state / "last-sync").exists(), "a round stopped by a rate limit did not sync"
+
+
 def test_c7_a_round_that_is_not_due_records_nothing(remote, tmp_path, capsys):
     """A fresh `last-sync` means the child skipped its round: that is not a failure."""
     publish(other_machine(tmp_path), 2)
