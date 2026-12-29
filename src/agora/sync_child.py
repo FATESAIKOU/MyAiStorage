@@ -46,25 +46,25 @@ def main(argv: list[str] | None = None) -> int:
         _line(msg)
 
     stamp = _stamp(paths)
-    due = store.sync_due(paths)     # #1044 C-7: a round that is not due was skipped, not failed
     category: str | None = None
 
     def record() -> None:
-        """#1044 C-7: say why this round did not finish - only when it really did not."""
-        if background and due and category is not None and _stamp(paths) == stamp:
+        """#1044 C-7: say why this round did not finish - only when it really did not.
+
+        The stamp is the whole test: a round that is not due returns before saying anything (so
+        there is no category), and a round that finished moved `last-sync`. A rate limit never
+        reaches this: `--background` always carries a deadline, so `store.sync` raises it and the
+        class name comes from the exception.
+        """
+        if background and category is not None and _stamp(paths) == stamp:
             store.note_bg_sync_error(paths, category)
 
     try:
         with store.terminal_may_be_gone():
             index = store.sync(paths, throttle=True, warn=warn,
                                deadline=Deadline(BACKGROUND_SYNC_DEADLINE_S) if background else None)
-            err = index.offline_error
-            if isinstance(err, store.RateLimited):      # C-34 v2: a rate limit falls back too
-                offline, category = True, "RateLimited"
-            elif err is not None or offline:            # a listing that failed, or the note it said
-                offline, category = True, "offline"
-            elif busy:                                  # somebody else was listing: nothing ran
-                category = "busy"
+            offline = offline or index.offline_error is not None   # C-34 v2: a rate limit falls back too
+            category = "offline" if offline else "busy" if busy else None
     except KeyboardInterrupt:
         return 130
     except Exception as e:

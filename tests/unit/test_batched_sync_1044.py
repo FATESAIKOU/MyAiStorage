@@ -123,3 +123,37 @@ def test_c6_nine_changes_still_go_in_one_call(drive, monkeypatch):
     store.sync(paths, kick=False)
     assert len(copy_calls(drive, mark)) == 1, "nine names are one call, never a batch per name"
     assert sorted(names_sent(drive, sent)) == sorted(f"{u}/session.md" for u in ulids)
+
+
+# ---- R1 (PM ruling): a general error in a later batch hands the rest to the per-file path --------
+
+def test_c6_a_general_error_in_a_later_batch_keeps_the_first_and_fetches_the_rest_one_by_one(drive, monkeypatch):
+    """A non-RemoteStop failure stops the batching; the round then fetches what is left one file at a
+    time - every session reaches the index and `last-sync` advances (the same end as the old single
+    call failing, so a cut round still resumes)."""
+    paths = store.Paths.from_env()
+    ulids = [session_on_drive(paths, f"一般錯誤 {i}") for i in range(12)]
+    monkeypatch.setattr(store, "BULK_BATCH_SIZE", 10)        # two batches: 10 + 2
+    real = store.Drive.download_many
+    batches = []
+
+    def spy(self, need, mirror, md5s):
+        batches.append(list(need))
+        if len(batches) == 2:
+            raise store.StoreError("backend error", returncode=1)
+        real(self, need, mirror, md5s)
+    monkeypatch.setattr(store.Drive, "download_many", spy)
+
+    said = []
+    mark = len(calls(drive))
+    store.sync(paths, kick=False, warn=said.append)
+
+    assert len(batches) == 2, "the third batch is never tried: the batching stops here"
+    assert batches[0] == sorted(ulids)[-10:][::-1] and batches[1] == sorted(ulids)[:2][::-1]
+    assert [s for s in said if "批次下載失敗，改成逐一下載" in s], said
+    assert all(mirror_file(paths, u).is_file() for u in ulids), "the rest came one by one"
+    singles = [c for c in calls(drive)[mark:] if "copyto" in c]
+    assert sorted(c[c.index("copyto") + 1] for c in singles) == \
+        sorted(f"gdrive:sessions/{u}/session.md" for u in sorted(ulids)[:2]), singles
+    assert set(store.Index(paths).known()) == set(ulids), "every one of them is in the index"
+    assert (paths.state / "last-sync").exists(), "the round finished"

@@ -5628,7 +5628,7 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
                 # batches published is in the mirror and the loop below indexes it, and the stop
                 # goes up unchanged (C-5 (2)).
                 left = sorted(need, reverse=True)         # ULID 反向：新的在前
-                while left and out_of_budget is None:
+                while left:
                     batch = _bulk_batch_size(drive.deadline, len(left))
                     drive.download_many(left[:batch], paths.mirror,
                                         {u: md5s[u] for u in left[:batch]})

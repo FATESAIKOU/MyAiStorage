@@ -20,7 +20,7 @@
 | `background.py` | 143 | 背景上傳器 |
 | `cache.py` | 455 | 預覽、快取 |
 | `tui.py` | 2281 | 互動介面 |
-| `sync_child.py`（#491，設計中；#870 加 `--background`） | 約 70 | 互動介面背景同步的子行程本體（`python -m agora.sync_child`）；#870 起也供一般 `search` 到期時分離起它做背景同步（自帶期限，持 `inflight`）；#985（已實作）：索引過舊且之後的同步還沒完成時，一般 `search` 也起它（子行程不變）；公開環境變數只有 `AGORA_SYNC=inline`（背景期限 900 s 與「太舊」門檻 3600 s 都是常數） |
+| `sync_child.py`（#491，設計中；#870 加 `--background`） | 約 70 | 互動介面背景同步的子行程本體（`python -m agora.sync_child`）；#870 起也供一般 `search` 到期時分離起它做背景同步（自帶期限，持 `inflight`）；#985（已實作）：索引過舊且之後的同步還沒完成時，一般 `search` 也起它（子行程不變）；公開環境變數只有 `AGORA_SYNC=inline`（背景期限 900 s 與「太舊」門檻 3600 s 都是常數）；（#1044 PR-2，D-1044-2）它也是 `<state>/bg-sync-error` 的唯一寫入者：`--background` 而這一輪結束時 `last-sync` 沒前進就寫一行 `<類別> <UTC>`（`store.note_bg_sync_error`；類別為 `offline`／`busy`／`DeadlineExceeded`／`RateLimited`／其他例外的類別名，不含 id、路徑與 rclone 原文），`store._sync_round` 完整跑完處刪除；`offline` 與 `busy` 由 `store.OFFLINE_NOTE`／`store.BUSY_NOTE` 的文字前緣認出 |
 | `tui_sync.py`（#491，設計中） | 約 150 | 背景同步子行程的起、讀與結果解讀（`BackgroundSync`、`SyncOutcome`、`parse_outcome`）；不 import Textual |
 | `migrate.py` | 495 | 舊格式盤點與遷移 |
 | `orphan_guard.py` | 298 | agora 被 `kill -9` 時不讓 agent 變成孤兒 |

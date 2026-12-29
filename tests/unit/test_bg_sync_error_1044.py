@@ -215,3 +215,26 @@ def test_c4_show_stale_warning_is_unchanged_without_a_record(world, monkeypatch,
     assert code == 0
     lines = [l for l in err.splitlines() if l.startswith(SHOW_STALE)]
     assert lines == [SHOW_STALE + "已在背景啟動同步"], lines
+
+
+def test_c4_search_stays_silent_where_its_condition_does_not_hold(world, run):
+    """A1: `search` keeps #985's condition (older than 3600 s **and** the last attempt did not
+    finish), so it says nothing on an age alone or on a machine that never finished a round - and
+    `bg-sync-error` never leaks into a line `search` did not say. This pins the output; it cannot
+    tell which of the two conditions is written first (see the report: the marker needs a
+    `last-sync`, and without it the round runs in the foreground and the age resets)."""
+    world(1, local=True)
+    paths = paths_()
+    _write_record(paths)                       # a background round left a reason behind
+
+    store.write_atomic(paths.state / "last-sync", str(store.now() - 7200))
+    code, out, err = search(run)              # no `stale-attempt`: the last attempt is not unfinished
+    assert code == 0
+    assert not [l for l in err.splitlines() if "之後的同步還沒完成" in l], "not search's line to say"
+    assert "上次背景同步沒完成" not in err
+
+    (paths.state / "last-sync").unlink()      # never synced: search stays silent too
+    code, out, err = search(run)
+    assert code == 0
+    assert not [l for l in err.splitlines() if "之後的同步還沒完成" in l]
+    assert "上次背景同步沒完成" not in err
