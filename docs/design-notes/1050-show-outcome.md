@@ -107,7 +107,7 @@ agora-read-source agora:<ULID> source=<cloud|local|none> reason=<reason>
 | **新 sidecar ＋ 舊 agora（`5449556a`）** | `capabilities` 沒有 `show_read_source_line: true`，sidecar 自動走舊字句相容路徑 | 無新標記、無 `#1048` 句尾 | **安全** |
 | **新 sidecar ＋ 新 agora（含 #1050）** | `capabilities.cli.show_read_source_line == true`，只讀 `agora-read-source`，不再比對中文句子 | 同左 | **目標狀態** |
 
-**Mac 換版順序**：**先換 sidecar、再換 agora，退回相反**（先退 agora、再退 sidecar）。
+**Mac 換版順序**：**先換 sidecar、再換 agora，退回相反；相容表顯示 agora 含 #1050 時兩種順序都安全**。
 
 ## 6. `search` 不加標記的說明
 
