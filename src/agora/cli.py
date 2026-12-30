@@ -2121,9 +2121,13 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         # be kept somewhere alive (design「最後一次」P2).
         raw = _last_raw(paths, run)
         if raw is None:
-            return None, run.target, note
-        exported = Exported(session_id=record["agent_session_id"],
-                            raw=raw, title=record.get("title"))
+            run.fingerprint = None
+            exported = _collect_new(run, agent)
+            if exported is None:
+                return None, run.target, note
+        else:
+            exported = Exported(session_id=record["agent_session_id"],
+                                raw=raw, title=record.get("title"))
     md5 = exported.raw_digest()
     # Same bytes, same place, and the target did not just move: the stage is skipped.
     # A move always writes - the adopted session may hold an older copy than the last
