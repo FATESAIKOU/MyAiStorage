@@ -300,7 +300,7 @@ def test_c43_a_state_directory_that_is_not_there_is_not_made(capsys, paths):
     data = json.loads(out)
     assert code == 0 and data["entries"] == []
     assert data["sources"] == {"outbox": "ok", "publish_results": "missing", "rate_state": "missing",
-                               "outbox_errors": "missing", "lock_probe": "ok"}
+                               "outbox_errors": "missing", "lock_probe": "ok", "pending": "ok"}
     assert not paths.state.exists() and not paths.cache.exists()
 
 
@@ -1247,7 +1247,7 @@ def test_d_c_a_bad_variable_is_null_in_config_and_never_a_warning_or_a_failure(p
 
 def scan_outbox_status(source: str) -> list[str]:
     """C-52: what `outbox_status` may and may not do with the back-off record and files; returns the violations."""
-    allowed_agora = {"background", "backoff", "deadline", "lease", "outbox_errors", "publish_results", "store", "exit_codes"}
+    allowed_agora = {"background", "backoff", "deadline", "lease", "outbox_errors", "publish_results", "store", "exit_codes", "pending_observations"}
     allowed_std = {"__future__", "calendar", "datetime", "json", "math", "os", "re", "sys", "time", "pathlib", "typing", "agora"}
     allowed_store = {"outbox_folders", "outbox_since", "Paths", "now", "backoff_for"}
     bad: list[str] = []
@@ -1275,6 +1275,8 @@ def scan_outbox_status(source: str) -> list[str]:
         elif isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Name) and node.value.id == "json" and node.attr != "dumps":
                 bad.append(f"json.{node.attr}")
+            if isinstance(node.value, ast.Name) and node.value.id == "pending_observations" and node.attr != "snapshot":
+                bad.append(f"pending_observations.{node.attr}")
             if isinstance(node.value, ast.Name) and node.value.id == "store" and node.attr not in allowed_store:
                 bad.append(f"store.{node.attr}")
             if node.attr in ("load", "loads", "JSONDecoder", "read_text", "read_bytes", "write_text", "write_bytes"):
@@ -1302,6 +1304,7 @@ def test_c52_the_source_never_names_or_parses_the_state_file_and_the_scan_catche
         "read_text parse": "import json\njson.loads(p.read_text())",
         "getattr smuggling": "import os\ngetattr(os, 'rename')",
         "another module": "from agora import migrate",
+        "pending write": "from agora import pending_observations\npending_observations.failure(p, ident, kind)",
         "store.Drive": "from agora import store\nstore.Drive",
         "importlib": "import importlib\nimportlib.import_module('agora.backoff')",
         "JSONDecoder": "import json\njson.JSONDecoder()",

@@ -35,7 +35,7 @@ import signal
 import sys
 from pathlib import Path
 
-from agora import cli, private_tmp, store
+from agora import cli, pending_observations, private_tmp, store
 from agora.continue_shell import decode_fingerprint, state_of
 
 
@@ -62,11 +62,14 @@ def run_round(run, agent) -> dict:
                                               check_drive=False)
     except Exception as e:                            # what the shell caught before
         run.fingerprint = None
+        if run.observation_result != "clear":
+            run.observation_result = run.observation_phase
         err = str(e) or type(e).__name__              # (it counted, never raised on)
         # SystemExit/KeyboardInterrupt are NOT caught (review #3): they take the
         # child down, and the shell reads that dead process as a failed round -
         # the same range the in-process round has always used.
-    return {"err": err,
+    return {"observation": pending_observations.result(run),
+            "err": err,
             "saved": list(saved) if saved else None,
             "target": target,
             "last_md5": run.last_md5,

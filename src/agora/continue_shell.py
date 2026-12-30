@@ -58,6 +58,10 @@ class RoundChildDead(Exception):
     nothing applied, the next round looks again (design impl-mem-subproc)."""
 
 
+class RoundChildTimeout(RoundChildDead):
+    pass
+
+
 def _round_child(paths: store.Paths, run: "_Run", agent: Agent, lock_fd: int | None = None):
     """Run one write-back round in a fresh interpreter and return its payload.
 
@@ -88,7 +92,7 @@ def _round_child(paths: store.Paths, run: "_Run", agent: Agent, lock_fd: int | N
                                          timeout=_round_timeout())
         except subprocess.TimeoutExpired:
             _reap_group(proc)
-            raise RoundChildDead("子行程異常結束（逾時）")
+            raise RoundChildTimeout("子行程異常結束（逾時）")
     if proc.returncode != 0:
         raise RoundChildDead(f"子行程異常結束（rc={proc.returncode}）")
     try:

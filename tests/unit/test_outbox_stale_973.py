@@ -83,7 +83,7 @@ def test_c973_4_outbox_status_json_stale_and_stderr_unchanged(tmp_path, capsys, 
     assert rc == 0
     data = json.loads(out)
     assert data["v"] == 1
-    assert list(data.keys())[-1] == "stale"
+    assert list(data.keys())[-2:] == ["stale", "pending"]
     assert data["stale"] is None
     err_lines = err.splitlines()
     assert len(err_lines) == 1
