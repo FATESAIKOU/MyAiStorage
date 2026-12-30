@@ -28,7 +28,7 @@
 
 - 一筆是 `pending/*.json` 中一個有效的持久 record，以目前檔名的 ULID 輸出 `agora:<ULID>`（移名後為新名稱，內容 `agora_id` 可是舊值）。依 id ASCII 遞增。移名透過先 link 再 unlink（`src/agora/cli.py:1575`），掃到同一 device/inode 的兩個名稱時只列一筆，以仍存在的字典序最小名稱為準；輸出前重查名稱是否仍指向該 inode，消失或替換則略過，下一輪重讀。
 - 所有有效記錄都列，包括正常運行、從未失敗、之前一版已在 entries 的工作；entries 是已 staging 的版本，pending 是尚未收尾的工作，兩者不互斥，不能用 id 去重。成功定期寫回不刪 pending；最終成功收尾／成功補存後才消失。正常關閉時檔案已刪再釋鎖，所以不會由正常次序產生持久 `live:false`；快照跨越刪除／釋鎖或異常則可能短暫看見，呼叫者應按時間門檻判斷。
-- `id` 為非 null、嚴格 ULID 格式字串；`live` 為 boolean 或 null。`since` 為有效 `started_at` 的 UTC `YYYY-MM-DDTHH:MM:SSZ` 字串；舊檔缺失或時間無效時用 pending 檔 mtime 轉 UTC，無法轉換為 null。這是開始時間的近似替代，並非失敗時間。`failing_since` 同格式或 null；`failures` 非負整數，是這段連續未解決期間實際寫回嘗試失敗的次數，skip 不加；不代表經過幾個定期間隔。`error_kind` 固定代號或 null。未記到失敗或舊檔：null、0、null；這表示未知／未觀測，不證明沒有失敗。時間受本機時鐘調整影響。
+- `id` 為非 null、嚴格 ULID 格式字串；`live` 為 boolean 或 null。`since` 為有效 `started_at` 的 UTC `YYYY-MM-DDTHH:MM:SSZ` 字串；舊檔缺失或時間無效時用 pending 檔 mtime 轉 UTC，無法轉換為 null。這是開始時間的近似替代，並非失敗時間。`failing_since` 同格式或 null；`failures` 非負整數，是自上次正常完成的寫回嘗試以來實際失敗的次數，skip 不加；不代表經過幾個定期間隔。正常完成包括符合第 3 節條件的 collect-none 與 fingerprint skip，不保證對話內容已儲存。`error_kind` 固定代號或 null。未記到失敗或舊檔：null、0、null；這表示未知／未觀測，不證明沒有失敗。時間受本機時鐘調整影響。
 - `sources.pending` 為 `ok` 或 `unreadable`。目錄不存在視為空且 `ok`；無法列目錄、任何候選檔無法讀／JSON 壞／必要 id 或紀錄型別無效／診斷檔壞或不可讀，回 `unreadable`；有效筆仍可列，不輸出錯誤原文，不隔離、不修復。掃描中檔案消失或改名屬正常競態，略過該筆並在下一輪重讀；無法判斷是否仍為同一檔時標 unreadable。診斷檔不存在是正常舊格式；診斷檔不合格時該筆失敗欄位回 null、0、null 並標 unreadable。上傳 sources 與 entries 原樣獨立。
 - 驗收依 PM 裁定改為「既有欄位不變；沒有 pending 時清單是空的」。正常對話在進行時即使沒有失敗，清單也非空。只加欄位的舊 sidecar 可忽略；需以 capability 辨認舊版而非將缺欄當作空清單。
 
@@ -42,11 +42,12 @@
 
 `failures` 是連續未解決期間的實際失敗次數，第一次記 UTC，後續加一並更新 kind；只有上傳失敗不算。實際 staging 成功清除（即使上傳失敗）；定期寫鎖忙是既有 skip，不加亦不清。下列三類 `saved=None` 必須分開，不能以它本身判斷：
 
-1. **fingerprint skip**：#1054 合入後，匯出後寫回沒存成（含例外、kept、寫鎖忙等未完成情形）不保留該 fingerprint；因此只有已成功存好／確認無須再存的 fingerprint 才能命中 skip。當本輪後續目標解析也正常且目標未改變、不是新目標，沒有 kept 或其他失敗時，清除失敗；若本輪後續處理失敗或 kept，優先保留／更新失敗，不能只因 collect 時 skip 就清。這個結論是對 #1054 修復的不變式要求，非 `863c98ef` 的現況；實作 #1053 前必須驗證實際合入的 #1054 涵蓋寫鎖忙和全部未存路徑。
-2. **digest 相等 skip**：`_write_one` 的 `md5 == run.last_md5 and not is_new and not moved_here`（`:2124`–`:2131`）證明同一目標的這份 raw 與最後成功 staging 的版本或載入基底相同，清失敗。兩處相同的 digest 分支都標記（含碰撞後重試 `:2159`–`:2162`）。
-3. **collect 已執行但回 None**：不清。store cursor 確實在 outbox swap 之後才寫（`src/agora/store.py:1551`–`:1564`），但 `collect_increment` 可委派一般 `collect`（`src/agora/agents/base.py:224`–`:231`），Claude 的 None 依 `message_count <= launch.before_count`（`src/agora/agents/claude.py:965`–`:973`），agy 和 opencode 也依接續前訊息數（`src/agora/agents/agy.py:333`–`:336`; `src/agora/agents/opencode.py:1643`–`:1646`），不是與 cursor 比較。故 cursor 前進時機不足以證明所有 collect-none 均與上次存成的版本相同。
+1. **fingerprint skip 或 collect 已執行但回 None**：當本輪後續目標處理正常、目標未改變且不是新目標，沒有 kept、寫鎖忙或例外時，清除失敗。兩者都表示最近一次寫回嘗試正常結束，**不宣稱內容已存**。collect-none 也會留下 fingerprint，下一輪可能命中 skip，所以兩者採同一規則；任何後續處理失敗、目標改變或是新目標都不能憑此清除。#1054 會在定期 collect／write 例外、kept、碰撞或寫鎖忙清除 fingerprint，要求下一輪重試；child 死亡／壞回覆也由父清除。持有 fingerprint 並非已存證明（尤其 collect-none）；診斷寫入本身失敗也可能留下舊紀錄。
+2. **digest 相等 skip**：`_write_one` 的 `md5 == run.last_md5 and not is_new and not moved_here`（`:2124`–`:2131`）證明同一目標的 raw 與最後成功 staging 的版本或載入基底相同，清失敗。兩處相同的 digest 分支都標記（含碰撞後重試 `:2159`–`:2162`）。
 
-為不改寫回控制流，`_collect_new` 記錄僅供觀測的 transient 原因（fingerprint skip / collect-none / exported），`_write_one` 在原有 digest 相等分支標記 `already_saved`，在 kept／lock skip 分別標記結果；它們不影響現有 tuple、日誌及 retry。`round_child.run_round` 額外回傳固定小型 outcome，父按完整 outcome 而非單憑 `saved is None` 更新診斷。fingerprint skip 只有本輪後續成功且目標未改變、不是新目標時才清；一旦拋錯、kept 或寫鎖忙優先保留／更新失敗。保留原 protocol 欄位，新增 outcome 必須正確驗證；損壞答覆沿用原 child failure 行為。最終乾淨收尾刪 pending，自然不再列。
+Claude、agy、opencode 的 collect-none 是匯出後的 `message_count <= before_count`，不是和上次儲存的內容或 cursor 做逐字比較（`src/agora/agents/claude.py:965`–`:973`; `src/agora/agents/agy.py:318`–`:336`; `src/agora/agents/opencode.py:1632`–`:1646`）。訊息數大於基準時會返回匯出，未超過時可能是沒有新增，也可能是刪減或等量改寫；因此不能保證 None 的內容與已存版本相同，這是既有行為的限制。cursor 在 outbox swap 後才寫入（`src/agora/store.py:1551`–`:1564`），不改變 None 的判斷。本設計只觀察既有行為，不修復它。
+
+為不改寫回控制流，`_collect_new` 記錄僅供觀測的 transient 原因（fingerprint skip / collect-none / exported），`_write_one` 在上述兩種無新內容的正常出口與原有 digest 相等分支標記 `clear`，在 kept／lock skip 分別標記結果；它們不影響現有 tuple、日誌及 retry。`round_child.run_round` 額外回傳固定小型 outcome，父按完整 outcome 而非單憑 `saved is None` 更新診斷。清除須在後續目標處理完畢並確認條件後才標記；例外、kept、寫鎖忙、目標改變或新目標不因無新內容而清除。保留原 protocol 欄位，新增 outcome 必須正確驗證；損壞答覆沿用原 child failure 行為。最終乾淨收尾刪 pending，自然不再列。
 
 固定 `error_kind`：`timeout`（round child communicate timeout；必須用 typed reason 而不是解析訊息），`child_died`（非零、無效／缺欄 payload、啟動子行程失敗），`export_failed`（collect／agent 匯出或讀取階段的例外，無法可靠分辨讀檔與匯出時一律此類），`target_unavailable`（目標／版本不明、碰撞、最後寫鎖逾時而 kept），`write_failed`（staging／其他寫入階段例外，包括 strict Drive 確認例外），`other`（無法可靠歸類）。不輸出 exception、訊息、路徑、內容；上傳問題維持 entries 原機制。為免變動原行為，不依文字推斷 exception 種類，也不將 periodic 的 lock skip 改成錯誤。
 
@@ -61,7 +62,7 @@
 - C-1053-5：在 record、exception 與路徑放測試用私人字樣，檢查新增 JSON 與來源錯誤不含其內容；把 err／路徑直印會轉紅。既有 entries 欄位不擴張此單範圍。
 - C-1053-6：同樣的假 agent／Drive 注入成功、失敗、跳過與重試，比對本單前後寫回次數、staging 結果、回傳碼、日誌及 retry；強迫診斷寫／清除失敗也相同。令診斷例外上拋或修改重試會轉紅。
 - C-1053-7：持鎖 agent／child、釋鎖、探鎖錯誤及改名競態；父取鎖後把 fd 傳子行程，再殺父，確認子仍持鎖時 live 為 true、子結束後 false；同時驗證 status 探測不打斷持鎖中的寫回、無主時短暫持鎖可能使 recovery 跳過或 continue 拒絕一次；依 `/proc/locks` 判 false 或錯誤當 false 會轉紅。
-- C-1053-8：以 #1054 合入後為基底：連續失敗、成功 staging 清除、已存版本 fingerprint skip 在本輪其餘步驟成功後清除、digest 相等 skip 清除、collect-none 不清、寫鎖忙不清、上傳失敗不算前段失敗；模擬 kept／例外／寫鎖忙後 fingerprint 必須被清，下一輪重新 collect，失敗紀錄保留直到成功；fingerprint skip 後目標解析失敗不能清。拿掉 #1054 的清 fingerprint、把所有 collect-none 當成功、或不清已證實成功的 skip 都會轉紅。
+- C-1053-8：以 #1054 合入後為基底，用真 round child 驗證失敗後 fingerprint 清除且下輪重新 collect；成功 staging、digest 相等、目標未變且不是新目標的 collect-none 與 fingerprint skip 各清失敗，skip 不加次數。特別測「失敗 → collect-none 正常結束當輪即清 → 同 fingerprint skip 仍為清」，以及 collect-none／skip 之後 kept、例外、寫鎖忙、目標改變或新目標時不因無新內容而清；上傳失敗不算前段失敗，寫鎖忙不清。拿掉 #1054 的清 fingerprint、把正常 collect-none 改為不清、在目標不合條件時清除、或漏清正常 skip，對應測試都會轉紅。
 - C-1053-9：舊格式、舊版讀新記錄、缺 continue_id 不寫診斷且狀態預設、缺時間 fallback、格式壞／不可讀、消失／改名、硬連結去重與孤兒診斷；把壞檔默認空且 source ok、把孤兒列入或按原內容 id 顯示會轉紅。
 - C-1053-10：capability true、版本遞增、v 仍為 1；大量本機 pending 的測試確認沒有網路及逐筆阻塞等鎖；取消能力或探測改成阻塞會轉紅。30 秒門檻還需在目標系統以代表性規模量測，不能由複雜度保證。
 
