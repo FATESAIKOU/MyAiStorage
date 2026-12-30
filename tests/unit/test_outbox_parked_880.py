@@ -804,7 +804,7 @@ def test_periodic_write_ignores_parked_only_outbox(world, tmp_path, monkeypatch)
               "agent_session_id": "ses_x", "parent": {"id": target, "raw_md5": "x"}}
     run_obj = cli._Run(a, record)
     payload = {
-        "err": None, "saved": None, "last_md5": None, "fingerprint": None,
+        "err": None, "saved": None, "observation": "unchanged", "last_md5": None, "fingerprint": None,
         "collect_failed": False, "wrote": False, "target": target,
         "pending": None, "first_note": None,
     }

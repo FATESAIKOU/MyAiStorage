@@ -319,6 +319,9 @@ def main(argv: list[str]) -> int:
         return EXIT_INPUT
     try:
         snap = snapshot(store.Paths.from_env(), wall=store.now, proc_locks=read_proc_locks)
+        if argv[-1] == "--json":
+            from agora import pending_observations
+            snap["sources"]["pending"], snap["pending"] = pending_observations.snapshot(store.Paths.from_env())
         text = render_json(snap) if argv[-1] == "--json" else render_text(snap)
     except Exception as e:                                 # noqa: BLE001 - nothing may leak a traceback or a half answer
         print(f"[agora] outbox status 內部錯誤：{type(e).__name__}：{e}", file=sys.stderr)

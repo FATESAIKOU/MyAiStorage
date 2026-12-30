@@ -49,10 +49,10 @@ from agora import header as h
 from agora import lease
 from agora import orphan_guard
 from agora import read_source
-from agora import private_tmp, publish, session_writeback
+from agora import pending_observations, private_tmp, publish, session_writeback
 from agora import remote_exit, show_remote, store
 from agora import deadline as dl
-from agora.continue_shell import (CONTINUE_LOG, RoundChildDead, StartChildDead, _apply_diff,
+from agora.continue_shell import (CONTINUE_LOG, RoundChildDead, RoundChildTimeout, StartChildDead, _apply_diff,
                                   _reap_group, _round_child, _round_timeout, _start_child,
                                   _start_payload)
 from agora.errors import InputError
@@ -1660,6 +1660,8 @@ class _Run:
         self.pending_kept: bool = False
         self.kept_reason: str | None = None    # why the work is kept, when pending_kept (#608 C-23)
         self.logger = None
+        self.observation_result = None
+        self.observation_phase = "write_failed"
 
 
 class _LogWriter:
@@ -2041,6 +2043,7 @@ def _lock_busy(run: "_Run", target_id: str, note: str | None, *, periodic: bool)
     same as an unresolved target does.
     """
     run.fingerprint = None
+    run.observation_result = "lock_skip" if periodic else "target_unavailable"
     if periodic:
         store.say("[agora] 寫回取鎖逾時（另一個寫入占著這個 Session），這一輪先跳過，下一輪再寫")
         return None, target_id, note
@@ -2051,6 +2054,7 @@ def _lock_busy(run: "_Run", target_id: str, note: str | None, *, periodic: bool)
 
 
 def _keep_pending(run: "_Run", target_id: str, note: str | None, *, periodic: bool = False) -> tuple[None, str, str | None]:
+    run.observation_result = "target_unavailable"
     run.fingerprint = None
     run.pending_kept = True
     run.kept_reason = "目標的狀態這次確認不了"
@@ -2069,6 +2073,7 @@ def _collided(run: "_Run", target_id: str) -> tuple[None, str, None]:
     that record, so the caller can say what to do (N3).
     """
     run.fingerprint = None
+    run.observation_result = "target_unavailable"
     run.pending_kept = True
     run.kept_reason = (f"目標那邊另有一筆還沒補存的記錄（{target_id}）；請先讓它補存完"
                        f"（對它執行 continue，或執行任何不是 continue 的指令），再重跑 continue")
@@ -2087,6 +2092,9 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
     """
     run.pending_kept = False
     run.kept_reason = None
+    run.observation_result = None
+    run.observation_phase = "write_failed"
+    observation_target = run.target
     record = run.record
     try:
         run.state_path = store.continue_state_path(paths, record, run.pending)
@@ -2116,6 +2124,8 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
     moved_here = run.target != was
     if exported is None:
         if not is_new:
+            if not moved_here and run.target == observation_target:
+                run.observation_result = "clear"
             return None, target_id, note
         # Nothing new was said, but the session it was in is gone: the work still has to
         # be kept somewhere alive (design「最後一次」P2).
@@ -2123,6 +2133,7 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         if raw is None:
             run.fingerprint = None
             exported = _collect_new(run, agent)
+            run.observation_phase = "write_failed"
             if exported is None:
                 return None, run.target, note
         else:
@@ -2135,6 +2146,7 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
     # entry gets rescued a second time (design P3 converges on newest-wins either way,
     # but writing here keeps the adopted copy current).
     if md5 == run.last_md5 and not is_new and not moved_here:
+        run.observation_result = "clear"
         return None, target_id, note
     if not is_new and not hdr:
         return _keep_pending(run, target_id, note, periodic=not check_drive)
@@ -2166,6 +2178,7 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         if exported is None and not is_new:
             return None, target_id, note
         if md5 == run.last_md5 and not is_new and not moved_here:
+            run.observation_result = "clear"
             return None, target_id, note
         if not is_new and not hdr:
             return _keep_pending(run, target_id, note, periodic=not check_drive)
@@ -2182,6 +2195,7 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
             return _keep_pending(run, target_id, note, periodic=not check_drive)
         except AdoptCollision as again:
             raise again.cause from None
+    run.observation_result = "clear"
     if saved[1] is None:
         # The write is staged and the lock is let go: the send is outside the lock now (#684).
         if getattr(run, "strict_recovery_deadline", False):
@@ -2509,6 +2523,7 @@ def _collect_new(run: "_Run", agent: Agent) -> Exported | None:
     failure it is cleared so the next round looks again instead of skipping
     forever on a stale mark.
     """
+    run.observation_phase = "export_failed"
     record = run.record
     mark = _fingerprint(record, agent)
     if mark is not None and mark == run.fingerprint and not run.collect_failed:
@@ -2573,7 +2588,11 @@ def _periodic_write(run: "_Run", agent: Agent) -> None:
                 payload = _round_child(run.paths, run, agent,
                                        run.lock.fileno() if run.lock else None)
                 err, saved, target = payload["err"], payload["saved"], payload["target"]
+                observation = payload["observation"]
+                if observation not in ("clear", "unchanged", "lock_skip", "target_unavailable", "export_failed", "write_failed", "other"):
+                    raise ValueError("invalid round observation")
                 _apply_diff(run, payload)
+                pending_observations.apply(run, observation)
                 writer.tag = run.target
                 if err is not None:        # the round body raised inside the child
                     run.failures += 1
@@ -2596,6 +2615,7 @@ def _periodic_write(run: "_Run", agent: Agent) -> None:
                 run.collect_failed = True
                 run.fingerprint = None
                 _repair_pending(run)
+                pending_observations.apply(run, "timeout" if isinstance(e, RoundChildTimeout) else "child_died")
                 outcome = f"失敗（第 {run.failures} 次）：{e}"
             store.say(f"[agora] 定期寫回：{outcome}")
     except Exception:                # the log itself is broken: stay silent, keep going
@@ -2878,6 +2898,7 @@ def _final_write(run: "_Run", agent: Agent) -> tuple[tuple[str, bool] | None, st
     confirmed; a missing one still gets rescued.
     """
     exported = _collect_new(run, agent)
+    run.observation_phase = "write_failed"
     _wait_target_settled(run.paths, run)
     return _write_one(run.paths, run, exported, agent, check_drive=True)
 
@@ -2974,6 +2995,7 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
             try:
                 saved, _, _ = _final_write(run, load_agent(record["agent"]))
             except store.RemoteStop as e:
+                pending_observations.apply_exception(run)
                 _restore_pending_name(run)
                 if strict_deadline:
                     e.op = "復原"
@@ -2985,13 +3007,16 @@ def recover_pending(paths: store.Paths, *, notice_only: bool = False,
                     reason = why
                 continue
             except Exception as e:   # a bug or outage while finishing: keep the record and retry (R4)
+                pending_observations.apply_exception(run)
                 _restore_pending_name(run)   # #608 C-21: unsaved - back under its own name
                 print(f"[agora] 補存 {path.stem} 失敗，下次再試：{e}", file=sys.stderr)
                 if path.stem == report:
                     reason = " ".join(str(e).splitlines()) or type(e).__name__
                 continue
+            pending_observations.apply(run, pending_observations.result(run))
             if not run.pending_kept:
                 run.pending.unlink(missing_ok=True)   # the current path: a rescue may have renamed it
+                pending_observations.apply(run, "clear")
                 if run.state_path is not None:
                     try:
                         store.delete_continue_state(run.state_path)
@@ -3459,6 +3484,7 @@ def cmd_continue(args, paths: store.Paths) -> int:
         try:
             saved, target, final_note = _final_write(run, agent)
         except Exception:
+            pending_observations.apply_exception(run)
             # #608 C-21: the record was not saved - back under the source's name while the
             # lock is still ours, so the refusal by name (C-4) sees it.
             _restore_pending_name(run)
@@ -3467,12 +3493,14 @@ def cmd_continue(args, paths: store.Paths) -> int:
             if failed is not None:
                 _say_protocol(paths, f"agora-agent-failed rc={failed}")
             raise
+        pending_observations.apply(run, pending_observations.result(run))
         if run.pending_kept:
             _restore_pending_name(run)    # #608 C-21: still ours, before the lock goes
         else:
             # the current path: a rescue may have renamed it. Gone already (a name that could
             # not be followed, #608 C-20): the answer is still the save, not an error.
             run.pending.unlink(missing_ok=True)
+            pending_observations.apply(run, "clear")
             if run.state_path is not None:
                 try:
                     store.delete_continue_state(run.state_path)
