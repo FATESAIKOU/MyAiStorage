@@ -61,6 +61,7 @@ def run_round(run, agent) -> dict:
         saved, target, _note = cli._write_one(run.paths, run, exported, agent,
                                               check_drive=False)
     except Exception as e:                            # what the shell caught before
+        run.fingerprint = None
         err = str(e) or type(e).__name__              # (it counted, never raised on)
         # SystemExit/KeyboardInterrupt are NOT caught (review #3): they take the
         # child down, and the shell reads that dead process as a failed round -

@@ -2040,6 +2040,7 @@ def _lock_busy(run: "_Run", target_id: str, note: str | None, *, periodic: bool)
     A periodic round skips and is not a failure; the last write keeps the work pending, the
     same as an unresolved target does.
     """
+    run.fingerprint = None
     if periodic:
         store.say("[agora] 寫回取鎖逾時（另一個寫入占著這個 Session），這一輪先跳過，下一輪再寫")
         return None, target_id, note
@@ -2050,6 +2051,7 @@ def _lock_busy(run: "_Run", target_id: str, note: str | None, *, periodic: bool)
 
 
 def _keep_pending(run: "_Run", target_id: str, note: str | None, *, periodic: bool = False) -> tuple[None, str, str | None]:
+    run.fingerprint = None
     run.pending_kept = True
     run.kept_reason = "目標的狀態這次確認不了"
     if periodic:
@@ -2066,6 +2068,7 @@ def _collided(run: "_Run", target_id: str) -> tuple[None, str, None]:
     stays on it, and the target's own record is finished first (M1, M3). The reason names
     that record, so the caller can say what to do (N3).
     """
+    run.fingerprint = None
     run.pending_kept = True
     run.kept_reason = (f"目標那邊另有一筆還沒補存的記錄（{target_id}）；請先讓它補存完"
                        f"（對它執行 continue，或執行任何不是 continue 的指令），再重跑 continue")
