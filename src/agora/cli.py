@@ -2133,6 +2133,7 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         if raw is None:
             run.fingerprint = None
             exported = _collect_new(run, agent)
+            run.observation_phase = "write_failed"
             if exported is None:
                 return None, run.target, note
         else:

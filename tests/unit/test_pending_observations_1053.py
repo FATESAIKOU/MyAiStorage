@@ -692,7 +692,10 @@ def test_c_1053_8_no_content_does_not_clear_for_changed_or_new_target(monkeypatc
     monkeypatch.setattr(cli, "_follow", lambda current, target, **kw: setattr(current, "target", target))
     monkeypatch.setattr(cli, "_say_note", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "_last_raw", lambda *a: None)
+    collects = []
+    monkeypatch.setattr(cli, "_collect_new", lambda *a: collects.append(1))
     cli._write_one(p, run, None, None, check_drive=False)
+    assert collects == ([1] if kind == "new" else [])
     obs.apply(run, obs.result(run))
     assert obs.snapshot(p)[1][0]["failures"] == 1
 
@@ -759,3 +762,63 @@ def test_c_1053_8_fingerprint_skip_clears_without_collect(monkeypatch):
     cli._periodic_write(run, None)
     assert obs.snapshot(p)[1][0]["failures"] == 0
     assert run.failures == 0
+
+
+@pytest.mark.parametrize("mode", ["write_failed", "export_failed", "success"])
+def test_c_1053_1056_deleted_target_recollect_outcome(capsys, lab, monkeypatch, mode):
+    from agora import cli, header as h, pending_observations as obs
+    from agora.agents.claude import find_jsonl
+    from test_continue_round_child import _seed_import, paths, run
+    from test_lastraw_pending_1056 import TEXT
+
+    target = _seed_import(capsys)
+    collect = cli.collect_increment
+    observed = {"collects": 0}
+
+    def round_then_delete(proc, run_, agent, interval, stop):
+        proc.wait()
+        sid = run_.record["agent_session_id"]
+        session = find_jsonl(sid, run_.record["dir"])
+        message = {"type": "user", "sessionId": sid, "uuid": "10560000-0000-4000-8000-000000000001",
+                   "parentUuid": None, "timestamp": "2026-10-19T00:00:00.000Z",
+                   "cwd": run_.record["dir"], "message": {"role": "user", "content": TEXT}}
+        with session.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(message, ensure_ascii=False) + "\n")
+        cli._periodic_write(run_, agent)
+        assert run_.wrote and run_.fingerprint is not None
+        assert TEXT in (paths().mirror / target.split(":")[1] / "session.md").read_text()
+        assert cli.main(["delete", "session", target, "--force", "--yes"]) == 0
+        assert not (paths().mirror / target.split(":")[1]).exists()
+        assert not (paths().outbox / target.split(":")[1]).exists()
+        obs.failure(run_.paths, run_.record["continue_id"], "other", now=1767225600)
+        observed["pending"] = run_.pending
+        observed["continue_id"] = run_.record["continue_id"]
+
+        def recollect(*args, **kwargs):
+            observed["collects"] += 1
+            if mode == "export_failed":
+                raise RuntimeError("recollect failure")
+            return collect(*args, **kwargs)
+        monkeypatch.setattr(cli, "collect_increment", recollect)
+        if mode == "write_failed":
+            def fail_write(*args, **kwargs):
+                raise OSError("write failure")
+            monkeypatch.setattr(cli, "_save_continue", fail_write)
+        return False
+
+    monkeypatch.setattr(cli, "_wait_agent", round_then_delete)
+    code, out, err = run(capsys, "continue", "session", target, "--agent", "claude",
+                         "--dir", str(lab["work"]), "--sync-period", "0.005")
+    assert observed["collects"] == 1
+    if mode == "success":
+        assert code == 0, err
+        assert not observed["pending"].exists()
+        assert not (paths().state / "pending-observations" / (observed["continue_id"] + ".json")).exists()
+        [doc] = list(paths().mirror.glob("*/session.md"))
+        hdr, body = h.split_document(doc.read_text())
+        assert hdr["id"] != target and TEXT in body
+    else:
+        assert code != 0 and observed["pending"].exists()
+        rows = obs.snapshot(paths())[1]
+        assert len(rows) == 1 and rows[0]["failures"] == 2
+        assert rows[0]["error_kind"] == mode
