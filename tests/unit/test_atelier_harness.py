@@ -277,6 +277,18 @@ PM_V14_NEW_SENTENCES = (
     '**唯一例外**：本人核准的計畫，寫明由操作員執行的步驟，可以由指定的隊員執行；沒寫到的照樣停下來問。派工 brief 要附題目 id、答覆 id 與計畫位置，隊員開始前自己查得到才做；憑證的值照舊不可看、不可印。',
 )
 PM_V14_KEY_SENTENCES = PM_V13_KEY_SENTENCES + PM_V14_NEW_SENTENCES
+#: `pm` v15 (MyLinuxPool#3452；本人 2026-12-28「上限到就切 沒必要限次數」) replaces the
+#: two-per-day cap and says the sidecar switches at the hard limit.
+PM_CAP_SENTENCES = tuple(s for s in PM_V8_NEW_SENTENCES if "同一角色一天" in s)
+PM_V15_NEW_SENTENCES = (
+    "到硬上限由環境自動切換；自動沒動時才手動提出。",
+    "**事前探針「錯」就不切換**；任一步不符就停下、不重試、回報 PMO。"
+    "不限每天次數；24 小時內中止滿 3 次，或切換後用量仍在硬上限以上，就停下回報 PMO。",
+    "什麼時候提出孿生壓縮、什麼時候不切**：K-1 超過 N 且在安全點才向 PMO 提出；"
+    "探針「錯」、正在跑長指令、24 小時內中止滿 3 次、切換後用量仍在硬上限以上，都不切，停下回報。",
+)
+PM_V15_KEY_SENTENCES = tuple(s for s in PM_V14_KEY_SENTENCES if s not in PM_CAP_SENTENCES) \
+    + PM_V15_NEW_SENTENCES
 
 #: The T-9 steps of item 7 (pm and pmo v10), in the order they must appear (F-4).
 T9_STEP_MARKERS = ("①", "②", "③", "④", "⑤", "⑥")
@@ -675,6 +687,14 @@ PMO_V11_NEW_SENTENCES = (
     "才是叫人；有明確派工意圖的一般訊息屬疑似派工",
     "樣板開頭有了卻壞掉的，才是不合規的派工。",
 )
+#: `pmo` `v12` (MyLinuxPool#3452) replaces the same two-per-day cap for the PMO.
+PMO_CAP_SENTENCES = tuple(s for s in PMO_V9_NEW_SENTENCES if "同一角色一天" in s)
+PMO_V12_NEW_SENTENCES = (
+    "任一步不符就停下、不重試、回報本人。"
+    "不限每天次數；24 小時內中止滿 3 次，或切換後用量仍在硬上限以上，就停下回報本人。",
+    "K-1 超過 N 且在安全點才提出；探針「錯」、正在跑長指令、24 小時內中止滿 3 次、"
+    "切換後用量仍在硬上限以上，都不切，停下回報。",
+)
 
 #: The v6:101 line the v7 rewrite must not keep whole (design §6): its「停太久」
 #: and「必要時」are replaced by the O-1／O-2 threshold and action. Compared after the
@@ -806,6 +826,7 @@ PM_V11_REL = "atelier/worker-team/pm/v11.md"
 PM_V12_REL = "atelier/worker-team/pm/v12.md"
 PM_V13_REL = "atelier/worker-team/pm/v13.md"
 PM_V14_REL = "atelier/worker-team/pm/v14.md"
+PM_V15_REL = "atelier/worker-team/pm/v15.md"
 IMPL_V2_REL = "atelier/worker-team/impl/v2.md"
 REV_V2_REL = "atelier/worker-team/rev/v2.md"
 IMPL_V3_REL = "atelier/worker-team/impl/v3.md"
@@ -827,6 +848,7 @@ PMO_V8_REL = "atelier/pmo/pm/v8.md"
 PMO_V9_REL = "atelier/pmo/pm/v9.md"
 PMO_V10_REL = "atelier/pmo/pm/v10.md"
 PMO_V11_REL = "atelier/pmo/pm/v11.md"
+PMO_V12_REL = "atelier/pmo/pm/v12.md"
 ARCH_REL = "atelier/worker-team/arch/v1.md"
 ARCH_V2_REL = "atelier/worker-team/arch/v2.md"
 ARCH_V3_REL = "atelier/worker-team/arch/v3.md"
@@ -1055,6 +1077,10 @@ def findings_for(path: str, text: str) -> Findings:
         and version_match is not None and int(version_match.group(1)) >= 13
     pm_version_14_or_later = team == "worker-team" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 14
+    pm_version_8_to_14 = team == "worker-team" and role == "pm" \
+        and version_match is not None and 8 <= int(version_match.group(1)) <= 14
+    pm_version_15_or_later = team == "worker-team" and role == "pm" \
+        and version_match is not None and int(version_match.group(1)) >= 15
     impl_version_7_or_later = role == "impl" \
         and version_match is not None and int(version_match.group(1)) >= 7
     pmo_version_4_or_later = team == "pmo" and role == "pm" \
@@ -1088,6 +1114,10 @@ def findings_for(path: str, text: str) -> Findings:
     # `pmo` v10 replaces the T-9 hygiene line (item 7) with the 439 A.3 order.
     pmo_version_10_or_later = team == "pmo" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 10
+    pmo_version_9_to_11 = team == "pmo" and role == "pm" \
+        and version_match is not None and 9 <= int(version_match.group(1)) <= 11
+    pmo_version_12_or_later = team == "pmo" and role == "pm" \
+        and version_match is not None and int(version_match.group(1)) >= 12
     pmo_version_11_or_later = team == "pmo" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 11
     # `arch` is version-bound per file (#403): v1 keeps the「長期常駐」sentence,
@@ -1141,7 +1171,11 @@ def findings_for(path: str, text: str) -> Findings:
             (pm_version_6_or_later, PM_V6_NEW_SENTENCES, "v6 起的 worker-team pm"),
             (pm_version_7_or_later, PM_V7_NEW_SENTENCES, "v7 起的 worker-team pm"),
             (pm_version_8_only, (PM_V8_T8_SENTENCE,), "v8 的 worker-team pm"),
-            (pm_version_8_or_later, PM_V8_NEW_SENTENCES_KEPT_IN_V10, "v8 起的 worker-team pm"),
+            (pm_version_8_or_later,
+             tuple(s for s in PM_V8_NEW_SENTENCES_KEPT_IN_V10 if s not in PM_CAP_SENTENCES),
+             "v8 起的 worker-team pm"),
+            (pm_version_8_to_14, PM_CAP_SENTENCES, "v8～v14 的 worker-team pm"),
+            (pm_version_15_or_later, PM_V15_NEW_SENTENCES, "v15 起的 worker-team pm"),
             (pm_version_8_or_9, (T9_OLD_FRAGMENT,), "v8、v9 的 worker-team pm"),
             (pm_version_9_or_later, PM_V9_NEW_SENTENCES, "v9 起的 worker-team pm"),
             (pm_version_10_or_later, PM_V10_NEW_SENTENCES, "v10 起的 worker-team pm"),
@@ -1155,7 +1189,11 @@ def findings_for(path: str, text: str) -> Findings:
             (pmo_version_6_or_later, PMO_V6_KEY_SENTENCES, "v6 起的 pmo pm"),
             (pmo_version_7_or_later, PMO_V7_NEW_SENTENCES, "v7 起的 pmo pm"),
             (pmo_version_8_or_later, PMO_V8_NEW_SENTENCES, "v8 起的 pmo pm"),
-            (pmo_version_9_or_later, PMO_V9_NEW_SENTENCES_KEPT_IN_V10, "v9 起的 pmo pm"),
+            (pmo_version_9_or_later,
+             tuple(s for s in PMO_V9_NEW_SENTENCES_KEPT_IN_V10 if s not in PMO_CAP_SENTENCES),
+             "v9 起的 pmo pm"),
+            (pmo_version_9_to_11, PMO_CAP_SENTENCES, "v9～v11 的 pmo pm"),
+            (pmo_version_12_or_later, PMO_V12_NEW_SENTENCES, "v12 起的 pmo pm"),
             (pmo_version_9_only, (T9_OLD_FRAGMENT,), "v9 的 pmo pm"),
             (pmo_version_10_or_later, PMO_V10_NEW_SENTENCES, "v10 起的 pmo pm"),
             (pmo_version_11_or_later, PMO_V11_NEW_SENTENCES, "v11 起的 pmo pm"),
@@ -1482,6 +1520,8 @@ KEY_SENTENCE_CASES: list[tuple[str, str, str]] = (
     + [(IMPL_V7_REL, sentence, "關鍵句") for sentence in IMPL_V7_KEY_SENTENCES]
     + [(PMO_V10_REL, sentence, "關鍵句") for sentence in PMO_V10_KEY_SENTENCES]
     + [(PMO_V11_REL, sentence, "關鍵句") for sentence in PMO_V11_NEW_SENTENCES]
+    + [(PM_V15_REL, sentence, "關鍵句") for sentence in PM_V15_KEY_SENTENCES]
+    + [(PMO_V12_REL, sentence, "關鍵句") for sentence in PMO_V12_NEW_SENTENCES]
     + [(PMO_V8_REL, sentence, "關鍵句") for sentence in PMO_V8_KEY_SENTENCES]
     + [(IMPL_V2_REL, sentence, "關鍵句") for sentence in IMPL_V2_KEY_SENTENCES]
     + [(REV_V2_REL, sentence, "關鍵句") for sentence in REV_V2_KEY_SENTENCES]
@@ -2317,7 +2357,7 @@ def test_pmo_v9_without_a_v8_sentence_is_flagged(sentence):
 
 def test_pmo_v11_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "pmo/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v11.md"
+    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v12.md"
     text = (REPO / PMO_V11_REL).read_text(encoding="utf-8")
     assert "id: atelier:pmo-pm@v11\n" in text
     assert "version: v11\n" in text
@@ -2494,7 +2534,7 @@ def test_pm_v9_without_a_v8_sentence_is_flagged(sentence):
 
 def test_pm_v12_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "worker-team/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v14.md"
+    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v15.md"
     text = (REPO / PM_V12_REL).read_text(encoding="utf-8")
     assert "id: atelier:worker-team-pm@v12\n" in text
     assert "version: v12\n" in text
@@ -2747,6 +2787,20 @@ REPLACED_SENTENCES: dict[tuple[str, int, int], dict[str, str]] = {
         '- **派工**：只有同時符合三件事才算——訊息在**派工 channel**、寄件者是秘書身分、內文是**固定樣板**。算派工的才建收件項目、機械 ack、之後排工單；其他 channel 的樣板一律不建單。': "#662：依 MyPMO PR #620 改寫叫人與派工的句子",
         '- **叫人**：收件人或提及點到 PMO 的訊息才算叫人（廣播不算）。派工 channel 以外的訊息一律是叫人；派工 channel 內第一行不是樣板開頭的提問（例如「進度如何？」）也是叫人。樣板開頭有了卻壞掉的，才是不合規的派工。': "#662：依 MyPMO PR #620 改寫叫人與派工的句子",
     },
+    ("worker-team/pm", 14, 15): {
+        '1. **觸發**：你的某個 request 的 K-1（input＋cached＋cache_write，來自 `/costs`）超過 N（預設 20 萬）時，在安全點（沒有進行中的長指令、交接檔剛更新）向 PMO 提出孿生壓縮；手動提出，不做自動排程。':
+            "#3452：本人 2026-12-28「上限到就切 沒必要限次數」",
+        '4. **事前探針「錯」就不切換**；任一步不符就停下、不重試、回報 PMO。同一角色一天最多 2 次。':
+            "#3452：本人 2026-12-28「上限到就切 沒必要限次數」",
+        '- **什麼時候提出孿生壓縮、什麼時候不切**：K-1 超過 N 且在安全點才向 PMO 提出；探針「錯」、正在跑長指令、同一角色一天已 2 次，都不切，停下回報。':
+            "#3452：本人 2026-12-28「上限到就切 沒必要限次數」",
+    },
+    ("pmo/pm", 11, 12): {
+        '5. **事前探針「錯」就不切換**；任一步不符就停下、不重試、回報本人。同一角色一天最多 2 次。':
+            "#3452：本人 2026-12-28「上限到就切 沒必要限次數」",
+        '- **什麼時候提出壓縮、什麼時候不切**：K-1 超過 N 且在安全點才提出；探針「錯」、正在跑長指令、同一角色一天已 2 次，都不切，停下回報。':
+            "#3452：本人 2026-12-28「上限到就切 沒必要限次數」",
+    },
 }
 
 #: The version gate per `<team>/<role>`: a pair (vN, vN+1) is checked only when
@@ -2843,7 +2897,7 @@ def test_the_gated_real_pairs_include_the_known_ones():
     assert {PM_V9_REL, PM_V10_REL, PMO_V8_REL, PMO_V10_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
             ARCH_V5_REL, REV_V7_REL, IMPL_V4_REL, REV_V4_REL, IMPL_V5_REL, REV_V5_REL,
             PM_V13_REL, IMPL_V6_REL, REV_V6_REL,
-            PM_V14_REL, IMPL_V7_REL} <= newer
+            PM_V14_REL, IMPL_V7_REL, PM_V15_REL, PMO_V12_REL} <= newer
 
 
 @pytest.mark.parametrize("older,newer", GATED_REAL_PAIRS)
@@ -2862,7 +2916,7 @@ def test_an_ungated_real_pair_is_not_checked(older, newer):
     assert pair_violations(newer, old, new) is None
 
 
-@pytest.mark.parametrize("rel", [IMPL_V3_REL, REV_V3_REL, IMPL_V4_REL, REV_V4_REL, ARCH_V4_REL, REV_V7_REL, PM_V10_REL, PMO_V10_REL, PMO_V11_REL])
+@pytest.mark.parametrize("rel", [IMPL_V3_REL, REV_V3_REL, IMPL_V4_REL, REV_V4_REL, ARCH_V4_REL, REV_V7_REL, PM_V10_REL, PMO_V10_REL, PMO_V11_REL, PM_V15_REL, PMO_V12_REL])
 def test_a_listed_replacement_needs_its_own_pair(rel):
     """白名單精準到版本組：拿掉白名單，那一對版本就紅（替換句確實被用到）。"""
     old = (REPO / _older(rel)).read_text(encoding="utf-8")
@@ -2943,7 +2997,7 @@ def test_pm_v12_without_a_new_sentence_is_flagged(sentence):
 
 def test_pm_v13_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "worker-team/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v14.md"
+    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v15.md"
     text = (REPO / PM_V13_REL).read_text(encoding="utf-8")
     assert "id: atelier:worker-team-pm@v13\n" in text
     assert "version: v13\n" in text
@@ -3063,3 +3117,31 @@ def test_operator_step_exception_is_the_only_body_change(older, rel, sentence):
     assert line.lstrip() == f"- {sentence}"
     new_body = new.split("\n---\n", 1)[1].replace(line + "\n", "", 1)
     assert new_body.replace(f"（{new_v}）", f"（{old_v}）") == old_body
+
+
+# --- pm v15／pmo v12：上限到就切、不限每天次數（MyLinuxPool#3452） ----------------
+
+
+@pytest.mark.parametrize("older,rel,changes", (
+    (PM_V14_REL, PM_V15_REL, (
+        ("手動提出，不做自動排程。", "到硬上限由環境自動切換；自動沒動時才手動提出。"),
+        ("同一角色一天最多 2 次。",
+         "不限每天次數；24 小時內中止滿 3 次，或切換後用量仍在硬上限以上，就停下回報 PMO。"),
+        ("同一角色一天已 2 次，都不切", "24 小時內中止滿 3 次、切換後用量仍在硬上限以上，都不切"),
+    )),
+    (PMO_V11_REL, PMO_V12_REL, (
+        ("同一角色一天最多 2 次。",
+         "不限每天次數；24 小時內中止滿 3 次，或切換後用量仍在硬上限以上，就停下回報本人。"),
+        ("同一角色一天已 2 次，都不切", "24 小時內中止滿 3 次、切換後用量仍在硬上限以上，都不切"),
+    )),
+), ids=("pm-v15", "pmo-v12"))
+def test_no_daily_cap_is_the_only_body_change(older, rel, changes):
+    """舊版本文套上這幾處換句、版號換掉後，與新版逐字相同。"""
+    old = (REPO / older).read_text(encoding="utf-8").split("\n---\n", 1)[1]
+    new = (REPO / rel).read_text(encoding="utf-8")
+    assert not findings_for(rel, new).errors
+    for before, after in changes:
+        assert old.count(before) == 1
+        old = old.replace(before, after)
+    old = old.replace(f"（{Path(older).stem}）", f"（{Path(rel).stem}）", 1)
+    assert new.split("\n---\n", 1)[1] == old
