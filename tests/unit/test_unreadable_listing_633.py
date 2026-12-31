@@ -345,6 +345,7 @@ def test_t10_confirmation_look_unreadable_says_so_and_keeps_the_update(env, tmp_
 
 
 def test_t11_folder_ids_unreadable_before_the_copies_fails_closed(env, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this is about the folder-ID read (fallback, C-7)
     paths, x = _update_waiting(env)
     monkeypatch.setenv("FAKE_RCLONE_NO_DIR_ID", "1")
     _reply(tmp_path, monkeypatch, "not json", match=DIRS_ONLY, nth=1)
@@ -374,6 +375,7 @@ def test_t11_folder_ids_unreadable_before_the_copies_fails_closed(env, tmp_path,
 
 
 def test_t11b_folder_ids_unreadable_at_confirmation_keeps_the_update(env, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this is about the folder-ID read (fallback, C-7)
     paths, x = _update_waiting(env)
     monkeypatch.setenv("FAKE_RCLONE_NO_DIR_ID", "1")
     _reply(tmp_path, monkeypatch, "not json", match=DIRS_ONLY, nth=2)

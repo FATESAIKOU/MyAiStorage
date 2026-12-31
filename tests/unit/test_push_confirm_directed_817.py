@@ -123,13 +123,14 @@ def test_c3_update_confirmation_uses_one_flat_listing(env):
     assert store.upload_batch(store.Drive(paths), paths) == []
 
     made = _calls(env)[before:]
-    assert len(_flat(made)) == 2, f"送出前 ids_before 與確認各一次一層列表：{made}"
+    assert len(_flat(made)) == 0, f"#1069 C-3：檔案 ID 由定向查詢帶回，不再有一層列表：{made}"
     assert len(_whole(made)) == 0, f"C-13 之後 update 回合 0 次整庫列表：{made}"
     assert not any("--stat" in c for c in made), f"不呼叫 --stat：{made}"
     assert not hasattr(store, "folder_id_of"), "不新增 folder_id_of"
 
 
 def test_c3_confirmation_without_ids_does_not_confirm(env, monkeypatch):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: the folder-ID fallback is what this reads (C-7)
     """C-3 fail closed: the copy went up but the confirmation cannot read a folder ID.
     Whether the folder was purged meanwhile is then unknown, so nothing leaves the outbox
     and the reason is said - and no whole listing is made to work around it.
@@ -451,7 +452,7 @@ def test_c9_count_is_entries_not_selected(env, monkeypatch):
     assert sum(len(_looks(made, u)) for u in olds) == 6, f"送出前 2U 次定向 look：{made}"
     assert not [c for c in made
                 if "lsjson" in c and any(f"gdrive:sessions/{u}" in c for u in fresh)], made
-    assert len(_flat(made)) == 1, f"ids_before 那一次一層列表：{made}"
+    assert len(_flat(made)) == 0, f"#1069 C-3：檔案 ID 由定向查詢帶回，不再有一層列表：{made}"
     assert store.outbox_ulids(paths) == set()
 
 

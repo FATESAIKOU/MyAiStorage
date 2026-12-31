@@ -1434,6 +1434,7 @@ def test_c49_pins_current_behaviour_a_swallowed_folder_id_failure_is_not_recorde
     """釘現況（不是契約；#850 §4(f)、設計補記 4「不擴大登記點」）：`_prepare_updates` 的 `except StoreError`
     吞掉 `folder_ids()` 的失敗，只 `say(...)`，這一筆更新留在 outbox，但沒有登記到 `outbox-errors.json`，
     所以 `outbox status` 的 `last_error` 是 null。若日後要擴大登記點，這條會轉紅，應連同設計一起改。"""
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this pins the folder-ID read (fallback, C-7)
     a, _ = _stage(paths, data_of(1, tag=1), title="甲")
     assert upload(paths) == []
     _stage(paths, data_of(2, tag=1), title="甲", ulid=a, update=True, kind="continue")

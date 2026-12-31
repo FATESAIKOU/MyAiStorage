@@ -156,6 +156,7 @@ def test_c828_4_directed_and_whole_confirmations(env, monkeypatch, whole):
 
 
 def test_c828_4_no_folder_id_keeps_record(env, monkeypatch):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: exercise the folder-ID fallback (C-7)
     paths = store.Paths.from_env()
     ulid, _ = _stage(paths, data_of(2))
     assert store.upload_batch(store.Drive(paths), paths) == []
@@ -286,6 +287,7 @@ def test_c828_4_first_record_write_failure_is_only_warning(env, monkeypatch):
 
 
 def test_c828_4_changed_folder_id_does_not_replace_record(env, monkeypatch):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: exercise the folder-ID fallback (C-7)
     paths = store.Paths.from_env()
     ulid, _ = _stage(paths, data_of(2))
     assert store.upload_batch(store.Drive(paths), paths) == []

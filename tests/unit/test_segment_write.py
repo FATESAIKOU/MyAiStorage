@@ -866,6 +866,7 @@ def _update_session(paths, env, ulid, title="只改標題", data=None):
 
 
 def test_the_folder_id_is_written_before_the_copies_and_dropped_once_confirmed(env, monkeypatch):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this test is about the folder-ID record (fallback, C-7)
     paths = store.Paths.from_env()
     ulid, _ = _stage(paths, data_of(2))
     store.upload_batch(store.Drive(paths), paths)
@@ -887,6 +888,7 @@ def test_the_folder_id_is_written_before_the_copies_and_dropped_once_confirmed(e
 
 
 def test_confirmation_listing_that_loses_the_folder_does_not_revive_a_purged_session(env, monkeypatch):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this test is about the folder-ID record (fallback, C-7)
     """#166: another machine purges the folder before our copy and our copies re-create it; the
     confirmation then finds the folder gone, so the round never confirms and never compares IDs.
     The next round used to see an ordinary live folder and carry on - undoing the delete. The

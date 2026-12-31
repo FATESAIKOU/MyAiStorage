@@ -832,6 +832,13 @@ class _Files(dict):
     def __init__(self):
         super().__init__()
         self.mtimes: dict[str, str] = {}        # {file name: ModTime}; undated names are absent
+        self.file_ids: dict[str, str] = {}      # #1069: {file name: Drive file ID}; {} unless EVERY file had one
+
+
+def _valid_file_ids(file_ids) -> bool:
+    """#1069: a file-ID table is usable only when it is a non-empty `{name: ID}` of strings."""
+    return (isinstance(file_ids, dict) and bool(file_ids)
+            and all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in file_ids.items()))
 
 
 class Drive:
@@ -1037,6 +1044,7 @@ class Drive:
             raise
         found = _Listing()
         found.taken_at = now()
+        no_id: set[str] = set()          # #1069: a session with one file lacking an ID has no file-ID table
         with _reading_listing(out) as entries:
             for entry in entries:
                 parts = entry["Path"].split("/")
@@ -1047,6 +1055,12 @@ class Drive:
                     found.setdefault(parts[0], {})[parts[1]] = _md5(entry)
                     if entry.get("ModTime"):
                         found.mtimes.setdefault(parts[0], {})[parts[1]] = entry["ModTime"]
+                    if isinstance(entry.get("ID"), str) and entry["ID"]:
+                        found.file_ids.setdefault(parts[0], {})[parts[1]] = entry["ID"]
+                    else:
+                        no_id.add(parts[0])
+        for ulid in no_id:
+            found.file_ids.pop(ulid, None)
         return found
 
     def folder_ids(self) -> dict[str, str]:
@@ -1092,8 +1106,13 @@ class Drive:
                 files[name] = md5
                 if isinstance(e.get("ModTime"), str) and e["ModTime"]:
                     files.mtimes[name] = e["ModTime"]
+                fid = e.get("ID")                 # #1069: the file's own ID (kept by an overwrite)
+                if isinstance(fid, str) and fid:
+                    files.file_ids[name] = fid
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             raise StoreError("rclone lsjson 的回應讀不懂（不是檔案清單的 JSON）") from None
+        if len(files.file_ids) != len(files):      # one file without an ID: no table at all (fail closed)
+            files.file_ids = {}
         return files
 
     def upload(self, local: Path, ulid: str, name: str) -> None:
@@ -2539,6 +2558,7 @@ class _Listing(dict):
         self.ids: dict[str, str] = {}
         self.mtimes: dict[str, dict[str, str]] = {}      # {ulid: {name: ModTime}}, for the cleanup grace
         self.taken_at: float | None = None               # #835 C-6: when the listing came back
+        self.file_ids: dict[str, dict[str, str]] = {}    # #1069: {ulid: {file name: file ID}}; no entry = unknown
 
 
 def _ids_of(drive: Drive, listing: "_Listing", ulids, say) -> dict[str, str]:
@@ -2590,6 +2610,7 @@ class _Look:
     files: dict[str, str]
     error: StoreError | None = None
     mtimes: dict[str, str] = field(default_factory=dict)
+    file_ids: dict[str, str] = field(default_factory=dict)   # #1069: {file name: file ID}, {} = unknown
 
 
 #: #600: how much of one sync may go to asking Drive about sessions the listing left out.
@@ -2662,7 +2683,7 @@ def _look_at(drive: Drive, ulid: str, timeout: float | None) -> _Look:
     """
     try:
         files = drive.list_one(ulid, timeout=timeout)
-        return _Look(True, files, None, getattr(files, "mtimes", {}))
+        return _Look(True, files, None, getattr(files, "mtimes", {}), getattr(files, "file_ids", {}))
     except RemoteStop:
         raise                       # #744 C-5: the command's budget is gone - not "failed", never "gone"
     except StoreError as e:
@@ -3323,26 +3344,91 @@ def _folder_record_path(paths: Paths, ulid: str) -> Path:
 
 
 def _read_folder_record(paths: Paths, ulid: str) -> dict | None:
-    """`{folder_id, sent}` this machine wrote before it last started copying into the session's
-    folder, or None. A missing, unreadable or malformed file is None - the same as "no earlier
-    attempt": it can only cost the one comparison it would have made, never a wrong verdict."""
+    """`{sent, folder_id}` (the old format) or `{sent, files}` (#1069: `files` is `{name: file ID}`
+    of session.md and the rest, taken before the copies) this machine wrote before it last
+    started copying into the session's folder, or None. A missing, unreadable or malformed file is
+    None - the same as "no earlier attempt": it can only cost the one comparison it would have
+    made, never a wrong verdict. A record with a valid `files` table is a files record."""
     try:
         data = json.loads(_folder_record_path(paths, ulid).read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return None
-    if (isinstance(data, dict) and isinstance(data.get("folder_id"), str) and data["folder_id"]
-            and isinstance(data.get("sent"), list) and all(isinstance(n, str) for n in data["sent"])):
+    if not (isinstance(data, dict) and isinstance(data.get("sent"), list)
+            and all(isinstance(n, str) for n in data["sent"])):
+        return None
+    if _valid_file_ids(data.get("files")):
+        data.pop("folder_id", None)
+        return data
+    if isinstance(data.get("folder_id"), str) and data["folder_id"]:
+        data.pop("files", None)
         return data
     return None
 
 
-def _note_folder_record(paths: Paths, ulid: str, folder_id: str, names: list[str], say) -> None:
-    """Remember, before the copies, the folder ID this entry is about to write into and every
-    name it has sent there since. An existing record keeps its ID - that old ID is the evidence a
-    later round compares with - and only learns the new names. A write that fails only warns."""
+def _record_identity(record: dict):
+    """What a record says the folder was: its file-ID table (`dict`) or its folder ID (`str`)."""
+    return record["files"] if "files" in record else record["folder_id"]
+
+
+def _identity_record(identity) -> dict:
+    """The record fields for an identity: a file-ID table is kept as `files`, a folder ID as `folder_id`."""
+    return {"files": identity} if isinstance(identity, dict) else {"folder_id": identity}
+
+
+def folder_rebuilt(before, after) -> bool | None:
+    """#1069 C-3..C-7: did the session folder come back new between two looks? (the one judgment)
+
+    `before` and `after` are both file-ID tables (`{name: ID}`) or both folder IDs (`str`).
+    A folder ID changed means rebuilt (#164). A file-ID table means rebuilt only when NO ID
+    survives: an overwrite keeps the file's ID, so one surviving file (session.md, a segment)
+    proves the folder is the same, and a purge that re-created everything leaves none. A
+    table that is empty, a mix of the two kinds, or a missing ID is None: the caller cannot
+    tell and waits (fail closed, #1069 C-6).
+    """
+    if isinstance(before, str) and isinstance(after, str):
+        return None if not before or not after else before != after
+    if isinstance(before, dict) and isinstance(after, dict):
+        if not _valid_file_ids(before) or not _valid_file_ids(after):
+            return None
+        return set(before.values()).isdisjoint(after.values())
+    return None
+
+
+def _wait_key(identity) -> str | None:
+    """The ID a blocked wait is counted against (#1069 C-10): the folder ID, or for a file-ID
+    table session.md's ID - an overwrite keeps it, so another machine adding segments does not
+    restart the count. None when there is nothing to count against."""
+    if isinstance(identity, dict):
+        return identity.get("session.md") or None
+    return identity or None
+
+
+def _identity_kind(paths: Paths, ulid: str, table: dict, *, prefer_files: bool) -> tuple[str, dict | None]:
+    """How this entry's before-and-after is compared this round (#1069 C-6, C-7, C-9).
+
+    ("files", table)  compare the file IDs (`table` is what the look carried, non-empty);
+    ("folder", None)  the folder ID, which the caller reads once (old records, or no file IDs);
+    ("wait", None)    the record holds file IDs but this round has none: say nothing, wait.
+    A record of files always compares files. A record of the old format compares folder IDs.
+    Without a record the directed round prefers the file IDs when it has them; the listed round
+    keeps the folder IDs (free there, #1069 C-3's rule for >16 entries).
+    """
+    record = _read_folder_record(paths, ulid)
+    if record is not None and "files" in record:
+        return ("files", table) if _valid_file_ids(table) else ("wait", None)
+    if record is None and prefer_files and _valid_file_ids(table):
+        return ("files", table)
+    return ("folder", None)
+
+
+def _note_folder_record(paths: Paths, ulid: str, identity, names: list[str], say) -> None:
+    """Remember, before the copies, the identity this entry is about to write into (a folder ID, or
+    #1069 the file-ID table) and every name it has sent there since. An existing record keeps its
+    identity - that old identity is the evidence a later round compares with - and only learns the
+    new names. A write that fails only warns."""
     record = _read_folder_record(paths, ulid)
     if record is None:
-        record = {"folder_id": folder_id, "sent": []}
+        record = dict(_identity_record(identity), sent=[])
     record["sent"] = sorted(set(record["sent"]) | set(names))
     try:
         path = _folder_record_path(paths, ulid)
@@ -3376,12 +3462,16 @@ def _note_blocked_wait(paths: Paths, ulid: str, record: dict, current_id: str, o
     toward "say it later", never toward a wrong verdict. After `folder_wait_rounds()` rounds
     against the same current ID the person is told once (`warned` is in the record, so the next
     rounds stay quiet); a different current ID starts the count again. Nothing is purged or
-    rescued here."""
-    waits = record.get("waits") if record.get("wait_id") == current_id else 0
+    rescued here. `current_id` may be a file-ID table: it is counted against session.md's ID (#1069
+    C-10), so another machine adding segments does not restart the count."""
+    key = _wait_key(current_id)
+    if key is None:
+        return
+    waits = record.get("waits") if record.get("wait_id") == key else 0
     waits = (waits if isinstance(waits, int) and not isinstance(waits, bool) else 0) + 1
-    already = record.get("warned") is True and record.get("wait_id") == current_id
+    already = record.get("warned") is True and record.get("wait_id") == key
     tell = waits >= folder_wait_rounds() and not already
-    updated = dict(record, wait_id=current_id, waits=waits, warned=already or tell)
+    updated = dict(record, wait_id=key, waits=waits, warned=already or tell)
     try:
         path = _folder_record_path(paths, ulid)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -3794,8 +3884,17 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         # folder has no ID we can read is not sent: without it the copy window has no
         # purge detection, so it waits for a round that can see (fail-closed). C-3/C-13:
         # this branch has no listing, so the round reads them once with `folder_ids()`.
+        # #1069 C-3: the file IDs this round's own confirmation look already carried - no call.
+        # Only an entry without them (or an old-format record) reads the folder IDs, once (C-7).
         staying = [u for u in updates if u in entries]
-        if staying:
+        want_folder = []
+        for u in staying:
+            kind, table = _identity_kind(paths, u, looks[u].file_ids, prefer_files=True)
+            if kind == "files":
+                ids_before[u] = table
+            elif kind == "folder":
+                want_folder.append(u)
+        if want_folder:
             try:
                 found = drive.folder_ids()
             except RemoteStop:
@@ -3803,7 +3902,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             except StoreError as e:
                 say(f"讀資料夾 ID 失敗：{e}")
                 found = {}
-            ids_before = {u: found[u] for u in staying if u in found}
+            ids_before.update({u: found[u] for u in want_folder if u in found})
     else:
         # The second whole listing the update round always made (U > K).
         with drive.stage("列表"):
@@ -3866,8 +3965,19 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             # The folder IDs the confirmation compares against (#164, 2.2). An update
             # whose folder has no ID we can read is not sent: without it the copy window
             # has no purge detection, so it waits for a round that can see (fail-closed).
+            # #1069: the listing carried each file's ID for free, so a record of files compares
+            # those (C-8: a round after a crash, >16 entries too); everything else keeps the
+            # folder IDs `_ids_of` reads, as before.
             staying = [u for u in updates if u in entries]
-            ids_before = _ids_of(drive, again, staying, say)
+            have_files = getattr(again, "file_ids", {})
+            want_folder = []
+            for u in staying:
+                kind, table = _identity_kind(paths, u, have_files.get(u) or {}, prefer_files=False)
+                if kind == "files":
+                    ids_before[u] = table
+                elif kind == "folder":
+                    want_folder.append(u)
+            ids_before.update(_ids_of(drive, again, want_folder, say))
         # None: Drive has no sessions/ at all - not evidence of a deletion (N12).
 
     # The folder-ID check and the purge decision, shared by both stage-two branches: the
@@ -3889,7 +3999,16 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
         # and the directed look agree -> take it down and keep the work as a session of
         # its own; anything else waits.
         record = _read_folder_record(paths, ulid)
-        if record is not None and record["folder_id"] != ids_before[ulid]:
+        rebuilt = False if record is None else folder_rebuilt(_record_identity(record), ids_before[ulid])
+        # #1069 C-6: None cannot happen here in a normal round, so it stays silent: the record's kind
+        # and `ids_before`'s kind are the same (`_identity_kind`), and a record's ID is validated
+        # non-empty when it is read, so both sides are a valid table or a non-empty folder ID.
+        if rebuilt is None:                      # wait, change nothing
+            entries.pop(ulid, None)
+            if (paths.outbox / ulid).is_dir():
+                left.append(ulid)
+            continue
+        if rebuilt:
             ours = ({"session.md"} | {seg["file"] for seg in manifests.get(ulid, [])}
                     | set(record["sent"]))
             blocked: list[str] = []
@@ -4181,6 +4300,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
         remote = _Listing()
         remote.update({u: look.files for u, look in looked.items()})
         remote.mtimes = {u: look.mtimes for u, look in looked.items() if look.mtimes}
+        remote.file_ids = {u: look.file_ids for u, look in looked.items() if look.file_ids}   # #1069 C-4
     else:
         with drive.stage("確認列表"):
             remote = _listing_with_md5(drive)
@@ -4239,39 +4359,54 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
             # while another machine's ordinary cleanup - a replaced raw, a `gen+1` -
             # leaves it alone. The file names in it prove nothing (#164 replaces #155's
             # name comparison with this).
-            if ids_after is None:
-                if directed:
-                    # C-3 (#817): the folder IDs for #164 come from the one flat listing this
-                    # round makes - `lsjson gdrive:sessions --dirs-only`, the source the spec
-                    # names - because a directed look cannot read a folder's own ID (w4's
-                    # `--stat` probe proved it is not there either). Read once per round.
-                    try:
-                        ids_after = drive.folder_ids()
-                    except RemoteStop:
-                        raise
-                    except StoreError as e:
-                        say(f"讀資料夾 ID 失敗：{e}")
-                        ids_after = {}
-                else:
-                    # C-11(d): the whole listing carries the IDs, so they cost no call; only a
-                    # listing without directory entries pays one `--dirs-only` (spec: a listing
-                    # that already has them is not a new call), once for the whole stage.
-                    ids_after = _ids_of(drive, remote, [u for u in ids_before if u in entries], say)
-            now_id = ids_after.get(ulid)
-            if now_id is None:
+            before_id = ids_before[ulid]
+            if isinstance(before_id, dict):
+                # #1069 C-4: a file-ID table is compared with the same files' IDs from this
+                # round's confirmation look - no call. Missing IDs: no answer, so no purge (C-6).
+                now_id = getattr(remote, "file_ids", {}).get(ulid)
+            else:
+                if ids_after is None:
+                    if directed:
+                        # C-3 (#817): the folder IDs for #164 come from the one flat listing this
+                        # round makes - `lsjson gdrive:sessions --dirs-only`, the source the spec
+                        # names - because a directed look cannot read a folder's own ID (w4's
+                        # `--stat` probe proved it is not there either). Read once per round.
+                        try:
+                            ids_after = drive.folder_ids()
+                        except RemoteStop:
+                            raise
+                        except StoreError as e:
+                            say(f"讀資料夾 ID 失敗：{e}")
+                            ids_after = {}
+                    else:
+                        # C-11(d): the whole listing carries the IDs, so they cost no call; only a
+                        # listing without directory entries pays one `--dirs-only` (spec: a listing
+                        # that already has them is not a new call), once for the whole stage.
+                        ids_after = _ids_of(drive, remote, [u for u in ids_before
+                                                            if u in entries and isinstance(ids_before[u], str)], say)
+                now_id = ids_after.get(ulid)
+            if not now_id:
                 left.append(ulid)
                 say(f"{ulid} 確認時拿不到資料夾 ID，不能確認 copy 期間沒被刪，留在 outbox 下一輪再送")
                 continue
+            rebuilt = folder_rebuilt(before_id, now_id)
+            # #1069 C-6: None cannot happen here: `now_id` is truthy (the guard above) and of the same
+            # kind as `before_id` (a file-ID table only from the look's own non-empty table, a folder ID
+            # only from `folder_ids()`/`.ids`), so `folder_rebuilt` answers True or False. Kept as a
+            # wait for any future caller that breaks that - silent, like the pre-copy branch.
+            if rebuilt is None:
+                left.append(ulid)
+                continue
             # everything this round put there: session.md and the segments of the manifest
             ours = {"session.md"} | {seg["file"] for seg in manifests.get(ulid, [])}
-            if now_id != ids_before[ulid] and not _recreated_by_us(drive, ulid, ours, say):
+            if rebuilt and not _recreated_by_us(drive, ulid, ours, say):
                 # The ID moved but the folder does not look like our own copy landing on
                 # a purged one, or the look could not say: waiting costs a round, taking
                 # a live folder down forks the session.
                 if (paths.outbox / ulid).is_dir():
                     left.append(ulid)
                 continue
-            if now_id != ids_before[ulid]:
+            if rebuilt:
                 # The folder is not the one we looked at before the copies: it was
                 # purged meanwhile, and the copies just landed on the folder they
                 # re-created (review resurrect). Another machine's delete stands - take

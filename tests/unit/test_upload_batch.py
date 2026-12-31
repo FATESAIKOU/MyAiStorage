@@ -1889,6 +1889,7 @@ def test_a_listing_without_directory_ids_falls_back_to_dirs_only(env, monkeypatc
     the count is still `2`, but neither one is a fallback for a listing any more.
     `FAKE_RCLONE_NO_DIR_ID=1` only drops IDs from the recursive listing, which this branch
     no longer makes - it stays here so the count is taken under the same fake as before."""
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this is about the folder-ID fallback (C-7)
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     monkeypatch.setenv("FAKE_RCLONE_NO_DIR_ID", "1")
@@ -1907,6 +1908,7 @@ def test_an_update_without_any_folder_id_is_not_sent(env, monkeypatch):
     """#164 2.1 fail-closed: neither the listing nor `--dirs-only` has an ID. Without it
     a purge during the copies could not be told, so the update is not sent at all: it
     stays in the outbox with a warning, and Drive is unchanged."""
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this is about the folder-ID fallback (C-7)
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     before = (env / "agora" / "sessions" / ulid / "session.md").read_bytes()
@@ -1928,6 +1930,7 @@ def test_an_id_that_vanishes_at_the_confirmation_keeps_the_entry(env, monkeypatc
     PR-3 (C-13): a ≤K round reads the IDs with `drive.folder_ids()` twice - the round's
     `ids_before` and the confirmation's `ids_after` - so the second call is the one that
     breaks; the first one has to succeed or the copies never happen."""
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this is about the folder-ID fallback (C-7)
     paths = store.Paths.from_env()
     ulid = _update_on_drive(env, paths)
     real = store.Drive.folder_ids

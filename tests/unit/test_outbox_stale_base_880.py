@@ -373,7 +373,12 @@ def test_restage_inherits_the_unpublished_base(world, tmp_path, monkeypatch, syn
 
 
 def test_no_extra_drive_calls_for_current_base(world, tmp_path, monkeypatch):
-    """C-880-12: legal unmanaged update matches pre-change baseline (5 lsjson, 2 copy, 7 total)."""
+    """C-880-12: legal unmanaged update: 3 lsjson, 2 copy, 5 total; no `--dirs-only` (#1069 C-3).
+
+    Before #1069 this was 7 calls: two `lsjson gdrive:sessions --dirs-only` (folder IDs, one before
+    the copies and one at confirmation) were the only difference. #1069 takes the folder-ID rebuild
+    check from the file-ID tables the listings already carry, so those two calls are gone.
+    """
     log = tmp_path / "rclone.log"
     wrapper = tmp_path / "rclone-log"
     wrapper.write_text(
@@ -396,8 +401,9 @@ def test_no_extra_drive_calls_for_current_base(world, tmp_path, monkeypatch):
     lines = [line for line in log.read_text(encoding="utf-8").splitlines() if line]
     lsjson = [line for line in lines if " lsjson " in line]
     copies = [line for line in lines if " copy " in line]
-    assert len(lines) == 7, lines
-    assert len(lsjson) == 5, lsjson
+    assert not [line for line in lines if "--dirs-only" in line], lines   # #1069 C-3: no folder-ID listing
+    assert len(lines) == 5, lines
+    assert len(lsjson) == 3, lsjson
     assert len(copies) == 2, copies
 
 

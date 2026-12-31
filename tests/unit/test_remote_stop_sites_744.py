@@ -1019,5 +1019,6 @@ CASES = [(name, kind) for name in ROWS for kind in STOPS if kind in ONLY.get(nam
 
 
 @pytest.mark.parametrize("name,kind", CASES, ids=[f"{n}|{k}" for n, k in CASES])
-def test_c70_a_remote_stop_passes_the_site(name, kind, ctx):
+def test_c70_a_remote_stop_passes_the_site(name, kind, ctx, monkeypatch):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: the rows were set on the folder-ID reads (fallback, C-7)
     ROWS[name](ctx, STOPS[kind]())

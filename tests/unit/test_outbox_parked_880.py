@@ -643,6 +643,7 @@ def test_parked_gc_removes_orphan_row(world, tmp_path, monkeypatch):
 
 def test_parked_rows_survive_skipped_transient_and_remotestop(world, tmp_path, monkeypatch):
     """C-880-22(3)(4): skipped by selected, transient listing failure, and RemoteStop keep parked rows."""
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: (4b) needs the folder-ID read to run out of budget (fallback, C-7)
     a, ulid_a, _folder_a, _v1, _v2prime = _setup_stale(world, tmp_path, monkeypatch)
     assert store.upload_batch(store.Drive(a), a) == [ulid_a]
     row_a = _read_parked_raw(a)["parked"][ulid_a]
