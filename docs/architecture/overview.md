@@ -303,7 +303,7 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 - **`_local_ahead` 的界線**：不下載、不寫索引、不寫 mirror；帶著 `waiting_ulids` 既有的 `.old-` 修復；不解析索引裡的 header。`True` 的意思是「這一輪不動這個 ulid」，保護不延續到下一輪。
 - **沒有消除的**：`_local_ahead` 回答到寫索引之間沒有鎖；上傳確認之後才開始的同步若拿到舊列表，不在保護內；被保護而 mirror 不同版時刪檔，留下「有列無檔」到下一次完整同步（設計 R-1、R-2、R-5）；changed 迴圈裡下載成功但解析失敗的分支不經過詢問點（設計第 12 節）。
 - **`search` 的訊息**：`store.pending_index_count(paths)` 大於 0 時 stderr 一行 `[agora] 索引未齊：…`；stdout、`--json` 與結束碼（0）不變。
-- **範圍外**：「某個 id 剛關閉」的判斷與等待（sidecar；請求經 PMO 轉 MyLinuxPool）；`pull` 的 `.done-` 窄窗是 R-3，另開 #613（設計 `docs/design-notes/613-pull-done-window.md`；本節的 `_local_ahead` 不管 pull）；召回查找的耗時（#611）。
+- **範圍外**：「某個 id 剛關閉」的判斷與等待（sidecar；請求直接交給 MyLinuxPool 的 PM）；`pull` 的 `.done-` 窄窗是 R-3，另開 #613（設計 `docs/design-notes/613-pull-done-window.md`；本節的 `_local_ahead` 不管 pull）；召回查找的耗時（#611）。
 
 ## agora continue 開啟路徑的補存範圍（#608；設計已核准；已實作並合併：PR-1 #618、PR-3 #621、PR-2 #623）
 
