@@ -130,9 +130,8 @@ def test_c1_100_images_upload_in_argument_order_and_post_one_line_each(tmp_path,
     assert [c["body"] for c in ups] == [_png(i) for i in range(100)]
     assert all(f"name=image-{i}.png" in c["url"] for i, c in enumerate(ups, 1))
     lines = _posted_tail_lines(tr)
-    assert len(lines) == 100
-    assert lines[0] == f"![圖片 1]({_asset(1)})"
-    assert lines[99] == f"![圖片 100]({_asset(100)})"
+    # Every line is compared: number and URL of all 100 images, in order (not just the ends).
+    assert lines == [f"![圖片 {i}]({_asset(i)})" for i in range(1, 101)]
     for line in lines:
         assert CONTRACT_IMAGE_LINE_RE.fullmatch(line), line
 
@@ -553,3 +552,83 @@ def test_c14_retry_is_not_extra_spaced(tmp_path, monkeypatch, capsys):
     code, _, _, sleeps = _send(tmp_path, monkeypatch, capsys, tr, _pngs(tmp_path, 2))
     assert code == 0
     assert sleeps == [1.0, 2.0]
+
+
+# Mixed failures (#1074 r3): rate-limit and transient counts are separate; the exit code follows the last failure.
+
+
+def _rl(retry_after: str | None = None) -> HttpResponse:
+    return HttpResponse(429, {"retry-after": retry_after} if retry_after else {}, b"")
+
+
+def _err500() -> HttpResponse:
+    return _json_resp(500, {})
+
+
+def test_mixed_interleaved_failures_count_separately_and_succeed(tmp_path, monkeypatch, capsys):
+    """C-5/C-6/C-8 mixed: 429, 500, 429, 500, then success -> sleeps [60, 2, 120, 8], exit 0, one comment."""
+    _setup_env(tmp_path, monkeypatch)
+    tr = FakeTransport(
+        _default_handler(upload_resps=[_rl(), _err500(), _rl(), _err500(), _ok(1)])
+    )
+    code, _, _, sleeps = _send(tmp_path, monkeypatch, capsys, tr, _pngs(tmp_path, 1))
+    assert code == 0
+    assert sleeps == [60, 2.0, 120, 8.0]
+    assert len(tr.uploads()) == 5
+    assert len(tr.comment_posts()) == 1
+
+
+def test_mixed_last_failure_rate_limit_exits_2(tmp_path, monkeypatch, capsys):
+    """Mixed: 500, 500, then 429 x4 -> transient retried twice, rate limit exhausted, last failure is rate limit, exit 2."""
+    _setup_env(tmp_path, monkeypatch)
+    tr = FakeTransport(
+        _default_handler(upload_resps=[_err500(), _err500(), _rl(), _rl(), _rl(), _rl()])
+    )
+    code, _, err, sleeps = _send(tmp_path, monkeypatch, capsys, tr, _pngs(tmp_path, 1))
+    assert code == 2
+    assert sleeps == [2.0, 8.0, 60, 120, 240]
+    assert len(tr.uploads()) == 6
+    assert tr.comment_posts() == []
+    assert "重傳 3 次仍失敗" in err
+
+
+@pytest.mark.parametrize("last", [TimeoutError("timed out"), _err500()])
+def test_mixed_last_failure_transient_exits_6(tmp_path, monkeypatch, capsys, last):
+    """Mixed: 429, 500, 429, then a timeout or 5xx twice -> last failure is transient, exit 6, no comment."""
+    _setup_env(tmp_path, monkeypatch)
+    tr = FakeTransport(
+        _default_handler(upload_resps=[_rl(), _err500(), _rl(), last, last])
+    )
+    code, _, err, sleeps = _send(tmp_path, monkeypatch, capsys, tr, _pngs(tmp_path, 1))
+    assert code == 6
+    assert sleeps == [60, 2.0, 120, 8.0]
+    assert len(tr.uploads()) == 5
+    assert tr.comment_posts() == []
+    assert "請勿自動重送" in err
+
+
+def test_mixed_batch_over_900_rate_limit_last_exits_2(tmp_path, monkeypatch, capsys):
+    """900 budget, rate limit is the failure that exceeds: 500 (2 s), 429 retry-after 800, 429 retry-after 200 -> exit 2, no sleep for the last."""
+    _setup_env(tmp_path, monkeypatch)
+    tr = FakeTransport(
+        _default_handler(upload_resps=[_err500(), _rl("800"), _rl("200")])
+    )
+    code, _, err, sleeps = _send(tmp_path, monkeypatch, capsys, tr, _pngs(tmp_path, 1))
+    assert code == 2
+    assert sleeps == [2.0, 800]
+    assert len(tr.uploads()) == 3
+    assert "超過整批上限 900 秒" in err
+
+
+def test_mixed_batch_over_900_transient_last_exits_6(tmp_path, monkeypatch, capsys):
+    """900 budget, transient is the failure that exceeds: 429 retry-after 895, 500 (2 s, total 897), 500 would need 8 s -> exit 6, no sleep for the last."""
+    _setup_env(tmp_path, monkeypatch)
+    tr = FakeTransport(
+        _default_handler(upload_resps=[_rl("895"), _err500(), _err500()])
+    )
+    code, _, err, sleeps = _send(tmp_path, monkeypatch, capsys, tr, _pngs(tmp_path, 1))
+    assert code == 6
+    assert sleeps == [895, 2.0]
+    assert len(tr.uploads()) == 3
+    assert "超過整批上限 900 秒" in err
+    assert "請勿自動重送" in err
