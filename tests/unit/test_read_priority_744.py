@@ -777,7 +777,9 @@ def test_c38_a_detached_uploader_process_with_bad_settings_logs_one_line_and_fin
     assert bad == [f"[agora] 背景退避設定有誤，改用預設：{backoff.BASE_ENV}, {backoff.YIELD_ENV}, {backoff.LOW_LEVEL_RETRIES_ENV}"], log
     assert "的值不合法" not in log                                       # the lenient readers did not add their own
     # Session identifiers can coincidentally contain the rejected values.
-    without_ulids = re.sub(r"(?i)\b[0-7][0-9a-hjkmnp-tv-z]{25}\b", "<ULID>", log)
+    # #1060 C-4: the timing line carries counts (hold_ms=99 is a count, not a rejected value); it is not what this checks
+    plain = "\n".join(line for line in log.splitlines() if not line.startswith("agora-upload-timing "))
+    without_ulids = re.sub(r"(?i)\b[0-7][0-9a-hjkmnp-tv-z]{25}\b", "<ULID>", plain)
     assert "-3" not in without_ulids and "abc" not in without_ulids and "99" not in without_ulids
     assert not store.waiting_ulids(paths)
 

@@ -181,6 +181,20 @@ def process_trash_queue(paths: store.Paths, drive: store.Drive) -> None:
         (paths.trash_queue / ulid).unlink(missing_ok=True)
 
 
+TIMING_STAGES = (("列表", "listing_ms"), ("copy raw", "copy_raw_ms"), ("copy session.md", "copy_session_ms"),
+                 ("確認列表", "confirm_listing_ms"))     # #1060 C-4: the fixed names the timing line may carry
+
+
+def _say_timing(hold_ms: int, rounds: int, entries: int, trash: int, totals: dict) -> None:
+    """#1060 C-4: one anonymous line before the lock goes; best effort, it never changes the run."""
+    fields = [f"hold_ms={hold_ms}", f"rounds={rounds}", f"entries={entries}", f"trash={trash}"]
+    fields += [f"{key}={int(totals.get(name, 0.0) * 1000)}" for name, key in TIMING_STAGES]
+    try:
+        print("agora-upload-timing " + " ".join(fields), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def run(paths: store.Paths | None = None, *, notices: bool = False,
         deadline: Deadline | None = None, lock=None, include_parked: bool = False) -> int:
     """Upload and delete until there is nothing left, then look once more.
@@ -196,6 +210,10 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
     `lock` (#874) is an upload lock the caller already holds (`push --all` waited for it): the first
     round works under it instead of taking one without blocking, and `run` lets it go with the rest.
     Later rounds take their own, as always.
+
+    #1060 C-1/C-3: the detached uploader that finished a round while a read is waiting lets the lock
+    go, gives way, and takes it back blocking; `seen` carries over, so the same failures are not retried.
+    A blocking take that fails ends the run quietly; the entries stay for the next command.
     """
     paths = paths or store.Paths.from_env()
     print("[agora] 背景上傳開始", file=sys.stderr, flush=True)
@@ -204,33 +222,47 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
     held = True       # F1: a run that never got the lock has no "剩下" to report
     limited = False
     given = lock          # not the loop's variable: a closed lock must never be handed to a second round
+    seen = None           # C-3: kept across a yield, so the same failures are not sent again
+    yielded = False       # the next hold is taken blocking, after giving way (C-1)
     while True:
         if notices:
             _give_way_to_reads(paths)       # C-36: only the detached uploader; inline and push are in someone's way already
-        lock = given if given is not None else store.hold_upload_lock(paths)
-        given = None
+        if given is not None:
+            lock, given = given, None
+        else:
+            lock = store.hold_upload_lock(paths, blocking=yielded)
         if lock is None:
+            if yielded:
+                break                       # C-3: a blocking take that failed is not ours; the end is quiet
             # P8 / T7 F1: not a run of our own, so no start/finish pair that reads like
             # one - the holder looks again before it lets go, so ours is its.
             print("[agora] 已經有一個上傳在跑，交給它", file=sys.stderr, flush=True)
             return 0
+        yielded = False
+        t0, rounds, entries, trash, totals = time.monotonic(), 0, 0, 0, {}
         try:
             _record_owner(lock)
             if notices:                 # #729 C-6: only the detached uploader rolls the results file over
                 publish_results.roll_if_large(paths)
             store.restore_done(paths)   # E3: what a crashed uploader left, now that it is ours
-            seen = None
             while (waiting := _waiting(paths, include_parked=True) if include_parked else _waiting(paths)) and waiting != seen:
+                if rounds and notices and store.backoff_for(paths).reads_pending():
+                    yielded = True      # C-1: a round is done and a read waits: let the lock go, once it is retaken
+                    break
                 seen = waiting  # nothing new since the last round: it is failing, stop
                 if limited := _stop_if_limited(paths):   # C-54: asked before and after each call to Drive,
                     break                                #   so a window that opens mid-run ends the run
                 drive = store.Drive(paths, deadline=deadline)
+                drive.stage_totals = totals if notices else None
+                rounds += 1
+                entries += sum(1 for _, version in waiting if version != "trash")
                 try:
                     exclude = None if include_parked else store.parked_ulids(paths)
                     kw = {"exclude": exclude} if exclude else {}
                     store.push_outbox(drive, paths, notices=notices, **kw)   # outbox first, then
                     if limited := _stop_if_limited(paths):
                         break
+                    trash += len(store.queued_for_trash(paths))
                     process_trash_queue(paths, drive)   # the trash queue
                 except store.RateLimited as e:   # C-70 ⑤: the same end as a window seen before the call
                     limited = _stop_if_limited(paths, e.hold)
@@ -238,8 +270,12 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
                 if limited := _stop_if_limited(paths):
                     break
         finally:
+            if notices:                 # C-4: before the lock goes; the close after it is not counted
+                _say_timing(int((time.monotonic() - t0) * 1000), rounds, entries, trash, totals)
             _clear_owner(lock)
             lock.close()      # closing the file is what lets the flock go
+        if yielded:
+            continue
         left = _waiting(paths, include_parked=True) if include_parked else _waiting(paths)
         if limited or not left or left == seen:
             break               # empty, in a back-off window, or the same ones that just failed: leave them be
