@@ -55,7 +55,7 @@ def test_c3_errors_and_bad(monkeypatch):
     assert not store.session_has_pending(paths, ID)
     def fail(*args, **kwargs):
         raise PermissionError('inaccessible')
-    monkeypatch.setattr(type(paths.outbox), 'stat', fail)
+    monkeypatch.setattr(type(paths.outbox), 'lstat', fail)
     assert store.session_has_pending(paths, ID)
 
 
@@ -149,16 +149,16 @@ def test_c3_probe_order_and_session_lock(monkeypatch):
     paths = store.Paths.from_env()
     (paths.outbox / '.bad' / ID).mkdir(parents=True)
     observed = []
-    real_stat = Path.stat
-    def stat(path, *args, **kwargs):
+    real_lstat = Path.lstat
+    def lstat(path, *args, **kwargs):
         if path.parent == paths.outbox:
             observed.append(path.name)
             if len(observed) > 4:
                 with pytest.raises(store.EditLockTimeout):
                     with store.session_write_lock(paths, ID, timeout=0):
                         pass
-        return real_stat(path, *args, **kwargs)
-    monkeypatch.setattr(Path, 'stat', stat)
+        return real_lstat(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'lstat', lstat)
     assert not store.session_has_pending(paths, ID)
     assert observed == [f'.old-{ID}', f'.tmp-{ID}', f'.done-{ID}', ID] * 2
 
