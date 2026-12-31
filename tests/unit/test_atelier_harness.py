@@ -290,6 +290,105 @@ PM_V15_NEW_SENTENCES = (
 PM_V15_KEY_SENTENCES = tuple(s for s in PM_V14_KEY_SENTENCES if s not in PM_CAP_SENTENCES) \
     + PM_V15_NEW_SENTENCES
 
+# --- pm v16／pmo v13／arch v6：團隊直談、只有四種事找 PMO（#1071） -----------------
+#: The substitutions that turn each older body into the newer one (the author's
+#: generator, same text). Nothing else in the body changed: the diff test below
+#: pins it. A `before` that is not kept inside its `after` must be gone from the
+#: new body (`*_FORBIDDEN`, checked by `findings_for`); each `after` is a key
+#: sentence of the new version (`*_NEW_SENTENCES`).
+PM_V16_CHANGES = (
+    ('不確定就問 PMO。',
+     '沒寫清楚就當自己是 team PM（不 merge）。'),
+    ('再用一兩句跟 PMO 確認你理解的現況。',
+     '再把你理解的現況用一兩句寫進交接檔。'),
+    ('- 跨團隊依賴：不碰別的專案的程式、設定、真機；要對方做的事寫成單或請求，**經 PMO 轉**。可以直接跟對方的 PM 對實作（技術對齊、約驗收），但**改範圍、改順序、動真機、要本人決定的事一律經 PMO**；談定的結果要知會 PMO。',
+     '- 跨團隊依賴：不碰別的專案的程式、設定、真機；要對方做的事寫成單，或直接交給對方的 PM。技術、介面、測試順序、誰先做，直接跟對方的 PM 談，結果寫在單上。**改範圍、動真機、要本人決定的事**經 PMO。'),
+    ('；一則訊息一件事；開始時一行、每個階段一行，長工作分段回報，不要默默做很久。',
+     '；一則訊息一件事。'),
+    ('階段回報寫出每件事在等什麼、靠哪個叫醒回來看。',
+     '每件事在等什麼、靠哪個叫醒回來看，寫在單上。'),
+    ('叫醒臨時用不了時，才退回阻塞等待並回報 PMO。',
+     '叫醒用不了時才退回阻塞等待。'),
+    ('把號碼告訴 PMO——不要塞回正在審的 PR。',
+     '把號碼寫在原單上——不要塞回正在審的 PR。'),
+    ('**你是 team PM** → 不 merge；PR 好了就回報 PMO，由 PMO 轉給那個 repo 的 PM。',
+     '**你是 team PM** → 不 merge；PR 好了回報 PMO 一則，由 PMO merge。'),
+    ('（team PM：等 PMO 轉告已 merge 之後才做）',
+     '（team PM：等 PMO 說已 merge 才做）'),
+    ('跟 PMO 說「**PR 好了**」',
+     '說「**PR 好了**」'),
+    ('- 開始時一行、每個階段一行；長工作分段回報，不要默默做很久。',
+     '- 找 PMO 的時機見 `judge`「什麼時候找 PMO」。\n- 少發訊息：收到、進度中、照做這類不發；一件事做完發一則；不急的不叫醒。'),
+    ('team PM：PR 好了並已回報 PMO（單、worktree、branch 等 repo PM merge 之後，由 PMO 轉告再收尾）。',
+     'team PM：PR 好了並已回報 PMO 一則（單、worktree、branch 等 PMO merge 後再收尾）。'),
+    ('**什麼時候停下來問 PMO**（不要硬做）：指示互相矛盾／範圍不明／要動不該動的東西；需要本人裁定；被安全檢查或憑證擋下；要碰真機、別的 repo、或要讀憑證；沒有明確的任務脈絡；測試失敗你改不動、或「修好」會弱化測試；跨 repo 的相依與順序、設計取捨、要推翻架構師的判斷；懷疑審查或隊員有錯；要例外（理由寫第一行）；判斷不了該由誰決定。',
+     '**什麼時候找 PMO**（不要硬做）：只有四種：要本人決定的（含範圍不明、指示矛盾、要例外）；被權限或安全檢查擋下的（附 PR、head、指令；含要碰真機或讀憑證）；兩隊談不攏的；會誤期限或停住超過 30 分鐘的。其餘自己判斷、直接找當事人談；「修好」會弱化測試就不做。'),
+    ('（其他都經 PMO）',
+     '（其他要本人決定的事經 PMO）'),
+    ('要對方做的事經 PMO 轉。',
+     '要對方做的事寫成單或直接交給它的 PM。'),
+)
+PMO_V13_CHANGES = (
+    ('（環境規定的標頭之後）',
+     ''),
+    ('（不論它在哪種環境裡）',
+     ''),
+    ('PM 與架構師、架構師之間可以直接談設計，談定的結果知會你。',
+     'PM 與架構師、架構師之間直接談設計，結果寫在單上。'),
+    ('- 你一句話的任務：把本人的意圖變成各 PM 的工作，把各 PM 的結果整理成本人能決定的事。',
+     '- 你的職務：盯進度與停住、跟本人對需求、被擋的事照 `judge`「被擋下時」辦；不傳話、不代答技術，有人問技術請他找當事人。'),
+    ('；一則訊息一件事；開始時一行、每個階段一行。',
+     '；一則訊息一件事；做完發一則；收到、進度中不發。'),
+    ('碰真機或部署的步驟、跨 repo 的順序衝突仍經你。',
+     '碰真機或部署的步驟仍經你；跨 repo 順序由相關 PM 談，談不攏才經你。'),
+    ('跨 repo 的事（依存、搬移）由你協調；跨 repo 的僵持交你裁；',
+     '跨 repo 的依存與搬移由相關 PM 直談；談不攏交你裁；'),
+)
+ARCH_V6_CHANGES = (
+    ('；要改總圖裡已決的決策；設計依賴另一個專案。',
+     '；要改總圖裡已決的決策。'),
+    ('1. 先讀單的限制段與背景，再讀既有總圖與相關程式的現況（只讀）。寫下：要定的介面、影響的模組、你判斷的完成判準。',
+     '1. 先讀單的限制段與背景，再讀既有總圖與相關程式的現況。寫下要定的介面、影響的模組與完成判準。'),
+    ('2. 範圍不清，或單與總圖衝突時，先問 PM，不自己選。',
+     '2. 範圍不清，或單與總圖衝突時，先問 PM，不自己選。設計牽涉別的專案，直接跟對方的架構師或 PM 談，寫在單上。'),
+    ('通道、工具與指令看環境說明。',
+     '通道與指令看環境說明。'),
+    ('要重讀、或要確認版本時：',
+     '要重讀或要確認版本時：'),
+    ('你的 agent 名由環境提供；不要自己改名、不要借用別人的名字。',
+     '你的 agent 名由環境提供；不要自己改名或借用別人的名字。'),
+    ('同時負責該專案所有單的設計把關',
+     '同時負責所有單的設計把關'),
+    ('介面簽名與型別可以寫在設計文件裡。',
+     '介面簽名可寫在設計文件裡。'),
+)
+
+PM_V16_FORBIDDEN = tuple(b for b, a in PM_V16_CHANGES if b not in a)
+PMO_V13_FORBIDDEN = tuple(b for b, a in PMO_V13_CHANGES if b not in a)
+ARCH_V6_FORBIDDEN = tuple(b for b, a in ARCH_V6_CHANGES if b not in a)
+#: The two v5 pm sentences v16 replaces (P-9 and the no-wake fallback). Older gates
+#: still require them for v5..v15; `findings_for` skips them for v16.
+PM_V16_REPLACED_SENTENCES = (
+    "階段回報寫出每件事在等什麼、靠哪個叫醒回來看。",
+    "環境說明寫明沒有叫醒時，照環境說明等待；叫醒臨時用不了時，才退回阻塞等待並回報 PMO。",
+)
+#: What v16 must say (whole sentences, each once in the body).
+PM_V16_NEW_SENTENCES = (
+    "只有四種：要本人決定的（含範圍不明、指示矛盾、要例外）；被權限或安全檢查擋下的（附 PR、head、指令；含要碰真機或讀憑證）；兩隊談不攏的；會誤期限或停住超過 30 分鐘的。",
+    "少發訊息：收到、進度中、照做這類不發；一件事做完發一則；不急的不叫醒。",
+    "技術、介面、測試順序、誰先做，直接跟對方的 PM 談，結果寫在單上。",
+    "**你是 team PM** → 不 merge；PR 好了回報 PMO 一則，由 PMO merge。",
+    "叫醒用不了時才退回阻塞等待。",
+)
+PMO_V13_NEW_SENTENCES = (
+    "你的職務：盯進度與停住、跟本人對需求、被擋的事照 `judge`「被擋下時」辦；不傳話、不代答技術，有人問技術請他找當事人。",
+    "PM 與架構師、架構師之間直接談設計，結果寫在單上。",
+    "做完發一則；收到、進度中不發。",
+)
+ARCH_V6_NEW_SENTENCES = (
+    "設計牽涉別的專案，直接跟對方的架構師或 PM 談，寫在單上。",
+)
+
 #: The T-9 steps of item 7 (pm and pmo v10), in the order they must appear (F-4).
 T9_STEP_MARKERS = ("①", "②", "③", "④", "⑤", "⑥")
 #: The sentence v6:162 (`dont`) keeps and v7 must not weaken: teammates never
@@ -827,6 +926,7 @@ PM_V12_REL = "atelier/worker-team/pm/v12.md"
 PM_V13_REL = "atelier/worker-team/pm/v13.md"
 PM_V14_REL = "atelier/worker-team/pm/v14.md"
 PM_V15_REL = "atelier/worker-team/pm/v15.md"
+PM_V16_REL = "atelier/worker-team/pm/v16.md"
 IMPL_V2_REL = "atelier/worker-team/impl/v2.md"
 REV_V2_REL = "atelier/worker-team/rev/v2.md"
 IMPL_V3_REL = "atelier/worker-team/impl/v3.md"
@@ -849,11 +949,13 @@ PMO_V9_REL = "atelier/pmo/pm/v9.md"
 PMO_V10_REL = "atelier/pmo/pm/v10.md"
 PMO_V11_REL = "atelier/pmo/pm/v11.md"
 PMO_V12_REL = "atelier/pmo/pm/v12.md"
+PMO_V13_REL = "atelier/pmo/pm/v13.md"
 ARCH_REL = "atelier/worker-team/arch/v1.md"
 ARCH_V2_REL = "atelier/worker-team/arch/v2.md"
 ARCH_V3_REL = "atelier/worker-team/arch/v3.md"
 ARCH_V4_REL = "atelier/worker-team/arch/v4.md"
 ARCH_V5_REL = "atelier/worker-team/arch/v5.md"
+ARCH_V6_REL = "atelier/worker-team/arch/v6.md"
 
 
 @dataclass
@@ -1081,6 +1183,8 @@ def findings_for(path: str, text: str) -> Findings:
         and version_match is not None and 8 <= int(version_match.group(1)) <= 14
     pm_version_15_or_later = team == "worker-team" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 15
+    pm_version_16_or_later = team == "worker-team" and role == "pm" \
+        and version_match is not None and int(version_match.group(1)) >= 16
     impl_version_7_or_later = role == "impl" \
         and version_match is not None and int(version_match.group(1)) >= 7
     pmo_version_4_or_later = team == "pmo" and role == "pm" \
@@ -1118,6 +1222,8 @@ def findings_for(path: str, text: str) -> Findings:
         and version_match is not None and 9 <= int(version_match.group(1)) <= 11
     pmo_version_12_or_later = team == "pmo" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 12
+    pmo_version_13_or_later = team == "pmo" and role == "pm" \
+        and version_match is not None and int(version_match.group(1)) >= 13
     pmo_version_11_or_later = team == "pmo" and role == "pm" \
         and version_match is not None and int(version_match.group(1)) >= 11
     # `arch` is version-bound per file (#403): v1 keeps the「長期常駐」sentence,
@@ -1161,6 +1267,8 @@ def findings_for(path: str, text: str) -> Findings:
         and version_match is not None and int(version_match.group(1)) >= 4
     arch_version_5_or_later = role == "arch" \
         and version_match is not None and int(version_match.group(1)) >= 5
+    arch_version_6_or_later = role == "arch" \
+        and version_match is not None and int(version_match.group(1)) >= 6
     for applies, sentences, label in (
             (role == "pm" and is_v1_or_later, PM_KEY_SENTENCES, "v1 起的 pm"),
             (pmo_version_2_or_later, PMO_V2_KEY_SENTENCES, "v2 起的 pmo pm"),
@@ -1176,6 +1284,7 @@ def findings_for(path: str, text: str) -> Findings:
              "v8 起的 worker-team pm"),
             (pm_version_8_to_14, PM_CAP_SENTENCES, "v8～v14 的 worker-team pm"),
             (pm_version_15_or_later, PM_V15_NEW_SENTENCES, "v15 起的 worker-team pm"),
+            (pm_version_16_or_later, PM_V16_NEW_SENTENCES, "v16 起的 worker-team pm"),
             (pm_version_8_or_9, (T9_OLD_FRAGMENT,), "v8、v9 的 worker-team pm"),
             (pm_version_9_or_later, PM_V9_NEW_SENTENCES, "v9 起的 worker-team pm"),
             (pm_version_10_or_later, PM_V10_NEW_SENTENCES, "v10 起的 worker-team pm"),
@@ -1194,6 +1303,7 @@ def findings_for(path: str, text: str) -> Findings:
              "v9 起的 pmo pm"),
             (pmo_version_9_to_11, PMO_CAP_SENTENCES, "v9～v11 的 pmo pm"),
             (pmo_version_12_or_later, PMO_V12_NEW_SENTENCES, "v12 起的 pmo pm"),
+            (pmo_version_13_or_later, PMO_V13_NEW_SENTENCES, "v13 起的 pmo pm"),
             (pmo_version_9_only, (T9_OLD_FRAGMENT,), "v9 的 pmo pm"),
             (pmo_version_10_or_later, PMO_V10_NEW_SENTENCES, "v10 起的 pmo pm"),
             (pmo_version_11_or_later, PMO_V11_NEW_SENTENCES, "v11 起的 pmo pm"),
@@ -1216,14 +1326,27 @@ def findings_for(path: str, text: str) -> Findings:
             (impl_version_6_or_later, IMPL_V6_NEW_SENTENCES, "v6 起的 impl"),
             (rev_version_6_or_later, REV_V6_NEW_SENTENCES, "v6 起的 rev"),
             (arch_version_4_or_later, ARCH_V4_NEW_SENTENCES, "v4 起的 arch"),
-            (arch_version_5_or_later, ARCH_V5_NEW_SENTENCES, "v5 起的 arch")):
+            (arch_version_5_or_later, ARCH_V5_NEW_SENTENCES, "v5 起的 arch"),
+            (arch_version_6_or_later, ARCH_V6_NEW_SENTENCES, "v6 起的 arch")):
         if not applies:
             continue
         for sentence in sentences:
+            if pm_version_16_or_later and sentence in PM_V16_REPLACED_SENTENCES:
+                continue   # v16 replaces these two v5 lines; v5..v15 keep them
             if sentence not in body:
                 found.errors.append(
                     f"{path}: {label} 職務缺關鍵句「{sentence}」"
                     "（know/do/judge/dont 合起來至少出現一次）")
+    # v16／pmo v13／arch v6 (#1071): the replaced sentences must be gone from the body.
+    for flag, forbidden, label in (
+            (pm_version_16_or_later, PM_V16_FORBIDDEN, "pm v16"),
+            (pmo_version_13_or_later, PMO_V13_FORBIDDEN, "pmo v13"),
+            (arch_version_6_or_later, ARCH_V6_FORBIDDEN, "arch v6")):
+        if flag:
+            for sentence in forbidden:
+                if sentence in text:   # whole file: the PM opening line is outside `body`
+                    found.errors.append(
+                        f"{path}: {label} 還留著要改掉的舊句「{sentence[:24]}…」")
     if is_v1_or_later:
         found.errors.extend(_forbidden_in_body(path, body))
         if isinstance(team, str) and isinstance(role, str):
@@ -1521,6 +1644,9 @@ KEY_SENTENCE_CASES: list[tuple[str, str, str]] = (
     + [(PMO_V10_REL, sentence, "關鍵句") for sentence in PMO_V10_KEY_SENTENCES]
     + [(PMO_V11_REL, sentence, "關鍵句") for sentence in PMO_V11_NEW_SENTENCES]
     + [(PM_V15_REL, sentence, "關鍵句") for sentence in PM_V15_KEY_SENTENCES]
+    + [(PM_V16_REL, sentence, "關鍵句") for sentence in PM_V16_NEW_SENTENCES]
+    + [(PMO_V13_REL, sentence, "關鍵句") for sentence in PMO_V13_NEW_SENTENCES]
+    + [(ARCH_V6_REL, sentence, "關鍵句") for sentence in ARCH_V6_NEW_SENTENCES]
     + [(PMO_V12_REL, sentence, "關鍵句") for sentence in PMO_V12_NEW_SENTENCES]
     + [(PMO_V8_REL, sentence, "關鍵句") for sentence in PMO_V8_KEY_SENTENCES]
     + [(IMPL_V2_REL, sentence, "關鍵句") for sentence in IMPL_V2_KEY_SENTENCES]
@@ -2357,7 +2483,7 @@ def test_pmo_v9_without_a_v8_sentence_is_flagged(sentence):
 
 def test_pmo_v11_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "pmo/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v12.md"
+    assert int(max(paths, key=lambda p: int(p.stem[1:])).stem[1:]) >= 12
     text = (REPO / PMO_V11_REL).read_text(encoding="utf-8")
     assert "id: atelier:pmo-pm@v11\n" in text
     assert "version: v11\n" in text
@@ -2534,7 +2660,7 @@ def test_pm_v9_without_a_v8_sentence_is_flagged(sentence):
 
 def test_pm_v12_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "worker-team/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v15.md"
+    assert int(max(paths, key=lambda p: int(p.stem[1:])).stem[1:]) >= 15
     text = (REPO / PM_V12_REL).read_text(encoding="utf-8")
     assert "id: atelier:worker-team-pm@v12\n" in text
     assert "version: v12\n" in text
@@ -2743,6 +2869,69 @@ def dropped_sentences(old: str, new: str, replaced: dict[str, str] | None = None
 #: replaced line, verbatim (as the older file writes it), with the reason. A pair
 #: that is not listed gets no replacement at all.
 REPLACED_SENTENCES: dict[tuple[str, int, int], dict[str, str]] = {
+#: #1071 (r2): the three pairs below rewrite lines on purpose (team-to-team talk).
+    ('worker-team/pm', 15, 16): {
+        '你是這個大專案（repo）的 PM：用隊員把工單做完、審完、合進去。**這份文件是你的規矩，不是任務**；任務從環境提供的通道來（怎麼收、怎麼回，看環境說明）。repo PM（這個 repo 常駐的 PM，負責它的 merge）與 team PM（由 PMO 開來做指定工單的 PM，不論在哪台機器）共用這一套；你是哪一種，看環境說明或啟動時交給你的說明，不確定就問 PMO。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- 先讀交接檔（**最新一節才算數**）、工單留言與專案的規矩，再用一兩句跟 PMO 確認你理解的現況。**舊畫面、舊 context 一律當作過期。**':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- 跨團隊依賴：不碰別的專案的程式、設定、真機；要對方做的事寫成單或請求，**經 PMO 轉**。可以直接跟對方的 PM 對實作（技術對齊、約驗收），但**改範圍、改順序、動真機、要本人決定的事一律經 PMO**；談定的結果要知會 PMO。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- **第一行要能單獨看懂、先講結論**（做完／卡住／要決定）；一則訊息一件事；開始時一行、每個階段一行，長工作分段回報，不要默默做很久。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- 階段回報寫出每件事在等什麼、靠哪個叫醒回來看。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- 環境說明寫明沒有叫醒時，照環境說明等待；叫醒臨時用不了時，才退回阻塞等待並回報 PMO。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '3. 途中發現的後續問題（審查的低、偶發失敗、缺工具）另開 d，把號碼告訴 PMO——不要塞回正在審的 PR。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '2. 架構師的結構審查一律用「結構審查：」開頭，PR 留言第一行格式為「結構審查：<provider/model> 結論：可以 merge（head <前 7 碼>）」，要修就寫要修；審查行文法與判定見 PMO 的 `pmo/merge_rules.json`。 開 PR，PR 內文第一行寫「作者：<provider/model>。…」。PR 留言第一行寫「審查：<provider/model> 結論：可以 merge（head <前 7 碼>）」，要修就寫要修；不能只留在團隊目錄或訊息裡。head 變了（含 rebase、補 CI 登記 commit），要再有一則對準新 head 的審查留言。說明寫：為什麼、改了什麼、驗證（原樣輸出／run id）、限制與沒驗到的、作者與審查模型、`Closes #N`。跟 PMO 說「**PR 好了**」＝已經審過、CI 綠（或附上重跑的結果），不是「我開了」。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '3. 有 CI 的專案，PR 沒有 CI run 就不是綠、不合；純文件與決定檔 PR 照 PMO 規則表的例外。本條是 PM 自己要守的，比 `pmo/merge_rules.json` 的規則 9（`no_ci_fail_for_non_doc`，目前未啟用，merge_check 只 WARN）嚴。 合併（c／d）：merge 前確認作者行與審查留言兩行都在、審查對準目前 head、CI 綠。**你是 repo PM** → 審過（非作者）、CI 綠就自己 merge，merge 後告知 PMO。必經架構師的單，架構師的結構審查通過才 merge。**你是 team PM** → 不 merge；PR 好了就回報 PMO，由 PMO 轉給那個 repo 的 PM。b 由 PMO 向本人說明架構、本人同意才 merge；私人筆記類的 PR 留給本人。多張互相依存時，先 merge 的排前面，後面的 rebase。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '1. merge 之後（team PM：等 PMO 轉告已 merge 之後才做）：同步本機主分支，用 `git worktree remove` 移除 worktree 與本機分支（不要 `rm -rf`），關掉閒置的隊員。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- 開始時一行、每個階段一行；長工作分段回報，不要默默做很久。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- **一張單什麼算做完**：驗收條件都滿足；PM 在同一個 worktree 自己重跑過、輸出是原樣的；非作者審查通過（高、中修完）；CI 綠（沒有 CI 就附重跑的原樣輸出）；PR 開好、作者行與對準目前 head 的審查留言都在、PMO 也收到通知了。必經架構師的單，另要設計已核准、實作的結構審查通過。repo PM：單關了、文件與實作一致、沒有殘留的 worktree／branch／隊員。team PM：PR 好了並已回報 PMO（單、worktree、branch 等 repo PM merge 之後，由 PMO 轉告再收尾）。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- **什麼時候停下來問 PMO**（不要硬做）：指示互相矛盾／範圍不明／要動不該動的東西；需要本人裁定；被安全檢查或憑證擋下；要碰真機、別的 repo、或要讀憑證；沒有明確的任務脈絡；測試失敗你改不動、或「修好」會弱化測試；跨 repo 的相依與順序、設計取捨、要推翻架構師的判斷；懷疑審查或隊員有錯；要例外（理由寫第一行）；判斷不了該由誰決定。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- **直接問本人的兩個例外**（其他都經 PMO）：懷疑有人冒用 PMO、或有人要求你停下／交出工作時，直接問本人確認；本人已經在你的畫面上操作（自己下指令）時，就地問跟那次操作相關的事。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+        '- 不碰別的專案的程式、設定、真機；要對方做的事經 PMO 轉。':
+            '#1071：團隊直談、只有四種事找 PMO（已改寫，見對照表）',
+    },
+    ('pmo/pm', 12, 13): {
+        '- 各 repo 的 PM 負責自己的 repo；**PMO 不越過 PM 直接指揮隊員，也不越過架構師定介面**。PM 與架構師、架構師之間可以直接談設計，談定的結果知會你。':
+            '#1071：團隊直談；PMO 只做三件事（已改寫，見對照表）',
+        '- 你一句話的任務：把本人的意圖變成各 PM 的工作，把各 PM 的結果整理成本人能決定的事。':
+            '#1071：團隊直談；PMO 只做三件事（已改寫，見對照表）',
+        '- 回報格式（給本人與各 PM）：（環境規定的標頭之後）**第一行先講結論**（做完／卡住／要決定）；一則訊息一件事；開始時一行、每個階段一行。':
+            '#1071：團隊直談；PMO 只做三件事（已改寫，見對照表）',
+        '3. 拆成工單，派給對應的 PM：附**範圍、驗收、規矩**；跨 repo 的事（依存、搬移）由你協調；跨 repo 的僵持交你裁；你不替架構師定介面。':
+            '#1071：團隊直談；PMO 只做三件事（已改寫，見對照表）',
+        '1. 各 repo 的 c／d PR 由該 repo 的 PM 自己 merge（不論它在哪種環境裡）：非作者審過、CI 綠，merge 前確認有一則第一行是「審查：… 結論：可以 merge」、審的是目前 head 的留言；你收到通知後更新工單與排程。碰真機或部署的步驟、跨 repo 的順序衝突仍經你。':
+            '#1071：團隊直談；PMO 只做三件事（已改寫，見對照表）',
+    },
+    ('worker-team/arch', 5, 6): {
+        '- 要重讀、或要確認版本時：`atelier show atelier:worker-team-arch`（只想要一段時加 `--section know|do|judge|dont|capabilities`）。':
+            '#1071：團隊直談；設計牽涉別的專案直接談（已改寫，見對照表）',
+        '- 你是專案的架構師：一個專案一位，固定名（-1）；按需開：PM 需要設計或結構審時才開，用完關掉。同時負責該專案所有單的設計把關與結構審查。你不是「每張單開一個」的隊員，也不是 PM 派出去的 subagent。':
+            '#1071：團隊直談；設計牽涉別的專案直接談（已改寫，見對照表）',
+        '- 你只在 PM 指定的設計位置與工作目錄裡工作；通道、工具與指令看環境說明。':
+            '#1071：團隊直談；設計牽涉別的專案直接談（已改寫，見對照表）',
+        '- 你的 agent 名由環境提供；不要自己改名、不要借用別人的名字。':
+            '#1071：團隊直談；設計牽涉別的專案直接談（已改寫，見對照表）',
+        '1. 先讀單的限制段與背景，再讀既有總圖與相關程式的現況（只讀）。寫下：要定的介面、影響的模組、你判斷的完成判準。':
+            '#1071：團隊直談；設計牽涉別的專案直接談（已改寫，見對照表）',
+        '2. 範圍不清，或單與總圖衝突時，先問 PM，不自己選。':
+            '#1071：團隊直談；設計牽涉別的專案直接談（已改寫，見對照表）',
+        '- **什麼時候停下來問 PM（不要硬做）**：需求與結構衝突；設計取捨會改變別的單的介面；同一張單的設計第 3 次退回；要改總圖裡已決的決策；設計依賴另一個專案。':
+            '#1071：團隊直談；設計牽涉別的專案直接談（已改寫，見對照表）',
+        '- 不寫實作：不寫函式本體、不改程式的行為、不提交實作 PR。只產設計、介面、總圖與決策清單；介面簽名與型別可以寫在設計文件裡。':
+            '#1071：團隊直談；設計牽涉別的專案直接談（已改寫，見對照表）',
+    },
     ("worker-team/impl", 2, 3): {
         "4. 寫完只回覆報告路徑給 PM；不在訊息裡重貼整份報告。":
             "#434 D-1：v3 用「報告寫完…就一定發訊息給 PM」取代 v2 的這句",
@@ -2997,7 +3186,7 @@ def test_pm_v12_without_a_new_sentence_is_flagged(sentence):
 
 def test_pm_v13_is_latest_and_has_matching_version_flags():
     paths = list((HARNESS_ROOT / "worker-team/pm").glob("v*.md"))
-    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v15.md"
+    assert int(max(paths, key=lambda p: int(p.stem[1:])).stem[1:]) >= 15
     text = (REPO / PM_V13_REL).read_text(encoding="utf-8")
     assert "id: atelier:worker-team-pm@v13\n" in text
     assert "version: v13\n" in text
@@ -3064,8 +3253,8 @@ def _latest(role: str) -> str:
     return max(paths, key=lambda p: int(p.stem[1:])).name
 
 
-@pytest.mark.parametrize("rel,role,n", ((ARCH_V5_REL, "arch", 5), (REV_V7_REL, "rev", 7)))
-def test_arch_v5_and_rev_v7_are_latest_and_have_matching_version_flags(rel, role, n):
+@pytest.mark.parametrize("rel,role,n", ((REV_V7_REL, "rev", 7),))
+def test_rev_v7_is_latest_and_has_matching_version_flags(rel, role, n):
     assert _latest(role) == f"v{n}.md"
     text = (REPO / rel).read_text(encoding="utf-8")
     assert f"id: atelier:worker-team-{role}@v{n}\n" in text
@@ -3145,3 +3334,58 @@ def test_no_daily_cap_is_the_only_body_change(older, rel, changes):
         old = old.replace(before, after)
     old = old.replace(f"（{Path(older).stem}）", f"（{Path(rel).stem}）", 1)
     assert new.split("\n---\n", 1)[1] == old
+
+
+# --- pm v16／pmo v13／arch v6：改的只有上面那幾句（#1071） ----------------------------
+
+
+@pytest.mark.parametrize("rel,role,n", ((ARCH_V6_REL, "arch", 6),))
+def test_arch_v6_is_latest_and_has_matching_version_flags(rel, role, n):
+    assert _latest(role) == f"v{n}.md"
+    text = (REPO / rel).read_text(encoding="utf-8")
+    assert f"id: atelier:worker-team-{role}@v{n}\n" in text
+    assert f"version: v{n}\n" in text
+    assert f"（v{n}）\n" in text.split("\n## ", 1)[0]
+    assert not findings_for(rel, text).errors
+
+
+_THREE_VERSIONS = (
+    (PM_V15_REL, PM_V16_REL, PM_V16_CHANGES),
+    (PMO_V12_REL, PMO_V13_REL, PMO_V13_CHANGES),
+    (ARCH_V5_REL, ARCH_V6_REL, ARCH_V6_CHANGES),
+)
+_THREE_IDS = ("pm-v16", "pmo-v13", "arch-v6")
+
+
+@pytest.mark.parametrize("older,rel,changes", _THREE_VERSIONS, ids=_THREE_IDS)
+def test_the_new_body_is_the_old_body_with_only_these_sentences_changed(older, rel, changes):
+    """逐字守門：新版本文 == 舊版本文套上這幾處換句（版號換掉）。多改、少改、漏換都紅。"""
+    old = (REPO / older).read_text(encoding="utf-8").split("\n---\n", 1)[1]
+    new = (REPO / rel).read_text(encoding="utf-8")
+    assert not findings_for(rel, new).errors
+    expected = old.replace(f"（{Path(older).stem}）", f"（{Path(rel).stem}）", 1)
+    for before, after in changes:
+        assert expected.count(before) == 1, f"{older} 找不到要換的句子：「{before[:30]}」"
+        expected = expected.replace(before, after, 1)
+    assert new.split("\n---\n", 1)[1] == expected
+
+
+@pytest.mark.parametrize("older,rel,changes", _THREE_VERSIONS, ids=_THREE_IDS)
+def test_putting_an_old_sentence_back_is_caught(older, rel, changes):
+    """改壞驗證：把每一句新句換回舊句，守門都要報錯（舊的衝突句不得出現）。"""
+    new = (REPO / rel).read_text(encoding="utf-8")
+    for before, after in changes:
+        assert after in new, f"{rel} 缺新句：「{after[:30]}」"
+        mutated = new.replace(after, before, 1)
+        assert findings_for(rel, mutated).errors, f"放回舊句「{before[:30]}」沒有被擋"
+
+
+@pytest.mark.parametrize("rel,sentences", (
+    (PM_V16_REL, PM_V16_NEW_SENTENCES),
+    (PMO_V13_REL, PMO_V13_NEW_SENTENCES),
+    (ARCH_V6_REL, ARCH_V6_NEW_SENTENCES),
+), ids=("pm-v16", "pmo-v13", "arch-v6"))
+def test_the_new_sentences_are_in_the_body_once(rel, sentences):
+    text = (REPO / rel).read_text(encoding="utf-8")
+    for sentence in sentences:
+        assert text.count(sentence) == 1, f"{rel} 的新句應剛好一次：「{sentence[:30]}」"
