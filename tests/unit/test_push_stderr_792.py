@@ -374,6 +374,8 @@ def test_push_late_outbox_entry_prints_upload_failed_from_is_dir_only(
 
     monkeypatch.setattr(store, "push_outbox", late_push_outbox)
     monkeypatch.setattr(store, "upload_batch", lambda *args, **kwargs: [])
+    # Exercise the locked outbox snapshot and late-arrival path.
+    monkeypatch.setattr(store, "session_has_pending", lambda *args: True)
     capsys.readouterr()
 
     code, _, err = _run(capsys, "push", "session", f"agora:{ulid}")

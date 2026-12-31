@@ -321,13 +321,14 @@ def _can_skip_listing(paths: store.Paths, selected: set[str], staged: set[str],
     return True
 
 
-def wait_upload_lock(paths: store.Paths, drive: store.Drive, deadline=None):
+def wait_upload_lock(paths: store.Paths, drive: store.Drive, deadline=None, *, can_skip=None):
     """The upload lock, waited for inside `deadline` (#874: `push` and `push --all` share this).
 
     push is the one command whose contract is "it is on Drive when this returns" (N2). The shared
     deadline bounds the wait; every 10 seconds it says why it is still waiting. The lock is taken
     without blocking, or that saying could never happen (review R7). Running out of time raises
-    `DeadlineExceeded` carrying who held the lock (#777 C-9)."""
+    `DeadlineExceeded` carrying who held the lock (#777 C-9). Returns None only when
+    `can_skip` is supplied and permits skipping; otherwise returns a lock handle."""
     held, said_at = None, time.monotonic()
     while held is None:
         try:
@@ -335,6 +336,8 @@ def wait_upload_lock(paths: store.Paths, drive: store.Drive, deadline=None):
         except store.DeadlineExceeded as e:
             e.holder = store.upload_holder_snapshot(paths)
             raise
+        if can_skip is not None and can_skip():
+            return None
         held = store.acquire_upload_lock_nb(paths)     # SIGTERM held back until `held` is ours (C-5)
         if held is None:
             if time.monotonic() - said_at >= WAIT_SAY_EVERY:
@@ -375,25 +378,33 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             pass
     held = None
     try:
-        held = wait_upload_lock(paths, drive, deadline)
-        drive.check_deadline("等鎖")
-        store.restore_done(paths, selected, timeout=store._lock_budget(drive))
-        staged = store.outbox_ulids(paths, selected)
-        left = store.push_outbox(drive, paths, selected=selected)
-        # A selected session staged after the snapshot still goes under this lock.
-        if any(_arrived_late(i, agents, staged, paths) for i in wanted):
-            retrying = store.outbox_ulids(paths, selected)
-            retry_left = store.upload_batch(drive, paths, selected=selected)
-            # Keep first-round failures that were not retried, including quarantined entries.
-            confirmed = retrying - set(retry_left) - store.outbox_ulids(paths, selected)
-            confirmed = {u for u in confirmed if not (paths.outbox / ".bad" / u).exists()}
-            left = sorted((set(left) - confirmed) | set(retry_left))
+        can_skip = None
+        if len(selected) == len(wanted) and _can_skip_listing(paths, selected, set(), not_exist_upload):
+            can_skip = lambda: all(not store.session_has_pending(paths, u) for u in selected)
+        held = wait_upload_lock(paths, drive, deadline, can_skip=can_skip)
+        if held is None:
+            # These IDs have left the outbox; the cloud check already runs outside the lock.
+            staged, left = set(), []
+        else:
+            drive.check_deadline("等鎖")
+            store.restore_done(paths, selected, timeout=store._lock_budget(drive))
+            staged = store.outbox_ulids(paths, selected)
+            left = store.push_outbox(drive, paths, selected=selected)
+            # A selected session staged after the snapshot still goes under this lock.
+            if any(_arrived_late(i, agents, staged, paths) for i in wanted):
+                retrying = store.outbox_ulids(paths, selected)
+                retry_left = store.upload_batch(drive, paths, selected=selected)
+                # Keep first-round failures that were not retried, including quarantined entries.
+                confirmed = retrying - set(retry_left) - store.outbox_ulids(paths, selected)
+                confirmed = {u for u in confirmed if not (paths.outbox / ".bad" / u).exists()}
+                left = sorted((set(left) - confirmed) | set(retry_left))
     finally:
         if held is not None:
             held.close()
     if left:
         _line(f"outbox 還有 {len(left)} 筆沒上傳成功")
-    skip_listing = _can_skip_listing(paths, selected, staged, not_exist_upload)
+    # After skipping the lock, keep the directed branch's per-ID waiting check.
+    skip_listing = held is None or _can_skip_listing(paths, selected, staged, not_exist_upload)
     if selected and not skip_listing:
         with drive.stage("列表"):
             listing = store._listing_with_md5(drive)   # offline: every id here fails, and says so

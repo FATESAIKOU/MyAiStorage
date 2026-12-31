@@ -473,8 +473,10 @@ def test_one_unreadable_id_does_not_stop_the_others(drive, capsys, monkeypatch):
     wanted = _on_drive(paths)
     cache.pull(paths, [wanted], {})
     real = store.push_outbox
+    calls = []
 
     def push_outbox_then_stage(drive_, paths_, warn=store.warn, notices=False, *, selected=None):
+        calls.append(1)
         left = real(drive_, paths_, warn, notices, selected=selected)
         folder = store.stage(paths_, _header("快照之後才寫好的"),
                              "## user\n晚到的那筆\n", b'{"x": 9}')
@@ -486,6 +488,7 @@ def test_one_unreadable_id_does_not_stop_the_others(drive, capsys, monkeypatch):
 
     done, failed = cache.push(paths, ["ses_x", wanted], {"opencode": agent})
 
+    assert calls == [1]
     assert (done, failed) == (1, 1), "the good one went up, the bad one is a failure"
     assert "ses_x 傳不上去" in capsys.readouterr().err
 

@@ -229,6 +229,7 @@ REVIEWED_BROAD = collections.Counter({
     ("pending_observations.py", "failure"): 1,  # local best-effort observations; no Drive calls
     ("outbox_status.py", "main"): 1,                          # PR-D C-50: any unexpected error is exit 2, no Drive call in the `try`
     ("store.py", "upload_batch"): 1,                          # PR-D C-49: registers the kind (`rec.failed(e)`) and re-raises
+    ("store.py", "session_has_pending"): 1,                   # #1059: local lock and stat only
     ("store.py", "_upload_batch"): 2,                         # #946: both `try`s are local-only (the marker, the lock, `publish.mark_sending`; no Drive call)
     ("show_remote.py", "cmd_show_remote"): 1, ("show_remote.py", "_show_remote"): 2,   # mapped by `classified`
     ("start_child.py", "run"): 1, ("sync_child.py", "main"): 1,
