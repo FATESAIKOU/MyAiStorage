@@ -245,8 +245,15 @@ def test_c4_detached_timing_line_has_counts_and_stage_seconds_but_no_identifiers
         return []
     monkeypatch.setattr(store, "push_outbox", push)
     monkeypatch.setattr(background, "process_trash_queue", lambda *args: None)
+    real_say, held_when_printed = background._say_timing, []
+
+    def say(*args):
+        held_when_printed.append(store.uploader_is_running(paths))   # C-4: the line goes before the lock is let go
+        real_say(*args)
+    monkeypatch.setattr(background, "_say_timing", say)
 
     assert background.run(paths, notices=True) == 0
+    assert held_when_printed == [True]
     lines = _timing_lines(capsys.readouterr().err)
     assert len(lines) == 1
     fields = dict(part.split("=", 1) for part in lines[0].split()[1:])
