@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from agora import backoff, publish_results, store
+from agora import backoff, publish_results, stage_timing, store
 from agora.deadline import Deadline
 
 LOG_MAX = 1 << 20            # above this the log starts again when the next one starts
@@ -183,15 +183,30 @@ def process_trash_queue(paths: store.Paths, drive: store.Drive) -> None:
 
 TIMING_STAGES = (("列表", "listing_ms"), ("copy raw", "copy_raw_ms"), ("copy session.md", "copy_session_ms"),
                  ("確認列表", "confirm_listing_ms"))     # #1060 C-4: the fixed names the timing line may carry
+# #1067 C-1: the seconds the four stages do not cover, each under its own span key
+TIMING_SPANS = (("other_drive", "other_drive_ms"), ("lease_wait", "lease_wait_ms"),
+                ("session_lock", "session_lock_ms"), ("local", "local_ms"))
 
 
 def _say_timing(hold_ms: int, rounds: int, entries: int, trash: int, totals: dict) -> None:
-    """#1060 C-4: one anonymous line before the lock goes; best effort, it never changes the run."""
-    fields = [f"hold_ms={hold_ms}", f"rounds={rounds}", f"entries={entries}", f"trash={trash}"]
-    fields += [f"{key}={int(totals.get(name, 0.0) * 1000)}" for name, key in TIMING_STAGES]
+    """#1060 C-4: one anonymous line before the lock goes; best effort, it never changes the run.
+
+    #1067: the fields after the four stages are appended in the same order: the rest of the hold
+    (`unattributed_ms` is what none of the nine above covers, so they add up to `hold_ms`), the
+    rclone calls (`drive_calls`, `drive_max_ms`, `drive_timeouts`), and `at`, the epoch second it was printed.
+    """
     try:
+        fields = [f"hold_ms={hold_ms}", f"rounds={rounds}", f"entries={entries}", f"trash={trash}"]
+        fields += [f"{key}={int(totals.get(name, 0.0) * 1000)}" for name, key in TIMING_STAGES]
+        spans = [(key, int(totals.get(name, 0.0) * 1000)) for name, key in TIMING_SPANS]
+        fields += [f"{key}={ms}" for key, ms in spans]
+        unattributed = hold_ms - sum(int(totals.get(name, 0.0) * 1000) for name, _ in TIMING_STAGES) \
+            - sum(ms for _, ms in spans)
+        fields += [f"unattributed_ms={unattributed}", f"drive_calls={int(totals.get('drive_calls', 0.0))}",
+                   f"drive_max_ms={int(totals.get('drive_max', 0.0) * 1000)}",
+                   f"drive_timeouts={int(totals.get('drive_timeouts', 0.0))}", f"at={int(store.now())}"]
         print("agora-upload-timing " + " ".join(fields), file=sys.stderr, flush=True)
-    except (OSError, ValueError):
+    except (OSError, ValueError):     # a bad clock setting (AGORA_NOW) or a closed stderr: no line, nothing else changes
         pass
 
 
@@ -251,41 +266,42 @@ def _run(paths: store.Paths, *, notices: bool, deadline: Deadline | None, lock, 
             print("[agora] 已經有一個上傳在跑，交給它", file=sys.stderr, flush=True)
             return 0
         yielded = False
-        t0, rounds, entries, trash, totals = time.monotonic(), 0, 0, 0, {}
-        try:
-            _record_owner(lock)
-            if notices:                 # #729 C-6: only the detached uploader rolls the results file over
-                publish_results.roll_if_large(paths)
-            store.restore_done(paths)   # E3: what a crashed uploader left, now that it is ours
-            while (waiting := _waiting(paths, include_parked=True) if include_parked else _waiting(paths)) and waiting != seen:
-                if rounds and notices and store.backoff_for(paths).reads_pending():
-                    yielded = True      # C-1: a round is done and a read waits: let the lock go, once it is retaken
-                    break
-                seen = waiting  # nothing new since the last round: it is failing, stop
-                if limited := _stop_if_limited(paths):   # C-54: asked before and after each call to Drive,
-                    break                                #   so a window that opens mid-run ends the run
-                drive = store.Drive(paths, deadline=deadline)
-                drive.stage_totals = totals if notices else None
-                rounds += 1
-                entries += sum(1 for _, version in waiting if version != "trash")
-                try:
-                    exclude = None if include_parked else store.parked_ulids(paths)
-                    kw = {"exclude": exclude} if exclude else {}
-                    store.push_outbox(drive, paths, notices=notices, **kw)   # outbox first, then
+        t0, rounds, entries, trash, totals = stage_timing.clock(), 0, 0, 0, {}
+        with stage_timing.holding(totals if notices else None):    # #1067: only the detached uploader collects
+            try:
+                _record_owner(lock)
+                if notices:                 # #729 C-6: only the detached uploader rolls the results file over
+                    publish_results.roll_if_large(paths)
+                store.restore_done(paths)   # E3: what a crashed uploader left, now that it is ours
+                while (waiting := _waiting(paths, include_parked=True) if include_parked else _waiting(paths)) and waiting != seen:
+                    if rounds and notices and store.backoff_for(paths).reads_pending():
+                        yielded = True      # C-1: a round is done and a read waits: let the lock go, once it is retaken
+                        break
+                    seen = waiting  # nothing new since the last round: it is failing, stop
+                    if limited := _stop_if_limited(paths):   # C-54: asked before and after each call to Drive,
+                        break                                #   so a window that opens mid-run ends the run
+                    drive = store.Drive(paths, deadline=deadline)
+                    drive.stage_totals = totals if notices else None
+                    rounds += 1
+                    entries += sum(1 for _, version in waiting if version != "trash")
+                    try:
+                        exclude = None if include_parked else store.parked_ulids(paths)
+                        kw = {"exclude": exclude} if exclude else {}
+                        store.push_outbox(drive, paths, notices=notices, **kw)   # outbox first, then
+                        if limited := _stop_if_limited(paths):
+                            break
+                        trash += len(store.queued_for_trash(paths))
+                        process_trash_queue(paths, drive)   # the trash queue
+                    except store.RateLimited as e:   # C-70 ⑤: the same end as a window seen before the call
+                        limited = _stop_if_limited(paths, e.hold)
+                        break
                     if limited := _stop_if_limited(paths):
                         break
-                    trash += len(store.queued_for_trash(paths))
-                    process_trash_queue(paths, drive)   # the trash queue
-                except store.RateLimited as e:   # C-70 ⑤: the same end as a window seen before the call
-                    limited = _stop_if_limited(paths, e.hold)
-                    break
-                if limited := _stop_if_limited(paths):
-                    break
-        finally:
-            if notices:                 # C-4: before the lock goes; the close after it is not counted
-                _say_timing(int((time.monotonic() - t0) * 1000), rounds, entries, trash, totals)
-            _clear_owner(lock)
-            lock.close()      # closing the file is what lets the flock go
+            finally:
+                if notices:                 # C-4: before the lock goes; the close after it is not counted
+                    _say_timing(int((stage_timing.clock() - t0) * 1000), rounds, entries, trash, totals)
+                _clear_owner(lock)
+                lock.close()      # closing the file is what lets the flock go
         if yielded:
             continue
         left = _waiting(paths, include_parked=True) if include_parked else _waiting(paths)

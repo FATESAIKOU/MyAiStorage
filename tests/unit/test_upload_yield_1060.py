@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agora import backoff, background, cache, store
+from agora import backoff, background, cache, stage_timing, store
 from test_upload_batch import env, _stage  # noqa: F401
 
 
@@ -234,6 +234,8 @@ def test_c4_detached_timing_line_has_counts_and_stage_seconds_but_no_identifiers
     clock = [0.0]
     monkeypatch.setattr(store, "time", _Clock(clock))
     monkeypatch.setattr(background, "time", _Clock(clock))
+    monkeypatch.setattr(stage_timing, "clock", lambda: clock[0])     # #1067: the hold is timed on this clock
+    monkeypatch.setattr(store, "now", lambda: 1700000000.0)
     _give_way(monkeypatch, lambda p: None)
 
     def push(drive, paths_, **kw):
@@ -259,7 +261,10 @@ def test_c4_detached_timing_line_has_counts_and_stage_seconds_but_no_identifiers
     fields = dict(part.split("=", 1) for part in lines[0].split()[1:])
     assert fields == {"hold_ms": "2000", "rounds": "1", "entries": "1", "trash": "0",
                       "listing_ms": "1500", "copy_raw_ms": "500",
-                      "copy_session_ms": "0", "confirm_listing_ms": "0"}
+                      "copy_session_ms": "0", "confirm_listing_ms": "0",
+                      "other_drive_ms": "0", "lease_wait_ms": "0", "session_lock_ms": "0", "local_ms": "0",
+                      "unattributed_ms": "0", "drive_calls": "0", "drive_max_ms": "0", "drive_timeouts": "0",
+                      "at": "1700000000"}
     assert ulid not in lines[0] and str(paths.state) not in lines[0] and "計時" not in lines[0]
 
 
