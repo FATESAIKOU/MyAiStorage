@@ -3985,7 +3985,10 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
     # no `sessions/` has no ID to check and writes none (its copy creates the folder).
     for ulid in ([] if again is None else [u for u in updates if u in entries]):
         if ulid not in ids_before:
-            say(f"{ulid} 拿不到資料夾 ID，沒辦法偵測 copy 期間被刪，"
+            # #1069: a record of files waits for the file IDs, not for the folder ID (no Drive call)
+            record = _read_folder_record(paths, ulid)
+            what = "檔案 ID" if record is not None and "files" in record else "資料夾 ID"
+            say(f"{ulid} 拿不到{what}，沒辦法偵測 copy 期間被刪，"
                 f"這筆更新留在 outbox 等下一次")
             entries.pop(ulid, None)
             if (paths.outbox / ulid).is_dir():
@@ -4387,7 +4390,8 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 now_id = ids_after.get(ulid)
             if not now_id:
                 left.append(ulid)
-                say(f"{ulid} 確認時拿不到資料夾 ID，不能確認 copy 期間沒被刪，留在 outbox 下一輪再送")
+                what = "檔案 ID" if isinstance(before_id, dict) else "資料夾 ID"
+                say(f"{ulid} 確認時拿不到{what}，不能確認 copy 期間沒被刪，留在 outbox 下一輪再送")
                 continue
             rebuilt = folder_rebuilt(before_id, now_id)
             # #1069 C-6: None cannot happen here: `now_id` is truthy (the guard above) and of the same

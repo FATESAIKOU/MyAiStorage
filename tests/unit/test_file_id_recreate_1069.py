@@ -355,14 +355,16 @@ def test_c6_confirmation_without_file_ids_leaves_the_outbox(env, monkeypatch):
     # not ours, which would make the judgement wait for a different reason)
     _update_session(paths, env, ulid, "第二版")
     _at_copy_point(monkeypatch, "after_md", lambda: monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1"))
+    said: list[str] = []
 
-    left = store.upload_batch(store.Drive(paths), paths)
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
 
     assert left == [ulid], f"C-6：確認拿不到 ID，留在 outbox：{left}"
     assert ulid in store.outbox_ulids(paths)
     assert _drive_folder(env, ulid).is_dir(), "C-6：不 purge"
     assert _sessions(env) == {ulid}, "C-6：不另存"
     assert not any("purge" in c for c in _calls(env))
+    assert any(f"{ulid} 確認時拿不到檔案 ID" in s for s in said), f"#1078：確認時缺的是檔案 ID：{said}"
 
 
 # --- C-7: without file IDs before the copies, the calls are the old calls -------------------------
@@ -601,3 +603,74 @@ def test_batch_above_sixteen_judges_each_entry_by_its_own_record(env, monkeypatc
     assert sorted(_joined(env, s) for s in saved) == sorted(
         [expected[ulids[1]], expected[ulids[3]], expected2[r2[1]]]), f"round 2: one more saved: {saved}"
     assert store.outbox_ulids(paths) == set()
+
+
+# --- #1078: the wait messages name the ID that is missing ----------------------------------------
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_files_record_without_file_ids_before_the_copies_waits_and_says_file_id(env, monkeypatch, listed):
+    """#1078: a files record from an earlier round, and this round's pre-copy look carries no file
+    IDs (FAKE_RCLONE_NO_FILE_ID). The entry is not sent: it stays in the outbox, the bytes on Drive
+    stay as they were, nothing is purged or saved, and the message says 「檔案 ID」, not 「資料夾 ID」.
+    Both branches: the directed look (default) and the listed one (DIRECTED_BATCH_MAX = 0).
+    Mutation: `_identity_kind` answers ("folder", None) for a files record -> the entry is sent (red)."""
+    paths = store.Paths.from_env()
+    ulid = _confirmed(paths)
+    md_before = (_drive_folder(env, ulid) / "session.md").read_bytes()
+    _update_session(paths, env, ulid, "第二版", data_of(3))
+    _files_record(paths, ulid)
+    if listed:
+        monkeypatch.setattr(store, "DIRECTED_BATCH_MAX", 0)
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")
+    said: list[str] = []
+
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert left == [ulid], f"#1078：送出前拿不到檔案 ID，這筆等：{left}"
+    assert ulid in store.outbox_ulids(paths), "#1078：留在 outbox"
+    assert (_drive_folder(env, ulid) / "session.md").read_bytes() == md_before, "#1078：Drive 上的 bytes 不變"
+    assert _joined(env, ulid) == data_of(2), "#1078：Drive 上仍是上一版"
+    assert not any("purge" in c for c in _calls(env)), "#1078：不 purge"
+    assert _sessions(env) == {ulid}, "#1078：不另存"
+    assert any(f"{ulid} 拿不到檔案 ID" in s for s in said), f"#1078：訊息寫檔案 ID：{said}"
+    assert not any("資料夾 ID" in s for s in said), f"#1078：缺的不是資料夾 ID：{said}"
+
+
+def test_pre_copy_without_folder_id_says_folder_id(env, monkeypatch):
+    """#1078: no record, and the pre-copy look carries no folder ID (FAKE_RCLONE_NO_DIR_ID=all): the
+    entry waits, and the message says 「資料夾 ID」. The other branch of the same message: the one
+    above pins 「檔案 ID」, so between them the two wordings cannot be swapped unnoticed."""
+    paths = store.Paths.from_env()
+    ulid = _confirmed(paths)
+    _update_session(paths, env, ulid, "第二版", data_of(3))
+    # no file IDs either, so the entry is a folder-ID entry (the file IDs would be used otherwise)
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")
+    monkeypatch.setenv("FAKE_RCLONE_NO_DIR_ID", "all")
+    said: list[str] = []
+
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert left == [ulid], f"#1078：送出前拿不到資料夾 ID，這筆等：{left}"
+    assert _joined(env, ulid) == data_of(2), "#1078：Drive 上仍是上一版"
+    assert any(f"{ulid} 拿不到資料夾 ID" in s for s in said), f"#1078：訊息寫資料夾 ID：{said}"
+    assert not any("檔案 ID" in s for s in said), f"#1078：沒有檔案 ID 的記錄，不該說檔案 ID：{said}"
+
+
+def test_confirmation_without_folder_id_says_folder_id(env, monkeypatch):
+    """#1078: a folder-ID entry whose folder ID is missing at the confirmation: the message says
+    「確認時拿不到資料夾 ID」, the copies are not purged, nothing is saved, the entry stays."""
+    paths = store.Paths.from_env()
+    ulid = _confirmed(paths)
+    _update_session(paths, env, ulid, "第二版")
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")         # a folder-ID entry, as above
+    _at_copy_point(monkeypatch, "after_md", lambda: monkeypatch.setenv("FAKE_RCLONE_NO_DIR_ID", "all"))
+    said: list[str] = []
+
+    left = store.upload_batch(store.Drive(paths), paths, warn=said.append)
+
+    assert left == [ulid], f"#1078：確認時拿不到資料夾 ID，留在 outbox：{left}"
+    assert ulid in store.outbox_ulids(paths)
+    assert _drive_folder(env, ulid).is_dir() and _sessions(env) == {ulid}, "#1078：不 purge、不另存"
+    assert any(f"{ulid} 確認時拿不到資料夾 ID" in s for s in said), f"#1078：訊息寫資料夾 ID：{said}"
+    assert not any("確認時拿不到檔案 ID" in s for s in said), said
