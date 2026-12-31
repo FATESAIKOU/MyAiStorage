@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from agora import store
+from agora import stage_timing, store
 
 #: TTL bounds (C-3): integer seconds, 600..3600, 600 by default.
 TTL_MIN = 600
@@ -512,7 +512,8 @@ class Leases:
             except (store.StoreError, OSError):
                 result[ulid] = "unverified"
         if any(u not in result for u in writes):
-            self.waiter(self.settle)
+            with stage_timing.span("lease_wait"):      # #1067: the settle is what the hold waits for
+                self.waiter(self.settle)
         owner, host = self._who()
         for ulid, data in writes.items():
             if ulid in result:

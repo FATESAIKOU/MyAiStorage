@@ -207,18 +207,19 @@ def md5_file(path: Path) -> str:
 
 
 def _md5_deadlined(path: Path, drive: "Drive | None") -> str:
-    if drive is None or drive.deadline is None:
-        return md5_file(path)
-    digest = hashlib.md5()
-    with open(path, "rb") as source:
-        while True:
-            drive.check_deadline("本機處理")
-            chunk = source.read(1 << 20)
-            if not chunk:
-                break
-            digest.update(chunk)
-    drive.check_deadline()
-    return digest.hexdigest()
+    with stage_timing.span("local"):       # #1067: local work of the hold, not Drive
+        if drive is None or drive.deadline is None:
+            return md5_file(path)
+        digest = hashlib.md5()
+        with open(path, "rb") as source:
+            while True:
+                drive.check_deadline("本機處理")
+                chunk = source.read(1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        drive.check_deadline()
+        return digest.hexdigest()
 
 
 def _fault(point: str) -> None:
@@ -861,7 +862,8 @@ class Drive:
         self.stage_now = name
         origin = time.monotonic() if self.stage_totals is not None and before is None else None
         try:
-            yield
+            with stage_timing.span(None):   # #1067: rclone inside a stage counts for the stage only
+                yield
         finally:
             self.stage_now = before
             if origin is not None:       # nested stages are inside their outer one: counted once
@@ -925,7 +927,8 @@ class Drive:
             # owns the terminal, and rclone waiting for a password to be typed would
             # fight the agent for the keyboard - or hang until the write-back's own
             # timeout, holding the session back (design「不弄亂 agent 的畫面」, P9/P15).
-            proc = _communicate(cmd + list(args), limit)
+            with stage_timing.drive_call():      # #1067: the only rclone exit
+                proc = _communicate(cmd + list(args), limit)
         except subprocess.TimeoutExpired as timed_out:   # a look that took too long says nothing either way (#600)
             # C-56: what rclone said before it was stopped can still be a rate limit. Priority: the
             # command's deadline first (the record is still written), then RateLimited, then the plain timeout.
@@ -2379,7 +2382,7 @@ def session_write_lock(paths: Paths, ulid: str, *, timeout: float | None = None)
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock = open(lock_dir / f"{ulid}.lock", "a+", encoding="utf-8")
     try:
-        with stage_timing.stage("session_lock"):
+        with stage_timing.stage("session_lock"), stage_timing.span("session_lock"):
             deadline = time.monotonic() + budget
             while True:
                 try:
@@ -4072,10 +4075,11 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
     batch_dir = None
     if entries:
         try:
-            batch_dir, cut_failed = _build_batch(
-                paths, documents,
-                {u: (paths.outbox / u / entries[u][1], manifests[u], {seg["file"] for seg in cuts[u]})
-                 for u in entries if cuts[u]}, drive=drive)
+            with stage_timing.span("local"):     # #1067: building the batch is local work
+                batch_dir, cut_failed = _build_batch(
+                    paths, documents,
+                    {u: (paths.outbox / u / entries[u][1], manifests[u], {seg["file"] for seg in cuts[u]})
+                     for u in entries if cuts[u]}, drive=drive)
         except OSError as e:
             # A full disk is not the round's end either (R1, review N2): every entry stays,
             # and the next round with room tries again.
