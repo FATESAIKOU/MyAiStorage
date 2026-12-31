@@ -429,6 +429,52 @@ ARCH_V6_NEW_SENTENCES = (
     "設計牽涉別的專案，直接跟對方架構師或 PM 談，寫在單上。",
 )
 
+# --- life-team pm v4：生活部門的團隊直談與四種事找 PMO（#1080） -------------------
+#: The body substitutions that turn life-team pm v3 into v4 (the author's
+#: generator, same text). Only the listed sentences differ; the diff test pins it.
+LIFE_PM_V4_CHANGES = (
+    ('再用一兩句跟 PMO 確認你理解的現況。',
+     '再把你理解的現況用一兩句寫進交接檔。'),
+    ('- 跨團隊依賴：不碰別的專案的產出、設定、真機；要對方做的事寫成請求，**經 PMO 轉**。可以直接跟對方的 PM 對實作（技術對齊、約驗收），但**改範圍、改順序、動真機、要本人決定的事一律經 PMO**；談定的結果要知會 PMO。',
+     '- 跨團隊依賴：不碰別的專案的產出、設定、真機；要對方做的事寫成請求，或直接交給對方的 PM。技術、順序、約驗收，PM 直接跟對方的 PM 談，結果寫在單上。**改變本人定的範圍、動真機、要本人決定的事**經 PMO。'),
+    ('回報 PMO 處理——不要塞回正在審的這一輪。',
+     '寫在單上，由 PMO 另開一張——不要塞回正在審的這一輪。'),
+    ('確認產出與審查記錄都在、交回 PMO，關掉閒置的隊員。',
+     '確認產出與審查記錄都在，回報 PMO 一則，關掉閒置的隊員。'),
+    ('- **什麼時候停下來問 PMO**（不要硬做）：指示互相矛盾／範圍不明／要動不該動的東西；需要本人裁定；被安全檢查或憑證擋下；要碰真機、別的部門的工作、或要讀憑證；沒有明確的任務脈絡；驗收沒過你改不動、或「修好」會放寬驗收；跨部門的相依與順序、做法取捨；懷疑審查或隊員有錯；要例外（理由寫第一行）；判斷不了該由誰決定。',
+     '- **什麼時候找 PMO**（不要硬做）：只有四種：要本人決定的（含範圍不明、指示矛盾、要例外）；被權限或安全檢查擋下的（含要碰真機或讀憑證）；跨部門的相依、順序、做法取捨談不攏的；會誤期限或停住超過 30 分鐘的。其餘自己判斷、直接找當事人談；「修好」會放寬驗收就不做。'),
+    ('- 不碰別的專案的產出、設定、真機；要對方做的事經 PMO 轉。',
+     '- 不碰別的專案的產出、設定、真機；要對方做的事寫成請求，或直接交給它的 PM。'),
+    ('（其他都經 PMO）',
+     '（其他要本人決定的事經 PMO）'),
+    ('；一則訊息一件事；開始時一行、每個階段一行，長工作分段回報，不要默默做很久。',
+     '；一則訊息一件事。少發訊息：收到、進度中、照做這類不發；一件事做完發一則；不急的不叫醒。'),
+    ('- 開始時一行、每個階段一行；長工作分段回報，不要默默做很久。',
+     '- 少發訊息的規矩見 `know`「回報與通道」（收到、進度中不發）。'),
+)
+#: The old sentences that conflict with the four-kind rule and the direct talk
+#: (the 繞 PMO sentences and the old 「什麼時候停下來問 PMO」 list): putting one
+#: back must go red. The 回報 frequency and 交回 PMO lines are not listed.
+LIFE_PM_V4_FORBIDDEN = (
+    '再用一兩句跟 PMO 確認你理解的現況。',
+    '- 跨團隊依賴：不碰別的專案的產出、設定、真機；要對方做的事寫成請求，**經 PMO 轉**。可以直接跟對方的 PM 對實作（技術對齊、約驗收），但**改範圍、改順序、動真機、要本人決定的事一律經 PMO**；談定的結果要知會 PMO。',
+    '回報 PMO 處理——不要塞回正在審的這一輪。',
+    '- **什麼時候停下來問 PMO**（不要硬做）：指示互相矛盾／範圍不明／要動不該動的東西；需要本人裁定；被安全檢查或憑證擋下；要碰真機、別的部門的工作、或要讀憑證；沒有明確的任務脈絡；驗收沒過你改不動、或「修好」會放寬驗收；跨部門的相依與順序、做法取捨；懷疑審查或隊員有錯；要例外（理由寫第一行）；判斷不了該由誰決定。',
+    '- 不碰別的專案的產出、設定、真機；要對方做的事經 PMO 轉。',
+    '（其他都經 PMO）',
+    '；一則訊息一件事；開始時一行、每個階段一行，長工作分段回報，不要默默做很久。',
+    '- 開始時一行、每個階段一行；長工作分段回報，不要默默做很久。',
+)
+#: What life-team pm v4 must say (whole sentences, each once in the body).
+LIFE_PM_V4_NEW_SENTENCES = (
+    '只有四種：要本人決定的（含範圍不明、指示矛盾、要例外）；被權限或安全檢查擋下的（含要碰真機或讀憑證）；跨部門的相依、順序、做法取捨談不攏的；會誤期限或停住超過 30 分鐘的。',
+    '技術、順序、約驗收，PM 直接跟對方的 PM 談，結果寫在單上。',
+    '由 PMO 另開一張——不要塞回正在審的這一輪。',
+    '或直接交給它的 PM。',
+    '少發訊息：收到、進度中、照做這類不發；一件事做完發一則；不急的不叫醒。',
+)
+
+
 #: The T-9 steps of item 7 (pm and pmo v10), in the order they must appear (F-4).
 T9_STEP_MARKERS = ("①", "②", "③", "④", "⑤", "⑥")
 #: The sentence v6:162 (`dont`) keeps and v7 must not weaken: teammates never
@@ -996,6 +1042,8 @@ ARCH_V3_REL = "atelier/worker-team/arch/v3.md"
 ARCH_V4_REL = "atelier/worker-team/arch/v4.md"
 ARCH_V5_REL = "atelier/worker-team/arch/v5.md"
 ARCH_V6_REL = "atelier/worker-team/arch/v6.md"
+LIFE_PM_V3_REL = "atelier/life-team/pm/v3.md"
+LIFE_PM_V4_REL = "atelier/life-team/pm/v4.md"
 
 
 @dataclass
@@ -1309,6 +1357,8 @@ def findings_for(path: str, text: str) -> Findings:
         and version_match is not None and int(version_match.group(1)) >= 5
     arch_version_6_or_later = role == "arch" \
         and version_match is not None and int(version_match.group(1)) >= 6
+    life_pm_version_4_or_later = team == "life-team" and role == "pm" \
+        and version_match is not None and int(version_match.group(1)) >= 4
     for applies, sentences, label in (
             (role == "pm" and is_v1_or_later, PM_KEY_SENTENCES, "v1 起的 pm"),
             (pmo_version_2_or_later, PMO_V2_KEY_SENTENCES, "v2 起的 pmo pm"),
@@ -1367,7 +1417,8 @@ def findings_for(path: str, text: str) -> Findings:
             (rev_version_6_or_later, REV_V6_NEW_SENTENCES, "v6 起的 rev"),
             (arch_version_4_or_later, ARCH_V4_NEW_SENTENCES, "v4 起的 arch"),
             (arch_version_5_or_later, ARCH_V5_NEW_SENTENCES, "v5 起的 arch"),
-            (arch_version_6_or_later, ARCH_V6_NEW_SENTENCES, "v6 起的 arch")):
+            (arch_version_6_or_later, ARCH_V6_NEW_SENTENCES, "v6 起的 arch"),
+            (life_pm_version_4_or_later, LIFE_PM_V4_NEW_SENTENCES, "v4 起的 life-team pm")):
         if not applies:
             continue
         for sentence in sentences:
@@ -1383,7 +1434,8 @@ def findings_for(path: str, text: str) -> Findings:
     for flag, forbidden, label in (
             (pm_version_16_or_later, PM_V16_FORBIDDEN, "pm v16"),
             (pmo_version_13_or_later, PMO_V13_FORBIDDEN, "pmo v13"),
-            (arch_version_6_or_later, ARCH_V6_FORBIDDEN, "arch v6")):
+            (arch_version_6_or_later, ARCH_V6_FORBIDDEN, "arch v6"),
+            (life_pm_version_4_or_later, LIFE_PM_V4_FORBIDDEN, "life-team pm v4")):
         if flag:
             for sentence in forbidden:
                 if sentence in text:   # whole file: the PM opening line is outside `body`
@@ -3069,7 +3121,7 @@ def test_the_gated_real_pairs_include_the_known_ones():
     assert {PM_V9_REL, PM_V10_REL, PMO_V8_REL, PMO_V10_REL, IMPL_V3_REL, REV_V3_REL, ARCH_V4_REL,
             ARCH_V5_REL, REV_V7_REL, IMPL_V4_REL, REV_V4_REL, IMPL_V5_REL, REV_V5_REL,
             PM_V13_REL, IMPL_V6_REL, REV_V6_REL,
-            PM_V14_REL, IMPL_V7_REL, PM_V15_REL, PMO_V12_REL} <= newer
+            PM_V14_REL, IMPL_V7_REL, PM_V15_REL, PMO_V12_REL, LIFE_PM_V4_REL} <= newer
 
 
 @pytest.mark.parametrize("older,newer", GATED_REAL_PAIRS)
@@ -3331,14 +3383,15 @@ def test_arch_v6_is_latest_and_has_matching_version_flags(rel, role, n):
 
 
 _CHANGES_BY_REL = {PM_V16_REL: PM_V16_CHANGES, PMO_V13_REL: PMO_V13_CHANGES,
-                   ARCH_V6_REL: ARCH_V6_CHANGES}
+                   ARCH_V6_REL: ARCH_V6_CHANGES, LIFE_PM_V4_REL: LIFE_PM_V4_CHANGES}
 
 _THREE_VERSIONS = (
     (PM_V15_REL, PM_V16_REL, PM_V16_CHANGES),
     (PMO_V12_REL, PMO_V13_REL, PMO_V13_CHANGES),
     (ARCH_V5_REL, ARCH_V6_REL, ARCH_V6_CHANGES),
+    (LIFE_PM_V3_REL, LIFE_PM_V4_REL, LIFE_PM_V4_CHANGES),
 )
-_THREE_IDS = ("pm-v16", "pmo-v13", "arch-v6")
+_THREE_IDS = ("pm-v16", "pmo-v13", "arch-v6", "life-pm-v4")
 
 
 @pytest.mark.parametrize("older,rel,changes", _THREE_VERSIONS, ids=_THREE_IDS)
@@ -3359,6 +3412,7 @@ _REVERT_CASES = (
     (PM_V16_REL, PM_V16_CHANGES, PM_V16_FORBIDDEN),
     (PMO_V13_REL, PMO_V13_CHANGES, PMO_V13_FORBIDDEN),
     (ARCH_V6_REL, ARCH_V6_CHANGES, ARCH_V6_FORBIDDEN),
+    (LIFE_PM_V4_REL, LIFE_PM_V4_CHANGES, LIFE_PM_V4_FORBIDDEN),
 )
 
 
@@ -3374,3 +3428,19 @@ def test_putting_a_conflicting_old_sentence_back_is_caught(rel, changes, forbidd
         mutated = new.replace(after, before, 1)
         assert findings_for(rel, mutated).errors, f"放回舊句「{before[:30]}」沒有被擋"
 
+
+def test_life_team_pm_v4_is_latest_and_has_matching_version_flags():
+    paths = list((HARNESS_ROOT / "life-team/pm").glob("v*.md"))
+    assert max(paths, key=lambda p: int(p.stem[1:])).name == "v4.md"
+    text = (REPO / LIFE_PM_V4_REL).read_text(encoding="utf-8")
+    assert "id: atelier:life-team-pm@v4\n" in text
+    assert "version: v4\n" in text
+    assert "（v4）\n" in text.split("\n## ", 1)[0]
+    assert not findings_for(LIFE_PM_V4_REL, text).errors
+
+
+def test_life_team_pm_v4_body_is_not_longer_than_v3():
+    """#1080：正文不比 v3 長（第二個 `---` 之後）。"""
+    old = (REPO / LIFE_PM_V3_REL).read_text(encoding="utf-8").split("\n---\n", 1)[1]
+    new = (REPO / LIFE_PM_V4_REL).read_text(encoding="utf-8").split("\n---\n", 1)[1]
+    assert len(new) <= len(old)
