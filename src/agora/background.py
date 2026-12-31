@@ -197,6 +197,18 @@ def _say_timing(hold_ms: int, rounds: int, entries: int, trash: int, totals: dic
 
 def run(paths: store.Paths | None = None, *, notices: bool = False,
         deadline: Deadline | None = None, lock=None, include_parked: bool = False) -> int:
+    """#1065 C-1: a detached run keeps the shared liveness lock from its start to its end, even
+    while it gives way between rounds; a failed take changes nothing (the run goes on as before)."""
+    paths = paths or store.Paths.from_env()
+    alive = store.hold_alive(paths) if notices else None
+    try:
+        return _run(paths, notices=notices, deadline=deadline, lock=lock, include_parked=include_parked)
+    finally:
+        if alive is not None:
+            store.release_alive(alive)
+
+
+def _run(paths: store.Paths, *, notices: bool, deadline: Deadline | None, lock, include_parked: bool) -> int:
     """Upload and delete until there is nothing left, then look once more.
 
     `notices` says who is watching: the detached process writes its own words to

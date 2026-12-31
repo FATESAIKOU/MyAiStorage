@@ -111,6 +111,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 - **全推 `push session --all`（#874，設計 v1.2，已實作（#874 的 PR，待合併）；D-874-1～3）**：`cli._main`（`parse_args` 之後立刻標記；push 的前置照舊）→ `cmd_push` → `cli._drain` → lazy `drain.run(paths, *, deadline)` → `cache.wait_upload_lock`（從 `push` 抽出，兩邊共用）→ `background.run(..., lock=held)`（第一圈用交進來的鎖）→ `drain` 分類（11／12 用丟例外表示）→ `cli._lease_exit`。`cli.main` 收尾在 `_owner_mismatch_exit` 之後：`drain.remaining(paths)`（唯讀，含 `.bad`）→ stdout 一行 `{"remaining": n}` → `drain.exit_after` 強制 `exit 0 ⇔ n == 0`。新模組 `drain → store, cache, background, outbox_errors, publish`；新邊 `cli → drain`（lazy）。`store.py` 不動。 #991 加 `drain → publish`：讀 `publish.OFFLINE`，定向查離線也回 13（D-991-1）。
 - **單獨 push 可跳過上傳鎖（#1059，D-1059-1）**：可走定向列表時，`cache.push` 傳 `can_skip` 給 `cache.wait_upload_lock`，每輪用 `store.session_has_pending` 看指定項是否都已離開待傳區；是就不等 `upload.lock`，直接逐筆核對雲端。`push --all` 不傳，行為不變。
 - **背景上傳輪間讓出與握鎖計時（#1060，D-1060-1）**：`push` 等鎖期間也掛 `Backoff.read_intent()`（原本只給讀取指令用）；detached 背景跑完一輪後，若還有下一輪要做而且有人在等，放 `upload.lock`、讓路、再阻塞重取。每次持鎖放掉前在 `upload.log` 寫一行匿名 `agora-upload-timing`（階段時間由 `Drive.stage` 累計到 `Drive.stage_totals`，只有背景開）；不新增模組或依賴邊。
+- **背景上傳存活訊號（#1065，D-1065-1）**：detached 背景由 store 持有固定 inode 的共享存活鎖至 run 結束；四處以存活鎖或 upload lock 判斷，探測未知時保守視為可能存活；upload lock 仍負責互斥。
 - **沒有的**：列表共用、分段續推（待決 P-18、P-19）。
 
 ## 公開介面清單（目前收錄的部分）
