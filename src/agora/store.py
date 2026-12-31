@@ -845,6 +845,7 @@ class Drive:
         self.conf = paths.config / "rclone.conf"
         self.settings_file = paths.config / "config.json"
         self.stage_now = None            # the push phase in force, see `stage` (#777 C-2)
+        self.stage_totals: dict[str, float] | None = None   # #1060 C-4: seconds per outermost stage, detached only
         self._backoff: backoff.Backoff | None = None
         self.fetched = 0                  # downloads so far: pull tells a skip from a pull (P3)
         self.settings = json.loads(self.settings_file.read_text()) if self.settings_file.exists() else {}
@@ -858,10 +859,13 @@ class Drive:
         """
         before = self.stage_now
         self.stage_now = name
+        origin = time.monotonic() if self.stage_totals is not None and before is None else None
         try:
             yield
         finally:
             self.stage_now = before
+            if origin is not None:       # nested stages are inside their outer one: counted once
+                self.stage_totals[name] = self.stage_totals.get(name, 0.0) + time.monotonic() - origin
 
     def check_deadline(self, stage: str | None = None) -> None:
         """Raise when the command's budget is gone. Only checks: `stage` names the phase in the

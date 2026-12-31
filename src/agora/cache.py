@@ -338,6 +338,7 @@ def wait_upload_lock(paths: store.Paths, drive: store.Drive, deadline=None, *, c
             raise
         if can_skip is not None and can_skip():
             return None
+        store.backoff_for(paths).touch_intent()        # #1060 C-2: keeps this wait's read-intent file fresh
         held = store.acquire_upload_lock_nb(paths)     # SIGTERM held back until `held` is ours (C-5)
         if held is None:
             if time.monotonic() - said_at >= WAIT_SAY_EVERY:
@@ -381,7 +382,8 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
         can_skip = None
         if len(selected) == len(wanted) and _can_skip_listing(paths, selected, set(), not_exist_upload):
             can_skip = lambda: all(not store.session_has_pending(paths, u) for u in selected)
-        held = wait_upload_lock(paths, drive, deadline, can_skip=can_skip)
+        with store.backoff_for(paths).read_intent():     # #1060 C-2: a waiting push is a reader for the uploader
+            held = wait_upload_lock(paths, drive, deadline, can_skip=can_skip)
         if held is None:
             # These IDs have left the outbox; the cloud check already runs outside the lock.
             staged, left = set(), []
