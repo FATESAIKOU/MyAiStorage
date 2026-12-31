@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve().parent.parent)); import _guard  # noqa: E402,F401
 
+import inspect
 import json
 import os
 import socket
@@ -29,6 +30,27 @@ def world(tmp_path):
     with gen.isolated(tmp_path / "w") as paths:
         publish.REFUSED.clear()
         yield paths
+
+
+@pytest.fixture
+def world_monkeypatch(world):
+    # Undo test patches while the isolated world is still active.
+    with pytest.MonkeyPatch.context() as patch:
+        yield patch
+
+
+def test_no_test_requests_both_world_and_monkeypatch():
+    bad = [
+        name
+        for name, obj in globals().items()
+        if name.startswith("test_")
+        and callable(obj)
+        and {"world", "monkeypatch"}.issubset(inspect.signature(obj).parameters)
+    ]
+    assert not bad, (
+        f"{bad} request both world and monkeypatch; use world_monkeypatch so patches undo before world exits"
+    )
+
 
 
 def rows(paths, name=pr.RESULTS_FILE) -> list[dict]:
@@ -72,22 +94,22 @@ def test_c1_an_empty_outbox_writes_and_creates_nothing(world):
     assert not (world.state / pr.RESULTS_FILE).exists()
 
 
-def test_c1_an_early_return_still_leaves_a_line_per_id(world, monkeypatch):
+def test_c1_an_early_return_still_leaves_a_line_per_id(world, world_monkeypatch):
     gen.new_session(world, "甲", send=False)
     gen.new_session(world, "乙", send=False)
-    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")             # the segments copy fails: `return` before session.md
+    world_monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")             # the segments copy fails: `return` before session.md
     assert len(store.upload_batch(store.Drive(world), world)) == 2
     got = rows(world)
     assert [r["result"] for r in got] == ["waiting", "waiting"] and all(r["code"] is None for r in got)
 
 
-def test_c1_two_batches_of_one_command_give_the_id_two_lines_and_the_last_one_counts(world, monkeypatch):
+def test_c1_two_batches_of_one_command_give_the_id_two_lines_and_the_last_one_counts(world, world_monkeypatch):
     ulid = gen.new_session(world, send=False)
     seq = iter(["aaaaaaaa", "bbbbbbbb"])
-    monkeypatch.setattr(pr.secrets, "token_hex", lambda n=None: next(seq))
-    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")
+    world_monkeypatch.setattr(pr.secrets, "token_hex", lambda n=None: next(seq))
+    world_monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy")
     store.upload_batch(store.Drive(world), world)
-    monkeypatch.delenv("FAKE_RCLONE_FAIL")
+    world_monkeypatch.delenv("FAKE_RCLONE_FAIL")
     assert store.upload_batch(store.Drive(world), world) == []
     got = rows(world)
     assert [(r["batch"], r["result"]) for r in got] == [("aaaaaaaa", "waiting"), ("bbbbbbbb", "sent")]
@@ -119,10 +141,10 @@ def test_c2_a_plain_failure_is_waiting_with_no_code(world):
     assert row["result"] == "waiting" and row["code"] is None
 
 
-def test_c2_a_session_md_copy_failure_waits(world, monkeypatch):
+def test_c2_a_session_md_copy_failure_waits(world, world_monkeypatch):
     """The early return after the session.md copy (not the segments') still leaves a `waiting` line."""
     gen.new_session(world, send=False)
-    monkeypatch.setenv("FAKE_RCLONE_FAIL", "session.md")
+    world_monkeypatch.setenv("FAKE_RCLONE_FAIL", "session.md")
     before = len(rows(world))
     assert store.upload_batch(store.Drive(world), world)
     assert _only(rows(world)[before:])["result"] == "waiting"
@@ -146,12 +168,12 @@ def test_c2_a_rescued_edit_is_rescued_with_the_new_id_never_sent(world):
     assert row["id"] == "agora:01ARZ3NDEKTSV4RRFFQ69G0001"
 
 
-def test_c2_a_rescue_that_returns_none_is_not_rescued(world, monkeypatch):
+def test_c2_a_rescue_that_returns_none_is_not_rescued(world, world_monkeypatch):
     import shutil
     ulid = gen.new_session(world)
     shutil.rmtree(gen._remote(world) / ulid)
     gen.edit(world, ulid, "救不回")
-    monkeypatch.setattr(store, "_rescue_deleted", lambda *a, **kw: None)
+    world_monkeypatch.setattr(store, "_rescue_deleted", lambda *a, **kw: None)
     before = len(rows(world))
     store.upload_batch(store.Drive(world), world)
     assert _only(rows(world)[before:])["result"] == "waiting"
@@ -163,7 +185,7 @@ def test_c2_the_rebase_branch_is_waiting_never_sent(world):
     assert ret and row["result"] == "waiting"
 
 
-def test_c2_an_exception_after_the_confirm_keeps_the_confirmed_sent_and_the_rest_waiting(world, monkeypatch):
+def test_c2_an_exception_after_the_confirm_keeps_the_confirmed_sent_and_the_rest_waiting(world, world_monkeypatch):
     ok = gen.new_session(world, "會成功", send=False)
     held = gen.new_session(world, "舊格式", send=False)
     doc = world.outbox / held / "session.md"
@@ -171,22 +193,22 @@ def test_c2_an_exception_after_the_confirm_keeps_the_confirmed_sent_and_the_rest
     raw = hdr["agora"]["raw"]
     hdr["agora"]["raw"] = {"file": f"raw-{raw['md5'][:12]}.json", "md5": raw["md5"], "size": raw["size"]}
     doc.write_text(gen.h.dump_document(hdr, body), encoding="utf-8")
-    monkeypatch.setattr(store, "_clean_segments", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    world_monkeypatch.setattr(store, "_clean_segments", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError, match="boom"):
         store.upload_batch(store.Drive(world), world)
     assert {r["id"]: r["result"] for r in rows(world)} == {f"agora:{ok}": "sent", f"agora:{held}": "waiting"}
 
 
-def test_c2_sent_is_registered_before_the_folder_is_removed(world, monkeypatch):
+def test_c2_sent_is_registered_before_the_folder_is_removed(world, world_monkeypatch):
     """A failure right after the confirm must not turn a delivered entry into `waiting`."""
     ulid = gen.new_session(world, send=False)
-    monkeypatch.setattr(store, "_forget_folder_record", lambda *a, **kw: (_ for _ in ()).throw(OSError("late")))
+    world_monkeypatch.setattr(store, "_forget_folder_record", lambda *a, **kw: (_ for _ in ()).throw(OSError("late")))
     with pytest.raises(OSError):
         store.upload_batch(store.Drive(world), world)
     assert _only(rows(world))["result"] == "sent"
 
 
-def test_c2_sent_is_registered_before_the_folder_is_removed_even_if_rmtree_raises(world, monkeypatch):
+def test_c2_sent_is_registered_before_the_folder_is_removed_even_if_rmtree_raises(world, world_monkeypatch):
     """The `done` folder's removal comes after the registration, not before it."""
     ulid = gen.new_session(world, send=False)
     real = store.shutil.rmtree
@@ -195,7 +217,7 @@ def test_c2_sent_is_registered_before_the_folder_is_removed_even_if_rmtree_raise
         if Path(path).parent == world.outbox:
             raise OSError("rmtree")
         return real(path, *a, **kw)
-    monkeypatch.setattr(store.shutil, "rmtree", boom)
+    world_monkeypatch.setattr(store.shutil, "rmtree", boom)
     with pytest.raises(OSError, match="rmtree"):
         store.upload_batch(store.Drive(world), world)
     assert _only(rows(world))["result"] == "sent"
@@ -220,28 +242,28 @@ def _assert_rescued(world, ulid, trigger, before):
     assert row["rescued_as"] != f"agora:{ulid}" and row["rescued_as"] != ulid
 
 
-def test_c2_rescue_after_the_recheck_lists_it_gone_is_rescued(world, monkeypatch):
+def test_c2_rescue_after_the_recheck_lists_it_gone_is_rescued(world, world_monkeypatch):
     """store.py: the re-check listing right before the copies finds the folder gone."""
     ulid = gen.new_session(world)
     gen.edit(world, ulid, "再列一次時已被刪")
     gen.store.Drive(world)                                  # folder id cached
-    trigger = _rescue_setup(world, monkeypatch, ulid, "lsjson", delay="0.2")
+    trigger = _rescue_setup(world, world_monkeypatch, ulid, "lsjson", delay="0.2")
     before = len(rows(world))
     store.upload_batch(store.Drive(world), world)
     _assert_rescued(world, ulid, trigger, before)
 
 
-def test_c2_rescue_when_the_folder_goes_during_the_copies_is_rescued(world, monkeypatch):
+def test_c2_rescue_when_the_folder_goes_during_the_copies_is_rescued(world, world_monkeypatch):
     """store.py: the confirmation sees the folder id moved (purged and re-created by our own copy)."""
     ulid = gen.new_session(world)
     gen.edit(world, ulid, "copy 期間被刪")
-    trigger = _rescue_setup(world, monkeypatch, ulid, "seg-")
+    trigger = _rescue_setup(world, world_monkeypatch, ulid, "seg-")
     before = len(rows(world))
     store.upload_batch(store.Drive(world), world)
     _assert_rescued(world, ulid, trigger, before)
 
 
-def test_c2_rescue_from_a_previous_rounds_folder_record_is_rescued(world, monkeypatch):
+def test_c2_rescue_from_a_previous_rounds_folder_record_is_rescued(world, world_monkeypatch):
     """store.py: an earlier round died after copying (its folder record names an id that is gone now)."""
     ulid = gen.new_session(world)
     gen.edit(world, ulid, "上一輪留下紀錄")
@@ -309,13 +331,13 @@ def test_c3_the_background_run_records_the_refusal_of_an_unselected_id(world):
 # --- C-4: atomic append, never an effect on the publish -----------------------------------------
 
 
-def test_c4_a_write_failure_changes_neither_result_nor_return_and_warns_once(world, monkeypatch, capsys):
+def test_c4_a_write_failure_changes_neither_result_nor_return_and_warns_once(world, world_monkeypatch, capsys):
     ulid = gen.new_session(world, send=False)
-    monkeypatch.setattr(pr, "_warned", False)
+    world_monkeypatch.setattr(pr, "_warned", False)
 
     def refuse(path, line):
         raise OSError("read-only")
-    monkeypatch.setattr(pr, "append_line", refuse)
+    world_monkeypatch.setattr(pr, "append_line", refuse)
     capsys.readouterr()
     assert store.upload_batch(store.Drive(world), world) == []
     assert (gen._remote(world) / ulid / "session.md").is_file()
@@ -326,8 +348,8 @@ def test_c4_a_write_failure_changes_neither_result_nor_return_and_warns_once(wor
     assert rows(world) == []
 
 
-def test_c4_an_owner_over_256_bytes_is_null_and_the_line_stays_short(world, monkeypatch):
-    monkeypatch.setenv("ANGAREION_IDENTITY", "o" * 300)
+def test_c4_an_owner_over_256_bytes_is_null_and_the_line_stays_short(world, world_monkeypatch):
+    world_monkeypatch.setenv("ANGAREION_IDENTITY", "o" * 300)
     gen.new_session(world, send=False)
     store.upload_batch(store.Drive(world), world)
     row = _only(rows(world))
@@ -341,15 +363,15 @@ def test_c4_an_owner_is_the_angareion_identity(world):
     assert _only(rows(world))["owner"] == gen.ME
 
 
-def test_c4_lease_owner_env_wins_over_the_angareion_identity(world, monkeypatch):
-    monkeypatch.setenv("AGORA_LEASE_OWNER", "x")
+def test_c4_lease_owner_env_wins_over_the_angareion_identity(world, world_monkeypatch):
+    world_monkeypatch.setenv("AGORA_LEASE_OWNER", "x")
     gen.new_session(world, send=False)
     store.upload_batch(store.Drive(world), world)
     assert _only(rows(world))["owner"] == "x"
 
 
-def test_c4_an_invalid_lease_owner_env_is_null_without_falling_back(world, monkeypatch):
-    monkeypatch.setenv("AGORA_LEASE_OWNER", "bad owner!")
+def test_c4_an_invalid_lease_owner_env_is_null_without_falling_back(world, world_monkeypatch):
+    world_monkeypatch.setenv("AGORA_LEASE_OWNER", "bad owner!")
     gen.new_session(world, send=False)
     store.upload_batch(store.Drive(world), world)
     assert _only(rows(world))["owner"] is None

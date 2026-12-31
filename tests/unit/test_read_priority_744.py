@@ -264,7 +264,7 @@ def test_c36_an_exception_still_removes_the_file(tmp_path):
 
 
 def test_c36_two_readers_have_two_files(tmp_path, monkeypatch):
-    names = iter(["aaaaaaaa", "bbbbbbbb"])          # not the real randomness: an earlier test (#729's golden world) can leave `secrets.token_hex` pinned
+    names = iter(["aaaaaaaa", "bbbbbbbb"])          # deterministic distinct names
     monkeypatch.setattr(backoff.secrets, "token_hex", lambda n=None: next(names))
     a, _ = make(tmp_path)
     b, _ = make(tmp_path)
