@@ -403,7 +403,8 @@ def push(paths: store.Paths, ids: list[str], agents: dict, *,
             held.close()
     if left:
         _line(f"outbox 還有 {len(left)} 筆沒上傳成功")
-    skip_listing = _can_skip_listing(paths, selected, staged, not_exist_upload)
+    # After skipping the lock, keep the directed branch's per-ID waiting check.
+    skip_listing = held is None or _can_skip_listing(paths, selected, staged, not_exist_upload)
     if selected and not skip_listing:
         with drive.stage("列表"):
             listing = store._listing_with_md5(drive)   # offline: every id here fails, and says so

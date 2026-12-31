@@ -209,6 +209,7 @@ def test_c6_remote_failure_and_lease_refusal_are_not_success(world, tmp_path, mo
 
 def test_c2_background_finishes_between_rounds_before_releasing_lock(world, tmp_path, monkeypatch):
     import shutil
+    from types import SimpleNamespace
     paths = _machine(tmp_path, 'machine', monkeypatch)
     ulid = _new_mirrored(paths, 'background')
     shutil.copytree(paths.mirror / ulid, paths.outbox / ulid)
@@ -223,7 +224,7 @@ def test_c2_background_finishes_between_rounds_before_releasing_lock(world, tmp_
         assert attempts == [1]
         shutil.rmtree(paths.outbox / ulid)
     monkeypatch.setattr(store, 'acquire_upload_lock_nb', try_lock)
-    monkeypatch.setattr(cache.time, 'sleep', background_finishes)
+    monkeypatch.setattr(cache, 'time', SimpleNamespace(monotonic=cache.time.monotonic, sleep=background_finishes))
     try:
         assert cache.push(paths, [ulid], {}) == (1, 0)
         assert attempts == [1] and not held.closed
@@ -315,6 +316,64 @@ def test_c6_locked_empty_different_remote_guard_copy_and_confirm(world, tmp_path
             looks = [i for i, call in enumerate(calls)
                      if 'lsjson' in call and f'gdrive:sessions/{ulid}' in call]
             assert any('copy' in call or 'copyto' in call for call in calls[looks[0] + 1:looks[-1]])
+        assert not held.closed
+    finally:
+        held.close()
+
+
+def test_c4_skip_then_trash_and_done_stays_directed(world, tmp_path, monkeypatch, capsys):
+    import shutil
+
+    paths = _machine(tmp_path, 'machine', monkeypatch)
+    trash = _new_mirrored(paths, 'trash')
+    pending = _new_mirrored(paths, 'pending')
+    original = cache.wait_upload_lock
+    def skip_then_change(*args, **kwargs):
+        result = original(*args, **kwargs)
+        assert result is None
+        paths.trash_queue.mkdir(parents=True, exist_ok=True)
+        (paths.trash_queue / trash).write_text('1')
+        shutil.copytree(paths.mirror / pending, paths.outbox / ('.done-' + pending))
+        return result
+    monkeypatch.setattr(cache, 'wait_upload_lock', skip_then_change)
+    monkeypatch.setattr(store, '_listing_with_md5', lambda *args, **kwargs: pytest.fail('whole listing'))
+    monkeypatch.setattr(cache, '_push_mirrored', lambda *args, **kwargs: pytest.fail('sent mirror'))
+    held = store.hold_upload_lock(paths)
+    assert held is not None
+    mark = _mark(tmp_path)
+    try:
+        capsys.readouterr()
+        assert cache.push(paths, [trash, pending], {}) == (0, 2)
+        err = capsys.readouterr().err
+        assert f'{trash} 正在刪除，不能 push' in err
+        assert '還沒上傳成功，仍在 outbox' in err
+        assert _sent(tmp_path, mark, trash) == []
+        assert _sent(tmp_path, mark, pending) == []
+        assert (paths.outbox / ('.done-' + pending)).is_dir()
+        assert not held.closed
+    finally:
+        held.close()
+
+
+def test_c4_skip_then_mirror_disappears_stays_directed(world, tmp_path, monkeypatch, capsys):
+    paths = _machine(tmp_path, 'machine', monkeypatch)
+    ulid = _new_mirrored(paths, 'removed')
+    original = cache.wait_upload_lock
+    def skip_then_remove(*args, **kwargs):
+        result = original(*args, **kwargs)
+        assert result is None
+        (paths.mirror / ulid / 'session.md').unlink()
+        return result
+    monkeypatch.setattr(cache, 'wait_upload_lock', skip_then_remove)
+    monkeypatch.setattr(store, '_listing_with_md5', lambda *args, **kwargs: pytest.fail('whole listing'))
+    held = store.hold_upload_lock(paths)
+    assert held is not None
+    mark = _mark(tmp_path)
+    try:
+        capsys.readouterr()
+        assert cache.push(paths, [ulid], {}) == (0, 1)
+        assert '本機沒有這個 Session，先 pull 或匯入' in capsys.readouterr().err
+        assert _sent(tmp_path, mark, ulid) == []
         assert not held.closed
     finally:
         held.close()
