@@ -3058,7 +3058,14 @@ def _confirm_missing(paths: Paths, drive: Drive, index: Index, pending: list[str
         say(f"存在檢查：這次問了 {asked} 筆，確認不在 {gone} 筆，還有 {left} 筆留到下一輪")
 
 
-def _recreated_by_us(drive: Drive, ulid: str, ours: set[str], say, blocked: list | None = None) -> bool:
+def _id_word(identity) -> str:
+    """#1078: the name of what an identity is made of, for the messages: a file-ID table
+    (`dict`) is 「檔案 ID」, a folder ID (`str`) is 「資料夾 ID」."""
+    return "檔案 ID" if isinstance(identity, dict) else "資料夾 ID"
+
+
+def _recreated_by_us(drive: Drive, ulid: str, ours: set[str], say, blocked: list | None = None,
+                     *, identity=None) -> bool:
     """#164: the folder's ID changed between the re-check and the confirmation - is
     what stands there really our copies landing on a folder that was purged?
 
@@ -3069,6 +3076,9 @@ def _recreated_by_us(drive: Drive, ulid: str, ours: set[str], say, blocked: list
     round sent (`ours`). A file outside `ours` means somebody else wrote there since -
     a live folder, not the leftovers of our own copy - and an empty, failed or
     not-found answer contradicts the listing that just showed it. All of those wait.
+
+    `identity` is what the ID changed of (#1078: a file-ID table says 「檔案 ID」 in the messages;
+    None or a folder ID says 「資料夾 ID」, as before).
 
     `blocked`, when given, is filled with the foreign file names for the one wait that does not
     go away by itself: the folder is alive and holds files this round did not send (#173).
@@ -3083,14 +3093,14 @@ def _recreated_by_us(drive: Drive, ulid: str, ours: set[str], say, blocked: list
             return True
         if blocked is not None:
             blocked.extend(others)
-        say(f"確認檢查 {ulid}：資料夾 ID 變了，但直接查還有這一輪沒送的檔"
+        say(f"確認檢查 {ulid}：{_id_word(identity)} 變了，但直接查還有這一輪沒送的檔"
             f"（{', '.join(others)}），資料夾是活的，不清資料夾，留到下一輪")
         return False
     why = {"failed": f"直接查也失敗（{look.error}）",
            "gone": "直接查說資料夾不在，和剛列出的結果矛盾",
            "empty": "直接查是空的",
            "orphans": "直接查沒有 session.md"}[state]
-    say(f"確認檢查 {ulid}：資料夾 ID 變了，{why}，不能確認，不清資料夾，留到下一輪")
+    say(f"確認檢查 {ulid}：{_id_word(identity)} 變了，{why}，不能確認，不清資料夾，留到下一輪")
     return False
 
 
@@ -3480,7 +3490,7 @@ def _note_blocked_wait(paths: Paths, ulid: str, record: dict, current_id: str, o
         say(f"{ulid} 資料夾 ID 記錄寫不進去（等待輪數記不住）：{e}")
     if not tell:
         return
-    line = (f"{ulid} 的更新已經連續 {waits} 輪沒送出：Drive 上這個 Session 的資料夾 ID 和這台上次送出前記的不同"
+    line = (f"{ulid} 的更新已經連續 {waits} 輪沒送出：Drive 上這個 Session 的{_id_word(current_id)} 和這台上次送出前記的不同"
             f"（可能被別台刪掉又重建過），而且資料夾裡有不是這台送的檔（{', '.join(others)}），"
             f"所以這台不自動清它、也不另存，更新留在 outbox。可以：① 等那台機器用完，這筆會在下一輪自己再判斷；"
             f"② 確定那個資料夾就是現在要用的：刪掉 {_folder_record_path(paths, ulid)}，下一輪就當一般更新送進去"
@@ -4015,7 +4025,7 @@ def _prepare_updates(drive: Drive, paths: Paths, entries: dict, documents: dict,
             ours = ({"session.md"} | {seg["file"] for seg in manifests.get(ulid, [])}
                     | set(record["sent"]))
             blocked: list[str] = []
-            if not _recreated_by_us(drive, ulid, ours, say, blocked):
+            if not _recreated_by_us(drive, ulid, ours, say, blocked, identity=ids_before[ulid]):
                 if blocked:
                     _note_blocked_wait(paths, ulid, record, ids_before[ulid], blocked, say, notices)
                 entries.pop(ulid, None)
@@ -4390,8 +4400,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 now_id = ids_after.get(ulid)
             if not now_id:
                 left.append(ulid)
-                what = "檔案 ID" if isinstance(before_id, dict) else "資料夾 ID"
-                say(f"{ulid} 確認時拿不到{what}，不能確認 copy 期間沒被刪，留在 outbox 下一輪再送")
+                say(f"{ulid} 確認時拿不到{_id_word(before_id)}，不能確認 copy 期間沒被刪，留在 outbox 下一輪再送")
                 continue
             rebuilt = folder_rebuilt(before_id, now_id)
             # #1069 C-6: None cannot happen here: `now_id` is truthy (the guard above) and of the same
@@ -4403,7 +4412,7 @@ def _upload_batch(drive: Drive, paths: Paths, warn, notices: bool, rec, selected
                 continue
             # everything this round put there: session.md and the segments of the manifest
             ours = {"session.md"} | {seg["file"] for seg in manifests.get(ulid, [])}
-            if rebuilt and not _recreated_by_us(drive, ulid, ours, say):
+            if rebuilt and not _recreated_by_us(drive, ulid, ours, say, identity=before_id):
                 # The ID moved but the folder does not look like our own copy landing on
                 # a purged one, or the look could not say: waiting costs a round, taking
                 # a live folder down forks the session.

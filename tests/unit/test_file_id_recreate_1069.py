@@ -483,6 +483,7 @@ def test_c10_blocked_wait_counts_when_another_machine_only_adds_segments(env, mo
     assert final["waits"] == 3, f"C-10：輪數照累計：{final}"
     assert final["wait_id"] == "S#1", "C-10：wait_id 是 session.md 的 ID"
     assert len(told) == 1, f"C-10：只說一次：{told}"
+    assert "Drive 上這個 Session 的檔案 ID 和這台上次送出前記的不同" in told[0], "#1078：檔案路徑說檔案 ID"
 
 
 # --- the one judgement: folder_rebuilt -----------------------------------------------------------
@@ -674,3 +675,28 @@ def test_confirmation_without_folder_id_says_folder_id(env, monkeypatch):
     assert _drive_folder(env, ulid).is_dir() and _sessions(env) == {ulid}, "#1078：不 purge、不另存"
     assert any(f"{ulid} 確認時拿不到資料夾 ID" in s for s in said), f"#1078：訊息寫資料夾 ID：{said}"
     assert not any("確認時拿不到檔案 ID" in s for s in said), said
+
+
+# --- #1078 r2: the ID-changed messages say which ID changed -------------------------------------
+
+
+@pytest.mark.parametrize("identity,word", [({"session.md": "S#1"}, "檔案 ID"), ("I1", "資料夾 ID")])
+def test_recreated_check_names_the_id_kind_it_compares(monkeypatch, identity, word):
+    """#1078 r2: the 「ID 變了，但直接查還有…」 line says 檔案 ID for a file-ID table and 資料夾 ID for a
+    folder ID. A foreign file keeps the folder alive, so this is the line that is said.
+    Mutation: the line fixed to 「資料夾 ID」 -> the file case is red."""
+    said: list[str] = []
+    monkeypatch.setattr(store, "_directed_look",
+                        lambda drive, u: store._Look(True, {"session.md": "S#1", "foreign.txt": "F#1"}))
+    assert store._recreated_by_us(None, "X", {"session.md"}, said.append, identity=identity) is False
+    assert any(f"X：{word} 變了，但直接查還有" in s for s in said), said
+
+
+@pytest.mark.parametrize("identity,word", [({"session.md": "S#1"}, "檔案 ID"), ("I1", "資料夾 ID")])
+def test_recreated_check_names_the_id_kind_when_the_look_says_why(monkeypatch, identity, word):
+    """#1078 r2: the 「ID 變了，{why}」 line (here: the directed look finds the folder empty) names the
+    same kind of ID as the one that changed. Mutation: fixed to 「資料夾 ID」 -> the file case is red."""
+    said: list[str] = []
+    monkeypatch.setattr(store, "_directed_look", lambda drive, u: store._Look(True, {}))
+    assert store._recreated_by_us(None, "X", {"session.md"}, said.append, identity=identity) is False
+    assert any(f"X：{word} 變了，直接查是空的" in s for s in said), said
