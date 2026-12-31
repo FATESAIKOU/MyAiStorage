@@ -2598,7 +2598,7 @@ def _periodic_write(run: "_Run", agent: Agent) -> None:
                     run.failures += 1
                     outcome = f"失敗（第 {run.failures} 次）：{err}"
                 elif saved is None:
-                    if (set(store.outbox_folders(run.paths)) - store.parked_ulids(run.paths)) and not store.uploader_is_running(run.paths):
+                    if (set(store.outbox_folders(run.paths)) - store.parked_ulids(run.paths)) and not store.uploader_alive(run.paths):
                         from agora import background
                         run.failures += 1
                         outcome = f"沒有新內容（上傳未完成，第 {run.failures} 次）"
@@ -2868,21 +2868,21 @@ def _wait_target_settled(paths: store.Paths, run: "_Run", timeout: float = 15.0)
         return
     if not (paths.outbox / ulid).exists() and (paths.outbox / f".old-{ulid}").exists():
         return  # the writer repairs its own swap while holding this id's lock
-    if not store.uploader_is_running(paths):
+    if not store.uploader_alive(paths):
         from agora import background
         background.start(paths)
     idx = store.Index(paths)
     if run.deadline is not None:               # #744 C-21 ③: the wait is part of the command's budget
         timeout = min(timeout, run.deadline.remaining())
     deadline = time.monotonic() + timeout
-    saw_running = store.uploader_is_running(paths)
+    saw_running = store.uploader_alive(paths)
     start_time = time.monotonic()
     while time.monotonic() < deadline:
         if ulid not in store.outbox_folders(paths):
             return
         if _staged_as(paths, run.record, ulid) or _saved_as(idx, run.record, ulid):
             return
-        running = store.uploader_is_running(paths)
+        running = store.uploader_alive(paths)
         if running:
             saw_running = True
         elif saw_running or (time.monotonic() - start_time > 2.0):
@@ -4874,7 +4874,7 @@ def _main(argv: list[str] | None = None) -> int:
             if queued := store.queued_for_trash(paths):
                 # N10 / design L4: what is still on Drive because a purge failed. Not while
                 # the background is on it - that run says so itself, in upload.log.
-                if not store.uploader_is_running(paths):
+                if not store.uploader_alive(paths):
                     print(f"[agora] 有 {len(queued)} 個等著移到 Drive 垃圾桶", file=sys.stderr)
             if bad := store.bad_count(paths):
                 print(f"[agora] 有 {bad} 筆壞檔放在 {paths.state}/*/.bad，請檢查", file=sys.stderr)

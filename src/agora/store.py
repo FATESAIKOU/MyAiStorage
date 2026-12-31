@@ -1717,6 +1717,49 @@ def uploader_is_running(paths: Paths) -> bool:
     return False
 
 
+ALIVE_LOCK = "upload.alive.lock"     # #1065 C-1: fixed inode, never unlinked or replaced
+
+
+def hold_alive(paths: Paths):
+    """#1065 C-1: a shared lock on `upload.alive.lock`, held by a detached uploader for its whole run.
+
+    Blocking: a probe holds the exclusive lock only for an instant. None when the file cannot be
+    opened or locked; the caller then uploads as before, with nothing to show for it."""
+    try:
+        paths.state.mkdir(parents=True, exist_ok=True)
+        fd = open(paths.state / ALIVE_LOCK, "a+")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+    except OSError:
+        fd.close()
+        return None
+    return fd
+
+
+def uploader_alive(paths: Paths) -> bool:
+    """#1065 C-2: True when an uploader may be running - a shared holder of `upload.alive.lock`,
+    the upload lock held (inline, `push`, or an older uploader), or a probe that could not tell.
+
+    The probe is a non-blocking exclusive try on the fixed file, released at once. Any I/O error
+    counts as "may be alive": callers then neither count a failure nor start another uploader."""
+    try:
+        paths.state.mkdir(parents=True, exist_ok=True)
+        fd = open(paths.state / ALIVE_LOCK, "a+")
+    except OSError:
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:              # BlockingIOError (a holder) or anything else: not provably idle
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        fd.close()
+    return uploader_is_running(paths)
+
+
 def _put_back_locked(paths: Paths, ulid: str, done: Path, folder: Path,
                      *, timeout: float | None = None) -> None:
     """Put `.done-<ulid>` back under `session_write_lock`; leave it on lock failure."""
@@ -5661,7 +5704,7 @@ def _sync_round(paths: Paths, drive: Drive | None, index: Index, *, kick: bool, 
         # it and the entries are still here, then nothing is trying and it is a failure.
         # Not said when the caller is about to start the uploader itself (`delete`): the
         # entry may be on its way out, so nothing has failed yet (review X1).
-        say(f"背景上傳中，{len(waiting)} 筆" if uploader_is_running(paths)
+        say(f"背景上傳中，{len(waiting)} 筆" if uploader_alive(paths)
             else f"outbox 還有 {len(waiting)} 筆沒上傳成功")
     missing = remote is None
     if missing and strict and strict_missing:

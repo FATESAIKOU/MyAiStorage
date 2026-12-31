@@ -303,3 +303,88 @@ def test_c4_a_timing_line_that_cannot_be_written_changes_nothing(env, monkeypatc
 
     assert background.run(paths, notices=True) == 0
     assert not store.waiting_ulids(paths)
+
+
+# ---- C-5 (#1065): the four existing rules that the yield and the timing line rest on -------
+
+def test_c5_inline_and_push_all_never_give_way_between_rounds(env, monkeypatch):
+    """Mutation: drop `notices` from the yield test -> the lock is let go and taken again."""
+    paths = store.Paths.from_env()
+    bo = store.backoff_for(paths)
+    monkeypatch.setattr(store, "backoff_for", lambda p: bo)
+    bo.reads_pending = lambda: True                       # a read is always waiting
+    monkeypatch.setattr(background, "process_trash_queue", lambda *args: None)
+    taken, _ = _holds(monkeypatch)
+    events = _give_way(monkeypatch, lambda p: None)       # `events` gets "give" for every give-way asked
+    for include_parked in (False, True):                  # inline, then the `push --all` shape
+        a, b = (_stage(paths, t) for t in ("甲", "乙"))
+        calls = []
+
+        def push(drive, paths_, notices=False, **kw):
+            calls.append(notices)
+            shutil.rmtree(paths.outbox / (a if len(calls) == 1 else b), ignore_errors=True)
+            return []
+        monkeypatch.setattr(store, "push_outbox", push)
+        assert background.run(paths, include_parked=include_parked) == 0
+        assert calls == [False, False]                    # both rounds ran in one hold, not detached
+    assert events == []                                   # never asked to give way
+    assert taken == [False, False]                        # one hold per run, no retake
+
+
+def test_c5_every_retake_runs_a_round_before_it_may_give_way_again(env, monkeypatch):
+    """Mutation: drop `rounds and` from the yield test -> a retake yields with nothing sent.
+    The read answers are finite, so the mutant ends here instead of spinning."""
+    paths = store.Paths.from_env()
+    a, b = (_stage(paths, t) for t in ("甲", "乙"))
+    bo = store.backoff_for(paths)
+    monkeypatch.setattr(store, "backoff_for", lambda p: bo)
+    answers = [True, True, False]                         # asked only where the code asks
+    bo.reads_pending = lambda: answers.pop(0) if answers else False
+    calls, push = _fake_push(paths, {"a": a, "b": b}, remove=("a", "b"))
+    monkeypatch.setattr(store, "push_outbox", push)
+    monkeypatch.setattr(background, "process_trash_queue", lambda *args: None)
+    taken, _ = _holds(monkeypatch)
+    events = _give_way(monkeypatch, lambda p: None)
+
+    assert background.run(paths, notices=True) == 0
+    assert taken == [False, True]                         # one yield: the retake is blocking
+    assert len(calls) == 2 and len(events) == 2           # the retake sent a round before it could yield again
+    assert not store.waiting_ulids(paths)
+
+
+def test_c5_a_nested_stage_of_the_same_name_is_counted_once(env, monkeypatch):
+    """Mutation: drop `before is None` -> the inner stage adds its own seconds on top of the outer."""
+    paths = store.Paths.from_env()
+    clock = [0.0]
+    monkeypatch.setattr(store, "time", _Clock(clock))
+    drive = store.Drive(paths)
+    drive.stage_totals = {}
+    with drive.stage("列表"):
+        clock[0] += 1.0
+        with drive.stage("列表"):
+            clock[0] += 0.5
+        clock[0] += 0.5
+    assert drive.stage_totals == {"列表": 2.0}
+
+
+def test_c5_the_timing_line_counts_the_trash_queue_it_saw(env, monkeypatch, capsys):
+    """Mutation: drop `trash +=` (or reset it) -> the line says trash=0 while two were queued."""
+    paths = store.Paths.from_env()
+    ulid = _stage(paths, "垃圾")
+    queued = {"on": False}
+    monkeypatch.setattr(store, "queued_for_trash", lambda p: {"t1", "t2"} if queued["on"] else set())
+
+    def push(drive, paths_, **kw):
+        shutil.rmtree(paths.outbox / ulid)
+        queued["on"] = True                               # the round leaves two sessions for the trash
+        return []
+
+    def trash(p, d):
+        queued["on"] = False                              # the purge that follows clears them
+    monkeypatch.setattr(store, "push_outbox", push)
+    monkeypatch.setattr(background, "process_trash_queue", trash)
+    _give_way(monkeypatch, lambda p: None)
+
+    assert background.run(paths, notices=True) == 0
+    lines = _timing_lines(capsys.readouterr().err)
+    assert len(lines) == 1 and " trash=2 " in lines[0] + " "
