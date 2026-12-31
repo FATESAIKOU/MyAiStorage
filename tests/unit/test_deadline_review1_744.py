@@ -155,6 +155,7 @@ def test_purge_of_our_own_recreated_folder_lets_the_deadline_through(env, monkey
 
 
 def test_purge_across_rounds_lets_the_deadline_through(env, monkeypatch):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this test is about the folder-ID read (fallback, C-7)
     paths = store.Paths.from_env()
     ulid, real_copy = _purged_before_the_copy(paths, env, monkeypatch)
     # C-13 (#787): round one cannot confirm because the confirmation's folder-ID read loses

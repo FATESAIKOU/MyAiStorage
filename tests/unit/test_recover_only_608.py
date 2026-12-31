@@ -262,5 +262,5 @@ def test_t10_search_with_other_pending_records(env, capsys, calls_log):
     # Per record now: 0 full + 4 directed (existence, the two pre-copy checks, confirmation)
     # + 2 flat (ids_before, ids_after) + 2 other (the two copies) = 8; five records:
     # directed 20, flat 10, other 10 and no whole listing at all. This pin changes on purpose.
-    assert counts == Counter({"directed": 20, "flat": 10, "other": 10}), counts
+    assert counts == Counter({"directed": 20, "other": 10}), counts   # #1069 C-3: no --dirs-only, the file IDs come with the looks
     assert counts.get("full", 0) == 0, counts

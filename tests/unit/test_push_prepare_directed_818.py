@@ -54,8 +54,10 @@ def _confirmed_update(env, paths, *, data=None) -> str:
 
 
 def test_c13_updates_at_k_use_directed_looks(env, monkeypatch):
-    """C-13 (U <= K): U updates cost 2 looks each, the round reads the folder IDs once with
-    `drive.folder_ids()`, and the pre-copy stage makes no whole listing at all.
+    """C-13 (U <= K): U updates cost 2 looks each, and the pre-copy stage makes no whole listing.
+
+    #1069 C-3: the folder IDs now come from the directed looks' file IDs, so the round makes no
+    `--dirs-only` call at all (it used to read them once before the copies and once after).
 
     With K lowered to 2 and 2 updates this is the closed end of the boundary - a judgement
     written as `count < K` turns it red. The round's looks are 2U (pre-copy) + N (the
@@ -74,7 +76,7 @@ def test_c13_updates_at_k_use_directed_looks(env, monkeypatch):
     assert _whole(made) == [], f"U <= K 的送出前不做整庫列表：{made}"
     assert sum(len(_looks(made, u)) for u in ids) == 2 * len(ids) + len(ids), \
         f"送出前 2 次、確認 1 次，每筆 update：{made}"
-    assert len(_flat(made)) == 2, f"ids_before 與 ids_after 各一次一層列表：{made}"
+    assert len(_flat(made)) == 0, f"#1069 C-3：檔案 ID 由定向查詢帶回，不再有 --dirs-only 一層列表：{made}"
     assert store.outbox_ulids(paths) == set()
 
 
@@ -142,7 +144,7 @@ def test_c13_mixed_round_stages_differ(env):
 
     made = _calls(env)[before:]
     assert len(_whole(made)) == 1, f"混合回合整輪恰一次整庫列表（確認）：{made}"
-    assert len(_flat(made)) == 1, f"送出前那一層列表（ids_before）：{made}"
+    assert len(_flat(made)) == 0, f"#1069 C-3：檔案 ID 由定向查詢帶回，不再有一層列表：{made}"
     assert len(_looks(made, ulid)) == 2, f"送出前兩次定向 look，確認是整庫：{made}"
     assert not [c for c in made
                 if "lsjson" in c and any(f"gdrive:sessions/{u}" in c for u in fresh)], \
@@ -166,7 +168,7 @@ def test_c13_managed_update_adds_the_lease_look(env, monkeypatch):
     made = _calls(env)[before:]
     assert _whole(made) == [], made
     assert len(_looks(made, ulid)) == 4, f"送出前 2 次 ＋ 租約 1 次 ＋ 確認 1 次：{made}"
-    assert len(_flat(made)) == 2, made
+    assert len(_flat(made)) == 0, f"#1069 C-3：檔案 ID 由定向查詢帶回，不再有一層列表：{made}"
     assert store.outbox_ulids(paths) == set()
 
 
@@ -207,7 +209,7 @@ def test_c4_update_states_without_whole_listing(env, monkeypatch, state):
     if state == "alive":
         assert left == [] and store.outbox_ulids(paths) == set()
         assert len(_looks(made, ulid)) == 3, f"存在檢查、copy 前、確認：{made}"
-        assert len(_flat(made)) == 2, f"ids_before 與 ids_after：{made}"
+        assert len(_flat(made)) == 0, f"#1069 C-3：檔案 ID 由定向查詢帶回，不再有一層列表：{made}"
         assert "第二版" in (_drive_folder(env, ulid) / "session.md").read_text(encoding="utf-8")
     elif state == "no_session_md":
         assert left == [] and store.outbox_ulids(paths) == set()
@@ -262,6 +264,7 @@ def test_c4_no_sessions_root_is_not_a_delete(env, monkeypatch):
 
 
 def test_c3_ids_before_comes_from_one_flat_listing(env, monkeypatch):
+    monkeypatch.setenv("FAKE_RCLONE_NO_FILE_ID", "1")   # #1069: this one is the folder-ID fallback (C-7)
     """C-3/C-13: `ids_before` is one `lsjson gdrive:sessions --dirs-only`, read once for the
     round, and the folder record on disk carries the ID the copies were aimed at."""
     paths = store.Paths.from_env()

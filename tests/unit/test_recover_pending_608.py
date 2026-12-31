@@ -113,7 +113,7 @@ def test_b_target_has_its_own_pending_first_open(env, capsys, monkeypatch, calls
     # flat listing (`ids_before`). So the round is 0 full, 5 directed (existence, the two
     # pre-copy checks, that confirmation, and the open's own look), 2 flat and 2 copies -
     # pinned whole, not only the two keys the earlier round looked at.
-    assert counts == Counter({"directed": 5, "flat": 2, "other": 2}), counts
+    assert counts == Counter({"directed": 5, "other": 2}), counts   # #1069 C-3: no --dirs-only, the file IDs come with the looks
     assert counts.get("full", 0) == 0, counts
 
 

@@ -54,6 +54,11 @@ FAKE_RCLONE_NO_DIR_ID=1: the recursive `lsjson` (the one without `--files-only`)
 returns directory entries without an `ID`, as if the Drive did not send it;
 FAKE_RCLONE_NO_DIR_ID=all drops the `ID` from `--dirs-only` listings too (#164).
 
+#1069: every FILE has an ID too (`<name>#<serial>`, the same registry). It is given when the
+file is first seen and kept by an overwrite (copy); a delete or a purge forgets it, so a file
+written again later carries a new ID - the Drive behaviour the file-ID check relies on (V2/V3).
+FAKE_RCLONE_NO_FILE_ID=1 drops the `ID` of every file entry, as if the Drive did not send it.
+
 FAKE_RCLONE_NOT_FOUND_RC=3 makes an `lsjson` on a folder that is not there exit
 with the status a real rclone uses for it. The message then carries no
 "directory not found" (the default rc=1 keeps those words for older tests), so a
@@ -289,6 +294,22 @@ def forget_ids(path):
     ids_file.write_text(json.dumps(reg), encoding="utf-8")
 
 
+def file_id_of(p):
+    """The ID a file carries: given on first sight (or at creation), kept by an overwrite."""
+    rel = p.relative_to(remote).as_posix()
+    reg = _load_ids()
+    if rel not in reg["ids"]:
+        _new_id(reg, rel)
+        ids_file.write_text(json.dumps(reg), encoding="utf-8")
+    return reg["ids"][rel]
+
+
+def _created(p):
+    """A copy is about to create `p` (not overwrite it): a new file gets a new ID, as on Drive."""
+    if not p.exists():
+        forget_ids(p)
+
+
 def folder_id_of(p):
     """The ID a folder carries: its name at the top, the creation serial below."""
     rel = p.relative_to(remote).as_posix()
@@ -507,6 +528,12 @@ elif cmd == "lsjson":
             import datetime as _dt
             entry["ModTime"] = _dt.datetime.fromtimestamp(
                 p.stat().st_mtime, _dt.timezone.utc).isoformat().replace("+00:00", "Z")
+            try:
+                entry["ID"] = file_id_of(p)     # #1069: the file's own ID
+            except ValueError:          # outside the remote (a local path)
+                pass
+            if os.environ.get("FAKE_RCLONE_NO_FILE_ID"):
+                entry.pop("ID", None)
         if p.is_dir():
             try:
                 entry["ID"] = folder_id_of(p)
@@ -540,10 +567,12 @@ elif cmd == "copyto":
         os.close(fd)
         try:
             shutil.copy2(src_p, tmp)
+            _created(dst_p)
             os.replace(tmp, dst_p)
         finally:
             Path(tmp).unlink(missing_ok=True)
     else:
+        _created(dst_p)
         shutil.copy2(src_p, dst_p)
 elif cmd == "copy" and "--files-from" in params:
     # local -> Drive, one call for a whole batch (local-first-writes M4); the other
@@ -563,6 +592,7 @@ elif cmd == "copy" and "--files-from" in params:
         listed = listed[:partial]
         for rel in listed:
             make_dirs((dst / rel).parent)
+            _created(dst / rel)
             shutil.copy2(src / rel, dst / rel)
         if os.environ.get("FAKE_RCLONE_FILES_FROM_PARTIAL_HANG"):      # #835 C-6: stops, but never exits
             _hang_here()
@@ -579,6 +609,7 @@ elif cmd == "copy" and "--files-from" in params:
             data = (src / rel).read_bytes()
             (dst / rel).write_bytes(data[: max(1, len(data) // 2)])   # half a file, then never ends
             time.sleep(600)
+        _created(dst / rel)
         shutil.copy2(src / rel, dst / rel)
 elif cmd == "delete" and "--files-from" in params:
     # the superseded raws, gone in one call
@@ -588,6 +619,7 @@ elif cmd == "delete" and "--files-from" in params:
         target = dst / rel
         if target.is_file():
             target.unlink()
+            forget_ids(target)          # #1069: a deleted file's ID goes with it
         parent = target.parent
         while parent != dst and parent.is_dir() and not any(parent.iterdir()):
             parent.rmdir()
@@ -626,6 +658,7 @@ elif (cmd == "copy" and len(positionals(params)) >= 2
                 _hang_here()
             fail(f"bulk copy stopped after {limit} files")
         make_dirs(target.parent)
+        _created(target)
         shutil.copy2(path, target)
         copied.append(rel)
     log_copies(src, copied)
@@ -636,12 +669,14 @@ elif cmd == "copy":          # a local tree up to the remote, same names overwri
         rel = path.relative_to(src).as_posix()
         if path.is_file() and not any(rel == e or rel.startswith(e.rstrip("*")) for e in excluded):
             make_dirs((dst / rel).parent)
+            _created(dst / rel)
             shutil.copy2(path, dst / rel)
 elif cmd == "deletefile":
     target = resolve(params[0])
     if not target.is_file():
         fail("error: object not found")      # what rclone says, so callers can match on it
     target.unlink()
+    forget_ids(target)
 elif cmd == "purge":
     target = resolve(params[0])
     if not target.is_dir():
@@ -671,6 +706,7 @@ def clean_after():
     folder = root / spec["folder"]
     for name in spec.get("remove", []):
         (folder / name).unlink(missing_ok=True)
+        forget_ids(folder / name)
     for name, text in spec.get("add", {}).items():
         (folder / name).parent.mkdir(parents=True, exist_ok=True)
         (folder / name).write_text(text, encoding="utf-8")
