@@ -263,6 +263,7 @@ def test_c4_detached_timing_line_has_counts_and_stage_seconds_but_no_identifiers
                       "listing_ms": "1500", "copy_raw_ms": "500",
                       "copy_session_ms": "0", "confirm_listing_ms": "0",
                       "other_drive_ms": "0", "lease_wait_ms": "0", "session_lock_ms": "0", "local_ms": "0",
+                      "id_list_ms": "0", "delete_ms": "0",
                       "unattributed_ms": "0", "drive_calls": "0", "drive_max_ms": "0", "drive_timeouts": "0",
                       "at": "1700000000"}
     assert ulid not in lines[0] and str(paths.state) not in lines[0] and "計時" not in lines[0]

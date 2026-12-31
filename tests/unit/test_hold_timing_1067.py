@@ -168,6 +168,7 @@ def test_c1_every_second_of_the_hold_lands_in_one_field_and_the_nine_add_up(env,
         "hold_ms": "40000", "rounds": "1", "entries": "1", "trash": "0",
         "listing_ms": "1000", "copy_raw_ms": "2000", "copy_session_ms": "3000", "confirm_listing_ms": "4000",
         "other_drive_ms": "6500", "lease_wait_ms": "8000", "session_lock_ms": "6000", "local_ms": "7000",
+        "id_list_ms": "0", "delete_ms": "0",                         # #1070 C-2: nothing in this hold asks for them
         "unattributed_ms": "2500", "drive_calls": "8", "drive_max_ms": "5000", "drive_timeouts": "0",
         "at": str(int(EPOCH + 40)),
     }
@@ -350,7 +351,7 @@ def test_c9_the_line_is_fixed_names_and_integers_only_and_is_printed_on_the_way_
     names = [part.split("=", 1)[0] for part in lines[0].split()[1:]]
     assert names == ["hold_ms", "rounds", "entries", "trash", "listing_ms", "copy_raw_ms", "copy_session_ms",
                      "confirm_listing_ms", "other_drive_ms", "lease_wait_ms", "session_lock_ms", "local_ms",
-                     "unattributed_ms", "drive_calls", "drive_max_ms", "drive_timeouts", "at"]
+                     "id_list_ms", "delete_ms", "unattributed_ms", "drive_calls", "drive_max_ms", "drive_timeouts", "at"]
     values = [part.split("=", 1)[1] for part in lines[0].split()[1:]]
     assert all(v.lstrip("-").isdigit() for v in values)
     assert _fields(lines[0])["at"] == str(int(EPOCH + 1))

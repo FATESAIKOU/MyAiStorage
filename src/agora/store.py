@@ -1052,9 +1052,10 @@ class Drive:
     def folder_ids(self) -> dict[str, str]:
         """{ULID: folder ID} from `lsjson gdrive:sessions --dirs-only` (the shape
         `folder_id()` uses): the fallback when a listing carried no directory IDs."""
-        out = self._run("lsjson", "gdrive:sessions", "--dirs-only")
-        with _reading_listing(out) as entries:
-            return {e["Name"]: e["ID"] for e in entries if e.get("ID")}
+        with stage_timing.span("id_list"):       # #1070 C-2: the seconds go to id_list_ms (outermost span wins)
+            out = self._run("lsjson", "gdrive:sessions", "--dirs-only")
+            with _reading_listing(out) as entries:
+                return {e["Name"]: e["ID"] for e in entries if e.get("ID")}
 
     def list_one(self, ulid: str, *, timeout: float | None = None) -> dict[str, str]:
         """{file name: md5} of `sessions/<ulid>`, one session folder's file list, as read from rclone.
@@ -3195,13 +3196,25 @@ def _copy_batch(drive: Drive, paths: Paths, names: list[str],
 
 
 def _delete_batch(drive: Drive, paths: Paths, names: list[str]) -> None:
-    """The segments this upload made obsolete, gone in one call (design B.5.5)."""
-    try:
-        _with_files_from(drive, names, paths.state, "delete", "gdrive:sessions")
-    except RemoteStop:
-        raise
-    except StoreError as e:
-        warn(f"清掉舊的段失敗，下次再說：{e}")
+    """The segments this upload made obsolete, gone in one call (design B.5.5).
+
+    #1070 C-1: when every name is in one session, the root is that session's folder and the
+    names are the bare segment names - rclone then never lists the whole `sessions/` level.
+    Several sessions keep the one call on `sessions/` as it was.
+    """
+    with stage_timing.span("delete"):       # #1070 C-2: the seconds go to delete_ms
+        try:
+            heads = {name.partition("/")[0] for name in names}
+            if names and len(heads) == 1 and all("/" in name for name in names):
+                ulid = heads.pop()
+                segs = [name.partition("/")[2] for name in names]
+                _with_files_from(drive, segs, paths.state, "delete", f"gdrive:sessions/{ulid}")
+            else:
+                _with_files_from(drive, names, paths.state, "delete", "gdrive:sessions")
+        except RemoteStop:
+            raise
+        except StoreError as e:
+            warn(f"清掉舊的段失敗，下次再說：{e}")
 
 
 def _build_batch(paths: Paths, documents: dict[str, bytes],

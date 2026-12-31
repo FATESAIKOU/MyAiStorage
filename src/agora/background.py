@@ -185,7 +185,8 @@ TIMING_STAGES = (("列表", "listing_ms"), ("copy raw", "copy_raw_ms"), ("copy s
                  ("確認列表", "confirm_listing_ms"))     # #1060 C-4: the fixed names the timing line may carry
 # #1067 C-1: the seconds the four stages do not cover, each under its own span key
 TIMING_SPANS = (("other_drive", "other_drive_ms"), ("lease_wait", "lease_wait_ms"),
-                ("session_lock", "session_lock_ms"), ("local", "local_ms"))
+                ("session_lock", "session_lock_ms"), ("local", "local_ms"),
+                ("id_list", "id_list_ms"), ("delete", "delete_ms"))     # #1070 C-2: folder IDs, the obsolete-segment delete
 
 
 def _say_timing(hold_ms: int, rounds: int, entries: int, trash: int, totals: dict) -> None:
