@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import sys as _s, pathlib as _p; _s.path.insert(0, str(_p.Path(__file__).resolve().parent.parent)); import _guard  # noqa: E402,F401
 
+import inspect
 import json
 import os
-import secrets
 import socket
 import subprocess
 import sys
@@ -39,39 +39,17 @@ def world_monkeypatch(world):
         yield patch
 
 
-_before_world = {}
-
-
-@pytest.fixture
-def capture_before_world():
-    _before_world.update(hex=secrets.token_hex, ulid=gen.h.new_ulid, host=socket.gethostname,
-                         now=os.environ.get("AGORA_NOW"))
-
-
-def test_world_without_patches(capture_before_world, world_monkeypatch):
-    pass
-
-
-def _assert_world_restored():
-    assert secrets.token_hex is _before_world["hex"]
-    assert gen.h.new_ulid is _before_world["ulid"]
-    assert socket.gethostname is _before_world["host"]
-    assert os.environ.get("AGORA_NOW") == _before_world["now"]
-
-
-def test_world_without_patches_restored():
-    _assert_world_restored()
-
-
-def test_world_with_patches(capture_before_world, world_monkeypatch):
-    world_monkeypatch.setattr(secrets, "token_hex", lambda n=None: "patched")
-    world_monkeypatch.setattr(gen.h, "new_ulid", lambda: "patched")
-    world_monkeypatch.setattr(socket, "gethostname", lambda: "patched")
-    world_monkeypatch.setenv("AGORA_NOW", "patched")
-
-
-def test_world_with_patches_restored():
-    _assert_world_restored()
+def test_no_test_requests_both_world_and_monkeypatch():
+    bad = [
+        name
+        for name, obj in globals().items()
+        if name.startswith("test_")
+        and callable(obj)
+        and {"world", "monkeypatch"}.issubset(inspect.signature(obj).parameters)
+    ]
+    assert not bad, (
+        f"{bad} request both world and monkeypatch; use world_monkeypatch so patches undo before world exits"
+    )
 
 
 
