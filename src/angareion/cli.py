@@ -256,13 +256,8 @@ def _token_generation(config: Config) -> str | None:
     return hashlib.sha256(content).hexdigest()[:16]
 
 
-def cmd_send(
-    args: argparse.Namespace,
-    config: Config,
-    app: Angareion,
-    token: str,
-    sleeper: Callable[[float], None] = time.sleep,
-) -> int:
+def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: str,
+             sleeper: Callable[[float], None] = time.sleep) -> int:
     to_addr: str | None = None
     if args.to is not None:
         try:
@@ -308,12 +303,6 @@ def cmd_send(
     return EXIT_OK
 
 
-def _progress(line: str) -> None:
-    """One upload progress line on stderr (fixed ASCII; no path, URL, or token)."""
-    sys.stderr.write(line + "\n")
-    sys.stderr.flush()
-
-
 def _send_with_images(
     app: Angareion,
     channel: str,
@@ -328,7 +317,8 @@ def _send_with_images(
         raise ImageSendError("只有 GitHub 後端支援 --image", exit_code=EXIT_BACKEND)
     repo_id = verify_private_repo(app.backend.transport, app.backend.base_url, entity.repo, token)
     urls = upload_images(
-        app.backend.transport, repo_id, images, token, report=_progress, sleeper=sleeper
+        app.backend.transport, repo_id, images, token,
+        report=lambda line: print(line, file=sys.stderr, flush=True), sleeper=sleeper,
     )
     uploaded = len(urls)
     message.content = append_image_lines(body, urls)
