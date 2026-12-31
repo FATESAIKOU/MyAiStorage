@@ -205,7 +205,7 @@ def run(paths: store.Paths | None = None, *, notices: bool = False,
         return _run(paths, notices=notices, deadline=deadline, lock=lock, include_parked=include_parked)
     finally:
         if alive is not None:
-            alive.close()
+            store.release_alive(alive)
 
 
 def _run(paths: store.Paths, *, notices: bool, deadline: Deadline | None, lock, include_parked: bool) -> int:

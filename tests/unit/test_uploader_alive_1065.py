@@ -9,10 +9,12 @@ import subprocess
 import sys
 import threading
 import time
+import builtins
 
 import pytest
 
 from agora import background, cli, store
+from agora import deadline as dl
 from test_upload_batch import env, _stage, _kept_header  # noqa: F401
 
 ALIVE = store.ALIVE_LOCK
@@ -153,7 +155,8 @@ def test_c1_two_detached_holders_coexist_and_only_the_last_one_to_go_clears_the_
 def test_c1_a_failed_open_of_the_alive_lock_uploads_as_before(env, monkeypatch):
     paths = store.Paths.from_env()
     a = _stage(paths, "失敗開檔")
-    monkeypatch.setattr(store, "hold_alive", lambda p: None)
+    (paths.state / store.ALIVE_LOCK).mkdir(parents=True)       # a directory where the lock file goes: open() really fails
+    assert store.hold_alive(paths) is None
     calls = _rounds(monkeypatch, paths, [[a]])
     assert background.run(paths, notices=True) == 0
     assert calls == [1] and not store.waiting_ulids(paths)
@@ -169,7 +172,9 @@ def test_c1_a_failed_flock_of_the_alive_lock_uploads_as_before(env, monkeypatch)
             raise OSError(errno.EIO, "injected")
         return real(fd, op)
     monkeypatch.setattr(fcntl, "flock", flock)
+    opened = _record_alive_opens(monkeypatch)
     assert store.hold_alive(paths) is None
+    assert opened and all(f.closed for f in opened), "the failed take must close its descriptor"
     calls = _rounds(monkeypatch, paths, [[a]])
     assert background.run(paths, notices=True) == 0
     assert calls == [1] and not store.waiting_ulids(paths)
@@ -206,7 +211,8 @@ def test_c1_a_blocking_take_waits_for_a_probe_that_is_letting_go(env, monkeypatc
     assert asked.wait(timeout=10)                         # the take has begun
     fcntl.flock(probe, fcntl.LOCK_UN)
     probe.close()
-    worker.join()
+    worker.join(10)
+    assert not worker.is_alive(), "worker did not finish"
     assert results == {"rc": 0} and got == [True]
     assert calls == [1] and seen == [True]
 
@@ -480,7 +486,9 @@ def test_gap_the_settle_wait_holds_while_the_run_is_parked_and_returns_after_the
     finally:
         release.set()
     worker.join(30)
+    assert not worker.is_alive(), "worker did not finish"
     waiter.join(30)
+    assert not waiter.is_alive(), "waiter did not finish"
     assert not worker.is_alive() and not waiter.is_alive()
     assert out.get("returned") is True
     assert result == {"rc": 0}
@@ -508,6 +516,7 @@ def test_gap_the_periodic_write_neither_counts_a_failure_nor_starts_an_uploader(
     finally:
         release.set()
     worker.join(30)
+    assert not worker.is_alive(), "worker did not finish"
     assert result == {"rc": 0}
 
 
@@ -531,6 +540,7 @@ def test_gap_the_sync_hint_says_running_and_the_trash_reminder_stays_silent(env,
         trash.unlink(missing_ok=True)
         release.set()
     worker.join(30)
+    assert not worker.is_alive(), "worker did not finish"
     assert result == {"rc": 0}
 
 
@@ -556,7 +566,9 @@ def test_gap_remote_deletion_of_the_target_leaves_exactly_one_rescue(env, monkey
     finally:
         release.set()
     worker.join(30)
+    assert not worker.is_alive(), "worker did not finish"
     waiter.join(30)
+    assert not waiter.is_alive(), "waiter did not finish"
     assert result == {"rc": 0} and out.get("returned") is True
     assert not (paths.outbox / x).exists() and not (paths.outbox / y).exists()
     remote = {p.name for p in sessions.iterdir() if p.is_dir()}
@@ -570,3 +582,211 @@ def test_gap_remote_deletion_of_the_target_leaves_exactly_one_rescue(env, monkey
     target, _, is_new = cli._write_target(paths, run_, check_drive=True)
     assert (target, is_new) == (f"agora:{rescue}", False), "the final write adopts the rescue, mints nothing"
     assert {p.name for p in sessions.iterdir() if p.is_dir()} == {y, rescue}
+
+
+# ---- r3 ----------------------------------------------------------------------------------------
+
+_REAL_OPEN = builtins.open
+
+
+def _record_alive_opens(monkeypatch):
+    """Every descriptor `store` opens on the alive lock file, so a test can see whether it was closed."""
+    opened = []
+
+    def rec(path, *args, **kwargs):
+        f = _REAL_OPEN(path, *args, **kwargs)
+        if str(path).endswith(store.ALIVE_LOCK):
+            opened.append(f)
+        return f
+    monkeypatch.setattr(store, "open", rec, raising=False)
+    return opened
+
+
+class _CloseFails:
+    """A descriptor whose close releases the file and then reports an I/O error (injected)."""
+
+    def __init__(self, f):
+        self._f = f
+
+    def __getattr__(self, name):
+        return getattr(self._f, name)
+
+    def close(self):
+        self._f.close()
+        raise OSError(5, "close injected")
+
+
+def _close_fails_for_alive(monkeypatch):
+    def fake_open(path, *args, **kwargs):
+        f = _REAL_OPEN(path, *args, **kwargs)
+        return _CloseFails(f) if str(path).endswith(store.ALIVE_LOCK) else f
+    monkeypatch.setattr(store, "open", fake_open, raising=False)
+
+
+def test_r3_a_close_error_is_unknown_for_the_probe_and_changes_no_upload(env, monkeypatch):
+    paths = store.Paths.from_env()
+    a = _stage(paths, "關閉失敗")
+    _close_fails_for_alive(monkeypatch)
+    assert store.uploader_alive(paths) is True            # the release failed: not provably idle
+    calls = _rounds(monkeypatch, paths, [[a]])
+    assert background.run(paths, notices=True) == 0       # the run's own close error is swallowed
+    assert calls == [1] and not store.waiting_ulids(paths)
+
+
+def test_r3_a_close_error_after_a_failed_take_is_swallowed(env, monkeypatch):
+    paths = store.Paths.from_env()
+    real = fcntl.flock
+
+    def flock(fd, op):
+        if op == fcntl.LOCK_SH:
+            raise OSError(5, "injected")
+        return real(fd, op)
+    monkeypatch.setattr(fcntl, "flock", flock)
+    _close_fails_for_alive(monkeypatch)
+    assert store.hold_alive(paths) is None               # no error reaches the caller
+
+
+# B1: the real run, parked on the blocking retake (another holder has the upload lock)
+
+def test_b1_a_run_blocked_on_the_retake_is_alive_and_not_after_it_ends(env, monkeypatch):
+    paths = store.Paths.from_env()
+    x = _stage(paths, "目標")
+    _stage(paths, "另一筆")
+    worker, release, result = _park_run(monkeypatch, paths, {x})
+    holder = None
+    retaking = threading.Event()
+    real_hold = store.hold_upload_lock
+
+    def hold(p, blocking=False):
+        if blocking:
+            retaking.set()
+        return real_hold(p, blocking=blocking)
+    try:
+        holder = store.hold_upload_lock(paths)            # the gap: nobody holds the upload lock, so we take it
+        assert holder is not None
+        monkeypatch.setattr(store, "hold_upload_lock", hold)
+        release.set()
+        assert retaking.wait(timeout=10), "the run never reached the blocking retake"
+        assert store.uploader_alive(paths) is True, "still alive while it waits for the retake"
+        assert worker.is_alive()
+    finally:
+        if holder is not None:
+            holder.close()
+        release.set()
+    worker.join(10)
+    assert not worker.is_alive(), "the run did not finish"
+    assert result == {"rc": 0}
+    assert not store.uploader_alive(paths), "gone once the run has returned"
+
+
+def test_b1_an_exception_in_the_run_leaves_nothing_alive(env, monkeypatch):
+    paths = store.Paths.from_env()
+    _stage(paths, "會丟例外")
+    seen = []
+
+    def push(drive, paths_, **kw):
+        seen.append(store.uploader_alive(paths))
+        raise RuntimeError("injected mid-run")
+    monkeypatch.setattr(store, "push_outbox", push)
+    monkeypatch.setattr(background, "process_trash_queue", lambda *args: None)
+    with pytest.raises(RuntimeError):
+        background.run(paths, notices=True)
+    assert seen == [True]
+    assert not store.uploader_alive(paths)
+
+
+# B2: the uploader has been started but has not taken the alive lock yet. The spawn is recorded and
+# never runs, so the state is the one the window shows; the child's own timing is not reproduced.
+
+class _Ticks:
+    """A fake clock for `cli`: each sleep advances it and may run a hook at a given count."""
+
+    def __init__(self, at=None):
+        self.now = 0.0
+        self.count = 0
+        self.at = at or {}
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.count += 1
+        self.now += seconds
+        hook = self.at.get(self.count)
+        if hook:
+            hook()
+
+
+def test_b2_window_settle_wait_returns_after_the_two_second_grace(env, monkeypatch):
+    paths = store.Paths.from_env()
+    ulid = _stage(paths, "窗口")
+    clock = _Ticks()
+    monkeypatch.setattr(cli, "time", clock)
+    started = []
+    monkeypatch.setattr(background, "start", lambda p, **k: started.append(p))
+    cli._wait_target_settled(paths, _settle_run(paths, ulid))
+    assert started == [paths]
+    assert 2.0 < clock.now <= 2.2
+
+
+def test_b2_window_settle_wait_returns_when_the_uploader_seen_has_gone(env, monkeypatch):
+    paths = store.Paths.from_env()
+    ulid = _stage(paths, "先看見")
+    paths.state.mkdir(parents=True, exist_ok=True)
+    other = _spawn_holder(_alive_path(paths))             # another uploader, seen by the wait
+    clock = _Ticks(at={3: lambda: (other.stdin.close(), other.wait(10))})
+    monkeypatch.setattr(cli, "time", clock)
+    started = []
+    monkeypatch.setattr(background, "start", lambda p, **k: started.append(p))
+    try:
+        cli._wait_target_settled(paths, _settle_run(paths, ulid))
+    finally:
+        if other.poll() is None:
+            other.kill()
+            other.wait(10)
+    assert started == []
+    assert clock.now < 1.0
+
+
+def test_b2_window_periodic_write_counts_a_failure_and_starts_one(env, monkeypatch):
+    paths = store.Paths.from_env()
+    x = _stage(paths, "定期窗口")
+    run_ = cli._Run(paths, _gap_record(x))
+    payload = {"err": None, "saved": None, "observation": "unchanged", "last_md5": None,
+               "fingerprint": None, "collect_failed": False, "wrote": False,
+               "target": run_.target, "pending": None, "first_note": None}
+    monkeypatch.setattr(cli, "_round_child", lambda *a, **k: payload)
+    started = []
+    monkeypatch.setattr(background, "start", lambda p, **k: started.append(p))
+    cli._periodic_write(run_, None)
+    assert run_.failures == 1 and started == [paths]
+
+
+def test_b2_window_sync_and_trash_say_what_they_said_before(env, monkeypatch, capsys):
+    paths = store.Paths.from_env()
+    _stage(paths, "同步窗口")
+    started = []
+    monkeypatch.setattr(background, "start", lambda p, **k: started.append(p))
+    store.sync(paths, store.Drive(paths), kick=True)
+    assert "outbox 還有 1 筆沒上傳成功" in capsys.readouterr().err
+    trash = paths.trash_queue / "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    trash.parent.mkdir(parents=True, exist_ok=True)
+    trash.write_text("")
+    cli._main(["search", "session", "無"])
+    assert "等著移到 Drive 垃圾桶" in capsys.readouterr().err
+    assert started
+
+
+# B3: the settle wait is bounded by the budget left when it is shorter than 15 seconds
+
+@pytest.mark.parametrize("remaining", [0.5, 3.0])
+def test_b3_settle_wait_while_alive_is_bounded_by_the_remaining_budget(env, monkeypatch, remaining):
+    paths = store.Paths.from_env()
+    ulid = _stage(paths, "預算")
+    clock = _Clock()
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(store, "uploader_alive", lambda p: True)
+    monkeypatch.setattr(background, "start", lambda *a, **k: pytest.fail("no start while alive"))
+    run_ = cli._Run(paths, _gap_record(ulid), deadline=dl.Deadline(remaining, clock=lambda: 0.0))
+    cli._wait_target_settled(paths, run_)
+    assert remaining <= clock.now <= remaining + 0.2

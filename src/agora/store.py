@@ -1733,9 +1733,18 @@ def hold_alive(paths: Paths):
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
     except OSError:
-        fd.close()
+        release_alive(fd)
         return None
     return fd
+
+
+def release_alive(fd) -> None:
+    """#1065 r3: closing the shared alive lock is what releases it; an error from the close changes
+    nothing for the caller (the upload goes on, or has already gone on)."""
+    try:
+        fd.close()
+    except OSError:
+        pass
 
 
 def uploader_alive(paths: Paths) -> bool:
@@ -1753,10 +1762,11 @@ def uploader_alive(paths: Paths) -> bool:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:              # BlockingIOError (a holder) or anything else: not provably idle
+            release_alive(fd)
             return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        fd.close()
+        fd.close()                   # closing releases the probe's lock; no separate unlock (#1065 r3)
+    except OSError:
+        return True                  # the release failed: the answer is unknown, so maybe alive
     return uploader_is_running(paths)
 
 
