@@ -156,6 +156,10 @@
         }
       ]
     },
+    "team-mylife-w1": {
+      "backend": "aicompany-channel",
+      "issue": 76
+    },
     "team-mylinuxpool": {
       "backend": "aicompany-channel",
       "issue": 2
