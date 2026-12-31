@@ -141,12 +141,16 @@ def _make_png(tmp_path: Path, name: str = "a.png", data: bytes = PNG_BYTES) -> P
     return p
 
 
+def _no_sleep(seconds: float) -> None:
+    """Fake sleeper for the CLI: the send path must never really sleep in tests (#1074)."""
+
+
 def _run_cli(argv: list[str], transport: FakeTransport, monkeypatch: pytest.MonkeyPatch, capsys):
     def _fake_transport_factory(*args, **kwargs):
         return transport
 
     monkeypatch.setattr("angareion.cli.DefaultHttpTransport", _fake_transport_factory)
-    code = main(argv)
+    code = main(argv, sleeper=_no_sleep)
     out = capsys.readouterr()
     return code, out.out, out.err
 
@@ -272,8 +276,8 @@ def test_image_validation_rejects_bad_magic_size_count_nonregular(
     assert code == 1
     assert tr.calls == []
 
-    # 3. 9 images
-    imgs = [str(_make_png(tmp_path, f"i{i}.png")) for i in range(9)]
+    # 3. 101 images (the cap is 100 since #1074)
+    imgs = [str(_make_png(tmp_path, f"i{i}.png")) for i in range(101)]
     argv = ["send", "--channel", "general", "--body", "hi"]
     for i in imgs:
         argv.extend(["--image", i])
@@ -337,20 +341,19 @@ def test_preupload_rejects_unclosed_fence_and_too_long_message(
         IncompleteRead(b"partial"),
     ],
 )
-def test_upload_timeout_or_5xx_exits_6_no_retry(
+def test_upload_timeout_or_5xx_exits_6_after_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, upload_resp
 ):
+    """#1074 C-8: timeout, transport error, IncompleteRead or 5xx is sent 3 times, sleeps [2, 8], exit 6, no comment."""
     _setup_env(tmp_path, monkeypatch)
     img = _make_png(tmp_path)
-    tr = FakeTransport(_default_handler(upload_resps=[upload_resp]))
-    code, _, _ = _run_cli(
-        ["send", "--channel", "general", "--body", "hi", "--image", str(img)],
-        tr,
-        monkeypatch,
-        capsys,
-    )
+    tr = FakeTransport(_default_handler(upload_resps=[upload_resp, upload_resp, upload_resp]))
+    sleeps: list[float] = []
+    monkeypatch.setattr("angareion.cli.DefaultHttpTransport", lambda *a, **k: tr)
+    code = main(["send", "--channel", "general", "--body", "hi", "--image", str(img)], sleeper=sleeps.append)
     assert code == 6
-    assert len(tr.uploads()) == 1
+    assert len(tr.uploads()) == 3
+    assert sleeps == [2.0, 8.0]
     assert tr.comment_posts() == []
 
 
@@ -508,7 +511,7 @@ def test_errors_never_leak_token_or_signed_url(
     img = _make_png(tmp_path)
     tr = FakeTransport(
         _default_handler(
-            upload_resps=[RuntimeError(f"boom token={FAKE_TOKEN} url={SIGNED_URL}")],
+            upload_resps=[RuntimeError(f"boom token={FAKE_TOKEN} url={SIGNED_URL}")] * 3,
         )
     )
     code, out, err = _run_cli(
@@ -701,7 +704,7 @@ def test_secondary_ratelimit_body_only_exits_2_no_permission_label(
     assert "限流" in err
     assert tr_repo.uploads() == []
 
-    tr_up = FakeTransport(_default_handler(upload_resps=[body_only_403]))
+    tr_up = FakeTransport(_default_handler(upload_resps=[body_only_403] * 4))
     code, _, err = _run_cli(
         ["send", "--channel", "general", "--body", "hi", "--image", str(img)],
         tr_up,

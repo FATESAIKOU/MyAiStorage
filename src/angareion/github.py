@@ -50,7 +50,7 @@ from angareion.backend import (
 )
 from angareion.config import Config, load_token, mask_token
 from angareion.messages import Message, parse_message, serialize_message
-from angareion.transport import DefaultHttpTransport, HttpResponse, HttpTransport
+from angareion.transport import DefaultHttpTransport, HttpResponse, HttpTransport, whole_seconds
 
 USER_AGENT = "Angareion/0.2.0"
 HTTP_TIMEOUT_SECONDS = 30.0
@@ -99,17 +99,6 @@ def _epoch_to_backend_time(raw: str | None) -> str | None:
     except (ValueError, OverflowError, OSError):
         return None
     return format_backend_time(moment)
-
-
-def _whole_seconds(raw: str | None) -> int | None:
-    """A `retry-after` in whole seconds, or None when it is missing or not a number."""
-    if raw is None:
-        return None
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        return None
-    return value if value >= 0 else None
 
 
 class _Listing(NamedTuple):
@@ -225,7 +214,7 @@ class GitHubIssuesBackend:
             return RateLimitError(_compose(head, detail), kind="primary", reset_at=reset_at)
         retry_raw = resp.headers.get("retry-after")
         if retry_raw is not None or SECONDARY_LIMIT_TEXT in raw.lower():
-            retry_after = _whole_seconds(retry_raw)
+            retry_after = whole_seconds(retry_raw)
             when = f"retry after {retry_after}s" if retry_after is not None else "no retry time given"
             head = f"GitHub API secondary rate limit (HTTP {resp.status}; {when})"
             return RateLimitError(_compose(head, detail), kind="secondary", retry_after=retry_after)
