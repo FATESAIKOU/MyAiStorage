@@ -256,6 +256,8 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 設計全文在 `docs/design-notes/1033-send-image.md`（對應 #880 定稿）；決定見 decisions D-1033-1。
 
+#1074（設計中，`docs/design-notes/1074-image-100.md`、D-1074-1）將改下列介面：`load_images`／`PreparedImage` 換成 `check_images`／`CheckedImage`，上限 100，上傳 POST 有限次重傳、相鄰兩張停 1 秒；`whole_seconds` 由 `github` 搬到 `transport`。實作合併前，下面仍是現況。
+
 - **`images.py`**（新）：`load_images`、`has_unclosed_fence`、`append_image_lines`、`verify_private_repo`、`upload_images`、`PreparedImage`、`ImageSendError(BackendError)`。常數 `MAX_IMAGES = 8`、`MAX_IMAGE_BYTES = 10 MiB`、`UPLOAD_TIMEOUT_SECONDS = 120.0`、`ASSET_URL_RE`、`PLACEHOLDER_ASSET_URL`。請求標頭用 `Authorization: token`，不重試、不跟重導向（沿用 `DefaultHttpTransport`）。
 - **`github.py`**：新增 `UncertainPostError(BackendError)`；`_request` 加 `uncertain: bool = False`（僅 `send` 的 comment POST 傳 `True`）；`send` 的 `5xx` 拋 `UncertainPostError`（訊息不變）。
 - **`rollover.py`／`client.py`**：`PageWriter.write` 與 `Angareion.write` 加選用 kwarg `expected_repo: str | None = None`；僅 W-9 `MISMATCH` 觸發 `_refresh` 後檢查 `e.repo != expected_repo`。
