@@ -157,6 +157,7 @@ def _other_new_version(paths, env_dir, ulid):
     local.parent.mkdir(parents=True, exist_ok=True)
     local.write_bytes((_drive_folder(env_dir, ulid) / "session.md").read_bytes() + b"\n")
     _other(paths, "copyto", str(local), f"gdrive:sessions/{ulid}/session.md")
+    return local.read_bytes()
 
 
 def _other_clean_segment(paths, env_dir, ulid):
@@ -170,23 +171,19 @@ def _other_clean_segment(paths, env_dir, ulid):
 
 
 @pytest.mark.parametrize("point", ["after_query2", "after_raw", "after_md"])
-@pytest.mark.parametrize("activity", ["new_version", "clean_segment"])
-def test_c5_other_machines_activity_is_not_a_purge(env, monkeypatch, point, activity):
-    """C-5: at each copy point another machine publishes a newer session.md, or removes a stale
-    segment of the old version. Neither purges or saves anything: the folder is still ours, X stays in
-    Drive, no new session. What each one guards, precisely:
-    - clean_segment reaches the folder-ID judgement (the segments we send keep their IDs, the stale
-      one is not ours and the confirmation still goes through): it must leave the outbox.
-    - new_version changes session.md's md5, which the confirmation checks before any ID; it stays in
-      the outbox by that check, so it does not exercise the folder-ID judgement at all.
-    The lease case (lease.json deleted and written back) is covered by
-    `test_c5_lease_deleted_and_written_back_with_the_same_content_is_not_a_purge`, which does reach it.
-    Mutation: `folder_rebuilt` treats any changed ID as re-created (all IDs must stay equal)."""
+def test_c5_other_machines_clean_segment_is_not_a_purge(env, monkeypatch, point):
+    """C-5: at each copy point another machine removes a stale segment of the old version (one that
+    is not in the new version). Nothing is purged or saved: the folder is still ours, X stays in
+    Drive, no new session. This one reaches the folder-ID judgement (the segments we send keep their
+    IDs, the stale one is not ours and the confirmation still goes through), so the version must
+    leave the outbox.
+    Mutation: `folder_rebuilt` treats any changed ID as re-created (all IDs must stay equal).
+    (The other machine's new session.md is `test_c5_new_version_is_pinned_at_each_copy_point`; the
+    lease case is `test_c5_lease_deleted_and_written_back_with_the_same_content_is_not_a_purge`.)"""
     paths = store.Paths.from_env()
     ulid = _confirmed(paths)
     _update_session(paths, env, ulid, "第二版", data_of(2, tag=5))   # every segment is new: old ones are stale
-    action = {"new_version": _other_new_version, "clean_segment": _other_clean_segment}[activity]
-    _at_copy_point(monkeypatch, point, lambda: action(paths, env, ulid))
+    _at_copy_point(monkeypatch, point, lambda: _other_clean_segment(paths, env, ulid))
 
     store.upload_batch(store.Drive(paths), paths)
 
@@ -194,10 +191,48 @@ def test_c5_other_machines_activity_is_not_a_purge(env, monkeypatch, point, acti
     assert not any("purge" in c for c in calls), f"C-5：別台的正常活動不是刪除，不該 purge：{calls}"
     assert _drive_folder(env, ulid).is_dir(), "C-5：X 還在"
     assert _sessions(env) == {ulid}, f"C-5：不另存：{_sessions(env)}"
-    if activity == "clean_segment":
-        # the session's own version is complete and must go out: "waiting" would pass the two lines
-        # above without ever judging the folder (a stale segment that is not ours is not a reason to wait)
-        assert store.outbox_ulids(paths) == set(), "C-5：別台只清掉舊段，我們的版本照常送出"
+    # the session's own version is complete and must go out: "waiting" would pass the two lines
+    # above without ever judging the folder (a stale segment that is not ours is not a reason to wait)
+    assert store.outbox_ulids(paths) == set(), "C-5：別台只清掉舊段，我們的版本照常送出"
+
+
+# The other machine's new session.md at each copy point. This is the #1077 race (an existing
+# unconditional copy, not caused by the file IDs): when another machine writes session.md
+# BEFORE this round's copy of session.md, our copy overwrites it, and the round confirms and
+# clears the outbox. Only when it lands AFTER our copy (after_md) does the round see it and
+# keep our version in the outbox. The assertions pin what is observable today; they are NOT
+# a guarantee that the other machine's bytes survive (#1077 tracks that).
+#
+# Observed on c35fe490 (the base, no file IDs) with the same three points: see the report.
+
+
+@pytest.mark.parametrize("point", ["after_query2", "after_raw", "after_md"])
+def test_c5_new_version_is_pinned_at_each_copy_point(env, monkeypatch, point):
+    """C-5 (new_version, #1077): another machine publishes a newer session.md at one of the copy
+    points. Pinned as observed today:
+    - after_query2, after_raw: our session.md copy comes after it and overwrites it (the race of
+      #1077 - the other machine's bytes are gone), the round confirms and the outbox is empty.
+    - after_md: our copy already landed; the other machine's bytes are on Drive, the confirmation
+      sees a different md5 and our version stays in the outbox.
+    In every case nothing is purged and nothing is saved as a new session."""
+    paths = store.Paths.from_env()
+    ulid = _confirmed(paths)
+    _update_session(paths, env, ulid, "第二版", data_of(2, tag=5))
+    ours = (paths.outbox / ulid / "session.md").read_bytes()
+    written = {}
+    _at_copy_point(monkeypatch, point, lambda: written.update(theirs=_other_new_version(paths, env, ulid)))
+
+    store.upload_batch(store.Drive(paths), paths)
+
+    assert not any("purge" in c for c in _calls(env)), "C-5：別台發新版不是刪除"
+    assert _drive_folder(env, ulid).is_dir() and _sessions(env) == {ulid}, "C-5：X 還在、不另存"
+    on_drive = (_drive_folder(env, ulid) / "session.md").read_bytes()
+    if point == "after_md":
+        assert on_drive == written["theirs"], "after_md：我們的 copy 已落地，別台的 bytes 仍在 Drive 上"
+        assert store.outbox_ulids(paths) == {ulid}, "after_md：確認看到不同 md5，我們的版本留在 outbox"
+    else:
+        assert on_drive == ours, f"{point}：#1077 現況：我們的 copy 蓋掉別台的 bytes"
+        assert store.outbox_ulids(paths) == set(), f"{point}：#1077 現況：outbox 清空（不是保證）"
 
 
 # --- C-5 / C-4 with a lease this machine holds (#1069 r2) --------------------------------------
@@ -470,3 +505,99 @@ def test_folder_rebuilt_old_format_compares_folder_ids():
     assert store.folder_rebuilt("F1", "F2") is True
     assert store.folder_rebuilt("", "F2") is None
     assert store.folder_rebuilt("F1", {"session.md": "a"}) is None
+
+
+# --- a real batch above 16 entries, then a directed round (#1069 r4) -----------------------------
+#
+# Not DIRECTED_BATCH_MAX = 0 with one entry: 17 real entries make the round take the listed branch,
+# and the records are the three kinds side by side. The records are written the way a round that
+# crashed after its copies leaves them (a files record holds the file-ID table as it was; an old
+# record holds the folder ID). Then another machine purges the folder and our copy of session.md
+# re-creates it with new IDs (the C-8 situation), so the next round must see the record and the
+# folder disagree. A purge during the round itself would prove nothing about the records: the round
+# takes its own identity from the look before the copies.
+
+
+def _batch(paths, n: int) -> list[str]:
+    ulids = [_stage(paths, data_of(2, tag=i))[0] for i in range(n)]
+    assert store.upload_batch(store.Drive(paths), paths) == []
+    return ulids
+
+
+def _write_record(paths, ulid: str, record: dict) -> None:
+    path = store._folder_record_path(paths, ulid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _files_record(paths, ulid: str) -> None:
+    _write_record(paths, ulid, {"files": store.Drive(paths).list_one(ulid).file_ids, "sent": []})
+
+
+def _folder_record(paths, ulid: str) -> None:
+    _write_record(paths, ulid, {"folder_id": store.Drive(paths).folder_ids()[ulid], "sent": []})
+
+
+def test_batch_above_sixteen_judges_each_entry_by_its_own_record(env, monkeypatch):
+    """Round 1: 17 entries (listed branch). Two files records (one re-created behind the record),
+    two old folder-ID records (one re-created), thirteen with no record. Each re-created entry is
+    judged re-created by its own record and saved as a session of its own; the others are sent.
+    Round 2: 5 entries (directed branch) on the same machine: a files record and an old record kept
+    as they are, a files record re-created behind it, and two with no record. The re-created one is
+    saved once more; the rest are sent, each entry looked at one by one.
+    Mutations (on a copy, see the report): files records ignored / old records ignored / the listing
+    carries no file IDs - each must turn this test red."""
+    paths = store.Paths.from_env()
+    ulids = _batch(paths, 17)
+    expected = {u: data_of(3, tag=20 + i) for i, u in enumerate(ulids)}
+    for u in ulids:
+        _update_session(paths, env, u, "第二版", expected[u])
+    _files_record(paths, ulids[0])            # kept
+    _files_record(paths, ulids[1])            # re-created behind the record
+    _folder_record(paths, ulids[2])           # kept
+    _folder_record(paths, ulids[3])           # re-created behind the record
+    recreated = {ulids[1], ulids[3]}
+    for u in sorted(recreated):
+        _purge_then_our_md_lands(paths, u)
+
+    before = len(_calls(env))
+    store.upload_batch(store.Drive(paths), paths)
+    made = _calls(env)[before:]
+
+    assert _whole(made), f"17 entries take the listed branch: {made}"
+    for u in ulids:
+        if u in recreated:
+            assert not _drive_folder(env, u).exists(), f"re-created {u} is not kept as the old session"
+        else:
+            assert _joined(env, u) == expected[u], f"sent {u}"
+            assert u not in store.outbox_ulids(paths), f"sent {u} left the outbox"
+    _drain(paths)
+    saved = sorted(_sessions(env) - set(ulids))
+    assert sorted(_joined(env, s) for s in saved) == sorted(expected[u] for u in recreated), \
+        f"round 1: the re-created entries are saved as sessions of their own: {saved}"
+    assert store.outbox_ulids(paths) == set()
+
+    # round 2: directed, on the sessions the first round sent (no record left behind)
+    r2 = ulids[4:9]
+    expected2 = {u: data_of(3, tag=40 + i) for i, u in enumerate(r2)}
+    for u in r2:
+        _update_session(paths, env, u, "第三版", expected2[u])
+    _files_record(paths, r2[0])               # kept
+    _files_record(paths, r2[1])               # re-created behind the record
+    _folder_record(paths, r2[2])              # kept
+    _purge_then_our_md_lands(paths, r2[1])
+
+    before = len(_calls(env))
+    store.upload_batch(store.Drive(paths), paths)
+    made = _calls(env)[before:]
+
+    assert not _whole(made), f"5 entries take the directed branch: {made}"
+    assert all(_looks(made, u) for u in r2), "each directed entry was looked at one by one"
+    assert not _drive_folder(env, r2[1]).exists(), "round 2: the re-created entry is not kept"
+    for u in (r2[0], r2[2], r2[3], r2[4]):
+        assert _joined(env, u) == expected2[u], f"round 2: sent {u}"
+    _drain(paths)
+    saved = sorted(_sessions(env) - set(ulids))
+    assert sorted(_joined(env, s) for s in saved) == sorted(
+        [expected[ulids[1]], expected[ulids[3]], expected2[r2[1]]]), f"round 2: one more saved: {saved}"
+    assert store.outbox_ulids(paths) == set()
