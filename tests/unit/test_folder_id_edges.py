@@ -76,7 +76,9 @@ def test_the_foreground_says_it_in_its_own_output_and_leaves_no_notice(stuck, ca
     paths, ulid = stuck
     for _ in range(3):
         store.upload_batch(store.Drive(paths), paths)
-    assert f"{ulid} 的更新已經連續 3 輪沒送出" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert f"{ulid} 的更新已經連續 3 輪沒送出" in err
+    assert "Drive 上這個 Session 的資料夾 ID 和這台上次送出前記的不同" in err, "#1078：資料夾路徑說資料夾 ID"
     assert _told(paths) == []
 
 
