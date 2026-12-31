@@ -198,13 +198,17 @@ def test_inventory_only_lists_drive_and_never_copies_syncs_or_writes(world, caps
     mirror = world.paths.mirror / U(1)
     mirror.mkdir(parents=True)
     (mirror / "session.md").write_text(h.dump_document(header(U(1)), BODY), encoding="utf-8")
-    before = {p: p.stat().st_mtime_ns for p in world.tmp.rglob("*") if p.is_file() and "remote" not in p.parts and "snapshots" not in p.parts and p.name != "calls.log"}
+    # The fake rclone keeps its own ID registry (`folder-ids.json`, next to the remote). It is
+    # written the first time a file is listed, not by agora, so it is left out of both snapshots.
+    # Only this one path is skipped; every other file is still compared.
+    registry = world.remote.parent / "folder-ids.json"
+    before = {p: p.stat().st_mtime_ns for p in world.tmp.rglob("*") if p.is_file() and "remote" not in p.parts and "snapshots" not in p.parts and p.name != "calls.log" and p != registry}
     world.report(capsys)
     known = {"copy", "copyto", "move", "moveto", "delete", "deletefile", "purge", "mkdir", "lsjson", "cat",
              "rmdirs", "sync", "touch", "copyurl"}
     verbs = {a for call in world.calls()[world.calls_mark:] for a in call if a in known}
     assert verbs == {"lsjson"}, verbs
-    after = {p: p.stat().st_mtime_ns for p in world.tmp.rglob("*") if p.is_file() and "remote" not in p.parts and "snapshots" not in p.parts and p.name != "calls.log"}
+    after = {p: p.stat().st_mtime_ns for p in world.tmp.rglob("*") if p.is_file() and "remote" not in p.parts and "snapshots" not in p.parts and p.name != "calls.log" and p != registry}
     assert {p: t for p, t in after.items() if p in before} == before
     assert set(after) == set(before), "no new file anywhere"
 
