@@ -15,6 +15,17 @@ import urllib.request
 HTTP_TIMEOUT_SECONDS = 30.0
 
 
+def whole_seconds(raw: str | None) -> int | None:
+    """A header value in whole seconds (e.g. `retry-after`), or None when it is missing or not a number."""
+    if raw is None:
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
 class HttpResponse:
     """HTTP response wrapper."""
 

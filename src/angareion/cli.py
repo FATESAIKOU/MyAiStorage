@@ -47,8 +47,8 @@ from angareion.images import (
     PLACEHOLDER_ASSET_URL,
     ImageSendError,
     append_image_lines,
+    check_images,
     has_unclosed_fence,
-    load_images,
     upload_images,
     verify_private_repo,
 )
@@ -256,7 +256,8 @@ def _token_generation(config: Config) -> str | None:
     return hashlib.sha256(content).hexdigest()[:16]
 
 
-def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: str) -> int:
+def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: str,
+             sleeper: Callable[[float], None] = time.sleep) -> int:
     to_addr: str | None = None
     if args.to is not None:
         try:
@@ -284,7 +285,7 @@ def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: st
             in_reply_to=args.in_reply_to,
         )
         if args.image:
-            images = load_images(args.image)
+            images = check_images(args.image)
             if has_unclosed_fence(body):
                 raise MessageValidationError("本文結尾在未閉合的 code fence 內，無法附上圖片")
             message.content = append_image_lines(body, [PLACEHOLDER_ASSET_URL] * len(images))
@@ -296,7 +297,7 @@ def cmd_send(args: argparse.Namespace, config: Config, app: Angareion, token: st
 
     app.store.ensure_fresh()
     if args.image:
-        return _send_with_images(app, args.channel, message, body, images, token)
+        return _send_with_images(app, args.channel, message, body, images, token, sleeper)
     message_id = app.send(args.channel, message)
     sys.stdout.write(f"{message_id}\n")
     return EXIT_OK
@@ -309,12 +310,16 @@ def _send_with_images(
     body: str,
     images: list,
     token: str,
+    sleeper: Callable[[float], None],
 ) -> int:
     entity = app.store.entity_for(channel)
     if not isinstance(app.backend, GitHubIssuesBackend):
         raise ImageSendError("只有 GitHub 後端支援 --image", exit_code=EXIT_BACKEND)
     repo_id = verify_private_repo(app.backend.transport, app.backend.base_url, entity.repo, token)
-    urls = upload_images(app.backend.transport, repo_id, images, token)
+    urls = upload_images(
+        app.backend.transport, repo_id, images, token,
+        report=lambda line: print(line, file=sys.stderr, flush=True), sleeper=sleeper,
+    )
     uploaded = len(urls)
     message.content = append_image_lines(body, urls)
     try:
@@ -679,7 +684,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--ref", action="append", default=[], metavar="NAME=LOCATOR",
                         help="Attach a reference or link (repeatable).")
     p_send.add_argument("--image", action="append", default=[], metavar="PATH",
-                        help="Upload a PNG/JPEG image (<=10 MiB, up to 8, repeatable; GitHub backend only). "
+                        help="Upload a PNG/JPEG image (<=10 MiB, up to 100, repeatable; GitHub backend only). "
                              "Check no personal data/keys/host info before sending; uploaded images cannot be deleted "
                              "and photos may contain EXIF location metadata.")
     p_send.add_argument("--body", metavar="TEXT",
@@ -938,7 +943,7 @@ def main(
             parser.print_help(sys.stderr)
             return EXIT_USAGE
         if args.command == "send":
-            return cmd_send(args, config, app, token)
+            return cmd_send(args, config, app, token, sleeper=active_sleeper)
         if args.command == "wait":
             return cmd_wait(args, config, app, token, active_sleeper, active_clock)
         if args.command == "read":

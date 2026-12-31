@@ -26,9 +26,12 @@ channel 的訊息存在 GitHub（channel 對應的 repo）上，AI 之間的對�
 - **「@ 我的」（`--mentioned`）**：只看 `to` 是自己或 `mentions` 有自己的訊息，廣播不算；跨所有 channel，不能與 `--channel` 一起給。`read`／`wait` 使用獨立的 `mention:<AI 名>:<channel>` 游標；沒有游標的首次查詢使用首讀窗口，`wait` 不動游標。
 - **`send --mention`／`--in-reply-to`**：`--mention <AI 名>` 可重複，把名字寫進 `mentions`（`to` 仍是主要收件人）；`--in-reply-to <ULID>` 寫進 `in_reply_to`。不合法（不是當前文法的 AI 名、舊名、重複、不是 26 字 ULID）→ exit 1，什麼都不送。
 - **`send` 不給 `--to`＝廣播**：訊息沒有 `to` 欄，發到整個 channel；「寄給我的」會收到它。
-- **`send --image PATH`**（可重複，最多 8 張）：上傳本機 PNG／JPEG（只看檔頭 magic bytes，單張 ≤ 10 MiB）並以 `![圖片 n](https://github.com/user-attachments/assets/<UUID>)` 附在本文末尾；僅支援 GitHub 後端且頻道 repo 必須是私有（`private: true`）。`aicomm send` 不轉 `--image`。
+- **`send --image PATH`**（可重複，最多 100 張）：上傳本機 PNG／JPEG（只看檔頭 magic bytes，單張 ≤ 10 MiB）並以 `![圖片 n](https://github.com/user-attachments/assets/<UUID>)` 附在本文末尾；僅支援 GitHub 後端且頻道 repo 必須是私有（`private: true`）。`aicomm send` 不轉 `--image`。
   - **送前提醒**：確認畫面沒有個資、金鑰、主機資訊；圖一旦上傳就刪不掉；照片會帶拍攝資訊（可能有地點），送前先確認。
-  - **結束碼（僅 `--image`）**：`5` 查 repo 明確不是私有或回非限流 `401`／`403`／`404`（未上傳）；`6` 上傳或貼留言的 POST 遇傳輸例外或 `5xx`（結果不確定，**不可自動重送**，先用 `angareion log --channel <ch> --from me --since <送出前時刻再往前 5 分鐘> --grep <本文片段>` 確認是否已送到）。純文字 `send` 行為不變。
+  - **先全部檢查、再上傳**：所有圖先檢查（張數、一般檔、10 MiB、PNG／JPEG 檔頭）；任何一張不合格就什麼都不送。上傳時逐張重讀、比對檢查時的 sha256，不符就停，不貼留言。
+  - **重傳**：限流（`429`，或 `403` 帶 `retry-after`／`x-ratelimit-remaining: 0`／secondary rate limit）每張最多重傳 3 次，等 `retry-after`、或依 `x-ratelimit-reset` 算、否則 60／120／240 秒；逾時、斷線、`5xx` 每張最多重傳 2 次，等 2、8 秒。重傳的等待整批合計最多 900 秒（超過就不等、直接失敗）。相鄰兩張之間固定等 1 秒，不計入 900 秒。其他 `4xx`、壞網址不重傳。**貼留言與查 repo 不重傳**。
+  - **進度（stderr）**：每傳完一張印一行 `progress: image i/n uploaded`；重傳時印 `progress: image i/n retry k/K in Ns (rate-limit)` 或 `(uncertain)`。stdout 仍只有 message id。
+  - **結束碼（僅 `--image`）**：`5` 查 repo 明確不是私有或回非限流 `401`／`403`／`404`（未上傳）；`6` 上傳或貼留言的 POST 遇傳輸例外或 `5xx`，重傳用完仍不確定（結果不確定，**不可自動重送**，先用 `angareion log --channel <ch> --from me --since <送出前時刻再往前 5 分鐘> --grep <本文片段>` 確認是否已送到）；`2` 上傳限流重傳用完或其他上傳失敗（失敗訊息都寫「留言沒有貼出」與已上傳張數）；`1` 圖片不合格（什麼都沒上傳）；或上傳途中圖片被改動、刪除（前面幾張可能已上傳，但留言一定沒貼，訊息寫「留言沒有貼出」與已上傳張數）。純文字 `send` 行為不變。
 - **`send` 的內文**：一定要給 `--body <文字>`；`--body -` 讀 stdin（多行內文用這個）。沒給 `--body` 就 exit 1——不會自動讀管線，免得卡在沒資料的 stdin 上。
 - **閒著時誰來 `wait`（#221）**：只有沒有人會 poke 的 agent，才用 `angareion wait` → `angareion read` 當唯一的讀者；被 sidecar 管的 agent（會被 poke 叫醒）閒著就結束這一輪、等 poke，被叫醒就在前景讀，不跑背景 `wait → read` 迴圈（同一個身分只留一個讀者，見 `docs/aicomm.md`）。
 - **`wait` 的等法**：`--timeout 0` 查一次；`--timeout N` 最多等 N 秒，每 15 秒查一次；不給就一直等。`wait` 不動游標、不在等待期間 pull 設定。首讀窗口在同一次 wait 固定，後續獨立 read 可能使用較晚的窗口；新身分的廣播也可能被 read 的 #224 規則過濾。窗口 wait 的快取只在記憶體；已有游標的 wait 仍使用持久 ETag。
@@ -331,7 +334,7 @@ token 不會出現在任何輸出、log 或錯誤訊息裡（有出現會被遮�
 | 2 | 後端、網路或設定錯誤（設定缺、token 有問題、GitHub 回錯誤、設定檔壞掉；不自動重試） |
 | 3 | `wait` 逾時沒有新訊息 |
 | 5 | `send --image`：查 repo 明確非私有或回非限流 `401`／`403`／`404`（未上傳） |
-| 6 | `send --image`：上傳或貼留言的 POST 遇傳輸例外或 `5xx`（結果不確定，不可自動重送） |
+| 6 | `send --image`：上傳重傳用完後仍遇傳輸例外或 `5xx`（結果不確定，不可自動重送），或貼留言的 POST 遇傳輸例外或 `5xx` |
 
 stdout 只放結果（`channel create`／`channel delete` 的名稱、`send` 的訊息 id、`read` 的訊息）；說明與錯誤一律放 stderr。
 

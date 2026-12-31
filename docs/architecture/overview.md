@@ -256,7 +256,9 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
 
 設計全文在 `docs/design-notes/1033-send-image.md`（對應 #880 定稿）；決定見 decisions D-1033-1。
 
-- **`images.py`**（新）：`load_images`、`has_unclosed_fence`、`append_image_lines`、`verify_private_repo`、`upload_images`、`PreparedImage`、`ImageSendError(BackendError)`。常數 `MAX_IMAGES = 8`、`MAX_IMAGE_BYTES = 10 MiB`、`UPLOAD_TIMEOUT_SECONDS = 120.0`、`ASSET_URL_RE`、`PLACEHOLDER_ASSET_URL`。請求標頭用 `Authorization: token`，不重試、不跟重導向（沿用 `DefaultHttpTransport`）。
+#1074（已實作，`docs/design-notes/1074-image-100.md`、D-1074-1）：上限 100；`check_images`（取代 `load_images`）先全部檢查、只留 `CheckedImage(path, ext, sha256)`；`upload_images` 逐張重讀、比 sha256、上傳，限流最多重傳 3 次、傳輸例外／`5xx` 最多 2 次，重傳等待整批 ≤ 900 秒，相鄰兩張停 1 秒（`sleeper`、`now`、`report` 由 `cli` 注入）；`whole_seconds` 已由 `github` 搬到 `transport`（`github` 與 `images` 共用）。下面是現況。
+
+- **`images.py`**（新）：`check_images`、`CheckedImage`、`has_unclosed_fence`、`append_image_lines`、`verify_private_repo`、`upload_images`、`ImageSendError(BackendError)`。常數 `MAX_IMAGES = 100`、`MAX_IMAGE_BYTES = 10 MiB`、`UPLOAD_TIMEOUT_SECONDS = 120.0`、`RATE_LIMIT_RETRIES = 3`、`TRANSIENT_RETRY_DELAYS = (2, 8)`、`MAX_TOTAL_WAIT_SECONDS = 900`、`UPLOAD_SPACING_SECONDS = 1`、`ASSET_URL_RE`、`PLACEHOLDER_ASSET_URL`。上傳 POST 只在 `upload_images` 內重傳（用同一份 bytes）；請求標頭用 `Authorization: token`，不跟重導向（沿用 `DefaultHttpTransport`）；貼留言與查 repo 不重傳。
 - **`github.py`**：新增 `UncertainPostError(BackendError)`；`_request` 加 `uncertain: bool = False`（僅 `send` 的 comment POST 傳 `True`）；`send` 的 `5xx` 拋 `UncertainPostError`（訊息不變）。
 - **`rollover.py`／`client.py`**：`PageWriter.write` 與 `Angareion.write` 加選用 kwarg `expected_repo: str | None = None`；僅 W-9 `MISMATCH` 觸發 `_refresh` 後檢查 `e.repo != expected_repo`。
 - **`cli.py`**：新增 `EXIT_UNCERTAIN = 6`（結束碼 `5` 由 `ImageSendError.exit_code` 帶出，僅 `--image` 使用）；`send` 加 `--image PATH`（可重複），帶圖段落收在 `_send_with_images()`；純文字路徑不變。`aicomm send` 不轉 `--image`。
