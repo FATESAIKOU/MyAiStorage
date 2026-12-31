@@ -2344,18 +2344,23 @@ def session_write_lock(paths: Paths, ulid: str, *, timeout: float | None = None)
 
 
 def session_has_pending(paths: Paths, ulid: str) -> bool:
-    """Conservatively check without restoring outbox entries."""
+    """Avoid locking for pending entries; recheck under lock before treating one as clear."""
+    def exists() -> bool:
+        for name in (f".old-{ulid}", f".tmp-{ulid}", f".done-{ulid}", ulid):
+            try:
+                (paths.outbox / name).lstat()
+            except FileNotFoundError:
+                continue
+            return True
+        return False
+
     try:
+        if exists():
+            return True
         with session_write_lock(paths, ulid, timeout=0):
-            for name in (f".old-{ulid}", f".tmp-{ulid}", f".done-{ulid}", ulid):
-                try:
-                    (paths.outbox / name).lstat()
-                except FileNotFoundError:
-                    continue
-                return True
+            return exists()
     except (OSError, StoreError):
         return True
-    return False
 
 
 def mark_update(folder: Path, kind: str = "", base_md5: str | None = None, *,

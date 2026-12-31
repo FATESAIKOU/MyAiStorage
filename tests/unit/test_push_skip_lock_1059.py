@@ -1,5 +1,7 @@
 import _guard
 
+from types import SimpleNamespace
+
 import pytest
 
 from agora import cache, store
@@ -31,7 +33,7 @@ def test_c2_rechecks_each_round(monkeypatch):
     monkeypatch.setattr(store, 'acquire_upload_lock_nb', lambda paths: calls.append('lock'))
     def pause(_):
         assert len(calls) <= 1, 'skip was not rechecked'
-    monkeypatch.setattr(cache.time, 'sleep', pause)
+    monkeypatch.setattr(cache, 'time', SimpleNamespace(monotonic=cache.time.monotonic, sleep=pause))
     result = cache.wait_upload_lock(paths, store.Drive(paths), can_skip=lambda: next(checks))
     assert result is None
     assert calls == ['lock']
@@ -44,6 +46,7 @@ def test_c3_pending_shapes_are_read_only(prefix):
     entry.mkdir(parents=True)
     assert store.session_has_pending(paths, ID)
     assert entry.is_dir()
+    assert not (paths.state / 'edit-locks').exists()
 
 
 def test_c3_errors_and_bad(monkeypatch):
@@ -150,13 +153,31 @@ def test_c3_probe_order_and_session_lock(monkeypatch):
     def stat(path, *args, **kwargs):
         if path.parent == paths.outbox:
             observed.append(path.name)
-            with pytest.raises(store.EditLockTimeout):
-                with store.session_write_lock(paths, ID, timeout=0):
-                    pass
+            if len(observed) > 4:
+                with pytest.raises(store.EditLockTimeout):
+                    with store.session_write_lock(paths, ID, timeout=0):
+                        pass
         return real_stat(path, *args, **kwargs)
     monkeypatch.setattr(Path, 'stat', stat)
     assert not store.session_has_pending(paths, ID)
-    assert observed == [f'.old-{ID}', f'.tmp-{ID}', f'.done-{ID}', ID]
+    assert observed == [f'.old-{ID}', f'.tmp-{ID}', f'.done-{ID}', ID] * 2
+
+
+def test_c3_done_arrives_before_lock_is_rechecked(monkeypatch):
+    from contextlib import contextmanager
+
+    paths = store.Paths.from_env()
+    real_lock = store.session_write_lock
+    calls = []
+    @contextmanager
+    def lock_after_arrival(paths, ulid, *, timeout):
+        calls.append(ulid)
+        (paths.outbox / f'.done-{ulid}').mkdir(parents=True)
+        with real_lock(paths, ulid, timeout=timeout):
+            yield
+    monkeypatch.setattr(store, 'session_write_lock', lock_after_arrival)
+    assert store.session_has_pending(paths, ID)
+    assert calls == [ID]
 
 
 def test_c4_missing_mirror_trash_and_limit(monkeypatch):
@@ -209,7 +230,6 @@ def test_c6_remote_failure_and_lease_refusal_are_not_success(world, tmp_path, mo
 
 def test_c2_background_finishes_between_rounds_before_releasing_lock(world, tmp_path, monkeypatch):
     import shutil
-    from types import SimpleNamespace
     paths = _machine(tmp_path, 'machine', monkeypatch)
     ulid = _new_mirrored(paths, 'background')
     shutil.copytree(paths.mirror / ulid, paths.outbox / ulid)
@@ -267,7 +287,7 @@ def test_c1_c8_cli_pending_lock_deadline_marker(world, tmp_path, monkeypatch, ca
         assert len(attempts) <= 6
         ticks[0] += seconds
     monkeypatch.setattr(store, 'acquire_upload_lock_nb', acquire_counted)
-    monkeypatch.setattr(cache.time, 'sleep', advance)
+    monkeypatch.setattr(cache, 'time', SimpleNamespace(monotonic=cache.time.monotonic, sleep=advance))
     held = store.hold_upload_lock(paths)
     assert held is not None
     try:
@@ -374,6 +394,40 @@ def test_c4_skip_then_mirror_disappears_stays_directed(world, tmp_path, monkeypa
         assert cache.push(paths, [ulid], {}) == (0, 1)
         assert '本機沒有這個 Session，先 pull 或匯入' in capsys.readouterr().err
         assert _sent(tmp_path, mark, ulid) == []
+        assert not held.closed
+    finally:
+        held.close()
+
+
+def test_c5_cli_new_version_after_skip_prints_upload_failed(world, tmp_path, monkeypatch, capsys):
+    import shutil
+    from agora import cli
+
+    paths = _machine(tmp_path, 'machine', monkeypatch)
+    ulid = _new_mirrored(paths, 'late')
+    wait = cache.wait_upload_lock
+    def skip_then_stage(*args, **kwargs):
+        result = wait(*args, **kwargs)
+        assert result is None
+        shutil.copytree(paths.mirror / ulid, paths.outbox / ulid)
+        staged = paths.outbox / ulid / 'session.md'
+        staged.write_text(staged.read_text() + '\nnew version\n')
+        assert staged.read_bytes() != (paths.mirror / ulid / 'session.md').read_bytes()
+        return result
+    monkeypatch.setattr(cache, 'wait_upload_lock', skip_then_stage)
+    monkeypatch.setattr(cli, 'recover_pending', lambda *args, **kwargs: None)
+    monkeypatch.setattr(cache, '_push_mirrored', lambda *args, **kwargs: pytest.fail('sent old mirror'))
+    held = store.hold_upload_lock(paths)
+    assert held is not None
+    try:
+        capsys.readouterr()
+        assert cli.main(['push', 'session', ulid]) == 2
+        lines = capsys.readouterr().err.splitlines()
+        assert [line for line in lines if line.startswith('agora-upload-failed ')] == [
+            f'agora-upload-failed agora:{ulid}'
+        ]
+        assert '還沒上傳成功，仍在 outbox' in '\n'.join(lines)
+        assert (paths.outbox / ulid).is_dir()
         assert not held.closed
     finally:
         held.close()

@@ -2,7 +2,7 @@
 
 **方案**：單獨 push 每次等鎖前，若指定項均已離開待傳區，就跳過鎖、照現有流程查雲端。限定可走定向列表；`--all` 不變。預估 `cache.py` 和 `store.py` 合計約 30～40 行，另加測試；錯誤處理與多 ID 測試可能使實際行數增加。PM 已核准。
 
-**判斷**：逐 ID 以 `session_write_lock(..., timeout=0)` 試鎖，鎖內唯讀依序檢查 `.old-X`、`.tmp-X`、`.done-X`、`outbox/X`，看完即放；任一存在、拿不到鎖或無法讀取就照舊等 upload lock，不持 session 鎖等待。`.bad/X` 不計；停放項仍在 outbox，照舊等鎖。不呼叫會還原 `.old-` 的 `outbox_ulids`／`waiting_ulids` 作捷徑判斷。原因：先看 `outbox/X` 後，背景把 `.done-X` 放回，再看 `.done-X`，兩邊都看不到；雙向改名使多掃一次也不保證安全。確認與放回使用 session 寫鎖；無鎖的 `.old-X → outbox/X` 則以先看舊名、再看新名避免漏掉（`store.py:1716-1721,1822-1835,4210-4237`）。
+**判斷**：逐 ID 先無鎖唯讀依序檢查 `.old-X`、`.tmp-X`、`.done-X`、`outbox/X`，任一存在就照舊等 upload lock；都不存在才以 `session_write_lock(..., timeout=0)` 試鎖並以相同順序重查，鎖內結果為準。拿不到鎖或無法讀取也照舊等 upload lock，不持 session 鎖等待。`.bad/X` 不計；停放項仍在 outbox，照舊等鎖。不呼叫會還原 `.old-` 的 `outbox_ulids`／`waiting_ulids` 作捷徑判斷。原因：先看 `outbox/X` 後，背景把 `.done-X` 放回，再看 `.done-X`，兩邊都看不到；雙向改名使多掃一次也不保證安全。確認與放回使用 session 寫鎖；無鎖的 `.old-X → outbox/X` 則以先看舊名、再看新名避免漏掉（`store.py:1716-1721,1822-1835,4210-4237`）。
 
 唯讀指待傳區；探鎖可能建立 `edit-locks` 目錄與鎖檔。
 
