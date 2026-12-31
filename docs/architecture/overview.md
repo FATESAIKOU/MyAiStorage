@@ -16,7 +16,7 @@
 | `start_child.py` | 59 | startup load 的子行程本體（`python -m agora.start_child`） |
 | `store.py` | 6052 | 本機 outbox、mirror、索引（`Index`）、Drive（`Drive`，包 rclone）、上傳、`sync`；（#973，已實作）outbox 條目的起始時間標記 `.since`（`stage` 寫入並繼承前一版，唯讀 `outbox_since`）；（#1027，已實作）fts 刪除依 `sessions` 的 rowid 指到同一列、核對 `ulid`，不符才依 ulid 全掃 |
 | `header.py` | 264 | 共用 header（OKF frontmatter）的讀寫與驗證 |
-| `stage_timing.py`（#1023，葉） | 42 | `import` 的分段計時行（stderr）；`cli` 與 `store` import 它，它只依賴標準庫 |
+| `stage_timing.py`（#1023，葉） | 42 | `import` 的分段計時行（stderr）；`cli` 與 `store` import 它，它只依賴標準庫。（#1067 設計，未實作）另收上傳握鎖時間的分類累計，`lease`、`background` 也 import 它 |
 | `background.py` | 143 | 背景上傳器 |
 | `cache.py` | 455 | 預覽、快取 |
 | `tui.py` | 2281 | 互動介面 |
