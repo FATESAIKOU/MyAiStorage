@@ -2343,6 +2343,21 @@ def session_write_lock(paths: Paths, ulid: str, *, timeout: float | None = None)
         lock.close()
 
 
+def session_has_pending(paths: Paths, ulid: str) -> bool:
+    """Conservatively check without restoring outbox entries."""
+    try:
+        with session_write_lock(paths, ulid, timeout=0):
+            for name in (f".old-{ulid}", f".tmp-{ulid}", f".done-{ulid}", ulid):
+                try:
+                    (paths.outbox / name).lstat()
+                except FileNotFoundError:
+                    continue
+                return True
+    except (OSError, StoreError):
+        return True
+    return False
+
+
 def mark_update(folder: Path, kind: str = "", base_md5: str | None = None, *,
                 sent_md5: str | None = None) -> None:
     """Say that this entry overwrites a session Drive already has, and what kind of write

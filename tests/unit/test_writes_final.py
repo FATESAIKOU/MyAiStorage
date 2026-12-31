@@ -156,7 +156,7 @@ def test_a_merge_is_not_an_update(env, capsys, monkeypatch):
 
 def test_push_waits_for_the_uploader_instead_of_sending_itself(env, capsys, monkeypatch):
     """spec「push 等背景」: push's contract is "it is on Drive when this returns", so it
-    takes the same lock rather than uploading behind the uploader's back (F2).
+    takes the same lock while the selected session is pending (F2).
 
     Driven from another thread so "it is still waiting" is something the test can see:
     while the lock is held, push must not have returned - and must not have sent
@@ -168,6 +168,10 @@ def test_push_waits_for_the_uploader_instead_of_sending_itself(env, capsys, monk
     paths = store.Paths.from_env()
     _, out, _ = _import(capsys)
     agora_id = out.strip()
+    import shutil
+    ulid = agora_id.removeprefix('agora:')
+    paths.outbox.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(paths.mirror / ulid, paths.outbox / ulid)
     held = store.hold_upload_lock(paths, blocking=True)
     assert held is not None, "the lock is what push has to wait for"
     calls = Path(os.environ["FAKE_REMOTE"]).parent / "calls.log"
@@ -273,6 +277,10 @@ def test_push_says_it_is_still_waiting_while_the_lock_is_held(env, capsys, monke
 
     paths = store.Paths.from_env()
     _, out, _ = _import(capsys)
+    import shutil
+    ulid = out.strip().removeprefix('agora:')
+    paths.outbox.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(paths.mirror / ulid, paths.outbox / ulid)
     monkeypatch.setattr(cache, "WAIT_SAY_EVERY", 0.3)
     held = store.hold_upload_lock(paths)
     assert held is not None

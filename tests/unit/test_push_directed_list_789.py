@@ -175,6 +175,8 @@ def test_c1_outbox_entry_arrived_late_skips_listing_and_is_not_pushed(world, tmp
     assert (a.mirror / u / "session.md").is_file()
     assert not (a.outbox / u).exists()
 
+    # Exercise arrival after the locked outbox pass; #1059 separately tests skip arrival.
+    monkeypatch.setattr(store, "session_has_pending", lambda *args: True)
     answered = []
     real_late = cache._arrived_late
 

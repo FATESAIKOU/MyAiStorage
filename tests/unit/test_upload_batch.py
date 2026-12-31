@@ -129,6 +129,8 @@ def test_three_sessions_go_up_in_a_few_rclone_calls(env, monkeypatch):
 def _stage_after_push_looked(paths, monkeypatch, ulid, title="推送途中才寫好的"):
     """The outbox entry for `ulid` appears after `push` took its snapshot - the case its
     second upload path was written for."""
+    # Exercise the locked path whose snapshot and retry this helper tests.
+    monkeypatch.setattr(store, "session_has_pending", lambda *args: True)
     real = store.push_outbox
 
     def push_outbox_then_stage(drive, paths_, warn=store.warn, *, selected=None):
