@@ -23,7 +23,7 @@ aicomm 的日常四個指令是 send、inbox、log、ready；另有補登用的 
 
 使用節制：隊員基本上不對 PM、PMO 用 `--interrupt`（見 `skills/aicomm/SKILL.md`）。
 
-不中斷的送法有一個問題：發信方不知道對方什麼時候才會讀到。由發信方判斷：太久沒回就再發一次 `--interrupt`（只用這一次，不是一直重送；隊員不為這件事對 PM、PMO 用 `--interrupt`，改在單上寫明等什麼，或直接再發一則一般訊息）。
+不中斷的送法有一個問題：發信方不知道對方什麼時候才會讀到。由發信方判斷：太久沒回就再發一次 `--interrupt`（只用這一次，不是一直重送；隊員不為這件事對 PM、PMO 用 `--interrupt`，改在單上寫明等什麼）。
 
 ## 送達與叫醒
 
@@ -55,7 +55,7 @@ aicomm 的日常四個指令是 send、inbox、log、ready；另有補登用的 
 - **回報一律帶 `--to`，送完看 stderr 的 `wake:` 行**：廣播不叫醒任何人；要對方動作的回報（完成、提問）必須帶 `--to`。看到什麼就怎麼做：
   - `woken`：不用再做。
   - `woken … queued`：對方忙，這一輪結束就會看到；急的話下一則用 `--interrupt`（仍然照軟規則，隊員不中斷 PM／PMO），`queued` 不要重送。
-  - `not-woken`：信仍在 Angareion，對方之後 `inbox` 讀得到；若需要對方動作，直接再發一則一般訊息給對方的 PM，或在單上寫明；對方沒開席位才找 PMO。
+  - `not-woken`：信仍在 Angareion，對方之後 `inbox` 讀得到；若需要對方動作：對方是隊員就通知它的 PM；對方是 PM 或 PMO 就在單上寫明、等它讀信，不重送同一則；對方沒開席位才找 PMO。
   - `unknown`：不要重送。
 - 對照 sidecar 的紀錄：用 `record=` 的位置和 id 直接查——本機 `curl -s 127.0.0.1:8471/pokes/<id>`，跨機同一個路由 `curl -s 127.0.0.1:<port>/pokes/<id>`。查回 404 `poke_not_found` 是紀錄已過期或沒有留下（沒查到 agent 的 404／400／413 只放在 1000 筆的小緩衝，很快就查不到），**不代表沒叫醒**。
 

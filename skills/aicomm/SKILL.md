@@ -62,7 +62,7 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 - **`--interrupt`（立刻看）**：收件人是 `running` 時打斷它現在的動作；收件人是 `idle` 時沒有差別。與 `--no-wake` 不能同時給。
 - **`--no-wake`（只寫不戳）**：訊息照寫，不戳任何人、不印 `wake:` 行；適用於「收到」類回覆。本機直送的候選成立時仍會做一次選路用的 `GET /agents/<id>`，其他情況完全不碰 sidecar。
 
-用的時候照上面的三條軟規則節制（見下文「叫醒的節制」）。預設送法的問題是發信方不知道對方何時才讀到，由發信方判斷：太久沒回就再發一次 `--interrupt`（只用這一次，不是一直重送；訊息已送達後才升級，不是重送同一則）。隊員不為這件事對 PM、PMO 用 `--interrupt`，改在單上寫明等什麼，或直接再發一則一般訊息。
+用的時候照上面的三條軟規則節制（見下文「叫醒的節制」）。預設送法的問題是發信方不知道對方何時才讀到，由發信方判斷：太久沒回就再發一次 `--interrupt`（只用這一次，不是一直重送；訊息已送達後才升級，不是重送同一則）。隊員不為這件事對 PM、PMO 用 `--interrupt`，改在單上寫明等什麼。
 
 ## 同機直送（#653）
 
@@ -102,7 +102,7 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 - **回報一律帶 `--to`，送完看 stderr 的 `wake:` 行**：廣播不叫醒任何人；要對方動作的回報（完成、提問）必須帶 `--to`。看到什麼就怎麼做：
   - `woken`：不用再做。
   - `woken … queued`：對方忙，這一輪結束就會看到；急的話下一則用 `--interrupt`（仍然照軟規則，隊員不中斷 PM／PMO），`queued` 不要重送。完整樣子是 `wake: <agent> woken local queued record=local/<id>`（跨機是 `woken peer:<port> queued`）。
-  - `not-woken`：信仍在 Angareion，對方之後 `inbox` 讀得到；若需要對方動作，直接再發一則一般訊息給對方的 PM，或在單上寫明；對方沒開席位才找 PMO。
+  - `not-woken`：信仍在 Angareion，對方之後 `inbox` 讀得到；若需要對方動作：對方是隊員就通知它的 PM；對方是 PM 或 PMO 就在單上寫明、等它讀信，不重送同一則；對方沒開席位才找 PMO。
   - `unknown`：不要重送。
 - `interrupt` 與 `queued` 互斥：帶 `--interrupt` 的戳不會排隊，同時回報時以 ` interrupt` 為準。`queued` **不是原因碼**。對方在提問框裡（409 `awaiting-answer`）sidecar **不送、不排隊**，所以是 `not-woken awaiting-answer`，不是 `queued`。
 - `record=` 是那一戳在 sidecar 的紀錄：本機 `local/<id>`、跨機 `peer:<port>/<id>`；多台依 port 由小到大。只在至少拿到一個合格 id 時才寫，沒有 id 的行和舊版一字不差。對照紀錄：路由是 `GET /pokes/<id>`，本機 `curl -s 127.0.0.1:8471/pokes/<id>`，跨機同一個路由 `curl -s 127.0.0.1:<port>/pokes/<id>`。查回 404 `poke_not_found` 是紀錄已過期或沒留下，**不代表沒叫醒**。`woken` 只代表 sidecar 收下了，**不代表對方已讀**。
