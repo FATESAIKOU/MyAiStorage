@@ -92,7 +92,7 @@ def test_c1_a_detached_run_holds_the_alive_lock_through_its_rounds_and_its_give_
     _reads(bo, [True])                                    # a read waits after the first round
     seen = []
     calls = _rounds(monkeypatch, paths, [[a], [b]],
-                    on_round=lambda n: seen.append((n, store.uploader_alive(paths))))
+                    on_round=lambda n: seen.append((n, _alive_conflict(paths))))
     gives = []
     monkeypatch.setattr(background, "_give_way_to_reads",
                         lambda p, sleep=None: gives.append(store.uploader_alive(p)) or 0.0)
@@ -489,7 +489,6 @@ def test_gap_the_settle_wait_holds_while_the_run_is_parked_and_returns_after_the
     assert not worker.is_alive(), "worker did not finish"
     waiter.join(30)
     assert not waiter.is_alive(), "waiter did not finish"
-    assert not worker.is_alive() and not waiter.is_alive()
     assert out.get("returned") is True
     assert result == {"rc": 0}
     assert not (paths.outbox / x).exists(), "returned only once the target had been sent"
@@ -667,7 +666,7 @@ def test_b1_a_run_blocked_on_the_retake_is_alive_and_not_after_it_ends(env, monk
         monkeypatch.setattr(store, "hold_upload_lock", hold)
         release.set()
         assert retaking.wait(timeout=10), "the run never reached the blocking retake"
-        assert store.uploader_alive(paths) is True, "still alive while it waits for the retake"
+        assert _alive_conflict(paths) is True, "the alive lock is still held while it waits for the retake"
         assert worker.is_alive()
     finally:
         if holder is not None:
@@ -676,7 +675,7 @@ def test_b1_a_run_blocked_on_the_retake_is_alive_and_not_after_it_ends(env, monk
     worker.join(10)
     assert not worker.is_alive(), "the run did not finish"
     assert result == {"rc": 0}
-    assert not store.uploader_alive(paths), "gone once the run has returned"
+    assert not _alive_conflict(paths), "the alive lock is gone once the run has returned"
 
 
 def test_b1_an_exception_in_the_run_leaves_nothing_alive(env, monkeypatch):
@@ -685,14 +684,20 @@ def test_b1_an_exception_in_the_run_leaves_nothing_alive(env, monkeypatch):
     seen = []
 
     def push(drive, paths_, **kw):
-        seen.append(store.uploader_alive(paths))
+        seen.append(("round", _alive_conflict(paths)))
         raise RuntimeError("injected mid-run")
+
+    def clear(lock):                      # the run's own cleanup, reached while the exception unwinds
+        seen.append(("unwinding", _alive_conflict(paths)))
+        real_clear(lock)
+    real_clear = background._clear_owner
     monkeypatch.setattr(store, "push_outbox", push)
     monkeypatch.setattr(background, "process_trash_queue", lambda *args: None)
+    monkeypatch.setattr(background, "_clear_owner", clear)
     with pytest.raises(RuntimeError):
         background.run(paths, notices=True)
-    assert seen == [True]
-    assert not store.uploader_alive(paths)
+    assert seen == [("round", True), ("unwinding", True)]     # still alive before the exception leaves run
+    assert not _alive_conflict(paths)
 
 
 # B2: the uploader has been started but has not taken the alive lock yet. The spawn is recorded and
