@@ -80,7 +80,13 @@
     },
     "team-findashboard-w1": {
       "backend": "aicompany-channel",
-      "issue": 64
+      "issue": 75,
+      "retired": [
+        {
+          "issue": 64,
+          "until": "2026-12-31T09:22:56Z"
+        }
+      ]
     },
     "team-hatsuki-m1": {
       "backend": "aicompany-channel",
