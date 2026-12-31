@@ -262,22 +262,33 @@ def test_c6_md5_before_and_after_the_send_and_the_batch_build_are_all_local(env,
     assert totals["local"] == sum(spent)
 
 
-def test_c7_inline_and_push_collect_nothing_and_print_no_line(env, clock, monkeypatch, capsys):
+def test_c7_inline_and_push_all_collect_nothing_and_print_no_line(env, clock, monkeypatch, capsys):
     paths = store.Paths.from_env()
-    ulid = _stage(paths, "行內")
+    todo = [_stage(paths, "行內")]
     seen = []
 
     def push(drive, paths_, **kw):
         seen.append(stage_timing._acc.get() is not None)
         with drive.stage("列表"):
             clock.t += 1.0
-        shutil_done(paths, ulid)
+        for ulid in todo:
+            shutil_done(paths, ulid)
+        todo.clear()
         return []
     monkeypatch.setattr(store, "push_outbox", push)
     monkeypatch.setattr(background, "process_trash_queue", lambda *args: None)
 
-    assert background.run(paths) == 0                       # notices=False
+    # inline: notices=False, no lock passed in
+    assert background.run(paths) == 0
     assert seen == [False]
+    assert _timing_lines(capsys.readouterr().err) == []
+
+    # push --all: drain.run hands background.run the lock it already holds, with include_parked=True
+    todo.append(_stage(paths, "推送"))
+    lock = store.hold_upload_lock(paths)
+    assert lock is not None
+    assert background.run(paths, deadline=None, lock=lock, include_parked=True) == 0
+    assert seen == [False, False]
     assert _timing_lines(capsys.readouterr().err) == []
 
 
