@@ -22,7 +22,6 @@ from angareion.backend import (
     EntityResolver,
     RateLimitError,
     Target,
-    format_backend_time,
     parse_backend_time,
 )
 from angareion.channel_config import (
@@ -33,6 +32,8 @@ from angareion.channel_config import (
 from angareion.channel_cli import cmd_channel_create, cmd_channel_delete, cmd_channel_rollover, cmd_channel_status
 from angareion.client import POLL_INTERVAL_SECONDS, Angareion
 from angareion.decision_cli import cmd_decision
+from angareion.log_cli import add_log_parser, cmd_log
+from angareion.message_output import _format_message, _message_for_output
 from angareion.config import (
     Config,
     ConfigError,
@@ -54,11 +55,8 @@ from angareion.images import (
     verify_private_repo,
 )
 from angareion.messages import (
-    DEFAULT_DATATYPE,
     Message,
     MessageValidationError,
-    is_ulid,
-    message_to_dict,
     serialize_message,
     validate_address,
     validate_channel_name,
@@ -68,9 +66,7 @@ from angareion.registry import (
     RegistryClient,
     RegistryError,
 )
-from angareion.log_cache import LogCache
 from angareion.rollover import PageWriter
-from angareion.log_query import AnchorNotFoundError, lower_bound, select as select_log
 from angareion.state import CursorStore, FileETagCache, PendingPageStore, ReadValidatorCache, read_validator_file_path
 from angareion.transport import DefaultHttpTransport
 from angareion.usage import FileUsageLog, UsageTransport
@@ -166,35 +162,6 @@ def _check_scope_args(args: argparse.Namespace) -> None:
     """`--mentioned` is "@ me" across all channels, so it cannot be narrowed to one."""
     if args.mentioned and args.channel:
         raise UsageError("--mentioned cannot be combined with --channel (it reads @-mentions in every channel)")
-
-
-def _format_message(message: Message) -> str:
-    header = f"[{message.urgency}] {message.id} {message.at}"
-    received_at = getattr(message, "received_at", None)
-    if received_at:
-        header += f" (received {received_at})"
-    header += f" <{message.from_}> channel: {message.channel}"
-    lines = [header]
-    if message.datatype != DEFAULT_DATATYPE:
-        lines.append(f"  datatype: {message.datatype}")
-    if message.mentions:
-        lines.append("  mentions: " + ", ".join(message.mentions))
-    if message.in_reply_to:
-        lines.append(f"  in_reply_to: {message.in_reply_to}")
-    body = message.content.rstrip("\n")
-    if body:
-        lines.extend("  " + line for line in body.splitlines())
-    if message.attachments:
-        kinds = [f"{att.get('name')} ({'ref' if 'ref' in att else 'inline'})" for att in message.attachments]
-        lines.append("  attachments: " + ", ".join(kinds))
-    return "\n".join(lines) + "\n"
-
-
-def _message_for_output(message: Message) -> dict[str, Any]:
-    """The message as a dict for `--json`, plus the backend's received_at (D1)."""
-    data = message_to_dict(message)
-    data["received_at"] = getattr(message, "received_at", None)
-    return data
 
 
 def _report_old_cursors(app: Angareion) -> None:
@@ -509,153 +476,6 @@ class _VersionAction(argparse.Action):
         parser.exit()
 
 
-def _validate_log_times(args):
-    if args.since is not None:
-        try:
-            parse_backend_time(args.since)
-        except ValueError:
-            sys.stderr.write(
-                "Error: --since must be an RFC 3339 timestamp such as "
-                "2026-10-12T03:00:00Z, got '{}'\n".format(args.since)
-            )
-            return False
-    if args.until is not None:
-        try:
-            parse_backend_time(args.until)
-        except ValueError:
-            sys.stderr.write(
-                "Error: --until must be an RFC 3339 timestamp such as "
-                "2026-10-12T03:00:00Z, got '{}'\n".format(args.until)
-            )
-            return False
-    if args.since is not None and args.until is not None:
-        if parse_backend_time(args.since) > parse_backend_time(args.until):
-            sys.stderr.write("Error: --since must not be later than --until\n")
-            return False
-    if args.all and args.since is not None:
-        sys.stderr.write("Error: --all and --since are mutually exclusive (--all reads from the start)\n")
-        return False
-    return True
-
-
-def cmd_log(args, config, app, token):
-    channels = list(args.channel or [])
-    # De-duplicate repeated --channel (preserve order): log is a union.
-    _seen_channels = set()
-    _deduped_channels = []
-    for _ch in channels:
-        if _ch in _seen_channels:
-            continue
-        _seen_channels.add(_ch)
-        _deduped_channels.append(_ch)
-    channels = _deduped_channels
-    app.store.ensure_fresh()
-
-    if args.around is not None:
-        if not is_ulid(args.around):
-            sys.stderr.write("Error: --around must be a 26-character ULID, got '{}'\n".format(args.around))
-            return EXIT_USAGE
-    if args.thread is not None:
-        if not is_ulid(args.thread):
-            sys.stderr.write("Error: --thread must be a 26-character ULID, got '{}'\n".format(args.thread))
-            return EXIT_USAGE
-    if args.around is not None and args.thread is not None:
-        sys.stderr.write("Error: --around and --thread are mutually exclusive\n")
-        return EXIT_USAGE
-    if (args.before is not None or args.after is not None) and args.around is None:
-        sys.stderr.write("Error: --before/--after require --around\n")
-        return EXIT_USAGE
-    for name in ("before", "after"):
-        val = getattr(args, name, None)
-        if val is not None and val < 0:
-            sys.stderr.write("Error: --{} must not be negative, got {}\n".format(name, val))
-            return EXIT_USAGE
-    if args.limit is not None and args.limit < 0:
-        sys.stderr.write("Error: --limit must not be negative, got {}\n".format(args.limit))
-        return EXIT_USAGE
-
-    if not _validate_log_times(args):
-        return EXIT_USAGE
-
-    if not channels:
-        channels = None
-
-    if channels is None:
-        entities = list(app.store.entities())
-        selected_channels = [e.channel for e in entities]
-    else:
-        entities = []
-        for ch in channels:
-            try:
-                entities.append(app.store.entity_for(ch))
-            except ChannelNotFoundError as e:
-                sys.stderr.write("Error: {}\n".format(mask_token(str(e), token)))
-                return EXIT_USAGE
-        selected_channels = list(channels)
-
-    # #1090: without --all, a read starts 72 hours back (or at --since); say so on stderr.
-    anchor = args.around if args.around is not None else args.thread
-    lower, default_start = lower_bound(
-        now=app.wall_clock(), all_messages=args.all, since=args.since, until=args.until, anchor=anchor
-    )
-    if default_start:
-        sys.stderr.write(
-            "Notice: only messages since {} were searched; older: --since <time> or --all\n".format(
-                format_backend_time(lower)
-            )
-        )
-
-    cache = LogCache(config.state_dir, config.identity)
-
-    channel_messages = {}
-    for entity in entities:
-        channel_messages[entity.channel] = cache.sync(app.backend, entity, since=lower)
-
-    me = config.identity
-    from_filter = args.from_
-    if from_filter == "me":
-        from_filter = me
-    to_filter = args.to
-    if to_filter == "me":
-        to_filter = me
-    mentioned_flag = bool(args.mentioned)
-
-    try:
-        filtered = select_log(
-            channel_messages,
-            selected_channels,
-            me=me,
-            from_=from_filter,
-            to=to_filter,
-            mentioned=mentioned_flag,
-            since=args.since,
-            until=args.until,
-            grep=args.grep,
-            around=args.around,
-            before=args.before,
-            after=args.after,
-            thread=args.thread,
-            limit=args.limit,
-        )
-    except AnchorNotFoundError as e:
-        if lower is not None:
-            sys.stderr.write(
-                "Error: message '{}' not found since {} (older messages were not searched; try --all)\n".format(
-                    anchor, format_backend_time(lower)
-                )
-            )
-        else:
-            sys.stderr.write("Error: {}\n".format(e))
-        return EXIT_USAGE
-
-    if args.json:
-        sys.stdout.write(json.dumps([_message_for_output(m) for m in filtered], indent=2, ensure_ascii=False) + "\n")
-    else:
-        for m in filtered:
-            sys.stdout.write(_format_message(m))
-    sys.stdout.flush()
-    return EXIT_OK
-
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level argument parser for `angareion`."""
     parser = _Parser(
@@ -751,34 +571,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "(also how a new identity reaches older broadcasts).")
     p_read.add_argument("--json", action="store_true", help="Print a JSON array.")
 
-    p_log = subparsers.add_parser("log", help="Query messages (read-only; does not move cursors).")
-    p_log.add_argument("--channel", action="append", default=[], metavar="CH",
-                       help="Channel to query (repeatable).")
-    p_log.add_argument("--from", dest="from_", metavar="AGENT",
-                       help="Sender AI name (or 'me').")
-    p_log.add_argument("--to", metavar="AGENT",
-                       help="Recipient filter (or 'me').")
-    p_log.add_argument("--mentioned", action="store_true",
-                       help="@ me filter.")
-    p_log.add_argument("--since", metavar="TIMESTAMP",
-                       help="Lower bound (inclusive). Without it (and without --all) only the last 72 hours are read.")
-    p_log.add_argument("--all", action="store_true",
-                       help="Read from the start of the channel (slow: every page). Not with --since.")
-    p_log.add_argument("--until", metavar="TIMESTAMP",
-                       help="Upper bound (inclusive).")
-    p_log.add_argument("--grep", metavar="TEXT",
-                       help="Literal case-insensitive substring in content.")
-    p_log.add_argument("--around", metavar="ULID",
-                       help="Anchor message id.")
-    p_log.add_argument("--before", type=int, metavar="N",
-                       help="Messages before anchor (requires --around).")
-    p_log.add_argument("--after", type=int, metavar="N",
-                       help="Messages after anchor (requires --around).")
-    p_log.add_argument("--thread", metavar="ULID",
-                       help="Thread root message id.")
-    p_log.add_argument("--limit", type=int, metavar="N",
-                       help="Keep the last N after sorting.")
-    p_log.add_argument("--json", action="store_true", help="Print a JSON array.")
+    add_log_parser(subparsers)
 
     p_decision = subparsers.add_parser(
         "decision",
