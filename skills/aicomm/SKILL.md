@@ -18,7 +18,7 @@ aicomm send --channel <ch> [--to <AI 名>] [--mention <AI 名>]… [--in-reply-t
             [--ticket <repo>#<n>] [--ref <name>=<locator>]… [--no-wake | --ack | --interrupt] [--require-wake] --body '訊息文字'   # stdout 第一行是訊息 id
 aicomm ready                                                                     # 宣告自己的本機收信能力
 aicomm inbox [--wait <秒>] [--mentioned] [--json]                               # 讀寄給我的信
-aicomm log [同 angareion log 的全部旗標] [--json]                              # 唯讀查詢：不動游標、不叫醒；預設查寄給我的
+aicomm log [同 angareion log 的全部旗標] [--json]                              # 唯讀查詢：不動游標、不叫醒；預設查寄給我的；不給範圍只看 72 小時，查全部用 --all
 ```
 
 補登（#701 B2）：`aicomm backfill --id <id> [--id <id> …] [--outbox <目錄>]`（見「補登」）。
@@ -30,7 +30,7 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 - `--ticket MyAiStorage#212` 只是附上一個 `ticket` 參照，不改內文、不去讀工單；不帶也能送。
 - `--ref <name>=<locator>`（可重複，例 `--ref pr=https://github.com/...` 附 PR 連結）是任意參照；值裡沒有 `=` 就 exit 1、不送。**`aicomm send --ref` 仍然會叫醒**收件人（照 `--to`／`--mention`），與 `angareion send --ref` 本身不叫醒不同。
 - `inbox` 固定讀「寄給我的」，沒有 `--channel`。它讀**兩個來源**：本機直送信箱（`~/.local/state/aicomm/spool/<身份>/`，或 `AICOMM_SPOOL_DIR`）與 Angareion；合併去重、依 `(at, id)` 排序，兩個來源的信都印出來。`--mentioned` 只看寄給我或點名我的（廣播不算）；`--json` 是一個陣列（本機信的 `received_at` 是 `null`）。
-- **新身分第一次 `inbox`**（游標檔裡還沒有任何一筆「寄給我的」游標）：寄給自己的照舊從頭讀（派工是先送再開，讀得到），**開機前就有的舊廣播不讀**，只讀「現在」之後的；要看舊廣播用 `angareion read --since <時刻>` 或 `aicomm log`（aicomm 沒為它加旗標）。`--wait` 的 `wait` 不受這條影響，所以第一次 `--wait` 可能因為舊廣播結束等待、接著的 read 卻是空的（stderr 有「沒有新信」提示）——那不是漏信。
+- **新身分第一次 `inbox`**（游標檔裡還沒有任何一筆「寄給我的」游標）：寄給自己的照舊從頭讀（派工是先送再開，讀得到），**開機前就有的舊廣播不讀**，只讀「現在」之後的；要看舊廣播用 `angareion read --since <時刻>`；或用 `aicomm log`，它只看最近 72 小時，要看更早的要帶 `--since <時刻>` 或 `--all`（aicomm 沒為它加別的旗標）。`--wait` 的 `wait` 不受這條影響，所以第一次 `--wait` 可能因為舊廣播結束等待、接著的 read 卻是空的（stderr 有「沒有新信」提示）——那不是漏信。
 - 只限沒有人會 poke 的 agent：閒著沒事時用 `aicomm inbox --wait 600` 當唯一的讀者（見下節），阻塞等，不花模型額度；不要在迴圈裡反覆問模型「有沒有新訊息」。被 sidecar 管的，閒著就結束這一輪、等 poke。
 
 ## 同一個身分只留一個讀者

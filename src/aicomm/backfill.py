@@ -289,7 +289,8 @@ def _recent_refs(ports: Ports, channel: str) -> frozenset[str] | None:
     """The `direct` refs on the channel's most recent page; None when that cannot be read."""
     try:
         code, out, _err = ports.angareion(
-            ["log", f"--channel={channel}", f"--limit={QUERY_LIMIT}", "--json"])
+            # #1090: a hint may name an id older than the 72-hour default window, so ask for all.
+            ["log", f"--channel={channel}", f"--limit={QUERY_LIMIT}", "--all", "--json"])
     except Exception:  # noqa: BLE001 - the hint is best effort; no answer means no hint
         return None
     if code != 0:

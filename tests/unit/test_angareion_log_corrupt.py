@@ -102,7 +102,7 @@ def cache_file(env):
 def assert_full_rebuild(env, capsys):
     """The next `log` succeeds and answers with both messages, as a full sync would."""
     capsys.readouterr()
-    rc = run(env, ["log", "--channel", "general", "--json"])
+    rc = run(env, ["log", "--channel", "general", "--json", "--all"])
     captured = capsys.readouterr()
     assert rc == 0, captured.err
     data = json.loads(captured.out)
@@ -122,7 +122,7 @@ def assert_full_rebuild(env, capsys):
 def test_missing_message_content_rebuilds_instead_of_exiting_2(cli_env, capsys):
     """F3: deleting `message.content` of the entry outside the window voids the file."""
     seed_two_hours_apart(cli_env)
-    assert run(cli_env, ["log", "--channel", "general", "--json"]) == 0
+    assert run(cli_env, ["log", "--channel", "general", "--json", "--all"]) == 0
     capsys.readouterr()
 
     path = cache_file(cli_env)
@@ -139,7 +139,7 @@ def test_missing_message_content_rebuilds_instead_of_exiting_2(cli_env, capsys):
 def test_unparseable_comment_id_rebuilds_instead_of_dropping_the_message(cli_env, capsys):
     """F3: a `comment_id` that cannot become an int voids the file (no partial trust)."""
     seed_two_hours_apart(cli_env)
-    assert run(cli_env, ["log", "--channel", "general", "--json"]) == 0
+    assert run(cli_env, ["log", "--channel", "general", "--json", "--all"]) == 0
     capsys.readouterr()
 
     path = cache_file(cli_env)
@@ -165,7 +165,7 @@ def test_unparseable_comment_id_rebuilds_instead_of_dropping_the_message(cli_env
 def test_a_bad_pages_entry_rebuilds_instead_of_a_traceback(cli_env, capsys, bad_state):
     """PR-2c review 中-1: each `pages` entry is checked, so a bad one voids the file (no AttributeError in sync)."""
     seed_two_hours_apart(cli_env)
-    assert run(cli_env, ["log", "--channel", "general", "--json"]) == 0
+    assert run(cli_env, ["log", "--channel", "general", "--json", "--all"]) == 0
     capsys.readouterr()
 
     path = cache_file(cli_env)

@@ -22,6 +22,7 @@ from angareion.backend import (
     EntityResolver,
     RateLimitError,
     Target,
+    format_backend_time,
     parse_backend_time,
 )
 from angareion.channel_config import (
@@ -69,7 +70,7 @@ from angareion.registry import (
 )
 from angareion.log_cache import LogCache
 from angareion.rollover import PageWriter
-from angareion.log_query import AnchorNotFoundError, select as select_log
+from angareion.log_query import AnchorNotFoundError, lower_bound, select as select_log
 from angareion.state import CursorStore, FileETagCache, PendingPageStore, ReadValidatorCache, read_validator_file_path
 from angareion.transport import DefaultHttpTransport
 from angareion.usage import FileUsageLog, UsageTransport
@@ -531,6 +532,9 @@ def _validate_log_times(args):
         if parse_backend_time(args.since) > parse_backend_time(args.until):
             sys.stderr.write("Error: --since must not be later than --until\n")
             return False
+    if args.all and args.since is not None:
+        sys.stderr.write("Error: --all and --since are mutually exclusive (--all reads from the start)\n")
+        return False
     return True
 
 
@@ -589,11 +593,23 @@ def cmd_log(args, config, app, token):
                 return EXIT_USAGE
         selected_channels = list(channels)
 
+    # #1090: without --all, a read starts 72 hours back (or at --since); say so on stderr.
+    anchor = args.around if args.around is not None else args.thread
+    lower, default_start = lower_bound(
+        now=app.wall_clock(), all_messages=args.all, since=args.since, until=args.until, anchor=anchor
+    )
+    if default_start:
+        sys.stderr.write(
+            "Notice: only messages since {} were searched; older: --since <time> or --all\n".format(
+                format_backend_time(lower)
+            )
+        )
+
     cache = LogCache(config.state_dir, config.identity)
 
     channel_messages = {}
     for entity in entities:
-        channel_messages[entity.channel] = cache.sync(app.backend, entity)
+        channel_messages[entity.channel] = cache.sync(app.backend, entity, since=lower)
 
     me = config.identity
     from_filter = args.from_
@@ -622,7 +638,14 @@ def cmd_log(args, config, app, token):
             limit=args.limit,
         )
     except AnchorNotFoundError as e:
-        sys.stderr.write("Error: {}\n".format(e))
+        if lower is not None:
+            sys.stderr.write(
+                "Error: message '{}' not found since {} (older messages were not searched; try --all)\n".format(
+                    anchor, format_backend_time(lower)
+                )
+            )
+        else:
+            sys.stderr.write("Error: {}\n".format(e))
         return EXIT_USAGE
 
     if args.json:
@@ -738,7 +761,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--mentioned", action="store_true",
                        help="@ me filter.")
     p_log.add_argument("--since", metavar="TIMESTAMP",
-                       help="Lower bound (inclusive).")
+                       help="Lower bound (inclusive). Without it (and without --all) only the last 72 hours are read.")
+    p_log.add_argument("--all", action="store_true",
+                       help="Read from the start of the channel (slow: every page). Not with --since.")
     p_log.add_argument("--until", metavar="TIMESTAMP",
                        help="Upper bound (inclusive).")
     p_log.add_argument("--grep", metavar="TEXT",

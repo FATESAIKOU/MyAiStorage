@@ -83,7 +83,7 @@ def test_bad_since_exits_1(cli_env, capsys):
 
 
 def test_bad_until_exits_1(cli_env, capsys):
-    assert run(cli_env, ["log", "--channel", "general", "--until", "yesterday"]) == 1
+    assert run(cli_env, ["log", "--channel", "general", "--until", "yesterday", "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
@@ -93,55 +93,55 @@ def test_since_after_until_exits_1(cli_env, capsys):
 
 
 def test_non_ulid_around_exits_1(cli_env, capsys):
-    assert run(cli_env, ["log", "--channel", "general", "--around", "not-a-ulid"]) == 1
+    assert run(cli_env, ["log", "--channel", "general", "--around", "not-a-ulid", "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
 def test_non_ulid_thread_exits_1(cli_env, capsys):
-    assert run(cli_env, ["log", "--channel", "general", "--thread", "not-a-ulid"]) == 1
+    assert run(cli_env, ["log", "--channel", "general", "--thread", "not-a-ulid", "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
 def test_around_and_thread_together_exits_1(cli_env, capsys):
     ulid = "01AAAA00000000000000000000"
-    assert run(cli_env, ["log", "--channel", "general", "--around", ulid, "--thread", ulid]) == 1
+    assert run(cli_env, ["log", "--channel", "general", "--around", ulid, "--thread", ulid, "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
 def test_isolated_before_exits_1(cli_env, capsys):
-    assert run(cli_env, ["log", "--channel", "general", "--before", "2"]) == 1
+    assert run(cli_env, ["log", "--channel", "general", "--before", "2", "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
 def test_isolated_after_exits_1(cli_env, capsys):
-    assert run(cli_env, ["log", "--channel", "general", "--after", "2"]) == 1
+    assert run(cli_env, ["log", "--channel", "general", "--after", "2", "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
 def test_negative_before_exits_1(cli_env, capsys):
     ulid = "01AAAA00000000000000000000"
-    assert run(cli_env, ["log", "--channel", "general", "--around", ulid, "--before", "-1"]) == 1
+    assert run(cli_env, ["log", "--channel", "general", "--around", ulid, "--before", "-1", "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
 def test_negative_after_exits_1(cli_env, capsys):
     ulid = "01AAAA00000000000000000000"
-    assert run(cli_env, ["log", "--channel", "general", "--around", ulid, "--after", "-1"]) == 1
+    assert run(cli_env, ["log", "--channel", "general", "--around", ulid, "--after", "-1", "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
 def test_negative_limit_exits_1(cli_env, capsys):
-    assert run(cli_env, ["log", "--channel", "general", "--limit", "-1"]) == 1
+    assert run(cli_env, ["log", "--channel", "general", "--limit", "-1", "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
 def test_unknown_channel_exits_1(cli_env, capsys):
-    assert run(cli_env, ["log", "--channel", "nowhere"]) == 1
+    assert run(cli_env, ["log", "--channel", "nowhere", "--all"]) == 1
     assert capsys.readouterr().out == ""
 
 
 def test_log_channel_no_warning(cli_env, capsys):
-    assert run(cli_env, ["log", "--channel", "general", "--json"]) == 0
+    assert run(cli_env, ["log", "--channel", "general", "--json", "--all"]) == 0
     captured = capsys.readouterr()
     assert "Warning:" not in captured.err
     assert captured.out.strip() == "[]"
@@ -168,7 +168,7 @@ def test_duplicate_channel_is_a_union_and_hits_the_backend_once(cli_env, capsys)
 
     cli_env["backend"].enumerate_conditional = counting_enumerate
 
-    rc = run(cli_env, ["log", "--channel", "general", "--channel", "general", "--json"])
+    rc = run(cli_env, ["log", "--channel", "general", "--channel", "general", "--json", "--all"])
     assert rc == 0
     data = json.loads(capsys.readouterr().out)
     assert [m["id"] for m in data] == ["01AAAA00000000000000000000"]

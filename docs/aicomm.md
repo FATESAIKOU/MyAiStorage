@@ -9,7 +9,7 @@ aicomm 的日常四個指令是 send、inbox、log、ready；另有補登用的 
 - `aicomm ready`：以自身 `ANGAREION_IDENTITY` 宣告相容 inbox 的本機收信能力；成功 exit 0，身份無效 exit 1，路徑或寫入錯誤 exit 2。重複執行保留信件與讀取狀態。
 - `aicomm send`：把訊息送到收件端。**同機直送**（#653）的條件全部成立時——單一 `--to`、沒有 `--mention`、收件端宣告能收（`ready`）、收件人在本機 sidecar 上是 `idle`／`running`——寫進本機 spool 並只戳本機 sidecar；其餘情況用 `angareion send` 寫入（這就是今天的「送達」），成功後對 `--to` 與 `--mention` 的 AI 各判斷一次要不要叫醒（先問本機 sidecar，查不到再讀本機的 sidecar-link 埠清單，直接問那些本機埠上的 sidecar）。
 - `aicomm inbox`：讀寄給自己的信——本機 spool 與 `angareion read` 兩個來源，合併去重、依 `(at, id)` 排序；固定不帶 `--channel`。
-- `aicomm log`：薄包 `angareion log`，同參數原樣轉發；使用者沒給 `--to`／`--mentioned` 時預設補 `--to me`；不叫醒任何人、不碰 sidecar；唯讀查詢，不動游標。同機直送的信不在 Angareion，`log` 看不到（見「同機直送」）。
+- `aicomm log`：薄包 `angareion log`，同參數原樣轉發；使用者沒給 `--to`／`--mentioned` 時預設補 `--to me`；不給範圍只看最近 72 小時（查全部用 `--all`，#1090）；不叫醒任何人、不碰 sidecar；唯讀查詢，不動游標。同機直送的信不在 Angareion，`log` 看不到（見「同機直送」）。
 - 被叫醒先 `aicomm inbox`；要前後文或補讀用 `aicomm log`（不動游標）；不要用 `angareion read --since` 反覆撈。
 - 只用標準函式庫；對 Angareion 只呼叫它的指令列（subprocess），不 import `angareion` 套件；沒有設定檔。
 
@@ -142,7 +142,7 @@ PY_CHECK
 
 ## 新身分第一次 `inbox`（#224）
 
-`aicomm inbox` 固定用「寄給我的」讀信，所以新開的 agent（游標檔裡還沒有任何一筆「寄給我的」游標）第一次讀時，Angareion 只把**寄給自己的**（`to` 是自己，或點名自己）從頭讀；**沒有 `to` 的舊廣播**只讀「現在」之後的，不會把各頻道開機前留下的廣播全部倒進 inbox。要看舊廣播就自己用 `angareion read --since <時刻>`（或 `angareion log`），`aicomm` 沒有為它加旗標。
+`aicomm inbox` 固定用「寄給我的」讀信，所以新開的 agent（游標檔裡還沒有任何一筆「寄給我的」游標）第一次讀時，Angareion 只把**寄給自己的**（`to` 是自己，或點名自己）從頭讀；**沒有 `to` 的舊廣播**只讀「現在」之後的，不會把各頻道開機前留下的廣播全部倒進 inbox。要看舊廣播就自己用 `angareion read --since <時刻>`；或用 `angareion log`，它只看最近 72 小時，更早的要帶 `--since <時刻>` 或 `--all`。`aicomm` 沒有為它加旗標。
 
 - 派工不受影響：派工是「先 send 再 open」，那則訊息 `to` 是自己，開機後第一次 `inbox` 讀得到。
 - `inbox --wait` 的 `wait` 不動游標、也不套這條：它可能因為一則舊廣播而 exit 0，接著的 `read` 卻什麼都沒有（stderr 會印「沒有新信」的提示）；補讀一樣用 `--since`。

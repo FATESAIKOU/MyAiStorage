@@ -222,7 +222,8 @@ class Angareion:
         `--from`, `--to`, `--thread`, `--grep`, `--since`, `--json` — the bits
         rebuild needs (listing with `--channel --to`, the per-work threads with
         `--from --thread`). The records are `read --json`'s shape, so they go
-        through the same record reader.
+        through the same record reader. Without `since` the whole channel is
+        asked for (`--all`, #1090).
         """
         args: list[str] = [ANGAREION_COMMAND, "log"]
         if channel is not None:
@@ -237,6 +238,9 @@ class Angareion:
             args += ["--grep", grep]
         if since is not None:
             args += ["--since", since]
+        else:
+            # #1090: without --since `log` reads only 72 hours; rebuild needs the whole channel.
+            args.append("--all")
         args.append("--json")
         out = _run(args)
         try:

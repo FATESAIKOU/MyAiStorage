@@ -8,9 +8,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from angareion.backend import (
+    RETIRED_READ_GRACE,
     EnumerableBackend,
     PageUnavailableError,
     format_backend_time,
@@ -25,7 +26,11 @@ from angareion.messages import DEFAULT_DATATYPE, Message, message_to_dict
 # 2: messages carry `datatype` (#468). 3: one mirror per channel over all its
 # pages (design 542 §2.2): `pages` holds each page's own last time and etag,
 # and every message names its page. An older file is rebuilt whole.
-LOG_CACHE_VERSION = 3
+# 4: each page also names `covered_since` (#1090): the earliest time its
+# listing reaches, null for all of it. A 3 file has no such field, so it is
+# read as complete (it was listed whole) and rewritten as 4.
+LOG_CACHE_VERSION = 4
+READABLE_VERSIONS = (3, LOG_CACHE_VERSION)
 
 
 def log_cache_dir(state_dir, identity):
@@ -62,15 +67,43 @@ def _etag_to_dict(record):
     return {"url": url, "etag": etag}
 
 
+def _time_or_none_ok(value):
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    try:
+        parse_backend_time(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _page_state_ok(state):
-    """Whether one entry of `pages` has the shape `sync` writes (a dict; a str-or-None time; an etag in `_etag_to_dict`'s shape or None)."""
+    """Whether one entry of `pages` has the shape `sync` writes (a dict; a str-or-None time; an etag in `_etag_to_dict`'s shape or None; a time-or-None `covered_since`)."""
     if not isinstance(state, dict):
         return False
     last_created = state.get("last_created_at")
     if last_created is not None and not isinstance(last_created, str):
         return False
+    if not _time_or_none_ok(state.get("covered_since")):
+        return False
     etag = state.get("etag")
     return etag is None or _etag_to_dict(etag) == etag
+
+
+def _covers(state, since: datetime | None) -> bool:
+    """Whether a page's cached listing already reaches back to `since` (None: everything)."""
+    covered = state.get("covered_since")
+    if covered is None:
+        return True
+    return since is not None and since >= parse_backend_time(covered)
+
+
+def _later_time(*values):
+    """The latest of the given backend times (None entries ignored); None if all are None."""
+    times = [value for value in values if value is not None]
+    return max(times, key=parse_backend_time) if times else None
 
 
 class LogCache:
@@ -110,7 +143,7 @@ class LogCache:
             data = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return None
-        if not isinstance(data, dict) or data.get("version") != LOG_CACHE_VERSION:
+        if not isinstance(data, dict) or data.get("version") not in READABLE_VERSIONS:
             return None
         if data.get("channel") != channel:
             return None
@@ -165,51 +198,61 @@ class LogCache:
             return None
         return data
 
-    def sync(self, backend: EnumerableBackend, entity):
-        """Bring the mirror up to date from every page of the channel, then return its messages.
+    def sync(self, backend: EnumerableBackend, entity, since: datetime | None = None):
+        """Bring the mirror up to date from the pages of the channel, then return its messages.
 
-        The current page and each retired page are listed with their own
-        `since`/etag (`pages`); a retired page that cannot be listed is skipped
-        with a warning and keeps its place (C-22). Messages of a page the entity
-        no longer has are dropped (design 542 §2.2).
+        `since` is the lower bound of the read (#1090; None reads everything).
+        A page keeps `covered_since`: the earliest time its listing is known to
+        reach. A page is listed incrementally when it already covers `since`,
+        and re-listed from `since` otherwise (GitHub has no `until`, so that
+        part is fetched again). Retired pages whose grace period ended before
+        `since` are not read and keep their state (#1090 C-12). Messages older than
+        `since` are left out of the result (the mirror keeps them). A current
+        page or a retired page that cannot be listed is handled as in design
+        542 §2.2 (design 542 C-22); every listed page is written as soon as it is
+        listed, so a refusal on a later page keeps the progress (#1090 C-11).
         """
         ch = entity.channel
         cached = self.load(ch)
         if cached is not None and not _same_repo(cached, entity.repo):
             cached = None  # another repo: the mirror is rebuilt whole
         pages_state = dict(cached.get("pages", {})) if cached else {}
-        numbers = [retired.issue for retired in entity.retired] + [entity.issue]
+        pages = [(retired.issue, retired.until) for retired in entity.retired] + [(entity.issue, None)]
+        numbers = [number for number, _ in pages]
         by_id: dict[int, dict] = {}
         for m in cached.get("messages", []) if cached else []:
             if int(m["page"]) in numbers:
                 by_id[int(m["comment_id"])] = m
+        new_pages: dict[str, dict] = {
+            str(number): pages_state[str(number)] for number in numbers if str(number) in pages_state
+        }
+        since_text = format_backend_time(since) if since is not None else None
 
-        new_pages: dict[str, dict] = {}
-        listed = False
-        for number in numbers:
+        for number, until in pages:
+            if until is not None and since is not None and since >= parse_backend_time(until) + RETIRED_READ_GRACE:
+                continue  # retired past the grace period for this read: not listed, state kept
             state = pages_state.get(str(number)) or {}
-            last_created = state.get("last_created_at")
-            if last_created is None:
-                since = None
+            if state and _covers(state, since):
+                base = _later_time(state.get("last_created_at"), state.get("covered_since"))
+                request_since = None if base is None else format_backend_time(parse_backend_time(base) - timedelta(seconds=60))
+                etag = state.get("etag")
+                covered_since = state.get("covered_since")
             else:
-                since = format_backend_time(parse_backend_time(last_created) - timedelta(seconds=60))
+                request_since = None if since is None else format_backend_time(since - timedelta(seconds=60))
+                etag = None
+                covered_since = since_text
             try:
                 enumerated, new_etag, not_modified = backend.enumerate_conditional(
-                    page_entity(entity, number), since=since, etag=state.get("etag")
+                    page_entity(entity, number), since=request_since, etag=etag
                 )
             except PageUnavailableError as error:
                 if number == entity.issue:
                     raise
                 self._warn(skipped_page_warning(ch, error.status))
-                if state:
-                    new_pages[str(number)] = state
                 continue
             if not_modified:
-                if state:
-                    new_pages[str(number)] = state
                 continue
 
-            listed = True
             page_had_new = False
             for cid, created_at, parsed in enumerated:
                 if parsed is None:
@@ -228,31 +271,19 @@ class LogCache:
                     page_had_new = True
                     by_id[cid_int] = msg_dict
             page_times = [m["created_at"] for m in by_id.values() if m["page"] == number]
-            page_last = max(page_times, key=parse_backend_time) if page_times else last_created
+            page_last = max(page_times, key=parse_backend_time) if page_times else state.get("last_created_at")
             new_pages[str(number)] = {
                 "last_created_at": page_last,
                 "etag": _etag_to_dict(None if page_had_new else new_etag),
+                "covered_since": covered_since,
             }
+            self._write_mirror(ch, entity, by_id, new_pages)
 
         messages_list = sorted(by_id.values(), key=lambda m: int(m["comment_id"]))
-        if listed:
-            max_cid = max(by_id) if by_id else None
-            max_created = (
-                max((m["created_at"] for m in by_id.values()), key=parse_backend_time) if by_id else None
-            )
-            current = new_pages.get(str(entity.issue)) or {}
-            self.save(
-                ch,
-                {"repo": entity.repo, "issue": entity.issue},
-                str(max_cid) if max_cid is not None else None,
-                max_created,
-                current.get("etag"),
-                messages_list,
-                pages=new_pages,
-            )
-
         msgs_for_query = []
         for m in messages_list:
+            if since is not None and parse_backend_time(m["created_at"]) < since:
+                continue
             d = m["message"]
             msg = Message(
                 id=d["id"],
@@ -272,6 +303,23 @@ class LogCache:
             setattr(msg, "comment_url", m.get("comment_url", ""))
             msgs_for_query.append(msg)
         return msgs_for_query
+
+    def _write_mirror(self, ch, entity, by_id, new_pages):
+        messages_list = sorted(by_id.values(), key=lambda m: int(m["comment_id"]))
+        max_cid = max(by_id) if by_id else None
+        max_created = (
+            max((m["created_at"] for m in by_id.values()), key=parse_backend_time) if by_id else None
+        )
+        current = new_pages.get(str(entity.issue)) or {}
+        self.save(
+            ch,
+            {"repo": entity.repo, "issue": entity.issue},
+            str(max_cid) if max_cid is not None else None,
+            max_created,
+            current.get("etag"),
+            messages_list,
+            pages=new_pages,
+        )
 
     def save(self, channel, entity, last_comment_id, last_created_at, etag, messages, pages=None):
         path = self.path_for(channel)

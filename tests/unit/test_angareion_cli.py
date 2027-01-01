@@ -1703,10 +1703,10 @@ def test_c3_read_without_channel_skips_own_decision_but_delivers_one_from_anothe
 def test_c21_version_1_log_cache_is_rebuilt_and_every_message_carries_datatype(cli_env, capsys):
     # A `decision` (not `message`) so that the datatype must survive the cache round trip.
     cli_env["backend"].deliver(GENERAL, Message(from_=PM, to=IDENTITY, channel="general", content="fresh", id="01AAAA00000000000000000201", datatype="decision"))
-    assert run(cli_env, ["log", "--json"]) == 0
+    assert run(cli_env, ["log", "--json", "--all"]) == 0
     capsys.readouterr()
     path = log_cache_path(cli_env["state_dir"], IDENTITY, "general")
-    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 3
+    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 4
 
     # Turn the file into a version 1 cache with a ghost entry (comment 999999, which the backend
     # never returns) and no datatype key. A sync that merely overlays would keep the ghost;
@@ -1722,11 +1722,11 @@ def test_c21_version_1_log_cache_is_rebuilt_and_every_message_carries_datatype(c
     data["messages"].append(ghost)
     path.write_text(json.dumps(data), encoding="utf-8")
 
-    assert run(cli_env, ["log", "--json"]) == 0
+    assert run(cli_env, ["log", "--json", "--all"]) == 0
     listed = json.loads(capsys.readouterr().out)
     assert [m["content"] for m in listed] == ["fresh"]
     assert [m["datatype"] for m in listed] == ["decision"]
-    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 3
+    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 4
 
 
 def test_read_json_carries_datatype_message_for_a_plain_message(cli_env, capsys):
