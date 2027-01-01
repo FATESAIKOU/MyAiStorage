@@ -36,6 +36,7 @@
 | `outbox_status.py`（#744 PR-D） | 271 | `agora outbox status [--json]`：純讀的 outbox 快照（不連網、不取鎖、不寫檔）；（#973，已實作）積壓告警的唯一判斷：`stale_threshold`、`stale_alert`（純函式） |
 | `outbox_errors.py`（#744 PR-D，葉） | 77 | `outbox-errors.json` 格式的唯一定義（`read`／`write`；寫入者是上傳路徑的 `publish_results.ResultRecorder`） |
 | `outbox_parked.py`（#880 PR-3，葉，已實作並合併：#910 56dd53ad） | 約 80 | `<state>/outbox-parked.json` 格式的唯一定義（`read`／`write`，比照 `outbox_errors`；寫入者是 `store.upload_batch`） |
+| `active_import.py`（#1096） | 71 | 非阻塞掃描及重驗活躍 pending 的名稱、inode、身分與鎖；不依賴 cli |
 | `session_writeback.py`（#826，設計 v3、未實作） | 約 250～400 | `import --session` 的寫前判斷：`check_target`（接續紀錄、本機前提、基底快照、經 `lease.Leases.held` 的一次定向查）、`check_lineage`（來源關係、變少）、`recheck`（鎖內重比快照，O 剛送完時改基底）；回傳 `Target`（含寫入基底）或拒絕（code／exit／marker）；不匯出、不 stage、不上傳、不取鎖、不接手租約 |
 | `agents/base.py` | 334 | agent 介面（`Agent` Protocol、`Exported`、`Launch`、`AgentError`、`env_seconds`…） |
 | `agents/claude.py` | 1222 | Claude Code adapter：找檔、session 解析（turns／標題／`_Facts`）、一趟式匯出 `_stream_raw`、啟動、還原 |
@@ -72,6 +73,8 @@ cli             → header, orphan_guard, private_tmp, store, agents.agy, agents
                   continue_shell[#341], errors[#341]
                   lazy: background, cache, migrate, tui, agents.claude, agents.agy_store
 session_writeback → lease, publish, store, header, errors, agents.base   [#826 設計中；不得 import cli、cas_edit、background]
+active_import   → agents.claude（lazy，不 import cli）
+cli             → active_import（#1096）；匯入與接續在 session 寫鎖內重驗版本
 round_child     → cli, private_tmp, store, continue_shell[#341]
 start_child     → cli, store, continue_shell[#896]
 agents/claude   → agents.base, private_tmp, store, agents.claude_raw[#342]；lazy: store

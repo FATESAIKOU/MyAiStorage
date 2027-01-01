@@ -23,7 +23,7 @@ from collections import Counter
 import pytest
 
 from agora import cli
-from test_cli_sync import env, run, paths, _import, _record, _stage_rescue  # noqa: F401
+from test_cli_sync import env, claude_lab, run, paths, _import, _record, _stage_rescue  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -180,3 +180,39 @@ def test_f_fast_path_miss(env, capsys, monkeypatch, calls_log):
     # look and one download of that session.md (the mirror comes back), then the final write's
     # _lost_in_cloud (_write_target) answers with one directed look (PR-2, C-3).
     assert counts == Counter({"directed": 2, "other": 1}), counts
+
+
+@pytest.mark.parametrize("fail_reexport", [False, True])
+def test_1096_recovery_reexports_after_import(claude_lab, capsys, monkeypatch, fail_reexport):
+    from agora import header as h, store
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude, header_of, document_of
+
+    aid = _import_claude(capsys)
+    p = paths()
+    record = {'agora_id': aid, 'agent': 'claude', 'dir': str(claude_lab['work']),
+              'agent_session_id': CL_SID, 'before_count': 0,
+              'parent': {'id': aid, 'raw_md5': h.agora_of(header_of(aid))['raw']['md5']}}
+    pending, lock = cli._write_pending(p, record)
+    lock.close()
+    path = claude.find_jsonl(CL_SID, claude_lab['work'])
+    with path.open('a') as f:
+        f.write('{"type":"user","message":{"role":"user","content":"before recovery"}}\n')
+    collect = cli._collect_new
+    seen = []
+
+    def interleaved(run, agent):
+        if seen and fail_reexport:
+            raise claude.AgentError("re-export failed")
+        result = collect(run, agent)
+        if not seen:
+            seen.append(True)
+            with path.open('a') as f:
+                f.write('{"type":"user","message":{"role":"user","content":"recovery latest"}}\n')
+            cli._import_one(agent, CL_SID, {}, p, store.Index(p))
+        return result
+
+    monkeypatch.setattr(cli, '_collect_new', interleaved)
+    cli.recover_pending(p)
+    assert seen and pending.exists() == fail_reexport
+    assert 'recovery latest' in document_of(aid)

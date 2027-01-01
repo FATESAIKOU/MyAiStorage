@@ -3,7 +3,7 @@ import _guard  # noqa: F401
 import pytest
 
 from agora import cli, header as h, store
-from test_cli_sync import env, paths, _import, header_of, document_of  # noqa: F401
+from test_cli_sync import env, claude_lab, paths, _import, header_of, document_of  # noqa: F401
 
 
 def _other_machine(tmp_path):
@@ -427,3 +427,311 @@ def test_f4_conflict_fork_does_not_print_before_save_succeeds(env, capsys, tmp_p
     assert "save failed" in captured.err
     assert "agora-forked" not in captured.err
     assert "無法確認這個 session" not in captured.err
+
+
+@pytest.mark.parametrize("excluded", [None, "01ARZ3NDEKTSV4RRFFQ69G5FAV"])
+def test_1096_live_claude_import_keeps_branched_target(claude_lab, capsys, excluded):
+    from test_cli_sync import CL_SID, _import_claude
+    from agora.agents import claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    original = header_of(aid)
+    exported = claude.ADAPTER.export(CL_SID, claude_lab['work'])
+    body = cli.reading_of(claude.ADAPTER, exported)
+    original['tags'] = ['role:worker', 'keep']
+    original['title'] = 'Kept title'
+    h.agora_of(original)['source']['session_id'] = 'previous-session'
+    cli._save(p, original, body, exported.raw_source(), update=True)
+    child = cli._auto_header('continue', [{'id': aid, 'raw_md5': h.agora_of(original)['raw']['md5']}],
+                             body, title=exported.title, exported=exported, agent=claude.ADAPTER, parent_headers=[original])
+    cli._save(p, child, body, exported.raw_source())
+    record = {'agora_id': aid, 'agent': 'claude', 'dir': str(claude_lab['work']),
+              'agent_session_id': CL_SID}
+    pending, lock = cli._write_pending(p, record)
+    try:
+        path = claude.find_jsonl(CL_SID, claude_lab['work'])
+        with path.open('a') as f:
+            f.write('{"type":"user","message":{"role":"user","content":"new line"}}\n')
+        capsys.readouterr()
+        cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p), exclude_session=excluded)
+        assert capsys.readouterr().out.strip() == aid
+        current = header_of(aid)
+        assert current['title'] == 'Kept title'
+        assert {'role:worker', 'keep'} <= set(current['tags'])
+        assert h.agora_of(current)['parents'] == h.agora_of(original)['parents']
+        assert h.agora_of(current)['previous_sources'] == ['claude:previous-session']
+        cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p), exclude_session=excluded)
+        assert h.agora_of(header_of(aid))['previous_sources'] == ['claude:previous-session']
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)
+
+
+def test_1096_import_reexports_when_target_changes_after_export(claude_lab, capsys, monkeypatch):
+    from test_cli_sync import CL_SID, _import_claude
+    from agora.agents import claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    pending, lock = cli._write_pending(p, {'agora_id': aid, 'agent': 'claude',
+                                           'dir': str(claude_lab['work']), 'agent_session_id': CL_SID})
+    path = claude.find_jsonl(CL_SID, claude_lab['work'])
+    with path.open('a') as f:
+        f.write('{"type":"user","message":{"role":"user","content":"first added"}}\n')
+    original = claude.ADAPTER.export_increment
+    calls = []
+
+    def interleaved(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append(result)
+        if len(calls) == 1:
+            with path.open('a') as f:
+                f.write('{"type":"user","message":{"role":"user","content":"last added"}}\n')
+            newer = original(CL_SID, claude_lab['work'], None).exported
+            hdr = header_of(aid)
+            store.record_raw_written(p, aid.split(':')[1], 'claude', CL_SID, newer.raw_digest())
+            cli._save(p, hdr, cli.reading_of(claude.ADAPTER, newer), newer.raw_source(), update=True)
+        return result
+
+    monkeypatch.setattr(claude.ADAPTER, 'export_increment', interleaved)
+    try:
+        capsys.readouterr()
+        assert cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p)) == 0
+        assert capsys.readouterr().out.strip() == aid
+        assert len(calls) == 2
+        assert 'last added' in document_of(aid)
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)
+
+
+def test_1096_pending_discovery_and_inode_revalidation(env, tmp_path):
+    import json
+    from agora import active_import
+
+    p = paths()
+    one, two = h.new_ulid(), h.new_ulid()
+    rec = {'agora_id': f'agora:{one}', 'agent': 'claude', 'agent_session_id': 'session', 'dir': str(tmp_path)}
+    pending, lock = cli._write_pending(p, rec)
+    try:
+        found = active_import.find(p, 'claude', 'session')
+        assert found and found.ulid == one and active_import.valid(found)
+        assert active_import.find(p, 'opencode', 'session') is None
+        assert active_import.find(p, 'claude', 'other') is None
+        other, other_lock = cli._write_pending(p, dict(rec, agora_id=f'agora:{two}'))
+        try:
+            assert active_import.find(p, 'claude', 'session') is None
+        finally:
+            other_lock.close()
+            other.unlink()
+        moved = pending.with_name(f'{h.new_ulid()}.json')
+        pending.rename(moved)
+        assert not active_import.valid(found)
+        assert active_import.find(p, 'claude', 'session').path == moved
+        moved.unlink()
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)
+    unlocked = p.pending / f'{one}.json'
+    unlocked.write_text(json.dumps(rec))
+    assert active_import.find(p, 'claude', 'session') is None
+
+
+def test_1096_import_two_races_refuses_stale_write(claude_lab, capsys, monkeypatch):
+    from test_cli_sync import CL_SID, _import_claude
+    from agora.agents import claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    pending, lock = cli._write_pending(p, {'agora_id': aid, 'agent': 'claude',
+                                           'dir': str(claude_lab['work']), 'agent_session_id': CL_SID})
+    path = claude.find_jsonl(CL_SID, claude_lab['work'])
+    original = claude.ADAPTER.export_increment
+    writes = []
+
+    def interleaved(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with path.open('a') as f:
+            f.write('{"type":"user","message":{"role":"user","content":"racing %s"}}\n' % len(writes))
+        newer = original(CL_SID, claude_lab['work'], None).exported
+        store.record_raw_written(p, aid.split(':')[1], 'claude', CL_SID, newer.raw_digest())
+        cli._save(p, header_of(aid), cli.reading_of(claude.ADAPTER, newer), newer.raw_source(), update=True)
+        writes.append(newer.raw_digest())
+        return result
+
+    monkeypatch.setattr(claude.ADAPTER, 'export_increment', interleaved)
+    try:
+        with pytest.raises(cli.LockedError):
+            cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p))
+        assert len(writes) == 2
+        assert h.agora_of(header_of(aid))['raw']['md5'] == writes[-1]
+        assert 'racing 1' in document_of(aid)
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)
+
+
+def test_1096_overlay_uses_header_changed_after_export(claude_lab, capsys, monkeypatch):
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    title = header_of(aid)['title']
+    pending, lock = cli._write_pending(p, {'agora_id': aid, 'agent': 'claude',
+                                           'dir': str(claude_lab['work']), 'agent_session_id': CL_SID})
+    original = claude.ADAPTER.export_increment
+
+    def interleaved(*args, **kwargs):
+        result = original(*args, **kwargs)
+        hdr = header_of(aid)
+        hdr['title'] = 'changed concurrently'
+        hdr['tags'] = ['role:other']
+        cli._save(p, hdr, cli.reading_of(claude.ADAPTER, result.exported), result.exported.raw_source(), update=True)
+        return result
+
+    monkeypatch.setattr(claude.ADAPTER, 'export_increment', interleaved)
+    try:
+        capsys.readouterr()
+        cli._import_one(claude.ADAPTER, CL_SID, {'title': title}, p, store.Index(p))
+        current = header_of(aid)
+        assert current['title'] == title
+        assert 'role:other' in current['tags']
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)
+
+
+def test_1096_rejects_fallback_to_another_claude_file(claude_lab, capsys, monkeypatch):
+    import shutil
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    before = h.agora_of(header_of(aid))['raw']['md5']
+    pending, lock = cli._write_pending(p, {'agora_id': aid, 'agent': 'claude',
+                                           'dir': str(claude_lab['work']), 'agent_session_id': CL_SID})
+    direct = claude.find_jsonl(CL_SID, claude_lab['work'])
+    other = direct.parent.parent / 'another-project' / direct.name
+    other.parent.mkdir()
+    shutil.copy(direct, other)
+    other2 = direct.parent.parent / 'third-project' / direct.name
+    other2.parent.mkdir()
+    shutil.copy(direct, other2)
+    original = claude.ADAPTER.export_increment
+
+    def moved(*args, **kwargs):
+        direct.unlink()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(claude.ADAPTER, 'export_increment', moved)
+    try:
+        with pytest.raises(cli.LockedError):
+            cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p))
+        assert h.agora_of(header_of(aid))['raw']['md5'] == before
+    finally:
+        pending.unlink(missing_ok=True)
+        lock.close()
+
+
+def test_1096_symlink_workdir_uses_sole_real_project_file(claude_lab, capsys, tmp_path):
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    before_ids = set(store.Drive(p).list_sessions())
+    symlink_dir = tmp_path / 'proj-link'
+    symlink_dir.symlink_to(claude_lab['work'])
+    pending, lock = cli._write_pending(p, {'agora_id': aid, 'agent': 'claude',
+                                           'dir': str(symlink_dir), 'agent_session_id': CL_SID})
+    try:
+        path = claude.find_jsonl(CL_SID, claude_lab['work'])
+        with path.open('a') as f:
+            f.write('{"type":"user","message":{"role":"user","content":"via symlink"}}\n')
+        capsys.readouterr()
+        cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p))
+        assert capsys.readouterr().out.strip() == aid
+        assert set(store.Drive(p).list_sessions()) == before_ids
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)
+
+
+def test_1096_import_does_not_write_after_pending_moves(claude_lab, capsys, monkeypatch):
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    before = h.agora_of(header_of(aid))['raw']['md5']
+    pending, lock = cli._write_pending(p, {'agora_id': aid, 'agent': 'claude',
+                                           'dir': str(claude_lab['work']), 'agent_session_id': CL_SID})
+    moved = pending.with_name(f'{h.new_ulid()}.json')
+    original = claude.ADAPTER.export_increment
+
+    def move_during_export(*args, **kwargs):
+        exported = original(*args, **kwargs)
+        pending.rename(moved)
+        return exported
+
+    monkeypatch.setattr(claude.ADAPTER, 'export_increment', move_during_export)
+    try:
+        with pytest.raises(cli.LockedError):
+            cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p))
+        assert h.agora_of(header_of(aid))['raw']['md5'] == before
+        assert moved.exists()
+    finally:
+        lock.close()
+        moved.unlink(missing_ok=True)
+
+
+def test_1096_import_reselects_when_locked_target_disappears(claude_lab, capsys, monkeypatch):
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    pending, lock = cli._write_pending(p, {'agora_id': aid, 'agent': 'claude',
+                                           'dir': str(claude_lab['work']), 'agent_session_id': CL_SID})
+    export = claude.ADAPTER.export_increment
+    read = cli.cas_edit.read_latest
+    seen = {'exports': 0, 'reads': 0}
+
+    def exporting(*args, **kwargs):
+        seen['exports'] += 1
+        return export(*args, **kwargs)
+
+    def reading(*args, **kwargs):
+        if seen['exports'] == 1:
+            seen['reads'] += 1
+            if seen['reads'] == 2:
+                return None
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(claude.ADAPTER, 'export_increment', exporting)
+    monkeypatch.setattr(cli.cas_edit, 'read_latest', reading)
+    try:
+        capsys.readouterr()
+        assert cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p)) == 0
+        assert capsys.readouterr().out.strip() == aid
+        assert seen['exports'] == 2
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)
+
+
+def test_1096_unreadable_locked_pending_is_not_a_match(env):
+    import fcntl
+    from agora import active_import
+
+    p = paths()
+    p.pending.mkdir(parents=True, exist_ok=True)
+    pending = p.pending / f'{h.new_ulid()}.json'
+    with pending.open('w+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.write('[' * 2000 + ']' * 2000)
+        lock.flush()
+        assert active_import.find(p, 'claude', 'session') is None

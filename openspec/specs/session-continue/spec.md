@@ -86,6 +86,11 @@ import、continue（含 fork）與 edit 在套用 header overlay 後，若本次
 - 定期寫回期間 agora MUST NOT 在終端機輸出任何東西，也 MUST NOT 讀終端機的輸入；訊息記到 log 檔。最後一次寫回之後，有定期寫回失敗過時 MUST 說明失敗次數與 log 的位置。
 - 定期寫回失敗（讀不到、上傳失敗等）MUST NOT 中斷 agent，下一輪再試。
 - 讀到 agent 寫到一半的內容時，MUST NOT 把 Session 寫壞。
+- 同機同一 Claude 對話檔正常追加時，若寫鎖內看到同目標及同 Claude session 的本機匯入版本，MUST 放鎖重匯並在鎖內重查目標 digest；最多重匯兩次。仍變動或重匯失敗時 MUST 另存衝突或保留 pending。定期、最後與補存均適用；未知版本仍照既有衝突規則。快速跳過 MUST NOT 略過所需的重查。
+
+#### Scenario: 匯入先於接續落筆
+- **WHEN** Claude 接續先匯出，另一個行程匯入同一正常追加的對話，接續才寫回
+- **THEN** 接續重匯並保留匯入後的內容；目標再次變動時重試或保留原版本
 - 接續途中 Session 被刪掉時（不論是這次接續發現、還是背景上傳發現），同一段工作 MUST 只另存成一個新的 Session；之後的寫回（含最後一次與補存）MUST 寫到這個新的 Session。例外：另存或沿用時，上傳端排隊的條目不是已經存下的版本（沿用時：與沿用的 Session 不是同一版；另存時：不是本次接續的起點或寫過的版本，或使用者欄位沒有全部帶到另存的 Session），能解析的條目 MUST 再另存一份；讀不出來的條目 MUST 留著，不得由前景丟掉。
 
 #### Scenario: 執行中看得到進度
