@@ -207,6 +207,9 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="Do not poke anybody (one lookup may still happen to choose the local route).")
     group.add_argument("--interrupt", action="store_true",
                        help="Interrupt a running recipient instead of queueing the poke after its turn.")
+    p_send.add_argument("--ack", action="store_true",
+                        help="Mark the message as needing no action (#1087): same as --no-wake, plus the "
+                             "aicomm-ack attachment. Not with --interrupt, --require-wake or --direct.")
     p_send.add_argument("--require-wake", action="store_true",
                         help="Exit 4 when a recipient was not woken (the message is still delivered; do not resend).")
     p_send.add_argument("--direct", action="store_true",
@@ -588,6 +591,7 @@ _DIRECT_REFUSED = (
     ("ticket", "--ticket"),
     ("ref", "--ref"),
     ("no_wake", "--no-wake"),
+    ("ack", "--ack"),
     ("interrupt", "--interrupt"),
     ("require_wake", "--require-wake"),
 )
@@ -625,6 +629,9 @@ def _cmd_send(args: argparse.Namespace) -> int:
     if args.require_wake and args.no_wake:
         # Refused before anything is written: no `angareion send`, no sidecar request.
         raise UsageError("--require-wake 與 --no-wake 不能同時給")
+    if args.ack and (args.interrupt or args.require_wake):
+        # Refused before anything is written, like --require-wake with --no-wake above.
+        raise UsageError("--ack 與 --interrupt、--require-wake 不能同時給")
     if args.ticket is not None and not TICKET_RE.fullmatch(args.ticket):
         raise UsageError(f"--ticket 要是 <repo>#<n>：{args.ticket!r}")
     # angareion refuses a ref without "="; refuse it here too, before anything is written.
@@ -637,7 +644,10 @@ def _cmd_send(args: argparse.Namespace) -> int:
     for name in ([args.to] if args.to is not None else []) + args.mention:
         if name and name != me and name not in candidates:
             candidates.append(name)
-    wake = bool(candidates) and not args.no_wake
+    # --ack is --no-wake plus the aicomm-ack attachment (#1087); nothing else differs.
+    no_wake = args.no_wake or args.ack
+    refs = list(args.ref) + ([protocol.ACK_REF] if args.ack else [])
+    wake = bool(candidates) and not no_wake
 
     # stdin is read once and reused by whichever route takes the message (design §3).
     stdin_text = sys.stdin.read() if args.body == "-" else None
@@ -647,8 +657,8 @@ def _cmd_send(args: argparse.Namespace) -> int:
     local = local_send.try_send(
         local_send.LocalSendOptions(
             to=args.to, mention=args.mention, channel=args.channel, body=args.body,
-            urgency=args.urgency, ticket=args.ticket, ref=args.ref,
-            in_reply_to=args.in_reply_to, no_wake=args.no_wake, interrupt=args.interrupt),
+            urgency=args.urgency, ticket=args.ticket, ref=refs,
+            in_reply_to=args.in_reply_to, no_wake=no_wake, interrupt=args.interrupt),
         me, stdin_text, ports=_local_ports())
     if local.handled:
         return local.code
@@ -674,7 +684,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
         command.append(f"--urgency={args.urgency}")
     if args.ticket:
         command.append(f"--ref=ticket={args.ticket}")
-    for ref in args.ref:  # the ticket's ref first, then the given ones in order
+    for ref in refs:  # the ticket's ref first, then the given ones in order (--ack's last)
         command.append(f"--ref={ref}")
     command.append(f"--body={args.body}")
 
