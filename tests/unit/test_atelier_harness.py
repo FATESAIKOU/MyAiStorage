@@ -3469,7 +3469,7 @@ def test_inplace_compaction_and_single_ticket_conversation(rel, older):
     assert len(text.split("\n---\n", 1)[1]) < len(old.split("\n---\n", 1)[1])
     for phrase in ("孿生", "T-5", "K-1r", "探針", "換新工作前先清掉它的舊脈絡", "閒著的隊員接不衝突的工作", "要接續同一位舊隊員的對話才省略"):
         assert phrase not in text
-    for phrase in ("RUNBOOK §11.5h", "壓縮前先更新交接檔", "壓完先自答", "再比對", "下一張單開新的對話", "20 萬 token", "40 萬 token", "不需要對方處理的標記"):
+    for phrase in ("RUNBOOK §11.5h", "壓縮前先更新交接檔", "只跑過一次、不能重跑的輸出，壓縮前先寫進單或檔案", "壓完先自答", "再比對", "下一張單開新的對話", "20 萬 token", "40 萬 token", "不需要對方處理的標記"):
         assert phrase in text
 
 
