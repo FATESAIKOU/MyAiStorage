@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import urllib.error
 import urllib.parse
@@ -24,6 +25,7 @@ from .ports import (
     AgentRecord,
     AicommTimeout,
     IssueData,
+    IssueComment,
     JobCreatedUnreadable,
     JobRecord,
     Message,
@@ -319,6 +321,35 @@ class GitHub:
     `pmo send` needs the issue's title and body to put them in the dispatch
     letter. An empty body is `null` from `gh`; it is read as the empty string.
     """
+
+    def issue_comments(self, repo: str, number: int) -> list[IssueComment]:
+        from .timeutil import parse_ts
+
+        try:
+            out = _run([GH_COMMAND, "api", "--paginate", "--slurp",
+                        f"repos/{repo}/issues/{number}/comments?per_page=100"], command=GH_COMMAND)
+        except PortError as error:
+            raise PortError("gh 留言查詢失敗", returncode=error.returncode) from error
+        try:
+            pages = json.loads(out)
+            if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+                raise ValueError
+            comments = []
+            for page in pages:
+                for item in page:
+                    if not isinstance(item, dict):
+                        raise ValueError
+                    url, created, body = (item.get(k) for k in ("html_url", "created_at", "body"))
+                    if not all(isinstance(x, str) for x in (url, created, body)) or parse_ts(created) is None:
+                        raise ValueError
+                    if not re.fullmatch(
+                        r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*#issuecomment-[0-9]+", url
+                    ):
+                        raise ValueError
+                    comments.append(IssueComment(url, created, body))
+            return comments
+        except (ValueError, TypeError):
+            raise PortError("gh 留言資料格式錯誤") from None
 
     def issue_view(self, repo: str, number: int) -> IssueData:
         out = _run(

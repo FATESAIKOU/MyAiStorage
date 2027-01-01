@@ -41,6 +41,7 @@ export PMO_SKILL_STATE_DIR=/path/to/pmo-state      # 狀態目錄（team 狀態�
   "dispatch_channel": "dispatch-example",
   "pmo_sidecar": "http://localhost:18471",
   "wake_text": "定時叫醒：請跑 pmo tick",
+  "notes_issue": "example/project#1",
   "teams": [
     {
       "key": "example-m1",
@@ -61,6 +62,7 @@ export PMO_SKILL_STATE_DIR=/path/to/pmo-state      # 狀態目錄（team 狀態�
 
 - `pmo_identity`／`secretary_identity` 是 AI 名；`dispatch_channel` 是秘書派工用的 channel，**不能等於任何 team 的 channel**。
 - `pmo_sidecar` 是 PMO 自己所在的 sidecar（選填；沒有就代表 PMO 不在 sidecar，`pmo wake` 會 exit 2、tick 不查 `/jobs`）。`wake_text` 是定時叫醒的固定句（選填，預設見上）。
+- `notes_issue` 選填，格式為 `owner/repo#數字`；缺省或 null 停用。留言第一行寫「便簽」，或「便簽」後接空白或冒號；後面可寫摘要，否則取下一個非空行。tick 每次成功查詢後至少隔一小時才再查，嚴格超過三天的便簽會提醒；只有 tick 被叫醒執行時才會查，沒有自動叫醒的保證。
 - 每個 team：`key`（`<專案>-<team 代號>`）、`pm`（AI 名）、`channel`（`team-<專案>-<team 代號>`）三者要一致；`sidecar` 是位址或 `"worker"`；`tui`／`life`／`retired` 是布林；`agent`（`claude-code`／`opencode`，預設 `claude-code`，`tui: true` 只能配 `claude-code`）、`workdir`（絕對路徑，sidecar 開 agent 必填）、`agent_args`（選填，字串陣列）由 `pmo open` 帶給 sidecar；`provider`／`model` 是預設值（`model` 要配 `provider`）。
 - 狀態目錄由 `pmo` 自己寫（team 狀態、收件帳本、`tick.json`）；**不要手改**。狀態檔壞（`SchemaError`）時，`pmo tick` 與 `pmo inbox handoff-close` 會回 exit 2 並在 stdout 印 `[要本人處理]`；其他指令遇到壞檔也是 exit 2，印在 stderr 的是 `[pmo] …`（`pmo wake` 例外：stderr 印 `[要本人處理] …`）。身分不符、設定讀不起來同樣是 exit 2、stderr `[pmo] …`（含 `PMO_SKILL_CONFIG` 指到不存在的檔案）。
 

@@ -294,6 +294,13 @@ class IssueData:
         return {"title": self.title, "body": self.body}
 
 
+@dataclass(frozen=True)
+class IssueComment:
+    url: str
+    created_at: str
+    body: str
+
+
 @runtime_checkable
 class AngareionPort(Protocol):
     """The Angareion seam: send, read (the PMO identity), log (for rebuild)."""
@@ -422,6 +429,10 @@ class SidecarPort(Protocol):
 @runtime_checkable
 class GitHubPort(Protocol):
     """The GitHub seam, read-only: what `gh issue view` reports."""
+
+    def issue_comments(self, repo: str, number: int) -> list[IssueComment]:
+        """All validated issue comments."""
+        ...
 
     def issue_view(self, repo: str, number: int) -> IssueData:
         """The issue's title and body; an unknown number raises a lookup error."""

@@ -39,6 +39,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Callable, Iterable
+import re
+import unicodedata
 
 from . import handoff, inbox, round as round_module, teammsg, teamstate, tickstate
 from . import wake as wake_module
@@ -673,6 +675,45 @@ def step_group_sweep_due(run: TickRun) -> None:
     handoff.sweep(run)
 
 
+def step_notes(run: TickRun) -> None:
+    issue = run.ctx.config.notes_issue
+    if issue is None:
+        return
+    previous = run.snapshot.extra.get("notes_check")
+    if isinstance(previous, dict) and previous.get("issue") == issue:
+        checked = parse_ts(previous.get("checked_at"))
+        if checked is not None and checked <= run.now and run.now - checked <= timedelta(hours=1):
+            return
+    repo, number = issue.rsplit("#", 1)
+    if run.ctx.deps.github is None:
+        raise PortError("GitHub 未設定")
+    comments = run.ctx.deps.github.issue_comments(repo, int(number))
+    notes = []
+    for comment in comments:
+        lines = comment.body.splitlines()
+        first = lines[0].strip() if lines else ""
+        if not re.match(r"^便簽(?:$|[\s:：])", first):
+            continue
+        summary = first[2:].lstrip(" :：\t")
+        if not summary:
+            summary = next((line.strip() for line in lines[1:] if line.strip()), "")
+        summary = "".join(c for c in summary if not unicodedata.category(c).startswith("C"))
+        summary = " ".join(summary.split()).replace("[", "［").replace("]", "］")[:40]
+        notes.append((parse_ts(comment.created_at), summary, comment.url))
+    notes.sort(key=lambda note: note[0])
+    if notes:
+        oldest = (run.now - notes[0][0]).days
+        run.ctx.emit(f"[便簽] 剩 {len(notes)} 件，最久 {oldest} 天")
+        overdue = [note for note in notes if run.now - note[0] > timedelta(hours=72)]
+        for created, summary, url in overdue[:5]:
+            run.events.append(f"[便簽放太久] {(run.now - created).days} 天：留言摘錄（資料）：{summary} {url}")
+        if len(overdue) > 5:
+            run.events.append(f"[便簽放太久] 另有 {len(overdue) - 5} 件")
+    def save(state: tickstate.TickState) -> tickstate.TickState:
+        return replace(state, extra={**state.extra, "notes_check": {"issue": issue, "checked_at": iso_utc(run.now)}})
+    run.writes.append(save)
+
+
 # --------------------------------------------------------------------------- #
 # ④ 寫 tick.json（唯一 fatal 的步驟；鎖內重讀、期間不打 HTTP）
 # --------------------------------------------------------------------------- #
@@ -709,5 +750,6 @@ tick_steps: tuple[Step, ...] = (
     # 插槽 B：[group-sweep-due]（到期才印、往後推）
     Step("group_sweep", step_group_sweep_due),
     Step("wake", wake_module.step_job_health, warn=wake_module.jobs_warn),
+    Step("notes", step_notes),
     Step("commit", step_commit, fatal=True),
 )
