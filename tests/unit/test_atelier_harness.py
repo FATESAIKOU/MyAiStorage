@@ -1422,6 +1422,13 @@ def findings_for(path: str, text: str) -> Findings:
         if not applies:
             continue
         for sentence in sentences:
+            # #1081 replaces the old compaction protocol and these changed clauses.
+            new_pm = team == "worker-team" and role == "pm" and int(version_match.group(1)) >= 17
+            new_pmo = team == "pmo" and role == "pm" and int(version_match.group(1)) >= 14
+            retired = (PM_V8_NEW_SENTENCES_KEPT_IN_V10 + PM_V9_NEW_SENTENCES + PM_V10_NEW_SENTENCES + PM_V15_NEW_SENTENCES if new_pm else
+                       PMO_V9_NEW_SENTENCES_KEPT_IN_V10 + PMO_V10_NEW_SENTENCES + PMO_V12_NEW_SENTENCES if new_pmo else ())
+            if sentence in retired or ((new_pm or new_pmo) and ("要接續同一位舊隊員" in sentence or "收到、進度中" in sentence)):
+                continue
             if pm_version_16_or_later and sentence in PM_V16_REPLACED_SENTENCES:
                 continue   # v16 replaces these two v5 lines; v5..v15 keep them
             if pmo_version_13_or_later and sentence in PMO_V13_REPLACED_SENTENCES:
@@ -3019,6 +3026,9 @@ REPLACED_SENTENCES: dict[tuple[str, int, int], dict[str, str]] = {
     },
 }
 
+REPLACED_SENTENCES[('worker-team/pm', 16, 17)] = {'- 組織：本人 ←→ PMO（只有一個）←→ 各 repo 的 PM（repo PM；PMO 開來做指定工單的 team PM 也在這一層）與各專案的架構師（與 PM 同級，每個專案一位，常駐）←→ 隊員（審查、實作、測試）。**本人只跟 PMO 說話**；要本人決定的事交給 PMO 整理（例外見 `judge`）。': '#1081：就地壓縮與交接規則', '- **孿生壓縮重開後的第一件事是 T-5 自評並回報**：讀交接檔與頻道，答出目前的單、做到哪、最近兩個決定與理由，回報 PMO「已恢復」（見 `do`「長對話壓縮（孿生）」）。': '#1081：就地壓縮與交接規則', '- 工作檔（brief、報告、模型紀錄、佇列）放在**會留下來、不進版控**的地方（**不放 `/tmp`**：會被系統清掉）；具體位置照專案或環境的說明。跨天的結論當天寫進工單，不要只留在對話裡。': '#1081：就地壓縮與交接規則', '- 實作、審查、修正、確認，派給不同的人；架構師不兼任實作，設計過的單，實作一律派給別人；一個隊員一次只做一件事。**PM 不開自己的 subagent**：審查、查資料、跑測試都派給隊員。架構師是專案的常駐席位，不是 subagent，PM 不用 subagent 代替它。隊員做完就收掉；**收之前確認它沒有長時間的指令還在跑**（見 `do`「收尾」）。': '#1081：就地壓縮與交接規則', '4. 照輪換表挑模型、確認供應商（同名模型可能有好幾個來源），記下作者模型。開隊員一律帶 `remember:false`（要接續同一位舊隊員的對話才省略）；長期角色（PM／架構師）照預設。': '#1081：就地壓縮與交接規則', '5. 給隊員的 brief 必寫「報告寫完（做完、卡住或要決定）一定發訊息給 PM」，指示不寫在聊天裡。給隊員的訊息只說：「照 <brief 的絕對路徑> 做；報告寫完一定發訊息回報報告路徑。」換新工作前先清掉它的舊脈絡。': '#1081：就地壓縮與交接規則', '6. 閒著的隊員接不衝突的工作（確認、預跑、核對）；要插播先打斷再送，不要對忙碌的隊員重派。': '#1081：就地壓縮與交接規則', '### 長對話壓縮（孿生）': '#1081：就地壓縮與交接規則', '本人 2026-11-22 決定：孿生壓縮是固定機制，不是每次單次授權的例外。PMO 與拋棄式操作員做切換，你只提出並做前後；**你不能自己關自己，也不自己動 PM 層。**': '#1081：就地壓縮與交接規則', '1. **觸發**：你的某個 request 的 K-1（input＋cached＋cache_write，來自 `/costs`）超過 N（預設 20 萬）時，在安全點（沒有進行中的長指令、交接檔剛更新）向 PMO 提出孿生壓縮；到硬上限由環境自動切換；自動沒動時才手動提出。': '#1081：就地壓縮與交接規則', '2. **你的前半**：更新交接檔最新一節，回 PMO「交接已更新、已暫停」，之後不接新單、不再派工，直到切換完成。': '#1081：就地壓縮與交接規則', '3. **PMO 與操作員做**：操作員從你的 session S fork 出 T，在 T 上送 `/compact 保留：目前的單、決定與理由、未決、下一步；交接檔路徑是 …` 並送探針；PMO 關舊 PM，用 `session: T` 重開。': '#1081：就地壓縮與交接規則', '4. **事前探針「錯」就不切換**；任一步不符就停下、不重試、回報 PMO。不限每天次數；24 小時內中止滿 3 次，或切換後用量仍在硬上限以上，就停下回報 PMO。': '#1081：就地壓縮與交接規則', '5. **你的後半（重開後）**：讀交接檔與頻道，做 T-5 自評（目前的單、做到哪、最近兩個決定與理由），回報 PMO「已恢復」與自評，並從 `/costs` 取你第一個 request 的 K-1r 一起回報。': '#1081：就地壓縮與交接規則', '6. **退回**：切換後 T-5「錯」，或 24 小時內被糾正／退回的次數超過基準＋1，就由 PMO 明指舊 session S 重開、暫停、回報；S 永遠不刪。': '#1081：就地壓縮與交接規則', "7. **衛生（T-9）**（PMO 2026-11-27 轉達本人的決定，依 `439-role-session-recall.md` 附錄 A.3）：這是 PMO 與操作員的操作順序（你不自己做，只在前後；你要知道它才能核對）：全程明指 session，tag 照這個順序處理：① 從 S fork 出 T 時用 `--agent <PM 的種類>` 與 `--header` 重寫 tags，**不帶 `role:<PM 的 id>`**（T 還沒驗，不能是召回的最新列）；② 操作員要和 PM 同一種 agent；它 `/compact` 之後、操作員 `exited` 之後，一次 `edit` 把 T 的 `role:<操作員的 id>`（有的話）拿掉、加上 `twin:<S 的 ULID>`；③ 探針的 fork 用 `--header 'tags=[twin-probe:<T 的 ULID>]'`，探針結束後刪；④ 探針判「對」、探針的 fork 刪掉之後，才對 T 加 `role:<PM 的 id>`，判「錯」就不加、不切換；⑤ 重開 PM 用 `session: T`，核對回應的 `session` 是 T，PM 第一次寫回後確認 `role:` 搜尋的第一列是 T；⑥ 回退照順序：Close SOP 等到 `exited` → 摘掉 T 的 `role:<PM 的 id>` → 開 PM 帶 `session: S`（同種類）；回退一律明指 `session`，不調 `updated_at`；S 永遠不刪，切換後的 T 不刪（等本人看過結果）。": '#1081：就地壓縮與交接規則', '8. **記錄（T-8）**：由 PMO（與操作員）記每次切換的 S、T、K-1p、K-1c、探針結果、切換與停機時刻、有無回退，並負責交 `twin-switches.jsonl`；你只回報 K-1r（從 `/costs` 取你重開後第一個 request）與 T-5 自評；成本部門從 `/costs` 與 PMO 的記錄彙整。': '#1081：就地壓縮與交接規則', '9. **授權**：同一 harness 版本的 PM 第一次之後不必再單次授權；碰到真機、憑證、被擋的動作的規矩不變，PM 不自己關自己、不請別的 session 代做。': '#1081：就地壓縮與交接規則', '- 少發訊息：收到、進度中、照做這類不發；一件事做完發一則；不急的不叫醒。': '#1081：就地壓縮與交接規則', '- **什麼時候提出孿生壓縮、什麼時候不切**：K-1 超過 N 且在安全點才向 PMO 提出；探針「錯」、正在跑長指令、24 小時內中止滿 3 次、切換後用量仍在硬上限以上，都不切，停下回報。': '#1081：就地壓縮與交接規則'}
+REPLACED_SENTENCES[('pmo/pm', 13, 14)] = {'- 組織：本人 ←→ PMO（只有一個）←→ 各 repo 的 PM 與各專案的架構師（同級）←→ 隊員。**本人只跟 PMO 說話**；各 PM 與隊員不直接問本人。': '#1081：就地壓縮與交接規則', '- **孿生壓縮重開後的第一件事是 T-5 自評並回報**（見 `do`「長對話壓縮（孿生）」）。': '#1081：就地壓縮與交接規則', '- 回報格式（給本人與各 PM）：（環境規定的標頭之後）**第一行先講結論**（做完／卡住／要決定）；一則訊息一件事；做完發一則；收到、進度中不發。': '#1081：就地壓縮與交接規則', '- 開隊員一律帶 `remember:false`（要接續同一位舊隊員的對話才省略）；長期角色（PM／架構師）照預設。': '#1081：就地壓縮與交接規則', '3. 拆成工單，派給對應的 PM：附**範圍、驗收、規矩**；跨 repo 的依存與搬移由相關 PM 直談；談不攏交你裁；你不替架構師定介面。': '#1081：就地壓縮與交接規則', '4. 只在狀態變化時處理（停太久、被擋、額度用完）。PM 的事項停住超過相稱的門檻（等 CI、等隊員比平常久），就戳那個 PM：問它在等什麼、叫醒還在不在。該有事在跑，單上沒寫在等什麼、靠哪個叫醒回來看，就當它停住；戳一次就好，戳完替自己排一個叫醒回頭再查。回頭仍停住才再處理（再戳、改派或回報本人）。專案架構師停住時，必要時戳它推進；架構師的設計細節交給它自己管（PMO 不替它定介面）；PM 隊員的細節交給 PM 管。': '#1081：就地壓縮與交接規則', '- 跨天的結論當天寫進工單或交接檔，不要只留在對話裡。': '#1081：就地壓縮與交接規則', '### 長對話壓縮（孿生）': '#1081：就地壓縮與交接規則', '本人 2026-11-22 決定：孿生壓縮是固定機制，不是每次單次授權的例外。PMO 也有同樣的長對話成本，規則與 worker-team PM 相同。**你不自己關自己，也不自己執行切換。**': '#1081：就地壓縮與交接規則', '1. **觸發**：你的某個 request 的 K-1（input＋cached＋cache_write，來自 `/costs`）超過 N（預設 20 萬）時，在安全點（沒有進行中的長指令、交接檔與決定檔剛更新、沒有寫到一半的派工）提出。': '#1081：就地壓縮與交接規則', '2. **操作員與執行者**：操作員（從你的 session S fork 出 T，在 T 上送 `/compact 保留：目前的單、決定與理由、未決、下一步；交接檔路徑是 …` 並送探針）由巡檢隊員或拋棄式 agent 擔任，不是你自己的 session；切換（關舊 PMO、用 `session: T` 重開）由環境提供的定時叫醒或無人值守腳本執行。': '#1081：就地壓縮與交接規則', '3. **你的前半**：更新交接檔最新一節（含在途的派工、各 PM 的待辦、已排的叫醒），在派工 channel 或交接檔寫「交接已更新、已暫停」；之後不接新單、不派新工，直到切換完成。': '#1081：就地壓縮與交接規則', '4. **你的後半（重開後）**：先讀交接檔與頻道；照「開機」把缺的叫醒補排（已有的不重複排）；做 T-5 自評（目前的單、做到哪、最近兩個決定與理由）；回報「已恢復」與自評，並從 `/costs` 取你重開後第一個 request 的 K-1r。': '#1081：就地壓縮與交接規則', '5. **事前探針「錯」就不切換**；任一步不符就停下、不重試、回報本人。不限每天次數；24 小時內中止滿 3 次，或切換後用量仍在硬上限以上，就停下回報本人。': '#1081：就地壓縮與交接規則', '6. **退回**：切換後 T-5「錯」，或 24 小時內被本人糾正／退回的次數超過基準＋1，就由執行者明指舊 session S 重開、暫停、回報本人；S 永遠不刪。': '#1081：就地壓縮與交接規則', "7. **衛生（T-9）**（PMO 2026-11-27 轉達本人的決定，依 `439-role-session-recall.md` 附錄 A.3）：這是操作員與執行者的操作順序（你不自己做）：全程明指 session，tag 照這個順序處理：① 從 S fork 出 T 時用 `--agent <該角色的種類>` 與 `--header` 重寫 tags，**不帶 `role:<該角色的 id>`**（T 還沒驗，不能是召回的最新列）；② 操作員要和該角色同一種 agent；它 `/compact` 之後、操作員 `exited` 之後，一次 `edit` 把 T 的 `role:<操作員的 id>`（有的話）拿掉、加上 `twin:<S 的 ULID>`；③ 探針的 fork 用 `--header 'tags=[twin-probe:<T 的 ULID>]'`，探針結束後刪；④ 探針判「對」、探針的 fork 刪掉之後，才對 T 加 `role:<該角色的 id>`，判「錯」就不加、不切換；⑤ 該角色重開用 `session: T`，核對回應的 `session` 是 T，該角色第一次寫回後確認 `role:` 搜尋的第一列是 T；⑥ 回退照順序：Close SOP 等到 `exited` → 摘掉 T 的 `role:<該角色的 id>` → 開該角色帶 `session: S`（同種類）；回退一律明指 `session`，不調 `updated_at`；S 永遠不刪，切換後的 T 不刪（等本人看過結果）。": '#1081：就地壓縮與交接規則', '8. **記錄（T-8）**：由操作員與執行者記每次切換的 S、T、K-1p、K-1c、探針結果、切換與停機時刻、有無回退，並交 `twin-switches.jsonl`；你只回報 K-1r 與 T-5 自評。': '#1081：就地壓縮與交接規則', '9. **授權與界線**：同一 harness 版本的 PMO 第一次之後不必再單次授權；碰到真機、憑證、被擋的動作的規矩不變，不請別的 session 代做。': '#1081：就地壓縮與交接規則', '- **什麼時候提出壓縮、什麼時候不切**：K-1 超過 N 且在安全點才提出；探針「錯」、正在跑長指令、24 小時內中止滿 3 次、切換後用量仍在硬上限以上，都不切，停下回報。': '#1081：就地壓縮與交接規則'}
+
 #: The version gate per `<team>/<role>`: a pair (vN, vN+1) is checked only when
 #: N+1 is at least this number. Each entry says why it starts there (PM ruling on
 #: #524, option b: history before the check is not whitelisted line by line).
@@ -3450,3 +3460,42 @@ def test_life_team_pm_v4_does_not_ask_for_a_ticket_write():
     """#1080 r3：生活部門的 PM 沒有寫單的能力（capabilities 沒有 github），v4 不叫它「寫在單上」。"""
     text = (REPO / LIFE_PM_V4_REL).read_text(encoding="utf-8")
     assert "寫在單上" not in text
+
+
+@pytest.mark.parametrize("rel,older", [("atelier/worker-team/pm/v17.md", "atelier/worker-team/pm/v16.md"), ("atelier/pmo/pm/v14.md", "atelier/pmo/pm/v13.md")])
+def test_inplace_compaction_and_single_ticket_conversation(rel, older):
+    text = (REPO / rel).read_text(encoding="utf-8")
+    old = (REPO / older).read_text(encoding="utf-8")
+    assert len(text.split("\n---\n", 1)[1]) < len(old.split("\n---\n", 1)[1])
+    for phrase in ("孿生", "T-5", "K-1r", "探針", "換新工作前先清掉它的舊脈絡", "閒著的隊員接不衝突的工作", "要接續同一位舊隊員的對話才省略"):
+        assert phrase not in text
+    for phrase in ("RUNBOOK §11.5h", "壓縮前先更新交接檔", "壓完先自答", "再比對", "下一張單開新的對話", "20 萬 token", "40 萬 token", "不需要對方處理的標記"):
+        assert phrase in text
+
+
+def test_pmo_v14_ticket_responsibilities_and_life_reports():
+    text = (REPO / "atelier/pmo/pm/v14.md").read_text(encoding="utf-8")
+    for phrase in ("a、b、c 級單由你寫完整", "c、d 級單由各 PM 寫完整", "為什麼、範圍、驗收、做到哪", "生活部門 PM 看它的回報，不看單", "按需開"):
+        assert phrase in text
+
+
+@pytest.mark.parametrize("rel,quiet,crossday", [
+    ("atelier/worker-team/pm/v17.md", "收到、進度中、照做這類不發；真的需要回時，用不需要對方處理的標記", "跨天的結論當天寫進工單，不要只留在對話裡。"),
+    ("atelier/pmo/pm/v14.md", "收到、進度中不發；真的需要回時，用不需要對方處理的標記", "跨天的結論當天寫進工單或交接檔，不要只留在對話裡。"),
+])
+def test_new_pm_preserves_quiet_and_crossday_rules(rel, quiet, crossday):
+    text = (REPO / rel).read_text(encoding="utf-8")
+    assert quiet in text
+    assert crossday in text
+
+
+def test_new_pm_ticket_and_compaction_details():
+    pm = (REPO / "atelier/worker-team/pm/v17.md").read_text(encoding="utf-8")
+    pmo = (REPO / "atelier/pmo/pm/v14.md").read_text(encoding="utf-8")
+    assert pm.index("自己開的 c、d 單寫到只看單就能接手") > pm.index("### 開單、拆單")
+    assert pm.index("自己開的 c、d 單寫到只看單就能接手") < pm.index("### 派工")
+    assert pmo.index("開隊員一律") < pmo.index("隊員做完一張單就關") < pmo.index("## do")
+    assert "軟上限由你自己挑時機壓縮" in pmo
+    for text in (pm, pmo):
+        assert "步驟看環境 RUNBOOK §11.5h" in text
+        assert "可能來不及先更新交接檔，所以平常在兩張單之間就要先寫好" in text
