@@ -4,7 +4,7 @@ T-2 wires Angareion: `send` runs `angareion send --channel --to
 [--in-reply-to] [--urgency] [--ref] --body -` and answers with the message id
 the backend prints; `read` runs `angareion read --json [--since]` and turns
 the records into `pmo.ports.Message`s. T-4a wires GitHub: `gh issue view <n>
---repo <owner/repo> --json title,body`, read-only. T-4c wires aicomm (`pmo
+--repo <owner/repo> --json title,body` and paginated `gh api` issue comments, read-only. T-4c wires aicomm (`pmo
 reply`; write plus wake) and the sidecar HTTP calls `pmo poke`／`status`／
 `close` need; T-4b adds `GET /agents` (`pmo check`) and `POST /agents`
 (`pmo open`); T5-4 adds `POST /jobs` (`pmo wake set`, the design's 先建後刪).
@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 
 from .openbody import build_open_body
+from .timeutil import parse_ts
 from .ports import (
     AgentRecord,
     AicommTimeout,
@@ -317,14 +318,12 @@ def _message_of(record: object, what: str = "angareion read") -> Message:
 class GitHub:
     """The GitHub seam over the real `gh` CLI, read-only (design §3.3).
 
-    Only `gh issue view <n> --repo <owner/repo> --json title,body` is used:
-    `pmo send` needs the issue's title and body to put them in the dispatch
-    letter. An empty body is `null` from `gh`; it is read as the empty string.
+    `pmo send` reads the issue title and body with `gh issue view`; tick
+    reads all issue comments with paginated `gh api`. A null body is read
+    as the empty string in both calls.
     """
 
     def issue_comments(self, repo: str, number: int) -> list[IssueComment]:
-        from .timeutil import parse_ts
-
         try:
             out = _run([GH_COMMAND, "api", "--paginate", "--slurp",
                         f"repos/{repo}/issues/{number}/comments?per_page=100"], command=GH_COMMAND)
@@ -340,6 +339,10 @@ class GitHub:
                     if not isinstance(item, dict):
                         raise ValueError
                     url, created, body = (item.get(k) for k in ("html_url", "created_at", "body"))
+                    if "body" not in item:
+                        raise ValueError
+                    if body is None:
+                        body = ""
                     if not all(isinstance(x, str) for x in (url, created, body)) or parse_ts(created) is None:
                         raise ValueError
                     if not re.fullmatch(

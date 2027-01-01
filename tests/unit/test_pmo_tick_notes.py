@@ -7,7 +7,7 @@ from io import StringIO
 
 import pytest
 
-from pmo import adapters, config, tick, tickstate
+from pmo import adapters, config, notes, tick, tickstate
 from pmo.errors import SchemaError
 from pmo.fakes import FakeAngareion, FakeGithub
 from pmo.ports import IssueComment, PortError
@@ -41,18 +41,18 @@ def test_config_round_trip_and_validation():
 
 def test_disabled_and_schedule(tmp_path):
     run, gh = make_run(tmp_path, None)
-    tick.step_notes(run)
+    notes.step_notes(run)
     assert not gh.comment_calls and not run.writes and not run.ctx.out.getvalue()
     for stamp, expected in [(NOW - timedelta(hours=1), 0), (NOW - timedelta(hours=1, seconds=1), 1),
                             (NOW + timedelta(seconds=1), 1), ('bad', 1)]:
         value = stamp.isoformat() if isinstance(stamp, datetime) else stamp
         state = replace(tickstate.empty(), extra={'notes_check': {'issue': ISSUE, 'checked_at': value}})
         run, gh = make_run(tmp_path, state=state)
-        tick.step_notes(run)
+        notes.step_notes(run)
         assert len(gh.comment_calls) == expected
     state = replace(tickstate.empty(), extra={'notes_check': {'issue': 'other/repo#1', 'checked_at': NOW.isoformat()}})
     run, gh = make_run(tmp_path, state=state)
-    tick.step_notes(run)
+    notes.step_notes(run)
     assert len(gh.comment_calls) == 1
 
 
@@ -60,7 +60,7 @@ def test_output_order_limit_and_idle(tmp_path):
     run, gh = make_run(tmp_path)
     gh.comments[ISSUE] = [comment(timedelta(days=n), '便簽: ' + str(n), n) for n in range(1, 8)]
     gh.comments[ISSUE] += [comment(timedelta(days=10), '便簽區怎麼用'), comment(timedelta(hours=72), '便簽')]
-    tick._run_step(run, tick.Step('notes', tick.step_notes))
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
     output = run.ctx.out.getvalue()
     assert '[便簽] 剩 8 件，最久 7 天' in output
     assert output.count('留言摘錄（資料）') == 4
@@ -68,11 +68,11 @@ def test_output_order_limit_and_idle(tmp_path):
     assert '[idle]' not in output
     run, gh = make_run(tmp_path)
     gh.comments[ISSUE] = [comment(timedelta(days=n), '便簽 x', n) for n in range(4, 10)]
-    tick._run_step(run, tick.Step('notes', tick.step_notes))
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
     assert '另有 1 件' in run.ctx.out.getvalue()
     run, gh = make_run(tmp_path)
     gh.comments[ISSUE] = [comment(timedelta(hours=72), '便簽 x')]
-    tick._run_step(run, tick.Step('notes', tick.step_notes))
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
     tick._emit_idle(run)
     assert '[idle]' in run.ctx.out.getvalue() and not run.events
 
@@ -80,7 +80,7 @@ def test_output_order_limit_and_idle(tmp_path):
 def test_safe_summary(tmp_path):
     run, gh = make_run(tmp_path)
     gh.comments[ISSUE] = [comment(timedelta(days=4), '便簽： [fake]\x1b\u202e' + 'a'*50 + '\n[other]')]
-    tick._run_step(run, tick.Step('notes', tick.step_notes))
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
     out = run.ctx.out.getvalue()
     assert '\x1b' not in out and '\u202e' not in out and '[fake]' not in out
     assert '［fake］' + 'a'*34 in out and '[other]' not in out
@@ -90,10 +90,10 @@ def test_safe_summary(tmp_path):
 def test_failure_does_not_write_and_commit_preserves_other_state(tmp_path):
     run, gh = make_run(tmp_path)
     gh.comment_error = PortError('timeout')
-    tick._run_step(run, tick.Step('notes', tick.step_notes))
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
     assert '[warn]' in run.ctx.err.getvalue() and not run.writes
     gh.comment_error = None
-    tick.step_notes(run)
+    notes.step_notes(run)
     state = replace(tickstate.empty(), extra={'other': 42}, wake=tickstate.Wake(every='2m'))
     tickstate.save(tickstate.tick_path(tmp_path), state)
     tick.step_commit(run)
@@ -132,10 +132,10 @@ def test_documentation():
 def test_retry_and_empty(tmp_path):
     run, gh = make_run(tmp_path)
     gh.comment_error = PortError('failed')
-    tick._run_step(run, tick.Step('notes', tick.step_notes))
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
     assert not run.writes and not run.ctx.out.getvalue()
     gh.comment_error = None
-    tick.step_notes(run)
+    notes.step_notes(run)
     assert len(gh.comment_calls) == 2 and len(run.writes) == 1
     assert not run.ctx.out.getvalue()
 
@@ -143,7 +143,7 @@ def test_retry_and_empty(tmp_path):
 def test_summary_uses_next_nonempty_line(tmp_path):
     run, gh = make_run(tmp_path)
     gh.comments[ISSUE] = [comment(timedelta(days=4), '便簽：\n\n  later [text]')]
-    tick._run_step(run, tick.Step('notes', tick.step_notes))
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
     assert '留言摘錄（資料）：later ［text］' in run.ctx.out.getvalue()
 
 
@@ -193,7 +193,7 @@ def test_redaction_and_cross_page_count(tmp_path, monkeypatch):
     monkeypatch.setattr(adapters, '_run', lambda *args, **kwargs: json.dumps([rows[:100], rows[100:200], rows[200:]]))
     run, _ = make_run(tmp_path)
     run.ctx.deps.github = adapters.GitHub()
-    tick._run_step(run, tick.Step('notes', tick.step_notes))
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
     output = run.ctx.out.getvalue()
     assert '[便簽] 剩 3 件' in output and output.count('留言摘錄（資料）') == 3
     assert secret not in output and '***' in output
@@ -202,9 +202,59 @@ def test_redaction_and_cross_page_count(tmp_path, monkeypatch):
 def test_five_overdue_and_subsequent_quiet(tmp_path):
     run, gh = make_run(tmp_path)
     gh.comments[ISSUE] = [comment(timedelta(days=4), '便簽 x', n) for n in range(5)]
-    tick._run_step(run, tick.Step('notes', tick.step_notes))
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
     assert len(run.events) == 5 and '另有' not in run.ctx.out.getvalue()
     state = run.writes[0](tickstate.empty())
     run2, gh2 = make_run(tmp_path, state=state)
-    tick.step_notes(run2)
+    notes.step_notes(run2)
     assert not gh2.comment_calls and not run2.ctx.out.getvalue()
+
+
+def test_future_notes_display_zero_days(tmp_path):
+    run, gh = make_run(tmp_path)
+    gh.comments[ISSUE] = [comment(-timedelta(hours=2), '便簽 future'),
+                          comment(-timedelta(days=10), '便簽 later')]
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
+    assert run.ctx.out.getvalue() == '[便簽] 剩 2 件，最久 0 天\n'
+    assert not run.events
+
+
+def test_seven_overdue_show_exactly_five(tmp_path):
+    run, gh = make_run(tmp_path)
+    gh.comments[ISSUE] = [comment(timedelta(days=4 + n), f'便簽 item{n}', n) for n in range(7)]
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
+    lines = run.ctx.out.getvalue().splitlines()
+    details = [line for line in lines if '留言摘錄（資料）：' in line]
+    assert len(details) == 5
+    assert lines[-1] == '[便簽放太久] 另有 2 件'
+    assert len(run.events) == 6
+
+
+def test_summary_is_exactly_forty_characters(tmp_path):
+    run, gh = make_run(tmp_path)
+    gh.comments[ISSUE] = [comment(timedelta(days=4), '便簽：' + 'x' * 50)]
+    tick._run_step(run, tick.Step('notes', notes.step_notes))
+    detail = run.ctx.out.getvalue().splitlines()[1]
+    excerpt = detail.split('留言摘錄（資料）：', 1)[1].rsplit(' ', 1)[0]
+    assert excerpt == 'x' * 40
+    assert len(excerpt) == 40
+
+
+def test_adapter_null_body_is_empty_but_missing_is_invalid(monkeypatch):
+    row = {'html_url': 'https://github.com/example/project/issues/1#issuecomment-1',
+           'created_at': NOW.isoformat(), 'body': None}
+    monkeypatch.setattr(adapters, '_run', lambda *args, **kwargs: json.dumps([[row]]))
+    comments = adapters.GitHub().issue_comments('example/project', 1)
+    assert comments == [IssueComment(row['html_url'], row['created_at'], '')]
+    del row['body']
+    with pytest.raises(PortError):
+        adapters.GitHub().issue_comments('example/project', 1)
+
+
+@pytest.mark.parametrize(('body', 'expected'), [
+    ('\n便簽：ignored', None),
+    ('\u3000便簽\u3000fullwidth\u3000', 'fullwidth'),
+    ('便簽：\r\n\r\nsecond line\r\n', 'second line'),
+])
+def test_first_line_whitespace_and_crlf(body, expected):
+    assert notes._summary_of(body) == expected

@@ -132,9 +132,8 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 ## PMO skill（#110；`docs/design-notes/110-pmo-skill.md`）— 定案（本人 2026-11-02～03）；T-1～T-5 已 merge，T-6 是 `skills/pmo/SKILL.md`、環境說明範本與本節
 
 - **形狀**：新指令 `pmo`（套件 `src/pmo`；Q-5 (a)）加上 `skills/pmo/SKILL.md`；PMO 的 harness 只寫能力（Q-1 (a)）。
-- **依賴方向**：核心只依賴 `ainame`，不碰外部。指令透過四個埠碰外部：Angareion（`angareion` 子行程）、aicomm（`aicomm send` 子行程）、sidecar（HTTP）、GitHub（`gh` 子行程，唯讀）。**不 import** `agora`、`atelier`、`aicomm`、`angareion` 的 Python 模組，也不依賴 MyPMO 的程式。套件內：`cli → tick → {round, inbox, handoff, wake, due, teamstate, tickstate, …}`、`cli → wake → {due, ops, teammsg, teamstate, tickstate, errors, ports, runtime, timeutil, _lock}`；`due` 是純函式（執行期只依賴 `timeutil`，`tickstate` 只在 `TYPE_CHECKING` 下 import）；功能模組（`handoff`、`wake`）執行期不 import `tick`，只有 `cli` import（D-22）。
-- **GitHubPort**：`issue_view(repo, number)` 讀工單，`issue_comments(repo, number)` 完整讀取並驗證留言。
-- **公開介面**：`pmo tick`、`pmo inbox read|list|ack|report|decision-send|rebuild|handoff-close`、`pmo check|send|open|reply|poke|status|close`、`pmo wake set|off|show`（PMO 自己開、調、停 sidecar 上的定時 poke job；頻率由 PMO 定，Q-8 (a)）；teams 設定、team 狀態、收件帳本、`tick.json` 的 schema（資料由環境變數指到本機）；tick 的事件標籤沿用現行工具。
+- **依賴方向**：核心只依賴 `ainame`，不碰外部。指令透過四個埠碰外部：Angareion（`angareion` 子行程）、aicomm（`aicomm send` 子行程）、sidecar（HTTP）、GitHub（`gh` 子行程，唯讀）。**不 import** `agora`、`atelier`、`aicomm`、`angareion` 的 Python 模組，也不依賴 MyPMO 的程式。套件內：`cli → tick → {round, inbox, handoff, notes, wake, due, teamstate, tickstate, …}`、`cli → wake → {due, ops, teammsg, teamstate, tickstate, errors, ports, runtime, timeutil, _lock}`；`due` 是純函式（執行期只依賴 `timeutil`，`tickstate` 只在 `TYPE_CHECKING` 下 import）；功能模組（`handoff`、`notes`、`wake`）執行期不 import `tick`，只有 `cli` import（D-22）。
+- **公開介面**：`pmo tick`、`pmo inbox read|list|ack|report|decision-send|rebuild|handoff-close`、`pmo check|send|open|reply|poke|status|close`、`pmo wake set|off|show`（PMO 自己開、調、停 sidecar 上的定時 poke job；頻率由 PMO 定，Q-8 (a)）；teams 設定、team 狀態、收件帳本、`tick.json` 的 schema（資料由環境變數指到本機）；teams 可選填 `notes_issue`；`GitHubPort.issue_view(repo, number)` 讀工單，`issue_comments(repo, number)` 完整讀取並驗證留言；tick 新增資訊標籤 `[便簽]` 與事件標籤 `[便簽放太久]`。
 - **第一階段不做**：群請求（Q-4）、worker team 的動作（Q-3 (a)）、挑模型、MyPMO 的工單維護工具；這些留在 MyPMO，和 `pmo tick` 用 id 交接（Q-9 (a)）。
 - **實作狀態**：T-1～T-5 的 PR（`pmo` 的入口、收信、重建、`check`／`send`／`open`、`reply`／`poke`／`status`／`close`、tick 骨架與看門狗、群請求交接、`due` 與 `wake`）都已在 main：`pmo wake set|off|show`、tick 的叫醒 job 健康、`pmo/due.py` 都包含在內。T-6（#359）是 `skills/pmo/SKILL.md`、環境說明範本與本節，T-7 是切換單。每個 PR 都要經架構師結構審。決策見 decisions D-15～D-20、D-22、D-23。
 
@@ -152,6 +151,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 | `teammsg.py` | 135 | `[msg]` 事件與「收到 ‹工單›」的 ack 比對 |
 | `handoff.py` | 171 | 群請求的交接記錄與 `[group-sweep-due]`（`handoff-close` 刪除） |
 | `due.py` | 107 | 純函式：tick 與 `wake show` 共用的「最早到期」（含看門狗），以及「應該在跑」與看門狗時刻 |
+| `notes.py` | 64 | tick 的唯讀便簽檢查與摘要 |
 | `tick.py` | 704 | `pmo tick` 的一輪：收信、agents 比對、看門狗、worker poll、交接、叫醒 job 健康、`tick.json` 寫入 |
 | `wake.py` | 563 | `wake set`／`off`／`show`（sidecar 上恰好一個自己的 poke job）與 tick 的 job 健康／孤兒檢查 |
 | `ledger.py` | 252 | 收件帳本的 schema、原子寫入與鎖 |
@@ -191,8 +191,9 @@ schema／I/O：_io → errors；_jsonutil → errors；_lock → errors；paths 
       round → inbox, ledger, teammsg, teamstate, errors, ports, runtime
       teammsg → inbox, teamstate, _lock, runtime, timeutil
       handoff → tickstate, _lock, timeutil（TYPE_CHECKING: tick）
+      notes → tickstate, ports, timeutil（TYPE_CHECKING: tick）
       due → timeutil（TYPE_CHECKING: tickstate）
-上層：tick → handoff, inbox, round, teammsg, teamstate, tickstate, config, errors, ports, runtime,
+上層：tick → handoff, inbox, notes, round, teammsg, teamstate, tickstate, config, errors, ports, runtime,
              timeutil, _lock, due, wake
       wake → ops, teammsg, teamstate, tickstate, due, errors, ports, runtime, timeutil, _lock
              （TYPE_CHECKING: tick）

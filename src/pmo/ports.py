@@ -11,7 +11,8 @@ message id, reads with `--json [--since]` (including `received_at`) and logs
 without moving the cursor; aicomm sends with `--channel --to [--ticket]
 [--urgency] --body -` (write plus wake); the sidecar serves `/agents`,
 `/agents/<id>`, `POST /agents`, `/poke`, `/close`, and `/jobs`; GitHub is
-`gh issue view <n> --repo <owner/repo> --json title,body`, read-only.
+`gh issue view <n> --repo <owner/repo> --json title,body` and paginated
+`gh api` issue comments, read-only.
 Records keep only those fields. Anything else the backend sends stays in
 `extra` on the record and is never printed: `to_dict` writes the known fields
 only (D-12: only known fields reach the printer).
@@ -296,6 +297,8 @@ class IssueData:
 
 @dataclass(frozen=True)
 class IssueComment:
+    """A GitHub issue comment URL and a created_at readable by parse_ts."""
+
     url: str
     created_at: str
     body: str
@@ -428,7 +431,7 @@ class SidecarPort(Protocol):
 
 @runtime_checkable
 class GitHubPort(Protocol):
-    """The GitHub seam, read-only: what `gh issue view` reports."""
+    """The read-only GitHub seam: issue details and validated comments."""
 
     def issue_comments(self, repo: str, number: int) -> list[IssueComment]:
         """All validated issue comments."""
