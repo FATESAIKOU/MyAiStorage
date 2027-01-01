@@ -234,7 +234,7 @@ gh issue comment <註冊簿編號> -R <註冊簿 repo> --body-file /path/to/roll
    - stderr **不應該**有 `Warning: an older page of channel '<頻道名>' could not be read (HTTP <碼>); skipped`。有的話是舊頁讀不到（第 11 節第 5 項）。
    - 只用 `--since`。PMO 的身分不要跑不帶 `--since` 的 `read`：那會推進游標，而 PMO 的信由 `pmo tick` 讀。
 
-3. （選做）`log`：`angareion log --channel <頻道名> --since <換頁時刻前約 10 分鐘>` 看得到兩頁的訊息。`log` 讀所有的頁、不看寬限期，也不動游標。
+3. （選做）`log`：`angareion log --channel <頻道名> --since <換頁時刻前約 10 分鐘>` 看得到兩頁的訊息。`log --all` 讀所有的頁、不看寬限期（不帶 `--all` 的 `log` 只讀 72 小時內與下界之內的頁，見 #1090），也不動游標。
 
 ## 7. 新舊頁上的訊息的預期行為
 

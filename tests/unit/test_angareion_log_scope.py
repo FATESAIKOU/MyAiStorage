@@ -492,14 +492,14 @@ def test_c13_the_pmo_log_adds_all_without_since_and_not_with_it(monkeypatch):
 # ---------------------------------------------------------------- C-14: the backfill hint reads from before the named id
 
 
-def test_c14_the_backfill_hint_reads_from_one_hour_before_the_named_id(world, outbox, monkeypatch, capsys):  # noqa: F811
-    message_id = IDS[0]  # encodes 2016-07-30 23:54:10 UTC
+def test_c14_the_backfill_hint_asks_for_all_messages(world, outbox, monkeypatch, capsys):  # noqa: F811
+    message_id = IDS[0]
     put(outbox, message_id, status="claimed")
     monkeypatch.setenv("FAKE_ANG_LOG_OUT", json.dumps([{"attachments": [{"name": "direct", "ref": message_id}]}]))
     backfill_run(world, monkeypatch, capsys, (message_id,))
     (log,) = backfill_calls(world, "log")
-    assert "--since=2016-07-30T22:54:10Z" in log["argv"]
-    assert "--all" not in log["argv"]
+    assert "--all" in log["argv"]
+    assert not any(arg.startswith("--since") for arg in log["argv"])
 
 
 # ---------------------------------------------------------------- C-15: a partial log does not shrink what decision reads
@@ -513,3 +513,88 @@ def test_c15_a_partial_read_does_not_shrink_what_the_decision_path_reads(base_en
     assert len(narrow) == 2
     full = cache.sync(env.backend, entity)  # the decision path passes no lower bound
     assert len(full) == 252
+
+
+# ---------------------------------------------------------------- review 中1: a narrow read, then a further-back one
+
+
+def test_mid1_narrow_then_further_back_returns_every_message_in_the_further_range(base_env, capsys):
+    env = base_env("narrow-then-back")
+    run_log(env, capsys, "--since", "2026-12-30T00:00:00Z", "--json")
+    rc, out, _ = run_log(env, capsys, "--since", "2026-12-01T00:00:00Z", "--json")
+    assert rc == 0
+    fresh = base_env("fresh-back")
+    _, fresh_out, _ = run_log(fresh, capsys, "--since", "2026-12-01T00:00:00Z", "--json")
+    assert sorted(ids_of(out)) == sorted(ids_of(fresh_out))
+    assert len(ids_of(out)) == 253  # A: 250 old (from 12-01) + 2 new; B: 1 new; C (11-20) is out of range
+
+
+# ---------------------------------------------------------------- review 中2: a retired page inside its grace period
+
+
+def test_mid2_a_retired_page_inside_its_grace_is_read_from_the_window_start(tmp_path, sim, fixed_now, capsys, monkeypatch):
+    sim.add(13, 1301, "2026-12-31T10:00:00Z", "current")
+    late = sim.add(9, 901, "2026-12-29T18:00:00Z", "written late to the old page")
+    # until (12-28) is before the window start (12-29 12:00), but until + 48h (12-30) is after it.
+    env = make_env(tmp_path, "mid2", sim, {"delta": (13, [(9, "2026-12-28T00:00:00Z")])}, monkeypatch)
+    rc, out, err = run_log(env, capsys, "--since", "2026-12-29T12:00:00Z", "--json")
+    assert rc == 0, err
+    assert 9 in [r["issue"] for r in sim.requests]
+    assert late in ids_of(out)
+
+
+# ---------------------------------------------------------------- review 中3: --until alone
+
+
+def test_mid3_until_alone_reads_the_72_hours_before_it(base_env, sim, capsys):
+    env = base_env("until-alone")
+    early = sim.add(10, 5001, "2026-10-30T12:00:00Z", "three days before the bound")
+    rc, out, err = run_log(env, capsys, "--until", "2026-11-01T00:00:00Z", "--channel", "alpha", "--json")
+    assert rc == 0, err
+    assert early in ids_of(out)
+    assert set(sim.since_of()) == {"2026-10-28T23:59:00Z"}  # until (11-01) minus 72 hours, less the minute
+
+
+# ---------------------------------------------------------------- review 中4: --around with a further-back --since
+
+
+def test_mid4_an_anchor_with_an_earlier_since_reaches_more_than_an_hour_before_it(base_env, sim, capsys):
+    env = base_env("anchor-since")
+    mid = sim.add(10, 1000, "2026-12-31T20:00:00Z", "three and a half hours before the anchor")
+    anchor = ulid_at(at("2026-12-31T23:30:00Z"), 1002)
+    rc, out, err = run_log(env, capsys, "--around", anchor, "--before", "300", "--since", "2026-12-30T00:00:00Z",
+                           "--channel", "alpha", "--json")
+    assert rc == 0, err
+    assert mid in ids_of(out)
+
+
+# ---------------------------------------------------------------- review 低8: the anchor query prints the Notice
+
+
+def test_low8_an_around_query_prints_the_notice_with_its_start(base_env, capsys):
+    env = base_env("around-notice")
+    anchor = ulid_at(at("2026-12-31T23:30:00Z"), 1002)
+    rc, out, err = run_log(env, capsys, "--around", anchor, "--json")
+    assert rc == 0, err
+    assert err == ("Notice: only messages since 2026-12-28T23:30:00Z were searched; "
+                   "older: --since <time> or --all\n")
+
+
+# ---------------------------------------------------------------- review 低7: starts before 1970 mean no lower bound
+
+
+def test_low7_since_before_1970_reads_everything_and_exits_0(base_env, sim, capsys):
+    env = base_env("since-ancient")
+    rc, out, err = run_log(env, capsys, "--since", "0001-01-01T00:00:00Z", "--json")
+    assert rc == 0, err
+    assert "Traceback" not in err
+    assert set(sim.since_of()) == {None}
+    assert len(ids_of(out)) == ALL_BASE_MESSAGES
+
+
+def test_low7_until_before_1970_does_not_overflow_and_exits_0(base_env, capsys):
+    env = base_env("until-ancient")
+    rc, out, err = run_log(env, capsys, "--until", "0001-01-02T00:00:00Z", "--json")
+    assert rc == 0, err
+    assert "Traceback" not in err
+    assert ids_of(out) == []

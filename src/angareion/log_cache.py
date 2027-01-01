@@ -206,11 +206,11 @@ class LogCache:
         reach. A page is listed incrementally when it already covers `since`,
         and re-listed from `since` otherwise (GitHub has no `until`, so that
         part is fetched again). Retired pages whose grace period ended before
-        `since` are not read and keep their state (C-12). Messages older than
+        `since` are not read and keep their state (#1090 C-12). Messages older than
         `since` are left out of the result (the mirror keeps them). A current
         page or a retired page that cannot be listed is handled as in design
-        542 §2.2 (C-22); every listed page is written at once, so a refusal on
-        a later page keeps the progress (C-11).
+        542 §2.2 (design 542 C-22); every listed page is written as soon as it is
+        listed, so a refusal on a later page keeps the progress (#1090 C-11).
         """
         ch = entity.channel
         cached = self.load(ch)
@@ -228,7 +228,6 @@ class LogCache:
         }
         since_text = format_backend_time(since) if since is not None else None
 
-        listed = False
         for number, until in pages:
             if until is not None and since is not None and since >= parse_backend_time(until) + RETIRED_READ_GRACE:
                 continue  # retired past the grace period for this read: not listed, state kept
@@ -254,7 +253,6 @@ class LogCache:
             if not_modified:
                 continue
 
-            listed = True
             page_had_new = False
             for cid, created_at, parsed in enumerated:
                 if parsed is None:

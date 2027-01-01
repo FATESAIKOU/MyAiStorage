@@ -142,7 +142,7 @@ PY_CHECK
 
 ## 新身分第一次 `inbox`（#224）
 
-`aicomm inbox` 固定用「寄給我的」讀信，所以新開的 agent（游標檔裡還沒有任何一筆「寄給我的」游標）第一次讀時，Angareion 只把**寄給自己的**（`to` 是自己，或點名自己）從頭讀；**沒有 `to` 的舊廣播**只讀「現在」之後的，不會把各頻道開機前留下的廣播全部倒進 inbox。要看舊廣播就自己用 `angareion read --since <時刻>`（或 `angareion log`），`aicomm` 沒有為它加旗標。
+`aicomm inbox` 固定用「寄給我的」讀信，所以新開的 agent（游標檔裡還沒有任何一筆「寄給我的」游標）第一次讀時，Angareion 只把**寄給自己的**（`to` 是自己，或點名自己）從頭讀；**沒有 `to` 的舊廣播**只讀「現在」之後的，不會把各頻道開機前留下的廣播全部倒進 inbox。要看舊廣播就自己用 `angareion read --since <時刻>`；或用 `angareion log`，它只看最近 72 小時，更早的要帶 `--since <時刻>` 或 `--all`。`aicomm` 沒有為它加旗標。
 
 - 派工不受影響：派工是「先 send 再 open」，那則訊息 `to` 是自己，開機後第一次 `inbox` 讀得到。
 - `inbox --wait` 的 `wait` 不動游標、也不套這條：它可能因為一則舊廣播而 exit 0，接著的 `read` 卻什麼都沒有（stderr 會印「沒有新信」的提示）；補讀一樣用 `--since`。

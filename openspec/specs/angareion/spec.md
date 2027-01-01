@@ -137,7 +137,7 @@ TBD - created by archiving change angareion-v0. Update Purpose after archive.
 
 #### Scenario: 寬限期之後不再讀舊頁
 - **WHEN** 讀者游標的後端時刻已超過舊頁的退役時刻＋48 小時
-- **THEN** `read`／`wait` 不再對舊頁發請求；`log --channel` 仍列出舊頁的訊息
+- **THEN** `read`／`wait` 不再對舊頁發請求；`log --channel --all` 仍列出舊頁的訊息（不帶 `--all` 的 `log` 只看下界之內的舊頁）
 
 #### Scenario: 晚一步出現的頁從頭讀
 - **WHEN** 讀者游標已越過某些留言的位置，之後設定檔才多了一頁（旁頁、或設定檔晚到），那一頁上有位置較小、時刻較早的訊息
@@ -396,7 +396,7 @@ Angareion 對外 MUST 只有七個介面家族：建 channel、刪 channel、送
 - **THEN** exit 2，stderr 說沒有換頁，不含 issue 編號
 
 ### Requirement: 唯讀查詢 log
-`angareion log` MUST 是一次查到全部相關信件的唯讀查詢，MUST NOT 讀取、改動或推進游標（任何情況、任何旗標組合），MUST NOT 有「印完再 commit」的步驟。
+`angareion log` MUST 是一次查到**查詢範圍內**全部相關信件的唯讀查詢（範圍見下「查詢範圍（#1090）」；`--all` 才是全部），MUST NOT 讀取、改動或推進游標（任何情況、任何旗標組合），MUST NOT 有「印完再 commit」的步驟。
 
 旗標語意（組合規則見 design D1）：
 - `--channel <ch>` 可重複（多頻道聯集）；不給＝所有已登記 channel（含寄給別人的訊息）；未登記 exit 1。`log` 用了 `--channel` MUST NOT 印 `read`／`wait` 那行「讀到寄給別人的訊息」警告（log 的目的就是查整個頻道；不警告 MUST NOT 影響 stdout 或 exit code）。
@@ -504,7 +504,7 @@ Angareion 對外 MUST 只有七個介面家族：建 channel、刪 channel、送
 ### Requirement: log 的本機快取
 `log` 的查詢 MUST 以本機快取服務：對查詢涉及的每個 channel 先做**增量同步**，同步成功（304 的條件式請求也算成功）之後才在本機過濾回答。
 
-- 同步對頻道的**每一頁**（現頁與所有退役頁）各用後端的「列舉」動作（見「後端可以替換」）；每一頁記 `covered_since`（該頁的列舉已涵蓋到的最早時刻，null＝全部；版本 4 起寫入，版本 3 的檔讀成 null 並寫回 4）。頁已涵蓋查詢下界 L（`covered_since` 是 null，或 L ≥ 它）時只做增量：`since = max(上一次同步到的後端時刻, covered_since) − 60 秒`，帶 ETag。否則（沒同步過、L 更早、或 `--all`）以 `since = L − 60 秒` 重列、不帶 ETag，`covered_since` 記 L（`--all` 記 null）；`covered_since` 只由請求決定，MUST NOT 由鏡射內容推出。鏡射保留它讀過的一切，查詢結果只取收到時刻不早於 L 的。每同步完一頁就寫檔（之後某頁失敗，已完成的頁保留）；ETag 也是每頁一份；合併 MUST 是冪等的 upsert：到達位置比已記錄的新、**或從未出現過**（接住亂序晚到的較小位置）就進鏡射，同位置內容不同（後端被編輯）就覆蓋；已記錄的最大位置與時刻 MUST NOT 後退。
+- 同步對頻道的**每一頁**（現頁與所有退役頁，寬限期早於下界 L 的退役頁除外，見「換過頁的頻道」）各用後端的「列舉」動作（見「後端可以替換」）；每一頁記 `covered_since`（該頁的列舉已涵蓋到的最早時刻，null＝全部；版本 4 起寫入，版本 3 的檔讀成 null 並寫回 4）。頁已涵蓋查詢下界 L（`covered_since` 是 null，或 L ≥ 它）時只做增量：`since = max(上一次同步到的後端時刻, covered_since) − 60 秒`，帶 ETag。否則（沒同步過、L 更早、或 `--all`）以 `since = L − 60 秒` 重列、不帶 ETag，`covered_since` 記 L（`--all` 記 null）；`covered_since` 只由請求決定，MUST NOT 由鏡射內容推出。鏡射保留它讀過的一切，查詢結果只取收到時刻不早於 L 的。每同步完一頁就寫檔（之後某頁失敗，已完成的頁保留）；ETag 也是每頁一份；合併 MUST 是冪等的 upsert：到達位置比已記錄的新、**或從未出現過**（接住亂序晚到的較小位置）就進鏡射，同位置內容不同（後端被編輯）就覆蓋；已記錄的最大位置與時刻 MUST NOT 後退。
 - 回應含新訊息時 MUST NOT 記錄 ETag（不得成為下次「沒有新訊息」的驗證器）；回應完整掃過且乾淨、單頁未滿才記錄（沿用 `wait` 的條件式查詢規則）；下次同步同一視窗 MUST 送 `If-None-Match`，304 MUST 視為「沒有增量」且不計後端額度。
 - 任一涉入 channel 的同步失敗（HTTP 錯、逾時）MUST 以 exit 2 結束且 MUST NOT 輸出任何查詢結果——不用「部分同步＋舊鏡射」當完整答案。例外：退役頁回 404、410 或不是 rate limit 的 403 時，那一頁略過並在 stderr 警告一行（見『換過頁的頻道』），那一頁的同步狀態保留，其他頁照常，查詢照常回答。
 - 快取 MUST 每身分一份（檔名跟身分的 slug，同游標檔的分位），放在 state 目錄；channel 的檔名 MUST 以 channel 名的**可逆轉義**成檔（屬 `[a-z0-9_-]` 的字元原樣，**大寫 ASCII 字母與其餘字元一律以 `%XX` 編碼其 UTF-8 位元組**——大寫也轉義是低-16 定案：大小寫不敏感的檔案系統上，只差大小寫的兩個 channel 名 MUST NOT 落到同一個檔，`A` 與 `a` MUST 各有自己的快取檔；轉義 MUST 無條件可逆且單射），MUST NOT 依賴 channel 名的字元限制成立——組態檔裡出不合法的名字（`a/b`、`../x` 這類）時 MUST 仍不出快取目錄（轉義後不成路徑分隔；design D3.2 的 `channel_slug`），檔內記原始 channel 名並在載入時比對（不符＝整檔視為空）；與游標檔、`wait` 的 ETag 狀態檔 MUST NOT 共用檔案，也 MUST NOT 被對方讀寫。快取 MUST NOT 寫進或讀出任何游標。
@@ -516,7 +516,7 @@ Angareion 對外 MUST 只有七個介面家族：建 channel、刪 channel、送
 
 #### Scenario: 增量同步接住新訊息
 - **WHEN** B 先 `log` 過一次（快取建好），之後 A 又送一則信，B 再 `angareion log --channel X`
-- **THEN** 第一次查詢是全量，第二次是增量（只列到新訊息），查得到 A 的新信
+- **THEN** 第一次查詢從下界 L 重列（`--all` 時是全量），第二次是增量（只列到新訊息），查得到 A 的新信
 
 #### Scenario: 亂序晚到的留言
 - **WHEN** 鏡射已記錄到到達位置 100，一則位置 98 的訊息晚一秒才出現

@@ -7,7 +7,7 @@ then calls ``select`` to turn the cached messages into the final list.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from angareion.backend import parse_backend_time
 from angareion.messages import received_at_key, ulid_time
@@ -31,9 +31,25 @@ def lower_bound(*, now: datetime, all_messages: bool, since=None, until=None, an
     `--around`/`--thread` ULID; its time (the sender's clock) sets the start,
     and an explicit ``since`` may reach further back, but never leaves the
     anchor without an hour of lead. The ULID time is only used for the range.
+
+    A start that falls before 1970-01-01, or that overflows while computed,
+    means no lower bound (None, no notice): the whole channel is read instead.
     """
     if all_messages:
         return None, False
+    try:
+        lower, notice = _window(now=now, since=since, until=until, anchor=anchor)
+    except OverflowError:
+        return None, False
+    if lower < EPOCH:
+        return None, False
+    return lower, notice
+
+
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _window(*, now, since, until, anchor):
     if anchor is not None:
         moment = ulid_time(anchor) or now
         if since is not None:
