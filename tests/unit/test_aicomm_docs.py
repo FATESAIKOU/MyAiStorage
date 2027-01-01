@@ -36,7 +36,7 @@ def test_skill_states_the_three_soft_rules():
     assert "預設不中斷" in text and "--interrupt" in text
     assert "隊員基本上不要中斷" in text and "PM" in text and "PMO" in text
     rule3 = next(l for l in text.splitlines() if l.startswith("3. "))
-    assert "「收到」類回覆" in rule3 and "--no-wake" in rule3 and "不叫醒" in rule3
+    assert "「收到」類回覆" in rule3 and "--ack" in rule3 and "不叫醒" in rule3
 
 
 def test_skill_points_hard_control_at_sidecar_open_not_at_aicomm_and_states_the_cost():

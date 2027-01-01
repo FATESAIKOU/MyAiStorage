@@ -32,7 +32,7 @@ AI 之間溝通的指令 `aicomm`：`send` 把訊息送到收件端——同機�
 - **THEN** 訊息帶一個名為 `ticket`、值為 `MyAiStorage#212` 的 ref 附件
 
 ### Requirement: 其他參照 `--ref` 原樣轉給 Angareion
-`send` MUST 提供可重複的 `--ref <name>=<locator>`，每個值 MUST 原樣轉成一個 `--ref=<name>=<locator>` token 交給 Angareion，MUST NOT 改動訊息內文，MUST NOT 去讀被指到的東西。每個值都是一個 `--ref=...` token，值以 `-` 開頭 MUST NOT 被當成旗標。值裡沒有 `=` 時 MUST 以 exit 1 結束，且 MUST 在寫進 Angareion 之前就拒絕：MUST NOT 送出訊息、MUST NOT 對 sidecar 發任何請求。與 `--ticket` 並用時 MUST 都送：`ticket` 的 ref 在前，其餘 `--ref` 照給的順序。走本機直送時 MUST 產生同樣順序、同樣 `name`／`ref`（`name` 與 `ref` 各自去掉頭尾空白）的附件，且 `name` 或 `ref` 是空白的值 MUST 走遠端（由 Angareion 拒絕）。叫醒 MUST 仍只看 `--to`、`--mention`、`--no-wake` 與 `--interrupt`——`aicomm send --ref` 照樣叫醒收件人，與 `angareion send --ref` 不叫醒不同（Angareion 那一層不碰 sidecar）。
+`send` MUST 提供可重複的 `--ref <name>=<locator>`，每個值 MUST 原樣轉成一個 `--ref=<name>=<locator>` token 交給 Angareion，MUST NOT 改動訊息內文，MUST NOT 去讀被指到的東西。每個值都是一個 `--ref=...` token，值以 `-` 開頭 MUST NOT 被當成旗標。值裡沒有 `=` 時 MUST 以 exit 1 結束，且 MUST 在寫進 Angareion 之前就拒絕：MUST NOT 送出訊息、MUST NOT 對 sidecar 發任何請求。與 `--ticket` 並用時 MUST 都送：`ticket` 的 ref 在前，其餘 `--ref` 照給的順序。走本機直送時 MUST 產生同樣順序、同樣 `name`／`ref`（`name` 與 `ref` 各自去掉頭尾空白）的附件，且 `name` 或 `ref` 是空白的值 MUST 走遠端（由 Angareion 拒絕）。叫醒 MUST 仍只看 `--to`、`--mention`、`--no-wake`、`--ack` 與 `--interrupt`——`aicomm send --ref` 照樣叫醒收件人，與 `angareion send --ref` 不叫醒不同（Angareion 那一層不碰 sidecar）。
 
 #### Scenario: 送出帶 ref 且照樣叫醒
 - **WHEN** `aicomm send --channel c --to a --ref pr=https://github.com/x/y/pull/1 --body 'hi'`，且 `a` 在本機 sidecar 上 `idle`
@@ -47,7 +47,7 @@ AI 之間溝通的指令 `aicomm`：`send` 把訊息送到收件端——同機�
 - **THEN** 交給 Angareion 的三個 ref token 依序是 `--ref=ticket=MyAiStorage#278`、`--ref=pr=https://github.com/x/y/pull/2`、`--ref=design=openspec/specs/comm-skill/spec.md`
 
 ### Requirement: 叫醒的對象與條件
-`send` 寫入成功後，MUST 只對 `--to` 與每個 `--mention` 的 AI 名各判斷一次是否叫醒；沒有 `--to` 的廣播 MUST NOT 叫醒任何人；寄給自己 MUST NOT 叫醒自己；`--no-wake` MUST NOT 叫醒任何人。skill MUST NOT 依角色（PM、PMO、隊員）分支；所有角色行為相同。預設戳為不中斷（`interrupt: false`）；給了 `--interrupt` 且收件人 `running` 才帶 `interrupt: true`，收件人 `idle` 時 `interrupt` 仍為 false（`--interrupt` 與 `--no-wake` 互斥，同時給 exit 1）。
+`send` 寫入成功後，MUST 只對 `--to` 與每個 `--mention` 的 AI 名各判斷一次是否叫醒；沒有 `--to` 的廣播 MUST NOT 叫醒任何人；寄給自己 MUST NOT 叫醒自己；`--no-wake` 與 `--ack` MUST NOT 叫醒任何人。skill MUST NOT 依角色（PM、PMO、隊員）分支；所有角色行為相同。預設戳為不中斷（`interrupt: false`）；給了 `--interrupt` 且收件人 `running` 才帶 `interrupt: true`，收件人 `idle` 時 `interrupt` 仍為 false（`--interrupt` 與 `--no-wake` 互斥，同時給 exit 1）。
 
 對每個名字，MUST **先問本機 sidecar**（`GET /agents/<id>`）：回 200（agent 在這台）且 `state` 是 `idle` 或 `running` 才戳；回 200 但 `state` 是其他值（`starting`、`waiting-quota`、`exited` 等）MUST NOT 戳，也 MUST NOT 再查別台；回 200 但回應看不懂（body 不是 JSON 物件、`state` 不是字串），或 HTTP 層讀不懂，MUST 是 `not-woken bad-answer`，MUST NOT 戳，也 MUST NOT 再查別台；回其他 HTTP 碼（非 200、非 404）MUST NOT 戳，也 MUST NOT 再查別台。只有本機回 404、本機 sidecar 連不上（`OSError`／`URLError`）或 GET 逾時，才 MAY 依「跨機叫醒直連本機的 sidecar-link 埠」改查別台——這時還沒戳任何人，不會重複。本機戳之後，不論結果（含逾時與連線錯誤）MUST NOT 改查別台（可能已經戳到）。
 
@@ -208,7 +208,7 @@ skill MUST 使用 sidecar 文件的預設位址（loopback）；MUST NOT 讀任�
 - **THEN** 當成沒有目錄：stderr 是 `wake: <agent> not-woken peer-unavailable`；exit 0；沒有任何對別的 sidecar 的請求；MUST NOT 用 exit 1 回報用法錯誤
 
 ### Requirement: 沒有硬控制，叫醒的節制由 SKILL.md 軟規則承擔
-skill MUST NOT 實作名單、角色或權限類的叫醒限制。`skills/aicomm/SKILL.md` MUST 寫明三條軟規則：(1) `send` 預設不中斷，要中斷才加 `--interrupt`；(2) 隊員基本上不要中斷上位職（PM、PMO）；(3) 「收到」這類沒有要對方動作的回覆加 `--no-wake`，不要叫醒對方。SKILL.md MUST 寫明：之後要硬控制，不在 aicomm 做——本機走 sidecar open 帶白名單（MyLinuxPool#346），跨機（經 `127.0.0.1:<port>` 的 sidecar）的存取控制併在 MyPMO#297 再議；並寫明代價：pool 內任何 agent（含別台機器上的）都能叫醒 PMO，與 M2 D6 的 watch 規則並存。SKILL.md MUST NOT 宣稱 aicomm 或 sidecar 白名單擋得住跨機的叫醒。
+skill MUST NOT 實作名單、角色或權限類的叫醒限制。`skills/aicomm/SKILL.md` MUST 寫明三條軟規則：(1) `send` 預設不中斷，要中斷才加 `--interrupt`；(2) 隊員基本上不要中斷上位職（PM、PMO）；(3) 「收到」這類沒有要對方動作的回覆加 `--ack`（不叫醒對方，並附 `aicomm-ack` 標記告訴對方不用處理）。SKILL.md MUST 寫明：之後要硬控制，不在 aicomm 做——本機走 sidecar open 帶白名單（MyLinuxPool#346），跨機（經 `127.0.0.1:<port>` 的 sidecar）的存取控制併在 MyPMO#297 再議；並寫明代價：pool 內任何 agent（含別台機器上的）都能叫醒 PMO，與 M2 D6 的 watch 規則並存。SKILL.md MUST NOT 宣稱 aicomm 或 sidecar 白名單擋得住跨機的叫醒。
 
 #### Scenario: 不依角色分支
 - **WHEN** 以任何 AI 名呼叫 `send --to <任一收件人>`
@@ -236,6 +236,25 @@ skill MUST NOT 實作名單、角色或權限類的叫醒限制。`skills/aicomm
 #### Scenario: 預期外的例外
 - **WHEN** 叫醒的過程丟出一個沒有對應原因的例外
 - **THEN** stderr 是 `wake: <agent> unknown internal-error`；訊息已送達，exit 0（沒帶 `--require-wake`）
+
+### Requirement: `send --ack` 是不需要對方處理的信
+`send` MUST 提供 `--ack`。給了 `--ack` 時，訊息 MUST 等同於給了 `--no-wake`（叫醒與查詢規則完全相同），並且 MUST 多帶一個附件 `{"name": "aicomm-ack", "ref": "no-action"}`。兩條路 MUST 相同：走 Angareion 時 MUST 恰好多一個 `--ref=aicomm-ack=no-action` token，位於所有其他 `--ref`（含 `--ticket` 的 ref）之後、`--body` 之前；走本機直送時 MUST 產生同一個附件。本機路回落到 Angareion 時，標記 MUST 仍恰好一個。`--ack` 與 `--no-wake` 可同時給，結果相同。`--ack` 與 `--interrupt`、`--require-wake`、`--direct` 任一同時給 MUST 以 exit 1 結束，而且在寫進 Angareion 或本機 spool 之前、在對任何 sidecar 發請求之前就拒絕。沒有 `--ack` 時 MUST NOT 多出這個附件。`--no-wake` 表示不叫醒、對方仍要處理；`--ack` 表示對方不需要做任何事。
+
+#### Scenario: 本機直送帶 --ack
+- **WHEN** `send --ack --to a`，且 `a` 的本機收件端有效（ready）、本機 sidecar 回 `idle`
+- **THEN** 本機 spool 的訊息附件恰為 `[{"name": "aicomm-ack", "ref": "no-action"}]`；只有一次選路用的 `GET /agents/a`，沒有 POST；exit 0
+
+#### Scenario: 經 Angareion 送出 --ack
+- **WHEN** `send --ack --to a`，且本機路不成立
+- **THEN** 對 Angareion 的 argv 恰有一個 `--ref=aicomm-ack=no-action`，位於 `--body` 之前；不對任何 sidecar 發請求；exit 0
+
+#### Scenario: 本機路回落 Angareion 時標記只出現一次
+- **WHEN** `send --ack` 的本機候選成立但回落：sidecar 位址不合格、收件人 ready 但發布失敗，或 `--to` 同時帶 `--mention`
+- **THEN** 對 Angareion 的 argv 恰有一個 `--ref=aicomm-ack=no-action`
+
+#### Scenario: 禁止組合在寫入與叫醒之前拒絕
+- **WHEN** `--ack` 與 `--interrupt`、`--require-wake` 或 `--direct` 同時給
+- **THEN** exit 1；沒有呼叫 `angareion send`，沒有寫本機 spool 或 outbox，沒有對任何 sidecar 發請求
 
 ### Requirement: inbox 固定讀寄給自己的信（本機 spool 與 Angareion 兩個來源）
 `inbox` MUST 以 Angareion 的 `read`（不帶 `--channel`）讀信；MUST NOT 提供 `--channel` 選項。除了 `--wait` 的時序另有規定外，每次 `inbox` MUST 讀本機 spool 與 Angareion 兩邊：遠端那一次 `read` MUST 每次執行（行為與沒有本機 spool 時相同）；本機這邊只在身份是合法、非空的 AI 名時讀（見「本機 spool 的共用檔案契約」與「身份來源」）。`--mentioned` MUST 同時轉給 `wait` 與 `read`；一般與 `--mentioned` 兩種模式 MUST 都收到 `to` 等於自己的本機直送信，並 MUST 共用同一份本機已讀狀態。兩來源的訊息 MUST 去重（同一個 id 只交付一次）並依 `(at, id)` 排序，`at` MUST 先解析成 UTC 時刻再比較（不同精度的字串不得直接比大小）。遠端錯誤（非 0 結束碼）MUST 原樣回報並傳遞該結束碼，已經交付的本機信 MUST NOT 再送一次。兩來源都空時才顯示「沒有新信」提示。

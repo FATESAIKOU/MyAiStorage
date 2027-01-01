@@ -46,10 +46,9 @@ DEFAULT_DATATYPE = "message"
 #: ordinary `--ref` (name, locator), so every existing reader shows it by name; the name is
 #: the one spelling, and #1088 reads the same marker.
 ACK_NAME = "aicomm-ack"
-ACK_LOCATOR = "no-action"
 #: The `--ref` form `send --ack` appends (`build_attachments` and `angareion send` both split
-#: it at the first `=`).
-ACK_REF = f"{ACK_NAME}={ACK_LOCATOR}"
+#: it at the first `=`): the name, then the locator `no-action`.
+ACK_REF = f"{ACK_NAME}=no-action"
 
 #: The keys of one message, in `angareion.messages.message_to_dict`'s order.
 MESSAGE_KEYS = (

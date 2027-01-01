@@ -19,7 +19,7 @@ aicomm 的日常四個指令是 send、inbox、log、ready；另有補登用的 
 
 - **預設（不中斷）**：收件人在本機 sidecar 上是 `idle` 或 `running` 才戳；戳的 `interrupt` 是 false，不打斷對方現在的動作。對方何時讀到，由 sidecar 決定。`starting`、`waiting-quota`、`exited`，或不在本機，都不戳。
 - **`--interrupt`（立刻看）**：收件人是 `running` 時，戳的 `interrupt` 為 true，打斷對方現在的動作；收件人是 `idle` 時沒有差別。與 `--no-wake` 不能同時給（exit 1，訊息不送出）。
-- **`--no-wake`（只寫不戳）**：訊息照寫進 Angareion，不碰 sidecar；不急、但對方仍要看。對方仍要處理。
+- **`--no-wake`（只寫不戳）**：訊息照寫進 Angareion，不碰 sidecar；不急、但對方仍要處理。
 - **`--ack`（不需要處理，#1087）**：等於 `--no-wake` 加附件 `aicomm-ack`（`ref`＝`no-action`），本機直送與經 Angareion 都一樣。表示**對方不需要做任何事**，例如「收到」類的回覆。收件端看附件名 `aicomm-ack` 即可（文字與 `--json` 都看得到）。與 `--interrupt`、`--require-wake`、`--direct` 同時給是 exit 1（寫入與叫醒之前就拒絕）；可與 `--no-wake` 同給。**還沒完成的兩處**：PMO 收信端（`pmo tick`）還不認得這個標記，仍照一般信處理；App 這個標記沒在實機驗過，顯示與未讀行為未知。
 
 使用節制：隊員基本上不對 PM、PMO 用 `--interrupt`（見 `skills/aicomm/SKILL.md`）。

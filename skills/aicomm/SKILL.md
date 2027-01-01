@@ -60,8 +60,8 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 
 - **預設（不中斷）**：收件人在本機 sidecar 上是 `idle` 或 `running` 才戳，戳的 `interrupt` 是 false，不打斷對方現在的動作。不在本機時讀本機的 sidecar-link 埠清單，對清單上每一台（跳過本機自己的埠）直接查、直接戳，能戳的那幾台也照同一個條件。`starting`、`waiting-quota`、`exited`，或清單上查不到，都不戳。
 - **`--interrupt`（立刻看）**：收件人是 `running` 時打斷它現在的動作；收件人是 `idle` 時沒有差別。與 `--no-wake` 不能同時給。
-- **`--no-wake`（只寫不戳）**：訊息照寫，不戳任何人、不印 `wake:` 行；適用於不急、但仍要對方看的信。對方仍要處理。
-- **`--ack`（不需要處理）**：等於 `--no-wake` 加一個附件 `aicomm-ack`（`ref`＝`no-action`），本機直送與經 Angareion 兩條路都一樣。表示**對方不需要做任何事**（收到、確認、知道了）。收件端看附件名 `aicomm-ack` 就知道免處理（`inbox` 文字與 `--json` 都看得到）。與 `--interrupt`、`--require-wake`、`--direct` 同時給是 exit 1，寫入與叫醒之前就拒絕；可與 `--no-wake` 同給（結果相同）。**還沒完成的兩處**：PMO 收信端（`pmo tick`）還不認得這個標記，仍會照一般信處理；App 這個標記沒在實機驗過，顯示與未讀行為未知。本機直送的候選成立時仍會做一次選路用的 `GET /agents/<id>`，其他情況完全不碰 sidecar。
+- **`--no-wake`（只寫不戳）**：訊息照寫，不戳任何人、不印 `wake:` 行；適用於不急、但對方仍要處理的信。本機直送的候選成立時仍會做一次選路用的 `GET /agents/<id>`，其他情況完全不碰 sidecar。
+- **`--ack`（不需要處理）**：等於 `--no-wake` 加一個附件 `aicomm-ack`（`ref`＝`no-action`），本機直送與經 Angareion 兩條路都一樣。表示**對方不需要做任何事**（收到、確認、知道了）。收件端看附件名 `aicomm-ack` 就知道免處理（`inbox` 文字與 `--json` 都看得到）。與 `--interrupt`、`--require-wake`、`--direct` 同時給是 exit 1，寫入與叫醒之前就拒絕；可與 `--no-wake` 同給（結果相同）。**還沒完成的兩處**：PMO 收信端（`pmo tick`）還不認得這個標記，仍會照一般信處理；App 這個標記沒在實機驗過，顯示與未讀行為未知。
 
 用的時候照上面的三條軟規則節制（見下文「叫醒的節制」）。預設送法的問題是發信方不知道對方何時才讀到，由發信方判斷：太久沒回就再發一次 `--interrupt`（只用這一次，不是一直重送；訊息已送達後才升級，不是重送同一則）。隊員不為這件事對 PM、PMO 用 `--interrupt`，改在單上寫明等什麼。
 

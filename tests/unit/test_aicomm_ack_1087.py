@@ -17,7 +17,7 @@ import pytest
 
 from _aicomm_fakes import SENDER, make_ready, run_aicomm
 from _aicomm_fakes import aicomm_world as world  # noqa: F401  (the fixture)
-from aicomm import protocol
+from aicomm import protocol, spool
 
 TARGET = "demo-pm-t1"
 OTHER = "demo-arch-t1"
@@ -126,6 +126,29 @@ def test_c2_ack_with_no_wake_is_allowed(world, monkeypatch, capsys):
     assert r.code == 0
     assert world.sidecar.requests == []
     assert ACK_ARG in world.calls()[0]["argv"]
+
+
+# --- C-1 (F2): a local candidate that falls back to Angareion carries the marker once ----
+
+@pytest.mark.parametrize("fallback", ["bad-sidecar-address", "publish-failed", "to-and-mention"])
+def test_c1_a_local_fallback_to_angareion_carries_the_marker_exactly_once(world, monkeypatch, capsys, fallback):
+    agent(world, TARGET)
+    agent(world, OTHER)
+    make_ready(world.spool_root, TARGET)
+    if fallback == "bad-sidecar-address":
+        world.setenv("AICOMM_SIDECAR", "http://example.com:8471")  # not loopback: the hook is refused
+        to, extra = TARGET, ()
+    elif fallback == "publish-failed":
+        monkeypatch.setattr(spool, "publish", lambda *a, **k: spool.Publish(spool.PUBLISH_FAILED, ("disk full",)))
+        to, extra = TARGET, ()
+    else:
+        to, extra = TARGET, ("--mention", OTHER)
+    r = send(world, monkeypatch, capsys, "--ack", *extra, to=to)
+    assert r.code == 0, r.err
+    (call,) = world.calls()  # exactly one Angareion send
+    assert call["argv"].count(ACK_ARG) == 1
+    assert posts(world) == [] and world.sidecar.pokes() == []
+    assert local_files(world) == []  # nothing was published locally on the fallback paths
 
 
 # --- C-3: the marker is visible to every reader ------------------------------------------
