@@ -68,7 +68,7 @@ PMO 身分讀信**只有一個讀者**：`pmo tick`。`angareion read`／`aicomm
 
 - 沒有事件時 stdout 會印 `[idle]`（有未到期項目時是 `[idle] [next-due=‹時刻›]`）；資訊行 `[便簽]` 可以同時出現。**看到 `[idle]` 就結束這一輪，不要再做其他工具呼叫**；這一輪的成本就是一次模型推理，不要讓它膨脹。沒有 `[idle]` 就代表 stdout 有事件（見事件表），要看過再結束。
 - 結束碼：**0** 這一輪跑完（含部分失敗，失敗已印 `[warn]`）；**1** 用法錯；**2** 身分不符、設定讀不起來（stderr `[pmo] …`），或狀態檔壞（`SchemaError`：`pmo tick` 與 `pmo inbox handoff-close` 在 stdout 印 `[要本人處理]`，其他指令在 stderr 印 `[pmo] …`，只有 `pmo wake` 也在 stderr 但印 `[要本人處理] …`）——都是這一輪什麼都沒做、游標沒動；`tick.json` 的鎖等不到也是 2（其他步驟已做完，只有 `tick.json` 沒寫，下一輪再寫）。連不上 sidecar 時只有 `pmo open` 印 stderr `[要本人處理] sidecar 不可用：…`；`poke`／`status`／`close` 連不上是 stderr `[warn] …`，一樣 exit 2（`reply` 走 aicomm，不經 sidecar）。設定檔不存在或讀不起來同上是 2（`[pmo] 設定讀不起來：…`）。
-- **只有 stderr 的 `[warn]`** 不影響 `[idle]`：那是部分失敗，下一輪會再試，不要因為它重跑同一輪。**stdout 的事件行代表這輪不是 idle**，但資訊行 `[便簽]` 仍可與 `[idle]` 一起出現；連 `[secretary] [warn] …`、`[warn] 發送叫人 ack 失敗 …` 也一樣（`tick` 的 `_emit_idle` 只在這一輪 stdout 什麼事件都沒有時才印 `[idle]`）。
+- **只有 stderr 的 `[warn]`** 不影響 `[idle]`：那是部分失敗，下一輪會再試，不要因為它重跑同一輪。**stdout 的事件行代表這輪不是 idle**，連 `[secretary] [warn] …`、`[warn] 發送叫人 ack 失敗 …` 也一樣；只有資訊行 `[便簽]` 例外，可以和 `[idle]` 一起出現（`tick` 的 `_emit_idle` 只在這一輪 stdout 什麼事件都沒有時才印 `[idle]`）。
 
 ### 事件表：看到什麼、做什麼
 

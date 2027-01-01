@@ -60,5 +60,3 @@ def step_notes(run: TickRun) -> None:
     def save(state: tickstate.TickState) -> tickstate.TickState:
         return replace(state, extra={**state.extra, "notes_check": {"issue": issue, "checked_at": iso_utc(run.now)}})
     run.writes.append(save)
-
-

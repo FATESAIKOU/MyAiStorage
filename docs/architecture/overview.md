@@ -151,7 +151,7 @@ agents/agy_restore   → store, agents.agy_store, agents.agy_summaries, agents.a
 | `teammsg.py` | 135 | `[msg]` 事件與「收到 ‹工單›」的 ack 比對 |
 | `handoff.py` | 171 | 群請求的交接記錄與 `[group-sweep-due]`（`handoff-close` 刪除） |
 | `due.py` | 107 | 純函式：tick 與 `wake show` 共用的「最早到期」（含看門狗），以及「應該在跑」與看門狗時刻 |
-| `notes.py` | 64 | tick 的唯讀便簽檢查與摘要 |
+| `notes.py` | 62 | tick 的唯讀便簽檢查與摘要 |
 | `tick.py` | 704 | `pmo tick` 的一輪：收信、agents 比對、看門狗、worker poll、交接、叫醒 job 健康、`tick.json` 寫入 |
 | `wake.py` | 563 | `wake set`／`off`／`show`（sidecar 上恰好一個自己的 poke job）與 tick 的 job 健康／孤兒檢查 |
 | `ledger.py` | 252 | 收件帳本的 schema、原子寫入與鎖 |

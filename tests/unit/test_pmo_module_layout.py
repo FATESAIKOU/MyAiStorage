@@ -99,7 +99,8 @@ def test_timeutil_owns_the_timestamp_shape():
 def test_notes_imports_tick_only_for_type_checking():
     tree = ast.parse((PKG_DIR / 'notes.py').read_text(encoding='utf-8'))
     tick_imports = [node for node in ast.walk(tree)
-                    if isinstance(node, ast.ImportFrom) and node.module == 'tick']
+                    if isinstance(node, ast.ImportFrom)
+                    and (node.module == 'tick' or any(alias.name == 'tick' for alias in node.names))]
     guards = [node for node in tree.body if isinstance(node, ast.If)
               and isinstance(node.test, ast.Name) and node.test.id == 'TYPE_CHECKING']
     assert len(tick_imports) == 1
