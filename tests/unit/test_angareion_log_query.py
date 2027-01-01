@@ -83,7 +83,7 @@ def caprun(env, argv):
 def test_default_all_channels(two_env, capsys):
     seed(two_env, "general", 10, "01AAAA00000000000000000000", 1, "2026-10-10T12:00:05Z", content="g")
     seed(two_env, "other", 7, "01BBBB00000000000000000000", 2, "2026-10-10T12:00:01Z", content="o")
-    rc, out = caprun(two_env, ["log", "--json"])
+    rc, out = caprun(two_env, ["log", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["id"] for m in data] == ["01BBBB00000000000000000000", "01AAAA00000000000000000000"]
@@ -92,7 +92,7 @@ def test_default_all_channels(two_env, capsys):
 def test_filter_intersection(two_env, capsys):
     seed(two_env, "general", 10, "01AAAA00000000000000000000", 1, "2026-10-10T12:00:05Z", content="blocker", to=IDENTITY)
     seed(two_env, "general", 10, "01CCCC00000000000000000000", 2, "2026-10-10T12:00:06Z", content="other", to="someone-pm-m1")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--from", PM, "--grep", "blocker", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--from", PM, "--grep", "blocker", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["id"] for m in data] == ["01AAAA00000000000000000000"]
@@ -103,7 +103,7 @@ def test_mentioned_with_channel(two_env, capsys):
     # mention me via to=IDENTITY? Instead seed with mentions
     msg = Message(from_=PM, to="someone-pm-m1", channel="general", content="hey", id="01BBBB00000000000000000000", at="2026-10-10T12:00:06Z", mentions=[IDENTITY])
     two_env["backend"].deliver(entity(channel="general", issue=10), msg, comment_id=2, created_at="2026-10-10T12:00:06Z")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--mentioned", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--mentioned", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     # broadcast excluded, mentioned included
@@ -124,7 +124,7 @@ def test_grep_literal_case_insensitive_content_only(two_env, capsys):
     # from name contains Blocker but content not
     msg = Message(from_="other-proj-pm-m1", to=IDENTITY, channel="general", content="nothing", id="01BBBB00000000000000000000", at="2026-10-10T12:00:06Z")
     two_env["backend"].deliver(entity(channel="general", issue=10), msg, comment_id=2, created_at="2026-10-10T12:00:06Z")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--grep", "blocker", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--grep", "blocker", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["id"] for m in data] == ["01AAAA00000000000000000000"]
@@ -135,7 +135,7 @@ def test_around_window(two_env, capsys):
         seed(two_env, "general", 10, f"01M{i:02d}000000000000000000000", i, f"2026-10-10T12:00:{i:02d}Z", content=f"m{i}")
     # anchor m10 -> id 01M10...
     anchor = "01M10000000000000000000000"
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", anchor, "--before", "3", "--after", "4", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", anchor, "--before", "3", "--after", "4", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"] for m in data] == [f"m{i}" for i in range(7, 15)]
@@ -145,7 +145,7 @@ def test_around_single(two_env, capsys):
     for i in range(1, 6):
         seed(two_env, "general", 10, f"01M{i:02d}000000000000000000000", i, f"2026-10-10T12:00:{i:02d}Z", content=f"m{i}")
     anchor = "01M03000000000000000000000"
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", anchor, "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", anchor, "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"] for m in data] == ["m3"]
@@ -160,7 +160,7 @@ def test_anchor_filtered_out_exit0(two_env, capsys):
     seed(two_env, "general", 10, "01M02000000000000000000000", 2, "2026-10-10T12:00:02Z", content="other")
     seed(two_env, "general", 10, "01M03000000000000000000000", 3, "2026-10-10T12:00:03Z", content="m3")
     anchor = "01M02000000000000000000000"
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--grep", "m", "--around", anchor, "--before", "1", "--after", "1", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--grep", "m", "--around", anchor, "--before", "1", "--after", "1", "--json", "--all"])
     # anchor content "other" filtered out; m1/m3? m1 content m1 contains m, m3 contains m
     assert rc == 0
     data = json.loads(out)
@@ -169,7 +169,7 @@ def test_anchor_filtered_out_exit0(two_env, capsys):
 
 def test_anchor_not_in_selected_exit1(two_env, capsys):
     seed(two_env, "general", 10, "01M01000000000000000000000", 1, "2026-10-10T12:00:01Z", content="m1")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", "01ZZZZ00000000000000000000", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", "01ZZZZ00000000000000000000", "--json", "--all"])
     assert rc == 1
     assert out.strip() == ""
 
@@ -180,7 +180,7 @@ def test_thread_closure(two_env, capsys):
     seed(two_env, "general", 10, "01M05000000000000000000000", 5, "2026-10-10T12:00:05Z", content="m5", in_reply_to="01M03000000000000000000000")
     seed(two_env, "general", 10, "01M08000000000000000000000", 8, "2026-10-10T12:00:08Z", content="m8", in_reply_to="01M03000000000000000000000")
     seed(two_env, "general", 10, "01M09000000000000000000000", 9, "2026-10-10T12:00:09Z", content="m9", in_reply_to="01M05000000000000000000000")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--thread", "01M05000000000000000000000", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--thread", "01M05000000000000000000000", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"] for m in data] == ["m3", "m5", "m8", "m9"]
@@ -188,7 +188,7 @@ def test_thread_closure(two_env, capsys):
 
 def test_thread_anchor_as_root(two_env, capsys):
     seed(two_env, "general", 10, "01M05000000000000000000000", 5, "2026-10-10T12:00:05Z", content="m5", in_reply_to="01ZZZZ00000000000000000000")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--thread", "01M05000000000000000000000", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--thread", "01M05000000000000000000000", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"] for m in data] == ["m5"]
@@ -198,7 +198,7 @@ def test_thread_root_in_other_channel(two_env, capsys):
     # m5 in general replies to m1 in other (different channel) -> treated as root
     seed(two_env, "other", 7, "01M01000000000000000000000", 1, "2026-10-10T12:00:01Z", content="other-m1")
     seed(two_env, "general", 10, "01M05000000000000000000000", 5, "2026-10-10T12:00:05Z", content="m5", in_reply_to="01M01000000000000000000000")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--thread", "01M05000000000000000000000", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--thread", "01M05000000000000000000000", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"] for m in data] == ["m5"]
@@ -207,7 +207,7 @@ def test_thread_root_in_other_channel(two_env, capsys):
 def test_limit_tail(two_env, capsys):
     for i in range(1, 31):
         seed(two_env, "general", 10, f"01M{i:02d}000000000000000000000", i, f"2026-10-10T12:00:{i:02d}Z", content=f"m{i}")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--limit", "5", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--limit", "5", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"] for m in data] == [f"m{i}" for i in range(26, 31)]
@@ -218,7 +218,7 @@ def test_limit_cross_channel_global_latest(two_env, capsys):
     for i in range(1, 4):
         seed(two_env, "general", 10, f"01G{i:02d}00000000000000000000", i, f"2026-10-10T11:00:{i:02d}Z", content=f"g{i}")
     seed(two_env, "other", 7, "01OLATEST00000000000000000", 10, "2026-10-10T12:00:00Z", content="latest")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--channel", "other", "--limit", "1", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--channel", "other", "--limit", "1", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"] for m in data] == ["latest"]
@@ -228,7 +228,7 @@ def test_around_limit_truncates_anchor(two_env, capsys):
     for i in range(1, 8):
         seed(two_env, "general", 10, f"01M{i:02d}000000000000000000000", i, f"2026-10-10T12:00:{i:02d}Z", content=f"m{i}")
     anchor = "01M04000000000000000000000"
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", anchor, "--before", "3", "--after", "2", "--limit", "2", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", anchor, "--before", "3", "--after", "2", "--limit", "2", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     # window m1..m6 filtered all, limit 2 -> last 2
@@ -237,12 +237,12 @@ def test_around_limit_truncates_anchor(two_env, capsys):
 
 def test_json_multiline(two_env, capsys):
     seed(two_env, "general", 10, "01AAAA00000000000000000000", 1, "2026-10-10T12:00:05Z", content="line1\nline2\nline3")
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert data[0]["content"] == "line1\nline2\nline3"
     # text mode
-    rc2, out2 = caprun(two_env, ["log", "--channel", "general"])
+    rc2, out2 = caprun(two_env, ["log", "--channel", "general", "--all"])
     assert "line1" in out2 and "line2" in out2 and "line3" in out2
 
 
@@ -254,7 +254,7 @@ def test_nonmessage_not_counted_in_around(two_env, capsys):
     two_env["backend"]._comments.append(FakeComment(id=99, created_at="2026-10-10T12:00:99Z", message=None))
     # anchor m3, before 1 after 1 -> m2,m3,m4 (non-message not counted)
     anchor = "01M03000000000000000000000"
-    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", anchor, "--before", "1", "--after", "1", "--json"])
+    rc, out = caprun(two_env, ["log", "--channel", "general", "--around", anchor, "--before", "1", "--after", "1", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"] for m in data] == ["m2", "m3", "m4"]
@@ -284,9 +284,9 @@ def test_cursor_guard_sha256_empty_and_nonempty(two_env, capsys, monkeypatch):
 
     # run a variety of log commands
     seed(two_env, "general", 10, "01AAAA00000000000000000000", 1, "2026-10-10T12:00:05Z", content="g")
-    for argv in (["log", "--channel", "general", "--json"],
-                 ["log", "--channel", "general", "--around", "01AAAA00000000000000000000", "--before", "1", "--after", "1", "--json"],
-                 ["log", "--channel", "general", "--limit", "1", "--json"]):
+    for argv in (["log", "--channel", "general", "--json", "--all"],
+                 ["log", "--channel", "general", "--around", "01AAAA00000000000000000000", "--before", "1", "--after", "1", "--json", "--all"],
+                 ["log", "--channel", "general", "--limit", "1", "--json", "--all"]):
         rc, _ = caprun(two_env, argv)
         assert rc == 0
 
@@ -296,8 +296,8 @@ def test_cursor_guard_sha256_empty_and_nonempty(two_env, capsys, monkeypatch):
     # non-empty cursor case: create cursor file manually
     cursor_file.write_text(json.dumps({"channel:general": {"position": "1", "at": "2026-10-10T12:00:05Z", "seen": ["1"]}}))
     before_hash = hashlib.sha256(cursor_file.read_bytes()).hexdigest()
-    for argv in (["log", "--channel", "general", "--json"],
-                 ["log", "--channel", "general", "--grep", "g", "--json"]):
+    for argv in (["log", "--channel", "general", "--json", "--all"],
+                 ["log", "--channel", "general", "--grep", "g", "--json", "--all"]):
         rc, _ = caprun(two_env, argv)
         assert rc == 0
     after_hash = hashlib.sha256(cursor_file.read_bytes()).hexdigest()

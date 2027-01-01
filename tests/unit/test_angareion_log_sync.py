@@ -101,11 +101,11 @@ def test_enumerate_returns_tuple_with_parsed_none_for_nonmessage(cli_env):
 
 def test_incremental_since_last_minus_60(cli_env, capsys):
     _seed(cli_env, "01AAAA00000000000000000000", 1, "2026-10-10T12:00:05Z")
-    assert run(cli_env, ["log", "--channel", "general", "--json"]) == 0
+    assert run(cli_env, ["log", "--channel", "general", "--json", "--all"]) == 0
     capsys.readouterr()
     # second seed later
     _seed(cli_env, "01BBBB00000000000000000000", 2, "2026-10-10T12:05:00Z")
-    assert run(cli_env, ["log", "--channel", "general", "--json"]) == 0
+    assert run(cli_env, ["log", "--channel", "general", "--json", "--all"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert [m["id"] for m in data] == ["01AAAA00000000000000000000", "01BBBB00000000000000000000"]
 
@@ -119,13 +119,13 @@ def test_idempotent_upsert_and_integer_compare(cli_env):
     import subprocess
     # use main
     from angareion.cli import main as _main
-    _main(["log", "--channel", "general", "--json"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
+    _main(["log", "--channel", "general", "--json", "--all"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
     # edit content of comment 9 (same position) by re-delivering? FakeBackend stores message ref; mutate
     for c in cli_env["backend"]._comments:
         if c.id == 9:
             c.message.content = "nine-edited"
     # force incremental: run log again
-    _main(["log", "--channel", "general", "--json"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
+    _main(["log", "--channel", "general", "--json", "--all"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
     data_cache = cache.load("general", {"repo": "owner/repo", "issue": 10})
     msgs = data_cache["messages"]
     # content updated
@@ -135,7 +135,7 @@ def test_idempotent_upsert_and_integer_compare(cli_env):
     assert data_cache["last_comment_id"] == "10"
     # never-seen old position included: add comment id 8 later
     _seed(cli_env, "01CCCC00000000000000000000", 8, "2026-10-10T12:00:07Z", content="eight-late")
-    _main(["log", "--channel", "general", "--json"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
+    _main(["log", "--channel", "general", "--json", "--all"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
     data_cache = cache.load("general", {"repo": "owner/repo", "issue": 10})
     ids = [int(m["comment_id"]) for m in data_cache["messages"]]
     assert 8 in ids
@@ -145,13 +145,13 @@ def test_idempotent_upsert_and_integer_compare(cli_env):
 def test_304_does_not_change_cache(cli_env, monkeypatch):
     _seed(cli_env, "01AAAA00000000000000000000", 1, "2026-10-10T12:00:05Z")
     from angareion.cli import main as _main
-    _main(["log", "--channel", "general", "--json"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
+    _main(["log", "--channel", "general", "--json", "--all"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
     f = log_cache_path(cli_env["state_dir"], IDENTITY, "general")
     before = f.read_text()
     # monkeypatch enumerate_conditional to 304
     orig = cli_env["backend"].enumerate_conditional
     cli_env["backend"].enumerate_conditional = lambda *a, **k: ([], {"url": "x", "etag": "y"}, True)
-    _main(["log", "--channel", "general", "--json"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
+    _main(["log", "--channel", "general", "--json", "--all"], backend=cli_env["backend"], store=cli_env["store"], registry=cli_env["registry"])
     after = f.read_text()
     assert before == after
     cli_env["backend"].enumerate_conditional = orig
@@ -166,7 +166,7 @@ def test_sync_failure_exits_2_empty_stdout(cli_env, monkeypatch):
     buf = io.StringIO()
     real = sys.stdout
     sys.stdout = buf
-    rc = run(cli_env, ["log", "--channel", "general", "--json"])
+    rc = run(cli_env, ["log", "--channel", "general", "--json", "--all"])
     sys.stdout = real
     assert rc == 2
     assert buf.getvalue().strip() == ""
@@ -180,7 +180,7 @@ def test_sync_error_message_never_shows_the_token(cli_env, capsys):
         raise BackendError("HTTP 403 for " + TOKEN)
 
     cli_env["backend"].enumerate_conditional = leaky
-    rc = run(cli_env, ["log", "--channel", "general", "--json"])
+    rc = run(cli_env, ["log", "--channel", "general", "--json", "--all"])
     captured = capsys.readouterr()
     assert rc == 2
     assert captured.out.strip() == ""
@@ -196,7 +196,7 @@ def test_ensure_fresh_failure_exits_2(cli_env, monkeypatch, capsys):
         raise ChannelConfigError("could not pull the channel configuration")
 
     monkeypatch.setattr(cli_env["store"], "ensure_fresh", boom)
-    rc = run(cli_env, ["log", "--channel", "general", "--json"])
+    rc = run(cli_env, ["log", "--channel", "general", "--json", "--all"])
     captured = capsys.readouterr()
     assert rc == 2
     assert captured.out == ""

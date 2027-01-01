@@ -23,7 +23,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 #: The spool file-format version this module writes and accepts (design §2).
 SPOOL_VERSION = 1
@@ -87,6 +87,19 @@ def new_ulid(now_ms: int | None = None) -> str:
 def now_iso() -> str:
     """`datetime.now(timezone.utc).isoformat()` - byte for byte `angareion`'s `now_iso()`."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def ulid_time(value: object) -> datetime | None:
+    """The time a ULID's first 10 characters encode (the sender's clock), or None (#1090)."""
+    if not is_ulid(value):
+        return None
+    ms = 0
+    for ch in value[:10]:
+        ms = ms * 32 + _CROCKFORD.index(ch)
+    try:
+        return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=ms)
+    except OverflowError:
+        return None
 
 
 def is_ulid(value: object) -> bool:

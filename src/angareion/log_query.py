@@ -7,12 +7,43 @@ then calls ``select`` to turn the cached messages into the final list.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 from angareion.backend import parse_backend_time
-from angareion.messages import received_at_key
+from angareion.messages import received_at_key, ulid_time
+
+# How far back a `log` without `--all` reads (#1090): the same 72 hours as a
+# first read. An anchor needs its own hour in front of it (see `lower_bound`).
+LOG_DEFAULT_WINDOW = timedelta(hours=72)
+ANCHOR_LEAD = timedelta(hours=1)
 
 
 class AnchorNotFoundError(Exception):
     """Raised when the anchor message id cannot be found in the selected channels."""
+
+
+def lower_bound(*, now: datetime, all_messages: bool, since=None, until=None, anchor=None):
+    """Where a `log` read starts, and whether the caller must say so (#1090).
+
+    Returns ``(lower, notice)``: ``lower`` is a UTC datetime, or None for
+    ``--all`` (no lower bound); ``notice`` is True when the start was chosen by
+    default, so stderr must say where reading begins. ``anchor`` is the
+    `--around`/`--thread` ULID; its time (the sender's clock) sets the start,
+    and an explicit ``since`` may reach further back, but never leaves the
+    anchor without an hour of lead. The ULID time is only used for the range.
+    """
+    if all_messages:
+        return None, False
+    if anchor is not None:
+        moment = ulid_time(anchor) or now
+        if since is not None:
+            return min(parse_backend_time(since), moment - ANCHOR_LEAD), True
+        return moment - LOG_DEFAULT_WINDOW, True
+    if since is not None:
+        return parse_backend_time(since), False
+    if until is not None:
+        return parse_backend_time(until) - LOG_DEFAULT_WINDOW, True
+    return now - LOG_DEFAULT_WINDOW, True
 
 
 def select(

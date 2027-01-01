@@ -87,7 +87,7 @@ def since_url():
 def test_fresh_identity_single_page_with_etag(gh_env, capsys):
     transport = gh_env["transport"]
     transport.serve(COMMENTS, [_comment(1)], etag='"e1"')
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     out = capsys.readouterr().out
     assert "hi" in out
@@ -97,12 +97,12 @@ def test_clean_incremental_records_etag(gh_env, capsys):
     transport = gh_env["transport"]
     su = since_url()
     transport.serve(COMMENTS, [_comment(1)], etag=None)
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     capsys.readouterr()
 
     transport.serve(su, [_comment(1)], etag='"e1"')
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     capsys.readouterr()
     assert transport.statuses[-1] == 200
@@ -114,17 +114,17 @@ def test_second_sends_if_none_match_304(gh_env, capsys):
     transport = gh_env["transport"]
     su = since_url()
     transport.serve(COMMENTS, [_comment(1)], etag=None)
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     capsys.readouterr()
 
     transport.serve(su, [_comment(1)], etag='"e1"')
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     capsys.readouterr()
 
     transport.serve(su, [_comment(1)], etag='"e1"')
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     captured = capsys.readouterr()
     assert transport.requests[-1]["headers"].get("If-None-Match") == '"e1"'
@@ -136,12 +136,12 @@ def test_new_message_not_recorded(gh_env, capsys):
     transport = gh_env["transport"]
     su = since_url()
     transport.serve(COMMENTS, [_comment(1)], etag=None)
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     capsys.readouterr()
 
     transport.serve(su, [_comment(1), _comment(2, created_at="2026-10-10T12:10:00Z")], etag='"e2"')
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     capsys.readouterr()
     data = LogCache(gh_env["state_dir"], IDENTITY).load("general", {"repo": "owner/repo", "issue": 10})
@@ -152,7 +152,7 @@ def test_full_page_not_recorded(gh_env, capsys):
     transport = gh_env["transport"]
     comments = [_comment(i) for i in range(1, 101)]
     transport.serve(COMMENTS, comments, etag='"e3"')
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     capsys.readouterr()
     data = LogCache(gh_env["state_dir"], IDENTITY).load("general", {"repo": "owner/repo", "issue": 10})
@@ -164,7 +164,7 @@ def test_next_page_not_recorded(gh_env, capsys):
     page2 = COMMENTS + "&page=2"
     transport.serve(COMMENTS, [_comment(1)], etag='"e4"', link=f'<{page2}>; rel="next"')
     transport.serve(page2, [_comment(2)], etag='"e5"')
-    rc = run(gh_env, ["log", "--channel", "general"], capsys)
+    rc = run(gh_env, ["log", "--channel", "general", "--all"], capsys)
     assert rc == 0
     capsys.readouterr()
     data = LogCache(gh_env["state_dir"], IDENTITY).load("general", {"repo": "owner/repo", "issue": 10})

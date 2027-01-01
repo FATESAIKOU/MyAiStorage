@@ -126,7 +126,7 @@ TBD - created by archiving change angareion-v0. Update Purpose after archive.
 ### Requirement: 換過頁的頻道（#542）
 一個 channel 名可以對應一串頁（後端實體）：現頁，以及換頁前的退役頁（含競態多開的旁頁；格式與換頁的動作見 `angareion/channel-config`）。`read`、`wait`、`log` 與 `decision list` MUST 把一個頻道的頁當成同一個頻道讀：游標的 key 不因換頁改變，介面（參數、stdout、stderr、錯誤訊息）MUST NOT 出現頁、repo 或 issue 的概念（略過警告與 `channel status` 除外）。
 
-- **讀哪些頁**：`read`／`wait` MUST 讀現頁，以及「游標的後端時刻早於該頁的退役時刻＋48 小時」的退役頁（退役時刻＝讓它退役的那則註冊簿留言的後端時刻）；`--since` 以給的時刻判斷。新游標（新身分、游標刪掉：沒有後端時刻）MUST 只讀現頁，與「退役時刻＋48 小時」晚於最近一次換頁時刻的退役頁；更早退役的頁 MUST NOT 讀（要看用 `log` 或 `--since`）。`log` 與 `decision list` MUST 讀所有的頁，不看 48 小時。
+- **讀哪些頁**：`read`／`wait` MUST 讀現頁，以及「游標的後端時刻早於該頁的退役時刻＋48 小時」的退役頁（退役時刻＝讓它退役的那則註冊簿留言的後端時刻）；`--since` 以給的時刻判斷。新游標（新身分、游標刪掉：沒有後端時刻）MUST 只讀現頁，與「退役時刻＋48 小時」晚於最近一次換頁時刻的退役頁；更早退役的頁 MUST NOT 讀（要看用 `log` 或 `--since`）。`log --all` 與 `decision list` MUST 讀所有的頁，不看 48 小時；不帶 `--all` 的 `log` 依它的下界（見「唯讀查詢 log」）：下界 L 已在退役時刻＋48 小時之後的退役頁 MUST NOT 讀（不發請求，該頁的同步狀態保留）。
 - **每一頁各自接續**：每一頁 MUST 以游標記下的那一頁的位置為起點，照單頁的規則判斷新不新；游標沒讀過的頁 MUST 從頭讀（MUST NOT 因為游標已越過那些留言的位置而略過）。各頁的結果依後端到達順序合併；同一則留言 MUST NOT 送兩次。`--since` 照舊 MUST NOT 改動游標。
 - **退役頁讀不到**：讀退役頁時後端回 404、410 或不是 rate limit 的 403，MUST 略過那一頁、其他頁照讀，exit 與 stdout 不因此改變；`read`、`log`、`decision list` MUST 在 stderr 印恰好一行 `Warning: an older page of channel '<C>' could not be read (HTTP <碼>); skipped`（不含編號），`wait` MUST NOT 印；那一頁在游標裡的位置 MUST NOT 前進：（仍在寬限期內時）恢復之後從原處接續，MUST NOT 重送、MUST NOT 漏。現頁的任何錯誤，以及 rate limit、網路錯誤、5xx，照舊 exit 2。
 - **相容**：游標檔多存每一頁的位置，舊版讀得到原有的三欄；舊版寫回游標檔時會丟掉每一頁的位置，之後新版以頻道的位置當每一頁的起點（因此同一個身分 MUST NOT 混用新舊兩版，見手動換頁的盤點）。channels.json 沒有退役頁的頻道，讀取的請求與結果和換頁功能之前相同。
@@ -367,7 +367,7 @@ Angareion 對外 MUST 只有七個介面家族：建 channel、刪 channel、送
 
 #### Scenario: log 是第六個介面
 - **WHEN** `angareion --help` 印出的子指令清單、`angareion channel --help` 印出的子子指令清單，與 `angareion log --help` 印出的旗標清單（低-14：三份清單都由 WHEN 的輸出觀察）
-- **THEN** 頂層子指令恰好是 `channel`、`send`、`wait`、`read`、`log`、`decision`（由 `angareion --help` 斷言）；`decision` 下的 action 恰好是 `ask`、`update`、`withdraw`、`submit`、`list`、`snapshot`（由 `angareion decision --help` 斷言）；`channel` 下的子子指令恰好是 `create`、`delete`、`status`（由 `angareion channel --help` 斷言）；`log` 的旗標是查詢類（`--channel`、`--from`、`--to`、`--mentioned`、`--since`、`--until`、`--grep`、`--around`、`--thread`、`--before`、`--after`、`--limit`、`--json`），沒有 `--body` 等寫入旗標（log 不寫信；`--to` 在 log 是收件人的「過濾」條件，不是 `send` 的寫入）
+- **THEN** 頂層子指令恰好是 `channel`、`send`、`wait`、`read`、`log`、`decision`（由 `angareion --help` 斷言）；`decision` 下的 action 恰好是 `ask`、`update`、`withdraw`、`submit`、`list`、`snapshot`（由 `angareion decision --help` 斷言）；`channel` 下的子子指令恰好是 `create`、`delete`、`status`（由 `angareion channel --help` 斷言）；`log` 的旗標是查詢類（`--channel`、`--from`、`--to`、`--mentioned`、`--since`、`--until`、`--all`、`--grep`、`--around`、`--thread`、`--before`、`--after`、`--limit`、`--json`），沒有 `--body` 等寫入旗標（log 不寫信；`--to` 在 log 是收件人的「過濾」條件，不是 `send` 的寫入）
 
 #### Scenario: log 的介面不出現後端概念
 - **WHEN** 檢查 `angareion log` 的參數清單、stdout、stderr 與說明（`--help`）
@@ -409,6 +409,7 @@ Angareion 對外 MUST 只有七個介面家族：建 channel、刪 channel、送
 - `--thread <訊息 id>`：沿 `in_reply_to` 取整串（錨點往上到根，根＋全部子孫，按到達順序）；與 `--around` 互斥（同給 exit 1）；錨點自己的 `in_reply_to` 指不到訊息時，錨點視為根。**已知限制（唯一規則）：串只在錨點所在 channel 內組裝**——`in_reply_to` 指到別的 channel 的訊息時，鏈在跨 channel 前停下，該訊息視為根；跨 channel 的串不追。
 - `--limit N`：過濾完之後**依輸出順序排序、取排序結果的最後 N 則**（「最新」由排序鍵定義：單 channel 以到達位置；跨 channel 以 `(received_at, channel, id)`——是全域最新的 N 則，**不是每個 channel 各取 N 則**），仍由舊到新印；N ≥ 0，0 是合法的空結果；負數 exit 1。**預設不限**。與錨點旗標同用時照「先錨點後過濾再排序再截」的順序截——錨點沒有保留地位（被過濾或被截掉就不在輸出裡）。
 - `--json`：與 `read --json` 同欄位（`message_to_dict`＋`received_at`）；空結果印 `[]`。
+- **查詢範圍（#1090）**：`--all` 讀整個頻道（很貴，只在需要全部時用），MUST NOT 與 `--since` 同給（exit 1）。沒給 `--all` 時有一個下界 L：`--around`／`--thread` 為錨點 ULID 的時間（寄件端時鐘，只用來定範圍；解不出當現在）減 72 小時，同給 `--since S` 則為 min(S, 錨點−1 小時)；只給 `--since S` 為 S；只給 `--until U` 為 U 減 72 小時；都沒給為現在減 72 小時。本機也以 L 過濾（收到時刻早於 L 的不列）。有 L 是預設選的（沒給 `--since`，或錨點查詢）時，stderr MUST 印一行 `Notice: only messages since <L> were searched; older: --since <time> or --all`；`--all` 與只給 `--since` 時不印。錨點在範圍內找不到時：有 L 的 MUST 印 `message '<id>' not found since <L> (older messages were not searched; try --all)`，exit 1；`--all` 時照舊 `not found`。`--limit` 是範圍內最後 N 則，可能少於 N。
 
 套用順序 MUST 固定：**錨點候選集（`--around` 視窗／`--thread` 串；錨點所在的 channel MUST 在本查詢的選取集合（`--channel` 聯集或全部）內，選取集合內同步後沒有那個訊息 id → exit 1；錨點不符合其他過濾條件（`--from`／`--to`／`--mentioned`／`--since`／`--until`／`--grep`）MUST NOT 被當成錯誤——照常定位，錨點本身被過濾則不出現在輸出，結果照常）→ 過濾交集 → 排序（單 channel 以到達位置；跨 channel 以 `(received_at, channel, id)`）→ `--limit` 取排序後的最後 N 則 → 依同序印出**。輸出 MUST 固定由舊到新（同一排序鍵；單 channel 以到達位置；跨 channel 以 `(received_at, channel, id)`），內文 MUST 完整印出不截斷（多行逐行完整、`--json` 的 `content` 完整保留）。錨點旗標與 `--since`／`--until`／`--grep` 等過濾旗標 CAN 同時使用（先錨點、後過濾）。非 angareion 訊息格式的留言 MUST NOT 出現在結果裡，MUST NOT 計入 `--around` 的視窗計數。
 
@@ -419,6 +420,12 @@ Angareion 對外 MUST 只有七個介面家族：建 channel、刪 channel、送
 #### Scenario: 預設查全部 channel 的全部訊息
 - **WHEN** 兩個 channel 各有「寄給別人」的訊息與廣播，B 執行無旗標的 `angareion log`
 - **THEN** 兩個 channel 的所有訊息都回傳（含寄給別人的），由舊到新；exit 0；stderr 沒有警告
+
+#### Scenario: log 不帶範圍只看最近 72 小時（#1090）
+- **WHEN** 頻道有 90 天前的訊息與昨天的訊息，B 執行 `angareion log --channel X`（沒有 `--since`、`--until`、`--all`、錨點）
+- **THEN** 結果只含 72 小時內的訊息；stderr 印一行 `Notice: only messages since <現在減 72 小時> were searched; older: --since <time> or --all`；stdout 格式不變
+- **WHEN** 同一個頻道執行 `angareion log --channel X --all`
+- **THEN** 結果含 90 天前的訊息，stderr 沒有 Notice；`--all` 與 `--since` 同給 exit 1
 
 #### Scenario: log --channel 不印 read 的警告
 - **WHEN** B 執行 `angareion log --channel general`
@@ -497,7 +504,7 @@ Angareion 對外 MUST 只有七個介面家族：建 channel、刪 channel、送
 ### Requirement: log 的本機快取
 `log` 的查詢 MUST 以本機快取服務：對查詢涉及的每個 channel 先做**增量同步**，同步成功（304 的條件式請求也算成功）之後才在本機過濾回答。
 
-- 同步對頻道的**每一頁**（現頁與所有退役頁）各用後端的「列舉」動作（見「後端可以替換」），帶 `since = 該頁上一次同步到的後端時刻 − 60 秒`（與游標同源的 margin；該頁沒同步過時不帶 `since`）；ETag 也是每頁一份；合併 MUST 是冪等的 upsert：到達位置比已記錄的新、**或從未出現過**（接住亂序晚到的較小位置）就進鏡射，同位置內容不同（後端被編輯）就覆蓋；已記錄的最大位置與時刻 MUST NOT 後退。
+- 同步對頻道的**每一頁**（現頁與所有退役頁）各用後端的「列舉」動作（見「後端可以替換」）；每一頁記 `covered_since`（該頁的列舉已涵蓋到的最早時刻，null＝全部；版本 4 起寫入，版本 3 的檔讀成 null 並寫回 4）。頁已涵蓋查詢下界 L（`covered_since` 是 null，或 L ≥ 它）時只做增量：`since = max(上一次同步到的後端時刻, covered_since) − 60 秒`，帶 ETag。否則（沒同步過、L 更早、或 `--all`）以 `since = L − 60 秒` 重列、不帶 ETag，`covered_since` 記 L（`--all` 記 null）；`covered_since` 只由請求決定，MUST NOT 由鏡射內容推出。鏡射保留它讀過的一切，查詢結果只取收到時刻不早於 L 的。每同步完一頁就寫檔（之後某頁失敗，已完成的頁保留）；ETag 也是每頁一份；合併 MUST 是冪等的 upsert：到達位置比已記錄的新、**或從未出現過**（接住亂序晚到的較小位置）就進鏡射，同位置內容不同（後端被編輯）就覆蓋；已記錄的最大位置與時刻 MUST NOT 後退。
 - 回應含新訊息時 MUST NOT 記錄 ETag（不得成為下次「沒有新訊息」的驗證器）；回應完整掃過且乾淨、單頁未滿才記錄（沿用 `wait` 的條件式查詢規則）；下次同步同一視窗 MUST 送 `If-None-Match`，304 MUST 視為「沒有增量」且不計後端額度。
 - 任一涉入 channel 的同步失敗（HTTP 錯、逾時）MUST 以 exit 2 結束且 MUST NOT 輸出任何查詢結果——不用「部分同步＋舊鏡射」當完整答案。例外：退役頁回 404、410 或不是 rate limit 的 403 時，那一頁略過並在 stderr 警告一行（見『換過頁的頻道』），那一頁的同步狀態保留，其他頁照常，查詢照常回答。
 - 快取 MUST 每身分一份（檔名跟身分的 slug，同游標檔的分位），放在 state 目錄；channel 的檔名 MUST 以 channel 名的**可逆轉義**成檔（屬 `[a-z0-9_-]` 的字元原樣，**大寫 ASCII 字母與其餘字元一律以 `%XX` 編碼其 UTF-8 位元組**——大寫也轉義是低-16 定案：大小寫不敏感的檔案系統上，只差大小寫的兩個 channel 名 MUST NOT 落到同一個檔，`A` 與 `a` MUST 各有自己的快取檔；轉義 MUST 無條件可逆且單射），MUST NOT 依賴 channel 名的字元限制成立——組態檔裡出不合法的名字（`a/b`、`../x` 這類）時 MUST 仍不出快取目錄（轉義後不成路徑分隔；design D3.2 的 `channel_slug`），檔內記原始 channel 名並在載入時比對（不符＝整檔視為空）；與游標檔、`wait` 的 ETag 狀態檔 MUST NOT 共用檔案，也 MUST NOT 被對方讀寫。快取 MUST NOT 寫進或讀出任何游標。

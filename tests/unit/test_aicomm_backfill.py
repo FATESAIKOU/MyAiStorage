@@ -271,7 +271,8 @@ def test_d12_the_best_effort_query_reports_the_ref_and_never_changes_the_status(
     assert stored(outbox, message_id)["status"] == "claimed"
     assert "近期訊息有同一個 direct ref" in result.err
     (log,) = calls(world, "log")
-    assert log["argv"] == ["log", f"--channel={CHANNEL}", "--limit=100", "--json"]
+    # #1090: the hint reads from one hour before the named id's own time (this id: 2016-07-30 23:54:10 UTC).
+    assert log["argv"] == ["log", f"--channel={CHANNEL}", "--limit=100", "--since=2016-07-30T22:54:10Z", "--json"]
 
 
 def test_d12_the_best_effort_query_runs_at_most_once_per_channel(world, outbox, monkeypatch, capsys):

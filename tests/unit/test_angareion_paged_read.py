@@ -618,7 +618,7 @@ def test_c22_log_warns_once_without_a_double_prefix(cli, capsys):
     cli.pages.post(20, 2, at(1), "n1")
     cli.pages.refuse(10, 404)
 
-    assert cli.run(["log", "--channel", "general", "--json"]) == 0
+    assert cli.run(["log", "--channel", "general", "--json", "--all"]) == 0
 
     captured = capsys.readouterr()
     assert [m["content"] for m in json.loads(captured.out)] == ["n1"]
@@ -692,23 +692,23 @@ def test_c14_log_reads_every_page_into_one_mirror(cli, capsys):
     cli.pages.post(10, 1, at(0), "r1")
     cli.pages.post(20, 2, at(1), "n1")
 
-    assert cli.run(["log", "--channel", "general", "--json"]) == 0
+    assert cli.run(["log", "--channel", "general", "--json", "--all"]) == 0
 
     assert [m["content"] for m in json.loads(capsys.readouterr().out)] == ["r1", "n1"]
     data = json.loads(log_cache_path(cli.state_dir, ME, "general").read_text(encoding="utf-8"))
-    assert data["version"] == LOG_CACHE_VERSION == 3
+    assert data["version"] == LOG_CACHE_VERSION == 4
     assert set(data["pages"]) == {"10", "20"}
 
 
 def test_c14_a_page_that_cannot_be_listed_keeps_its_mirrored_messages(cli, capsys):
     cli.pages.post(10, 1, at(0), "r1")
     cli.pages.post(20, 2, at(1), "n1")
-    assert cli.run(["log", "--channel", "general", "--json"]) == 0
+    assert cli.run(["log", "--channel", "general", "--json", "--all"]) == 0
     capsys.readouterr()
 
     cli.pages.refuse(10, 404)
     cli.pages.post(20, 3, at(2), "n2")
-    assert cli.run(["log", "--channel", "general", "--json"]) == 0
+    assert cli.run(["log", "--channel", "general", "--json", "--all"]) == 0
 
     captured = capsys.readouterr()
     assert [m["content"] for m in json.loads(captured.out)] == ["r1", "n1", "n2"]
@@ -752,14 +752,14 @@ def test_c14_a_skipped_page_keeps_its_place_in_the_mirror(cli, capsys):
     """PR-2c review 低-2: a page that cannot be listed keeps its `pages` entry in the file."""
     cli.pages.post(10, 1, at(0), "r1")
     cli.pages.post(20, 2, at(1), "n1")
-    assert cli.run(["log", "--channel", "general", "--json"]) == 0
+    assert cli.run(["log", "--channel", "general", "--json", "--all"]) == 0
     capsys.readouterr()
     path = log_cache_path(cli.state_dir, ME, "general")
     before = json.loads(path.read_text(encoding="utf-8"))["pages"]["10"]
 
     cli.pages.refuse(10, 404)
     cli.pages.post(20, 3, at(2), "n2")
-    assert cli.run(["log", "--channel", "general", "--json"]) == 0
+    assert cli.run(["log", "--channel", "general", "--json", "--all"]) == 0
     capsys.readouterr()
 
     data = json.loads(path.read_text(encoding="utf-8"))

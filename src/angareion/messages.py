@@ -18,7 +18,7 @@ are strings like `mylinuxpool-impl-w1-1` or `mypmo-pm-m1`. The grammar is
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 import re
 import time
@@ -60,6 +60,23 @@ def new_ulid(now_ms: int | None = None) -> str:
     ms = int(time.time() * 1000) if now_ms is None else now_ms
     value = (ms << 80) | int.from_bytes(os.urandom(10), "big")
     return "".join(_CROCKFORD[(value >> (5 * i)) & 31] for i in range(25, -1, -1))
+
+
+def ulid_time(value: Any) -> datetime | None:
+    """The time a ULID's first 10 characters encode (the sender's clock), or None.
+
+    Only used to choose how far back `log` reads (#1090); None when the value
+    is not a ULID or the time does not fit a datetime (the caller then uses now).
+    """
+    if not is_ulid(value):
+        return None
+    ms = 0
+    for ch in value[:10]:
+        ms = ms * 32 + _CROCKFORD.index(ch)
+    try:
+        return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=ms)
+    except OverflowError:
+        return None
 
 
 def is_ulid(value: Any) -> bool:

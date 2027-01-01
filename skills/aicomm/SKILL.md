@@ -18,7 +18,7 @@ aicomm send --channel <ch> [--to <AI 名>] [--mention <AI 名>]… [--in-reply-t
             [--ticket <repo>#<n>] [--ref <name>=<locator>]… [--no-wake | --ack | --interrupt] [--require-wake] --body '訊息文字'   # stdout 第一行是訊息 id
 aicomm ready                                                                     # 宣告自己的本機收信能力
 aicomm inbox [--wait <秒>] [--mentioned] [--json]                               # 讀寄給我的信
-aicomm log [同 angareion log 的全部旗標] [--json]                              # 唯讀查詢：不動游標、不叫醒；預設查寄給我的
+aicomm log [同 angareion log 的全部旗標] [--json]                              # 唯讀查詢：不動游標、不叫醒；預設查寄給我的；不給範圍只看 72 小時，查全部用 --all
 ```
 
 補登（#701 B2）：`aicomm backfill --id <id> [--id <id> …] [--outbox <目錄>]`（見「補登」）。

@@ -120,7 +120,7 @@ def test_from_alone_keeps_only_that_sender(cli_env):
     seed(cli_env, 2, "2026-10-10T12:00:02Z", from_=PM_B, content="from-b")
     seed(cli_env, 3, "2026-10-10T12:00:03Z", from_=PM_B, content="from-b-again")
 
-    rc, out = log_json(cli_env, ["log", "--channel", "general", "--from", PM_A, "--json"])
+    rc, out = log_json(cli_env, ["log", "--channel", "general", "--from", PM_A, "--json", "--all"])
     assert rc == 0
     assert [m["id"] for m in json.loads(out)] == [a]
 
@@ -132,7 +132,7 @@ def test_until_boundary_includes_the_boundary_and_excludes_one_second_later(cli_
 
     rc, out = log_json(
         cli_env,
-        ["log", "--channel", "general", "--until", "2026-10-10T12:00:00Z", "--json"],
+        ["log", "--channel", "general", "--until", "2026-10-10T12:00:00Z", "--json", "--all"],
     )
     assert rc == 0
     assert [m["id"] for m in json.loads(out)] == [at_boundary]
@@ -152,6 +152,6 @@ def test_to_matches_direct_broadcast_and_mentions_but_not_others(cli_env):
     )
     seed(cli_env, 4, "2026-10-10T12:00:04Z", to=SOMEONE_ELSE, content="elsewhere")
 
-    rc, out = log_json(cli_env, ["log", "--channel", "general", "--to", TARGET, "--json"])
+    rc, out = log_json(cli_env, ["log", "--channel", "general", "--to", TARGET, "--json", "--all"])
     assert rc == 0
     assert [m["id"] for m in json.loads(out)] == [direct, broadcast, mentioned]

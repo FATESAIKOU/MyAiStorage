@@ -28,6 +28,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -270,13 +271,32 @@ def _finish_unknown(outbox: Path, path: Path, record: dict, message_id: str, por
     return _unknown(message_id, f"{reason}；可能已補寄", hint)
 
 
+class _Queries(dict):
+    """The per-run channel hints, plus `since`: the lower bound every hint read uses (#1090).
+
+    Without it `log` reads only the last 72 hours, so a message older than that
+    would be reported as not found; the bound is one hour before the earliest
+    named message (`_hint_since`).
+    """
+
+    since: str | None = None
+
+
+def _hint_since(ids: tuple[str, ...]) -> str | None:
+    """One hour before the earliest time a named id encodes; None when no id has a readable time."""
+    times = [moment for moment in (protocol.ulid_time(message_id) for message_id in ids) if moment is not None]
+    if not times:
+        return None
+    return (min(times) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _query(ports: Ports, queries: dict[str, frozenset[str] | None],
            channel: object, message_id: str) -> str | None:
     """The best-effort ref hint; never a state change, never a claim that it is complete."""
     if not isinstance(channel, str) or not channel:
         return None
     if channel not in queries:
-        queries[channel] = _recent_refs(ports, channel)
+        queries[channel] = _recent_refs(ports, channel, getattr(queries, "since", None))
     refs = queries[channel]
     if refs is None:
         return "查詢頻道失敗或讀不懂（不代表不存在，仍須人工核對）"
@@ -285,11 +305,12 @@ def _query(ports: Ports, queries: dict[str, frozenset[str] | None],
     return "近期訊息查不到同一個 direct ref（不代表不存在；人工核對）"
 
 
-def _recent_refs(ports: Ports, channel: str) -> frozenset[str] | None:
+def _recent_refs(ports: Ports, channel: str, since: str | None = None) -> frozenset[str] | None:
     """The `direct` refs on the channel's most recent page; None when that cannot be read."""
+    scope = [f"--since={since}"] if since is not None else ["--all"]
     try:
         code, out, _err = ports.angareion(
-            ["log", f"--channel={channel}", f"--limit={QUERY_LIMIT}", "--json"])
+            ["log", f"--channel={channel}", f"--limit={QUERY_LIMIT}", *scope, "--json"])
     except Exception:  # noqa: BLE001 - the hint is best effort; no answer means no hint
         return None
     if code != 0:
@@ -323,7 +344,8 @@ def run(options: Options, *, ports: Ports) -> int:
     Unknown wins over manual: it is the one that must not be retried by hand either.
     """
     outcomes: list[Outcome] = []
-    queries: dict[str, frozenset[str] | None] = {}
+    queries = _Queries()
+    queries.since = _hint_since(options.ids)
     for message_id in options.ids:
         outcome = _one(options.outbox, message_id, ports, queries)
         sys.stderr.write(outcome.line + "\n")

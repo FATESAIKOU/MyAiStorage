@@ -82,20 +82,20 @@ def test_e2e_multiline_thread_around_cursor(env):
     before = hashlib.sha256(cursor_file.read_bytes()).hexdigest() if cursor_file.exists() else None
 
     # full content
-    rc, out = caprun(env, ["log", "--channel", "general", "--json"])
+    rc, out = caprun(env, ["log", "--channel", "general", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     m5 = [m for m in data if m["id"] == ids["m5"]][0]
     assert m5["content"] == "m5\nline2"
 
     # around restores middle
-    rc, out = caprun(env, ["log", "--channel", "general", "--around", ids["m5"], "--before", "1", "--after", "1", "--json"])
+    rc, out = caprun(env, ["log", "--channel", "general", "--around", ids["m5"], "--before", "1", "--after", "1", "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"].split("\n")[0] for m in data] == ["m3", "m5", "m8"] or [m["content"].split("\n")[0] for m in data] == ["m3", "m5", "m8"]
 
     # thread
-    rc, out = caprun(env, ["log", "--channel", "general", "--thread", ids["m5"], "--json"])
+    rc, out = caprun(env, ["log", "--channel", "general", "--thread", ids["m5"], "--json", "--all"])
     assert rc == 0
     data = json.loads(out)
     assert [m["content"].split("\n")[0] for m in data] == ["m3", "m5", "m8", "m9"]
