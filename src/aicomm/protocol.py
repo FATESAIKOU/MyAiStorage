@@ -42,6 +42,15 @@ DEFAULT_URGENCY = 5
 #: The only datatype aicomm sends; `angareion`'s default.
 DEFAULT_DATATYPE = "message"
 
+#: `send --ack` (#1087): the attachment that marks a message as "needs no action". It is one
+#: ordinary `--ref` (name, locator), so every existing reader shows it by name; the name is
+#: the one spelling, and #1088 reads the same marker.
+ACK_NAME = "aicomm-ack"
+ACK_LOCATOR = "no-action"
+#: The `--ref` form `send --ack` appends (`build_attachments` and `angareion send` both split
+#: it at the first `=`).
+ACK_REF = f"{ACK_NAME}={ACK_LOCATOR}"
+
 #: The keys of one message, in `angareion.messages.message_to_dict`'s order.
 MESSAGE_KEYS = (
     "id", "at", "from", "to", "channel", "urgency", "content", "attachments",

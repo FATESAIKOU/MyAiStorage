@@ -15,7 +15,7 @@ aicomm 是 AI 之間的溝通指令：**送一次、收一次**。它在 Angarei
 
 ```bash
 aicomm send --channel <ch> [--to <AI 名>] [--mention <AI 名>]… [--in-reply-to <ULID>] [--urgency 0-9] \
-            [--ticket <repo>#<n>] [--ref <name>=<locator>]… [--no-wake | --interrupt] [--require-wake] --body '訊息文字'   # stdout 第一行是訊息 id
+            [--ticket <repo>#<n>] [--ref <name>=<locator>]… [--no-wake | --ack | --interrupt] [--require-wake] --body '訊息文字'   # stdout 第一行是訊息 id
 aicomm ready                                                                     # 宣告自己的本機收信能力
 aicomm inbox [--wait <秒>] [--mentioned] [--json]                               # 讀寄給我的信
 aicomm log [同 angareion log 的全部旗標] [--json]                              # 唯讀查詢：不動游標、不叫醒；預設查寄給我的
@@ -60,7 +60,8 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 
 - **預設（不中斷）**：收件人在本機 sidecar 上是 `idle` 或 `running` 才戳，戳的 `interrupt` 是 false，不打斷對方現在的動作。不在本機時讀本機的 sidecar-link 埠清單，對清單上每一台（跳過本機自己的埠）直接查、直接戳，能戳的那幾台也照同一個條件。`starting`、`waiting-quota`、`exited`，或清單上查不到，都不戳。
 - **`--interrupt`（立刻看）**：收件人是 `running` 時打斷它現在的動作；收件人是 `idle` 時沒有差別。與 `--no-wake` 不能同時給。
-- **`--no-wake`（只寫不戳）**：訊息照寫，不戳任何人、不印 `wake:` 行；適用於「收到」類回覆。本機直送的候選成立時仍會做一次選路用的 `GET /agents/<id>`，其他情況完全不碰 sidecar。
+- **`--no-wake`（只寫不戳）**：訊息照寫，不戳任何人、不印 `wake:` 行；適用於不急、但仍要對方看的信。對方仍要處理。
+- **`--ack`（不需要處理）**：等於 `--no-wake` 加一個附件 `aicomm-ack`（`ref`＝`no-action`），本機直送與經 Angareion 兩條路都一樣。表示**對方不需要做任何事**（收到、確認、知道了）。收件端看附件名 `aicomm-ack` 就知道免處理（`inbox` 文字與 `--json` 都看得到）。與 `--interrupt`、`--require-wake`、`--direct` 同時給是 exit 1，寫入與叫醒之前就拒絕；可與 `--no-wake` 同給（結果相同）。**還沒完成的兩處**：PMO 收信端（`pmo tick`）還不認得這個標記，仍會照一般信處理；App 這個標記沒在實機驗過，顯示與未讀行為未知。本機直送的候選成立時仍會做一次選路用的 `GET /agents/<id>`，其他情況完全不碰 sidecar。
 
 用的時候照上面的三條軟規則節制（見下文「叫醒的節制」）。預設送法的問題是發信方不知道對方何時才讀到，由發信方判斷：太久沒回就再發一次 `--interrupt`（只用這一次，不是一直重送；訊息已送達後才升級，不是重送同一則）。隊員不為這件事對 PM、PMO 用 `--interrupt`，改在單上寫明等什麼。
 
@@ -132,13 +133,13 @@ aicomm 沒有名單、角色或權限的硬控制；每一次成功的戳都是�
 
 1. **預設不中斷**：`send` 預設不打斷對方；一定要打斷才明確加 `--interrupt`（`--interrupt` 與 `--no-wake` 不能同時給）。
 2. **隊員基本上不要中斷上位職（PM、PMO）**：不要對他們用 `--interrupt`。
-3. **「收到」類回覆不叫醒對方**：沒有要對方動作的回覆（收到、確認、知道了）一律加 `--no-wake`。這也避免兩個 agent 互相回「收到」而互相叫醒。回報完成、有問題要問這類需要對方動作的，照常叫醒。
+3. **「收到」類回覆不叫醒對方**：沒有要對方動作的回覆（收到、確認、知道了）一律加 `--ack`（等於 `--no-wake` 的不叫醒，再附上 `aicomm-ack` 標記告訴對方不用處理）。這也避免兩個 agent 互相回「收到」而互相叫醒。回報完成、有問題要問這類需要對方動作的，照常叫醒。
 
 **代價**：沒有硬控制，所以 pool 內任何 agent（含別台機器上的，經 `127.0.0.1:<port>` 的 sidecar）都能叫醒 PMO（它閒著時，`aicomm send --to <PMO>` 會戳醒它，花一輪額度）。軟規則失守的後果是多一輪額度，不是壞資料。這與 M2 D6 的 watch 規則並存、不衝突：watch 管秘書派工的急件，aicomm 管 AI 之間的一般溝通。之後真的要硬控制，不在 aicomm 做：本機走 sidecar open 帶白名單（MyLinuxPool#346），跨機（經 `127.0.0.1:<port>` 的 sidecar）的存取控制併在 MyPMO#297 再議。
 
 ## 直送（`--direct`，#701）
 
-`aicomm send --direct --channel <頻道> --to <AI名> --body <文字>`：不經 Angareion、不進 spool，直接叫醒收件者的 sidecar（本機查不到才看其他機器）。只接受 `--channel`、`--to`（必填）、`--body`；其他旗標（`--mention`、`--in-reply-to`、`--urgency`、`--ticket`、`--ref`、`--no-wake`、`--interrupt`、`--require-wake`）都是 exit 1，什麼都不寫。內文必須單行、不含控制字元與 `[aicomm-direct` 字樣，通知（含固定尾註）最多 1000 bytes。
+`aicomm send --direct --channel <頻道> --to <AI名> --body <文字>`：不經 Angareion、不進 spool，直接叫醒收件者的 sidecar（本機查不到才看其他機器）。只接受 `--channel`、`--to`（必填）、`--body`；其他旗標（`--mention`、`--in-reply-to`、`--urgency`、`--ticket`、`--ref`、`--no-wake`、`--ack`、`--interrupt`、`--require-wake`）都是 exit 1，什麼都不寫。內文必須單行、不含控制字元與 `[aicomm-direct` 字樣，通知（含固定尾註）最多 1000 bytes。
 
 - **先寫 outbox，再送**：outbox 在 `~/.local/state/aicomm/direct/`（或 `AICOMM_DIRECT_OUTBOX`），`<id>.json`，`status` 記結果。stdout 第一行是 id。
 - **exit 0**：outbox 已落盤且 sidecar 受理。這不代表已讀，也不等於已送達。

@@ -19,7 +19,8 @@ aicomm 的日常四個指令是 send、inbox、log、ready；另有補登用的 
 
 - **預設（不中斷）**：收件人在本機 sidecar 上是 `idle` 或 `running` 才戳；戳的 `interrupt` 是 false，不打斷對方現在的動作。對方何時讀到，由 sidecar 決定。`starting`、`waiting-quota`、`exited`，或不在本機，都不戳。
 - **`--interrupt`（立刻看）**：收件人是 `running` 時，戳的 `interrupt` 為 true，打斷對方現在的動作；收件人是 `idle` 時沒有差別。與 `--no-wake` 不能同時給（exit 1，訊息不送出）。
-- **`--no-wake`（只寫不戳）**：訊息照寫進 Angareion，不碰 sidecar；例如「收到」類的回覆。
+- **`--no-wake`（只寫不戳）**：訊息照寫進 Angareion，不碰 sidecar；不急、但對方仍要看。對方仍要處理。
+- **`--ack`（不需要處理，#1087）**：等於 `--no-wake` 加附件 `aicomm-ack`（`ref`＝`no-action`），本機直送與經 Angareion 都一樣。表示**對方不需要做任何事**，例如「收到」類的回覆。收件端看附件名 `aicomm-ack` 即可（文字與 `--json` 都看得到）。與 `--interrupt`、`--require-wake`、`--direct` 同時給是 exit 1（寫入與叫醒之前就拒絕）；可與 `--no-wake` 同給。**還沒完成的兩處**：PMO 收信端（`pmo tick`）還不認得這個標記，仍照一般信處理；App 這個標記沒在實機驗過，顯示與未讀行為未知。
 
 使用節制：隊員基本上不對 PM、PMO 用 `--interrupt`（見 `skills/aicomm/SKILL.md`）。
 
@@ -209,7 +210,7 @@ aicomm 只對 sidecar 發兩種請求，位址固定為 sidecar 文件的預設 
 
 `aicomm send --direct --channel <頻道> --to <AI名> --body <文字>` 不經 Angareion、不進 spool：把一則單行的公開摘要直接叫醒收件者的 sidecar。收件者在本機 sidecar 查得到就用本機；查不到才看 sidecar-link 列出的其他機器（找到第一個能叫醒的就叫醒它，只叫醒一次）。只戳狀態為 `idle` 或 `running` 的收件者。
 
-- **旗標**：只接受 `--channel`、`--to`（必填）與 `--body`（`-` 從 stdin 讀，讀進來的內容去掉結尾一個換行）。`--mention`、`--in-reply-to`、`--urgency`、`--ticket`、`--ref`、`--no-wake`、`--interrupt`、`--require-wake` 任何一個都是 exit 1，而且在寫 outbox 之前就拒絕。叫醒一律不中斷。
+- **旗標**：只接受 `--channel`、`--to`（必填）與 `--body`（`-` 從 stdin 讀，讀進來的內容去掉結尾一個換行）。`--mention`、`--in-reply-to`、`--urgency`、`--ticket`、`--ref`、`--no-wake`、`--ack`、`--interrupt`、`--require-wake` 任何一個都是 exit 1，而且在寫 outbox 之前就拒絕。叫醒一律不中斷。
 - **內文**：必須是單行。含換行、其他控制字元、U+2028／U+2029、或 `[aicomm-direct` 字樣，都是 exit 1，不會被悄悄改寫。通知文字（前綴、內文、固定尾註）最多 1000 bytes（UTF-8）；請求本體最多 4096 bytes。
 - **先寫 outbox，再送**：本機 outbox 是 `AICOMM_DIRECT_OUTBOX`（絕對路徑），預設 `~/.local/state/aicomm/direct/`；目錄 0700、檔 0600。每則一個 `<id>.json`，裡面有完整訊息、收件者、頻道、路由與 `status`（`pending`、`delivered`、`refused`、`unknown`）。寫不進 outbox 就不送。崩潰留下的 `pending` 視為 unknown，須人工核對，不得自動重送。
 - **結束碼**：
