@@ -94,3 +94,20 @@ def test_timeutil_owns_the_timestamp_shape():
     assert timeutil.iso_utc(datetime(2026, 10, 19, 10, 15, 30, tzinfo=timezone.utc)) == (
         "2026-10-19T10:15:30Z"
     )
+
+
+def test_notes_imports_tick_only_for_type_checking():
+    tree = ast.parse((PKG_DIR / 'notes.py').read_text(encoding='utf-8'))
+    tick_imports = [node for node in ast.walk(tree)
+                    if isinstance(node, ast.ImportFrom)
+                    and (node.module == 'tick' or any(alias.name == 'tick' for alias in node.names))]
+    guards = [node for node in tree.body if isinstance(node, ast.If)
+              and isinstance(node.test, ast.Name) and node.test.id == 'TYPE_CHECKING']
+    assert len(tick_imports) == 1
+    assert len(guards) == 1 and tick_imports[0] in guards[0].body
+
+
+def test_tick_registers_notes_step():
+    from pmo import notes, tick
+    step = next(step for step in tick.tick_steps if step.name == 'notes')
+    assert step.run is notes.step_notes

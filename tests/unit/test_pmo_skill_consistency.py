@@ -69,6 +69,8 @@ EVENT_TAGS = (
     "warn",
     "watchdog",
     "worker-action",
+    "便簽",
+    "便簽放太久",
     "要本人處理",
 )
 

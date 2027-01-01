@@ -9,7 +9,8 @@ at the same time still poke once.
 The skeleton the architect accepted (#358 T5-2 裁定 §1):
 
 - `TickRun` is the one object a step writes to: events go into `run.events`
-  (the runner emits them in order after the step, so a step never prints),
+  (the runner emits them in order after the step); a step may directly emit
+  an informational line that does not count as an event,
   and changes to `tick.json` go into `run.writes` as `TickState → TickState`
   functions. `commit` applies them to a **re-read** `tick.json` inside
   `tick.json.lock`, and no HTTP call happens there (design §3.4): tick
@@ -40,7 +41,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from typing import Callable, Iterable
 
-from . import handoff, inbox, round as round_module, teammsg, teamstate, tickstate
+from . import handoff, inbox, notes, round as round_module, teammsg, teamstate, tickstate
 from . import wake as wake_module
 from ._lock import LockTimeout
 from .config import Team
@@ -231,7 +232,7 @@ def _run_step(run: TickRun, step: Step) -> None:
 
 
 def _emit_idle(run: TickRun) -> None:
-    """`[idle]` when nothing went to stdout, with the next due moment (⑤).
+    """`[idle]` when the round has no events, with the next due moment (⑤).
 
     Only stdout events count: a round whose only output was `[warn]` on stderr
     is still idle (§2.2, ruling 6). The moment is `pmo.due.earliest_due` over
@@ -709,5 +710,6 @@ tick_steps: tuple[Step, ...] = (
     # 插槽 B：[group-sweep-due]（到期才印、往後推）
     Step("group_sweep", step_group_sweep_due),
     Step("wake", wake_module.step_job_health, warn=wake_module.jobs_warn),
+    Step("notes", notes.step_notes),
     Step("commit", step_commit, fatal=True),
 )

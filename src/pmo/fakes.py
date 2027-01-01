@@ -14,6 +14,7 @@ from typing import Callable
 from .ports import (
     AgentRecord,
     IssueData,
+    IssueComment,
     JobCreatedUnreadable,
     JobRecord,
     Message,
@@ -431,6 +432,15 @@ class FakeGithub:
     def __init__(self, issues: dict[str, IssueData] | None = None) -> None:
         self.issues: dict[str, IssueData] = dict(issues or {})
         self.calls: list[tuple[str, int]] = []
+        self.comments: dict[str, list[IssueComment]] = {}
+        self.comment_calls: list[tuple[str, int]] = []
+        self.comment_error: PortError | None = None
+
+    def issue_comments(self, repo: str, number: int) -> list[IssueComment]:
+        self.comment_calls.append((repo, number))
+        if self.comment_error is not None:
+            raise self.comment_error
+        return list(self.comments.get(f"{repo}#{number}", []))
 
     def add_issue(self, repo: str, number: int, title: str, body: str) -> None:
         self.issues[f"{repo}#{number}"] = IssueData(title=title, body=body)

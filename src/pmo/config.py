@@ -75,7 +75,7 @@ AGENT_KINDS = ("claude-code", "opencode")
 # letters, digits and '-', not empty, no '-' at either end, no '--'.
 _SLUG_RE = re.compile(r"[a-z0-9-]+")
 
-_KNOWN = ("version", "pmo_identity", "secretary_identity", "dispatch_channel", "pmo_sidecar", "wake_text", "teams", "role_resolve_mode")
+_KNOWN = ("version", "pmo_identity", "secretary_identity", "dispatch_channel", "pmo_sidecar", "wake_text", "teams", "role_resolve_mode", "notes_issue")
 _KNOWN_TEAM = (
     "key",
     "pm",
@@ -175,6 +175,7 @@ class TeamsConfig:
     wake_text: str = DEFAULT_WAKE_TEXT
     teams: tuple[Team, ...] = ()
     role_resolve_mode: str = "legacy"
+    notes_issue: str | None = None
     extra: dict[str, object] = field(default_factory=dict, repr=False, compare=False)
 
     def team(self, key: str) -> Team | None:
@@ -197,6 +198,8 @@ class TeamsConfig:
         known["wake_text"] = self.wake_text
         if self.role_resolve_mode != "legacy":
             known["role_resolve_mode"] = self.role_resolve_mode
+        if self.notes_issue is not None:
+            known["notes_issue"] = self.notes_issue
         known.update(self.extra)
         return known
 
@@ -301,6 +304,10 @@ def parse(data: object) -> TeamsConfig:
     if not wake_text.strip():
         fail(WHERE, "the field 'wake_text' is empty")
 
+    notes_issue = _jsonutil.optional_str(data, "notes_issue", WHERE)
+    if notes_issue is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*", notes_issue):
+        fail(WHERE, "the field 'notes_issue' must be owner/repo#number")
+
     role_resolve_mode = _jsonutil.optional_str(data, "role_resolve_mode", WHERE, default="legacy")
     if role_resolve_mode not in ("legacy", "n13a"):
         fail(WHERE, "the field 'role_resolve_mode' must be legacy or n13a")
@@ -333,6 +340,7 @@ def parse(data: object) -> TeamsConfig:
         wake_text=wake_text,
         teams=team_records,
         role_resolve_mode=role_resolve_mode,
+        notes_issue=notes_issue,
         extra=pick_extra(data, _KNOWN),
     )
 

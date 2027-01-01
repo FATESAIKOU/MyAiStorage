@@ -23,6 +23,8 @@ The file does not exist → treated as empty and created (`wake.every` is null,
 so nothing is reported). Only tick, `handoff-close` and `pmo wake set|off`
 write it; tick only touches the three "already reported" fields inside
 `wake`. Written with an atomic replace in the state directory.
+The `extra` key `notes_check: {issue, checked_at}` is written by this repo
+as a disposable polling record, not an unknown field from another program.
 
 `wake.every` is the interval the PMO wants: an integer and `m` or `h`
 (`EVERY_RE`, design §3.6). A string outside that grammar makes the file bad at
