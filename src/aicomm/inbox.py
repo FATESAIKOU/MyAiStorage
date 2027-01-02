@@ -120,7 +120,7 @@ def _local_reader() -> spool.Reader | None:
 
 @contextlib.contextmanager
 def _local_session(reader: spool.Reader | None, *, blocking: bool):
-    """The reader's lock around one local scan/delivery, yielding a `_Batch` or None.
+    """The reader's lock around one local scan/delivery, yielding `(batch, failed)`.
 
     `blocking=False` is the `--wait` poll: a reader that already holds the lock simply
     costs this round's local look, never the wait's deadline (J-653-20, brief ⑤-2).
@@ -240,17 +240,17 @@ def _deliver_with_remote(options: InboxOptions, reader: spool.Reader | None,
         if code != exit_codes.EXIT_OK:
             # The remote read failed: show local messages without marking read, relay remote
             # stdout/stderr, and keep the remote error's exit code (#1100).
-            if local:
-                _emit(local, options.json)
-                if options.json:
-                    ports.relay("", err)
-                    if out:
-                        sys.stderr.write(out if out.endswith("\n") else out + "\n")
-                else:
-                    ports.relay(out, err)
-                sys.stderr.write(SPOOL_REMOTE_FAILED_LOCAL_KEPT.format(count=len(local)) + "\n")
+            if not local:
+                ports.relay(out, err)
+                return code
+            _emit(local, options.json)
+            if options.json:
+                ports.relay("", err)
+                if out:
+                    sys.stderr.write(out if out.endswith("\n") else out + "\n")
             else:
                 ports.relay(out, err)
+            sys.stderr.write(SPOOL_REMOTE_FAILED_LOCAL_KEPT.format(count=len(local)) + "\n")
             return code
         if err:
             # A successful read can still carry a warning from Angareion; show it too.

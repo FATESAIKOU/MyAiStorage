@@ -259,7 +259,7 @@ skill MUST NOT 實作名單、角色或權限類的叫醒限制。`skills/aicomm
 ### Requirement: inbox 固定讀寄給自己的信（本機 spool 與 Angareion 兩個來源）
 `inbox` MUST 以 Angareion 的 `read`（不帶 `--channel`）讀信；MUST NOT 提供 `--channel` 選項。除了 `--wait` 的時序另有規定外，每次 `inbox` MUST 讀本機 spool 與 Angareion 兩邊：遠端那一次 `read` MUST 每次執行（行為與沒有本機 spool 時相同）；本機這邊只在身份是合法、非空的 AI 名時讀（見「本機 spool 的共用檔案契約」與「身份來源」）。本機 spool 可用時，MUST 在遠端 `read --json` 完成後再掃本機 spool 並合併（不再因呼叫前本機為空而跳過遠端後的本機掃描）。`--mentioned` MUST 同時轉給 `wait` 與 `read`；一般與 `--mentioned` 兩種模式 MUST 都收到 `to` 等於自己的本機直送信，並 MUST 共用同一份本機已讀狀態。兩來源的訊息 MUST 去重（同一個 id 只交付一次）並依 `(at, id)` 排序，`at` MUST 先解析成 UTC 時刻再比較（不同精度的字串不得直接比大小）。**結束碼不是 0 的那次，印出的訊息 MUST 一律還沒記已讀，下次會再出現。** 遠端錯誤（非 0 結束碼）MUST 原樣回報並傳遞該結束碼，本機信照常印出但 MUST NOT 記已讀，stderr MUST 寫明這次沒讀完、下次會再出現。兩來源都讀成功且都空時才顯示「沒有新信」提示。
 
-`--json` 時 MUST 輸出一個 JSON 陣列，每一項是「本機 spool 共用檔案契約」的 message 欄位加上 `received_at`（本機信是 `null`）；text 時 MUST 沿用 Angareion `_format_message` 的版面。要合併或排序時 MUST 緩衝 Angareion 的輸出（遠端用 `--json` 讀），因此破管（stdout 寫不出去）時遠端游標可能已經前進、那一則可能漏交——這是既有緩衝方式的明確限制（`_read_remote` 本來就先把遠端輸出全部收下再印，本變更未放寬此限制），Angareion 自己的 `read` 承諾不變。
+`--json` 時 MUST 輸出一個 JSON 陣列（沒有本機信時原樣轉出遠端的 `--json` 輸出），每一項是「本機 spool 共用檔案契約」的 message 欄位加上 `received_at`（本機信是 `null`）；text 時 MUST 沿用 Angareion `_format_message` 的版面。要合併或排序時 MUST 緩衝 Angareion 的輸出（遠端用 `--json` 讀），因此破管（stdout 寫不出去）時遠端游標可能已經前進、那一則可能漏交——這是既有緩衝方式的明確限制（`_read_remote` 本來就先把遠端輸出全部收下再印，本變更未放寬此限制），Angareion 自己的 `read` 承諾不變。
 
 `--wait <秒>` MUST 無論本機路徑可不可用都啟動一個子行程執行今天同一條 `angareion wait --timeout <秒>`（保留 `--mentioned`，不加 `--json`），見「`inbox --wait` 的本機與遠端時序」。
 

@@ -274,6 +274,19 @@ def test_c3_local_failed_with_empty_remote_exits_2_without_empty_hint(world, mon
     assert "這次沒讀完" in r.err
 
 
+def test_c3_json_local_failed_with_empty_remote_exits_2_without_empty_hint(world, monkeypatch, capsys):
+    local(world)
+    path = Path(world.spool_root) / SENDER / "read.json"
+    path.write_text("{oops", encoding="utf-8")
+    path.chmod(0o600)
+    world.setenv("FAKE_ANG_READ_OUT", "[]\n")
+    r = run_aicomm(["inbox", "--json"], monkeypatch, capsys)
+    assert r.code == 2
+    assert "沒有新信" not in r.err
+    assert "這次沒讀完" in r.err
+    assert json.loads(r.out) == []
+
+
 def test_c4_wait_remote_error_after_child_exit_0_keeps_local_unread(world, monkeypatch, capsys):
     ready(world)
     message = local(world, content="等完遠端失敗")
@@ -477,7 +490,7 @@ def test_json_keeps_one_document_and_sends_the_unreadable_remote_text_to_stderr(
     assert "not json: from demo-pm-t1" in r.err
 
 
-def test_json_without_local_mail_is_still_one_empty_array(world, monkeypatch, capsys):
+def test_json_without_local_mail_passes_remote_through_verbatim(world, monkeypatch, capsys):
     # #1100: `--json` with no local mail passes remote output through verbatim, stderr empty.
     world.setenv("FAKE_ANG_READ_OUT", "not json\n")
     r = run_aicomm(["inbox", "--json"], monkeypatch, capsys)

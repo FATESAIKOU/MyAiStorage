@@ -177,11 +177,12 @@ def test_format_message_matches_angareion(content, attachments):
     assert protocol.format_message(_message_for_output(message)) == _format_message(message)
 
 
-def test_format_message_matches_angareion_with_mentions_datatype_and_received_at():
+@pytest.mark.parametrize("datatype", ["message", "ask", "decision", "submit"])
+def test_format_message_matches_angareion_with_mentions_datatype_and_received_at(datatype):
     from angareion.cli import _format_message, _message_for_output
 
     message = _angareion_message(mentions=["demo-arch-t1-1"], in_reply_to="01FAKEMSG0000000000000000A",
-                                 datatype="message")
+                                 datatype=datatype)
     message.received_at = "2026-12-01T10:00:00.500000+00:00"
     assert protocol.format_message(_message_for_output(message)) == _format_message(message)
 
