@@ -90,7 +90,7 @@ def test_fake_child_timeouts_keep_the_rounds_local_first_until_it_ends(world, mo
     code, reads, captured = run_wait(monkeypatch, capsys, child)
 
     assert code == 0
-    assert reads == [["read"]]  # one read, only after the child said 0
+    assert reads == [["read", "--json"]]  # one read, only after the child said 0
     poll_waits = [timeout for name, timeout in child.calls
                   if name == "wait" and timeout == inbox.WAIT_POLL_INTERVAL]
     assert len(poll_waits) == 4  # three expiries and the round that saw the child end

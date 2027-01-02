@@ -110,7 +110,8 @@ class Vector:
 
 VECTORS = (
     Vector("no_command", ()),
-    Vector("empty_read", ("inbox",)),
+    # #1100: candidate always passes --json to `angareion read` when a local reader exists.
+    Vector("empty_read", ("inbox",), compare_calls=False),
     Vector("merged_text", ("inbox",),
            (("FAKE_ANG_READ_OUT", remote_json(REMOTE_MIDDLE)),), (LOCAL_EARLY, LOCAL_LATE)),
     Vector("merged_json", ("inbox", "--json"),
@@ -118,14 +119,19 @@ VECTORS = (
     Vector("unreadable_remote", ("inbox",),
            (("FAKE_ANG_READ_OUT", "not json: from demo-pm-t1\n"),), (LOCAL_EARLY,)),
     Vector("bad_wait", ("inbox", "--wait", "nan")),
+    # #1100: candidate always passes --json to `angareion read` when a local reader exists.
     Vector("backend_failure", ("inbox",),
-           (("FAKE_ANG_READ_EXIT", "2"), ("FAKE_ANG_READ_OUT", "backend down\n"))),
+           (("FAKE_ANG_READ_EXIT", "2"), ("FAKE_ANG_READ_OUT", "backend down\n")),
+           compare_calls=False),
     Vector("wait_timeout", ("inbox", "--wait", "5"),
            (("FAKE_ANG_WAIT_EXIT", "3"), ("FAKE_ANG_WAIT_ERR", "angareion: 等不到\n"))),
     Vector("wait_backend_error", ("inbox", "--wait", "5"),
            (("FAKE_ANG_WAIT_EXIT", "2"), ("FAKE_ANG_WAIT_ERR", "angareion: 後端錯\n"))),
+    # #1100: fake returns text or JSON per --json; candidate passes --json when local reader exists.
     Vector("wait_then_read", ("inbox", "--wait", "5"),
-           (("FAKE_ANG_READ_OUT", "from: demo-pm-t1\nhello\n"),)),
+           (("FAKE_ANG_READ_OUT", protocol.format_message(REMOTE_MIDDLE)),
+            ("FAKE_ANG_READ_JSON", remote_json(REMOTE_MIDDLE))),
+           compare_calls=False),
     Vector("wait_local_first", ("inbox", "--wait", "5"),
            (("FAKE_ANG_WAIT_EXIT", "3"),), (LOCAL_EARLY,), compare_calls=False),
     Vector("wait_json_local", ("inbox", "--wait", "5", "--json"),

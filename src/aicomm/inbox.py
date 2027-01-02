@@ -43,7 +43,7 @@ def run(options: InboxOptions, *, ports: InboxPorts) -> int:
     """
     if options.wait is None:
         reader = _local_reader()
-        if _local_peek(reader):
+        if reader is not None:
             return _deliver_with_remote(options, reader, ports)
         return _read_remote(options, ports)
     return _inbox_wait(options, _local_reader(), ports)
@@ -54,6 +54,9 @@ def run(options: InboxOptions, *, ports: InboxPorts) -> int:
 SPOOL_WARN = "aicomm: 本機 spool 不可用（{reason}）；只讀 Angareion。"
 SPOOL_READ_STOPPED = "aicomm: {reason}；本機 spool 停止讀取（不當成空的）。"
 SPOOL_BAD_FILE = "aicomm: 本機 spool 的信件壞掉、保留不動：{name}"
+SPOOL_REMOTE_FAILED_LOCAL_KEPT = "aicomm: 這次沒讀完；上面 {count} 則同機訊息還沒記已讀，下次會再出現。"
+SPOOL_LOCAL_FAILED_REMOTE_DELIVERED = "aicomm: 同機收信區沒讀到；上面的遠端訊息照常交付。"
+SPOOL_LOCAL_FAILED_INCOMPLETE = "aicomm: 這次沒讀完；同機收信區沒讀到。"
 SPOOL_REMOTE_UNREADABLE = "aicomm: 讀不懂 angareion read 的 JSON，遠端輸出無法合併、已原樣轉出。"
 # `--json`: stdout must stay one JSON document, so the unmergeable remote text goes to
 # stderr instead, after this line (J-653-24).
@@ -117,37 +120,37 @@ def _local_reader() -> spool.Reader | None:
 
 @contextlib.contextmanager
 def _local_session(reader: spool.Reader | None, *, blocking: bool):
-    """The reader's lock around one local scan/delivery, yielding a `_Batch` or None.
+    """The reader's lock around one local scan/delivery, yielding `(batch, failed)`.
 
     `blocking=False` is the `--wait` poll: a reader that already holds the lock simply
     costs this round's local look, never the wait's deadline (J-653-20, brief ⑤-2).
     """
     if reader is None:
-        yield None
+        yield None, False
         return
     try:
         lock = reader.open_lock(blocking=blocking)
         lock.__enter__()
     except spool.LockBusy:
-        yield None
+        yield None, False
         return
     except (spool.SpoolError, OSError) as e:
         sys.stderr.write(SPOOL_READ_STOPPED.format(reason=e) + "\n")
-        yield None
+        yield None, True
         return
     try:
         try:
             state = reader.load_state()
+            messages, bad = reader.scan(state)
         except spool.SpoolError as e:
             sys.stderr.write(SPOOL_READ_STOPPED.format(reason=e) + "\n")
-            yield None
+            yield None, True
             return
-        messages, bad = reader.scan(state)
         for name in bad:
             sys.stderr.write(SPOOL_BAD_FILE.format(name=name) + "\n")
         for warning in reader.cleanup(state):
             sys.stderr.write(f"aicomm: {warning}\n")
-        yield _Batch(reader, state, messages)
+        yield _Batch(reader, state, messages), False
     finally:
         lock.__exit__(None, None, None)
 
@@ -201,13 +204,24 @@ def _parse_read_json(text: str) -> list[dict] | None:
 
 
 def _read_remote(options: InboxOptions, ports: InboxPorts) -> int:
-    """Read Angareion exactly as before (no local messages are waiting)."""
+    """Read Angareion exactly as before (no local reader this run)."""
     read = ["read"] + (["--mentioned"] if options.mentioned else []) + (["--json"] if options.json else [])
     code, out, err = ports.angareion(read, None)
     ports.relay(out, err)
     if code == exit_codes.EXIT_OK and _is_empty_read(out, options.json):
         sys.stderr.write(EMPTY_INBOX_HINT + "\n")
     return code
+
+
+def _finish_delivery(local_failed: bool, has_messages: bool) -> int:
+    """Emit the end-of-read stderr notice and return the exit code (#1100)."""
+    if local_failed:
+        sys.stderr.write((SPOOL_LOCAL_FAILED_REMOTE_DELIVERED if has_messages
+                          else SPOOL_LOCAL_FAILED_INCOMPLETE) + "\n")
+        return exit_codes.EXIT_OK if has_messages else exit_codes.EXIT_BACKEND
+    if not has_messages:
+        sys.stderr.write(EMPTY_INBOX_HINT + "\n")
+    return exit_codes.EXIT_OK
 
 
 def _deliver_with_remote(options: InboxOptions, reader: spool.Reader | None,
@@ -221,32 +235,40 @@ def _deliver_with_remote(options: InboxOptions, reader: spool.Reader | None,
     code, out, err = ports.angareion(
         ["read"] + (["--mentioned"] if options.mentioned else []) + ["--json"], None)
     remote = _parse_read_json(out) if code == exit_codes.EXIT_OK else None
-    with _local_session(reader, blocking=True) as batch:
+    with _local_session(reader, blocking=True) as (batch, local_failed):
         local = batch.messages if batch is not None else []
         if code != exit_codes.EXIT_OK:
-            # The remote read failed, but the local messages are ours: show them and keep
-            # the remote error's exit code (design §3).
-            if local:
-                _emit_locals(batch, options)
-            ports.relay("", err)
+            # The remote read failed: show local messages without marking read, relay remote
+            # stdout/stderr, and keep the remote error's exit code (#1100).
+            if not local:
+                ports.relay(out, err)
+                return code
+            _emit(local, options.json)
+            if options.json:
+                ports.relay("", err)
+                if out:
+                    sys.stderr.write(out if out.endswith("\n") else out + "\n")
+            else:
+                ports.relay(out, err)
+            sys.stderr.write(SPOOL_REMOTE_FAILED_LOCAL_KEPT.format(count=len(local)) + "\n")
             return code
         if err:
             # A successful read can still carry a warning from Angareion; show it too.
             sys.stderr.write(err)
+        if not local and options.json:
+            # `--json` with no local mail: pass remote output through verbatim (#420, #1100).
+            ports.relay(out, "")
+            return _finish_delivery(local_failed, not _is_empty_read(out, True))
+        if remote is None and not local and not out.strip():
+            remote = []
         if remote is None:
             # `angareion read` already moved its cursor, so whatever it printed is the only
-            # copy of the remote mail left: it goes out verbatim after the local mail (to
-            # stderr under `--json`), even when it cannot be merged. Silent loss is not an
-            # option (J-653-23, J-653-24).
+            # copy of the remote mail left: emit it verbatim (to stderr under `--json`).
             sys.stderr.write(SPOOL_REMOTE_UNREADABLE + "\n")
+            if local_failed:
+                sys.stderr.write(SPOOL_LOCAL_FAILED_REMOTE_DELIVERED + "\n")
             if options.json:
-                # `--json` promises one JSON document: the local array stays on stdout
-                # (empty when there is no local mail) and the raw remote text moves to
-                # stderr, so neither the contract nor the mail is dropped (J-653-24).
-                if local:
-                    _emit_locals(batch, options)
-                else:
-                    _emit([], True)
+                _emit_locals(batch, options)
                 if out:
                     sys.stderr.write(SPOOL_REMOTE_RAW + "\n")
                     sys.stderr.write(out if out.endswith("\n") else out + "\n")
@@ -261,9 +283,7 @@ def _deliver_with_remote(options: InboxOptions, reader: spool.Reader | None,
         _emit(merged, options.json)
         if local:
             _mark(batch)
-        if not merged:
-            sys.stderr.write(EMPTY_INBOX_HINT + "\n")
-        return exit_codes.EXIT_OK
+        return _finish_delivery(local_failed, bool(merged))
 
 
 def _emit_locals(batch: _Batch, options: InboxOptions) -> None:
@@ -277,12 +297,6 @@ def _mark(batch: _Batch) -> None:
         batch.reader.mark_delivered(batch.read, [message["id"] for message in batch.messages])
     except (spool.SpoolError, OSError) as e:
         sys.stderr.write(f"aicomm: 本機已讀狀態沒寫成（下次可能重播）：{e}\n")
-
-
-def _local_peek(reader: spool.Reader | None) -> bool:
-    """Whether the local spool has undelivered mail right now (one locked scan)."""
-    with _local_session(reader, blocking=True) as batch:
-        return bool(batch is not None and batch.messages)
 
 
 def _wait_command(options: InboxOptions) -> list[str]:
@@ -374,7 +388,7 @@ def _terminate(child: subprocess.Popen) -> None:
 
 def _deliver_local_if_any(options: InboxOptions, reader: spool.Reader) -> bool:
     """One non-blocking local look inside the wait loop; True when it delivered something."""
-    with _local_session(reader, blocking=False) as batch:
+    with _local_session(reader, blocking=False) as (batch, _failed):
         if batch is None or not batch.messages:
             return False
         _emit_locals(batch, options)
@@ -427,6 +441,6 @@ def _inbox_wait(options: InboxOptions, reader: spool.Reader | None, ports: Inbox
 def _inbox_read_after_wait(options: InboxOptions, reader: spool.Reader | None,
                            ports: InboxPorts) -> int:
     """The read half of `inbox --wait`: both sources, exactly as a plain `inbox`."""
-    if _local_peek(reader):
+    if reader is not None:
         return _deliver_with_remote(options, reader, ports)
     return _read_remote(options, ports)

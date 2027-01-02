@@ -74,7 +74,10 @@ if cmd == "read":
         sys.stdout.buffer.write(bytes.fromhex(raw_hex))  # arbitrary bytes, UTF-8 or not
         sys.stdout.buffer.flush()
     else:
-        sys.stdout.write(os.environ.get("FAKE_ANG_READ_OUT", ""))
+        if "--json" in sys.argv[1:] and "FAKE_ANG_READ_JSON" in os.environ:
+            sys.stdout.write(os.environ["FAKE_ANG_READ_JSON"])
+        else:
+            sys.stdout.write(os.environ.get("FAKE_ANG_READ_OUT", ""))
     sys.exit(int(os.environ.get("FAKE_ANG_READ_EXIT", "0")))
 if cmd == "log":
     if "--bogus" in sys.argv[1:]:
