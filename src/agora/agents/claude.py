@@ -209,7 +209,17 @@ def find_jsonl(session_id: str, hint_dir: str | Path | None = None) -> Path:
     matches = sorted(projects_dir().glob(f"*/{session_id}.jsonl"))
     if not matches:
         raise AgentError(f"找不到 Claude session：{session_id}")
-    return max(matches, key=lambda path: path.stat().st_mtime_ns)
+    newest: tuple[int, Path] | None = None
+    for path in matches:
+        try:
+            mtime = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
+        if newest is None or mtime > newest[0]:
+            newest = (mtime, path)
+    if newest is None:
+        raise AgentError(f"找不到 Claude session：{session_id}")
+    return newest[1]
 
 
 def _split_lines(text: str, label: str) -> list[str]:

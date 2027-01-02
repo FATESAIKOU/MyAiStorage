@@ -2518,9 +2518,7 @@ def _save_continue_once(paths: store.Paths, run: "_Run", agent: Agent, exported:
                     hdr, base, doc_md5 = _continue_snapshot(paths, run, lock_ulid, target_id)
                     valid = _known_version(run, hdr, doc_md5)
                     digest = _raw_md5(hdr)
-                    candidate = (not valid and agent.name == "claude"
-                                 and exported.session_id == record.get("agent_session_id")
-                                 and digest in store.read_raw_written(paths, lock_ulid, "claude", exported.session_id))
+                    candidate = not valid and _local_write(paths, record, lock_ulid, digest)
                     verdict = session_writeback.continue_verdict(valid, digest, checked, candidate, retries)
                     if verdict == "recollect":
                         raise _Recollect(digest, target_id, hdr, note)

@@ -1309,3 +1309,31 @@ def test_1096_moved_target_is_written_even_if_digest_unchanged(env, capsys, monk
     monkeypatch.setattr(cli, '_save_continue', save)
     saved, target, _ = cli._write_one(paths(), run, exported, env, check_drive=False)
     assert saved and target == child and calls[-1] == child
+
+
+def test_1098_recollect_keeps_previous_note(env, capsys, monkeypatch):
+    from agora import cli
+
+    aid, run = _run_for(capsys)
+    hdr = header_of(aid)
+    exported = env.export('ses_a')
+    digest = exported.raw_digest()
+    calls = []
+
+    def fake_once(*args, **kwargs):
+        calls.append(kwargs['retries'])
+        if len(calls) == 1:
+            raise cli._Recollect(digest, aid, hdr, 'first-round-note')
+        if len(calls) == 2:
+            raise cli._Recollect(digest, aid, hdr, None)
+        return (aid, True), None, digest
+
+    monkeypatch.setattr(cli, '_save_continue_once', fake_once)
+    monkeypatch.setattr(cli, '_recollect_continue', lambda *a, **k: exported)
+    saved, note, out_digest = cli._save_continue(
+        paths(), run, env, exported, target_id=aid, hdr=hdr, is_new=False
+    )
+    assert saved == (aid, True)
+    assert note == 'first-round-note'
+    assert out_digest == digest
+    assert calls == [0, 1, 2]
