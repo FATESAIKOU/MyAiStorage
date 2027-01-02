@@ -3475,7 +3475,7 @@ def test_inplace_compaction_and_single_ticket_conversation(rel, older):
 
 def test_pmo_v14_ticket_responsibilities_and_life_reports():
     text = (REPO / "atelier/pmo/pm/v14.md").read_text(encoding="utf-8")
-    for phrase in ("a、b、c 級單由你寫完整", "c、d 級單由各 PM 寫完整", "為什麼、範圍、驗收、做到哪", "生活部門 PM 看它的回報，不看單", "按需開"):
+    for phrase in ("a、b 級單與你開的 c 級單由你寫完整", "各 PM 自己開的 c、d 級單由各 PM 寫完整", "為什麼、範圍、驗收、做到哪", "生活部門 PM 看它的回報，不看單", "按需開"):
         assert phrase in text
 
 
