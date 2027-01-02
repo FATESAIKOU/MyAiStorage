@@ -245,7 +245,7 @@ skill MUST NOT 實作名單、角色或權限類的叫醒限制。`skills/aicomm
 - **THEN** 本機 spool 的訊息附件恰為 `[{"name": "aicomm-ack", "ref": "no-action"}]`；只有一次選路用的 `GET /agents/a`，沒有 POST；exit 0
 
 #### Scenario: 經 Angareion 送出 --ack
-- **WHEN** `send --ack --to a`，且本機路不成立
+- **WHEN** `send --ack --to a`，且收件端沒有有效的 ready
 - **THEN** 對 Angareion 的 argv 恰有一個 `--ref=aicomm-ack=no-action`，位於 `--body` 之前；不對任何 sidecar 發請求；exit 0
 
 #### Scenario: 本機路回落 Angareion 時標記只出現一次

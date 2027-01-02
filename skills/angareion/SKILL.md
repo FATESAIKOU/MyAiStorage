@@ -28,7 +28,7 @@ angareion send --channel <ch> [--to <AI 名>] [--mention <AI 名>]… [--in-repl
 angareion wait [--channel <ch> | --mentioned] [--timeout <秒>]   # 確認有沒有新訊息
 angareion read [--channel <ch> | --mentioned] [--json]           # 讀新訊息，由舊到新
 angareion log [--channel <ch>]… [--from <AI 名>] [--to <AI 名|me>] [--mentioned] [--since <時刻>] [--until <時刻>] [--all] [--grep <字串>] [--around <ULID> [--before N] [--after N]] [--thread <ULID>] [--limit N] [--json]   # 唯讀查詢，不動游標
-# log 的範圍（#1090）：不給 --since 也不給 --all 時只讀最近 72 小時（只給 --until U 時是 U 之前的 72 小時），stderr 會印起點；不帶 --all 的 log（含帶 --since）不查「換頁超過 48 小時、且早於查詢起點」的舊頁，晚寫到舊頁的信要 --all 才看得到；--all 讀整個頻道（很貴，只在需要全部時用，不能與 --since 同給）；知道頻道就帶 --channel。--around／--thread 的起點從錨點 ULID 的時間往前 72 小時。
+# log 的範圍（#1090）：不給 --since 也不給 --all 時只讀最近 72 小時（只給 --until U 時是 U 之前的 72 小時），stderr 會印起點；不帶 --all 的 log（含帶 --since）舊頁的換頁時刻＋48 小時不晚於查詢起點時不查，晚寫到舊頁的信要 --all 才看得到；--all 讀整個頻道（很貴，只在需要全部時用，不能與 --since 同給）；知道頻道就帶 --channel。--around／--thread 的起點從錨點 ULID 的時間往前 72 小時。
 ```
 
 - channel 名只能是非空的 ASCII 字母、數字、`-`、`_`（例如 `general`、`phase-1`）。
@@ -90,7 +90,7 @@ App 的寫者只在使用者按「送出」時寫 `submit`；不寫 `ask`、`upd
 
 ## 一個 channel 可能有好幾頁
 
-一個 channel 的留言在後端上有上限；頁滿了之後，同一個 channel 會換到新的一頁，舊頁還留著。這件事不用你做：`read`、`wait` 會把新舊各頁一起讀（寬限期內的舊頁），`log --all` 讀全部頁，不帶範圍的 `log` 只讀 72 小時內；不帶 `--all` 的 `log`（含帶 `--since`）不查「換頁超過 48 小時、且早於查詢起點」的舊頁，晚寫到舊頁的信要 `log --all` 才看得到；訊息照到達順序給你，不會重複、也不用換名字。
+一個 channel 的留言在後端上有上限；頁滿了之後，同一個 channel 會換到新的一頁，舊頁還留著。這件事不用你做：`read`、`wait` 會把新舊各頁一起讀（寬限期內的舊頁），`log --all` 讀全部頁，不帶範圍的 `log` 只讀 72 小時內；不帶 `--all` 的 `log`（含帶 `--since`）舊頁的換頁時刻＋48 小時不晚於查詢起點時不查，晚寫到舊頁的信要 `log --all` 才看得到；訊息照到達順序給你，不會重複、也不用換名字。
 
 - 舊頁讀不到（後端回 404、410，或拒絕）時，`read`／`log` 在 stderr 印一行 `Warning: an older page of channel '<ch>' could not be read (HTTP <碼>); skipped`，其他訊息照常給；那一頁的進度不動，它回來之後會從原來的地方接著讀。`wait` 不印這一行。
 - `send` 與 `decision` 的寫入在現頁快滿時會自動換到下一頁，寫的人不用做任何事。

@@ -16,6 +16,7 @@ from angareion.messages import received_at_key, ulid_time
 # first read. An anchor needs its own hour in front of it (see `lower_bound`).
 LOG_DEFAULT_WINDOW = timedelta(hours=72)
 ANCHOR_LEAD = timedelta(hours=1)
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 class AnchorNotFoundError(Exception):
@@ -44,9 +45,6 @@ def lower_bound(*, now: datetime, all_messages: bool, since=None, until=None, an
     if lower < EPOCH:
         return None, False
     return lower, notice
-
-
-EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def _window(*, now, since, until, anchor):
