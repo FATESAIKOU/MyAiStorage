@@ -280,3 +280,22 @@ def test_collect_increment_wraps_an_agent_without_the_method(tmp_path):
         def collect(self, launch):
             return None
     assert collect_increment(Nothing(), object(), None) is None
+
+
+def test_1096_cursor_of_another_target_does_not_reuse_segments(env, src, paths):
+    session = Session(src)
+    session.turns(40)
+    first, second = h.new_ulid(), h.new_ulid()
+    _round(paths, first, session)
+    _, previous = _round(paths, second, session)
+    session.turns(15)
+    inc = C.ClaudeAgent().export_increment(session.sid, None, store.read_cursor(paths, first))
+    assert inc.append_from is not None
+    plan = {'append_from': inc.append_from, 'seal_upto': inc.seal_upto,
+            'cursor': inc.cursor, 'cursor_ulid': first}
+    hdr = _header('second', second)
+    folder = store.stage(paths, hdr, 'x', inc.exported.raw_file, plan=plan, update=True)
+    store.remember(paths, folder)
+    current = hdr['agora']['raw']
+    assert current['segments'][0]['file'] != previous['segments'][0]['file']
+    _check(env, paths, second, session, current)

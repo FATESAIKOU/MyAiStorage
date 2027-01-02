@@ -2,11 +2,12 @@
 
 Judgement only, and nothing is written here: no stage, no upload, no print, no write lock, no
 lease taken or taken over. The command (`cli`) exports E once, takes S's write lock, writes and
-prints; this module answers three questions (design `docs/design-notes/826-import-session-writeback.md`):
+prints; this module answers four questions (design `docs/design-notes/826-import-session-writeback.md`):
 
 - `check_target`  (steps 2-4) the local preconditions, the base snapshot and the Drive side;
 - `check_lineage` (step 5)    E's relation to S, and that E is not less conversation than S;
 - `recheck`       (step 7)    inside S's write lock, local files only, whether the snapshot held.
+- `continue_verdict` decides whether a continuation can write, must recollect, or conflicts.
 
 A refusal is a `Refusal`, never an exception, so a caller cannot mistake one for a failure.
 """
@@ -227,3 +228,13 @@ def version_accepted(header: object, accepted_raw_md5: set[str | None]) -> bool:
     if any(c not in "0123456789abcdef" for c in digest):
         return False
     return digest in accepted_raw_md5
+
+
+def continue_verdict(valid: bool, digest: str | None, checked: str | None,
+                      candidate: bool, retries: int) -> Literal["ok", "recollect", "conflict"]:
+    """Decide how to handle the current target version under the write lock."""
+    if not (valid or candidate):
+        return "conflict"
+    if digest == checked or (valid and checked is None):
+        return "ok"
+    return "recollect" if retries < 2 and digest is not None else "conflict"

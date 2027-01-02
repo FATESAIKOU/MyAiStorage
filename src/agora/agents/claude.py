@@ -200,7 +200,8 @@ def encode_project_dir(workdir: str | Path) -> str:
 
 def find_jsonl(session_id: str, hint_dir: str | Path | None = None) -> Path:
     """Locate <session_id>.jsonl: try the hinted project dir first (review
-    CL12, so tests never scan real directory names), fall back to glob."""
+    CL12, so tests never scan real directory names), fall back to glob;
+    of several copies, the one written last (#1096)."""
     if hint_dir is not None:
         direct = projects_dir() / encode_project_dir(hint_dir) / f"{session_id}.jsonl"
         if direct.is_file():
@@ -208,7 +209,7 @@ def find_jsonl(session_id: str, hint_dir: str | Path | None = None) -> Path:
     matches = sorted(projects_dir().glob(f"*/{session_id}.jsonl"))
     if not matches:
         raise AgentError(f"找不到 Claude session：{session_id}")
-    return matches[0]
+    return max(matches, key=lambda path: path.stat().st_mtime_ns)
 
 
 def _split_lines(text: str, label: str) -> list[str]:

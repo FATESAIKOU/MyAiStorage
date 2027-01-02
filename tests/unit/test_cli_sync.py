@@ -2851,7 +2851,7 @@ def test_1020_t5_unreadable_claim_is_kept(env, capsys):
     record = _record(a)
     (paths().outbox / ulid / 'session.md').write_bytes(b'\xff')
     run_obj = _1020_run(record)
-    saved, _ = cli._save_continue(paths(), run_obj, agent, exported, target_id=a, hdr=hdr, is_new=True)
+    saved, _, _ = cli._save_continue(paths(), run_obj, agent, exported, target_id=a, hdr=hdr, is_new=True)
     assert saved
     assert (paths().outbox / ulid / 'session.md').read_bytes() == b'\xff'
 
@@ -2946,7 +2946,7 @@ def test_1020_t10_lock_held_until_done_removed(env, capsys, monkeypatch):
         held.append(True)
         return result
     monkeypatch.setattr(cli, '_save', lock_after_save)
-    saved, _ = cli._save_continue(paths(), _1020_run(record), agent, exported, target_id=a, hdr=hdr, is_new=True)
+    saved, _, _ = cli._save_continue(paths(), _1020_run(record), agent, exported, target_id=a, hdr=hdr, is_new=True)
     assert saved
     assert held
     assert not (paths().outbox / f'.done-{ulid}').exists()
@@ -3084,6 +3084,6 @@ def test_1020_t15_incomparable_field_keys_keep_claim(env, capsys):
     indexed = header_of(a)
     assert indexed['custom_1020'] == {'1': 'number', 'two': 'string'}
     run_obj = _1020_run(record)
-    saved, _ = cli._save_continue(paths(), run_obj, agent, exported, target_id=a, hdr=indexed, is_new=True)
+    saved, _, _ = cli._save_continue(paths(), run_obj, agent, exported, target_id=a, hdr=indexed, is_new=True)
     assert saved
     assert (paths().outbox / ulid).is_dir()

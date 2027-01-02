@@ -43,7 +43,7 @@ from pathlib import Path
 
 import jsonschema
 
-from agora import backoff, cas_edit, stage_timing
+from agora import active_import, backoff, cas_edit, stage_timing
 from agora import fork_ops
 from agora import header as h
 from agora import lease
@@ -1031,6 +1031,10 @@ def _import_into_session(args, paths: store.Paths, agent: Agent, ids: list[str],
     return _emit((saved[0], _uploaded(paths, ulid)))
 
 
+class _ActiveChanged(Exception):
+    pass
+
+
 def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Paths,
                 index: store.Index, add_tags: "list[str] | None" = None, *,
                 as_new: bool = False, exclude_session: str | None = None) -> int:
@@ -1039,7 +1043,23 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
 
     The caller syncs once and passes the index in (review S1-3); _save keeps
     that index current, so a later id still sees what an earlier one saved.
+    A live continue's session that moved under the import is looked up and exported
+    once more (#1096); a second change is exit 4 with nothing written.
     """
+    for attempt in range(2):
+        try:
+            return _import_once(agent, external_id, updates, paths, index, add_tags,
+                                as_new=as_new, exclude_session=exclude_session)
+        except _ActiveChanged as changed:
+            if attempt:
+                raise LockedError(f"agora:{changed.args[0]}", "活躍目標變動，請重試") from None
+            index = store.Index(paths)
+
+
+def _import_once(agent: Agent, external_id: str, updates: dict, paths: store.Paths,
+                index: store.Index, add_tags: "list[str] | None" = None, *,
+                as_new: bool = False, exclude_session: str | None = None) -> int:
+    """One attempt of `_import_one`; raises `_ActiveChanged` when the live target moved."""
     add_tags = add_tags or []
 
     def candidates(source_id: str) -> list[str]:
@@ -1057,15 +1077,20 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
             if store.raw_kind(h.agora_of(index.header(ulid) or {}).get("raw")) == "chunks":
                 print(f"agora:{ulid}")
                 return 0
+    active, snapshot = ((None, None) if as_new else
+                        active_import.select(paths, agent.name, external_id, exclude_session))
+    if active and snapshot is None:
+        raise LockedError(f"agora:{active.ulid}", "活躍目標不存在，請重試")
     # An agent that can say where its new bytes start (claude) exports with the cursor of the
     # session an update would go to; the first import has none and is cut whole, already in
     # segments (design B.8, tasks 3.16). The rest export as before.
+    probe = []
     with stage_timing.stage("export"):
         exporter = getattr(agent, "export_increment", None)
         if exporter is not None:
-            probe = [] if as_new else candidates(external_id)
+            probe = [active.ulid] if active else ([] if as_new else candidates(external_id))
             cursor = store.read_cursor(paths, probe[0]) if probe else None
-            increment = exporter(external_id, None, cursor)
+            increment = exporter(external_id, active.record["dir"] if active else None, cursor)
             exported = increment.exported
         else:
             increment = None
@@ -1073,11 +1098,11 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
         if exported.message_count <= 0:
             raise InputError(f"{external_id} 沒有任何訊息，不匯入")
         body = reading_of(agent, exported)
-    existing = [] if as_new else candidates(exported.session_id)
+    existing = [active.ulid] if active else ([] if as_new else candidates(exported.session_id))
     plan = None
     if increment is not None and increment.cursor is not None:
         plan = {"append_from": increment.append_from, "seal_upto": increment.seal_upto,
-                "cursor": increment.cursor, "cursor_ulid": existing[0] if existing else None}
+                "cursor": increment.cursor, "cursor_ulid": probe[0] if probe else None}
     with stage_timing.stage("digest"):
         new_md5 = exported.raw_digest()
     raw_src = exported.raw_source()
@@ -1103,6 +1128,9 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                 break
         if old is None:
             old = _latest_header(target_ulid)
+        if active:
+            # Compare with the snapshot taken before exporting.
+            old = snapshot[0]
         if store.raw_kind(h.agora_of(old).get("raw")) != "chunks":
             # An ordinary import updates `target_ulid` in place, and for a session whose raw this
             # version does not read that would be an automatic upgrade - or a branch that makes
@@ -1114,10 +1142,10 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
         unchanged = (h.agora_of(old).get("raw") or {}).get("md5") == new_md5
         with stage_timing.stage("digest"):
             noop = session_writeback.is_noop(old, exported, updates, add_tags)
-        if noop:
+        if noop and not active:
             print(f"agora:{target_ulid}")
             return 0
-        if unchanged or not _branched(index, target_ulid):
+        if active or unchanged or not _branched(index, target_ulid):
             # M5/N1: never silently overwrite with less conversation. Only turns
             # with content count - an undo that drops empty turns is not "less".
             # Unchanged bytes need no comparison (counts are equal by construction),
@@ -1153,6 +1181,8 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
             try:
                 with cas_edit.session_write_lock(paths, ulid):
                     latest = cas_edit.read_latest(paths, ulid)
+                    if active and not active_import.revalidate(active, latest, old):
+                        raise _ActiveChanged(ulid)
                     if latest is None:
                         raise InputError(f"找不到 agora:{ulid}")
                     current = latest[0]
@@ -1160,8 +1190,11 @@ def _import_one(agent: Agent, external_id: str, updates: dict, paths: store.Path
                         raise LockedError(f"agora:{ulid}", f"agora:{ulid} 在這次匯入比對之後被別的寫入改過內容，"
                                                            "沒有寫入；請重跑 import")
                     if _is_raw_ok(ulid, current):
+                        if session_writeback.is_noop(current, exported, updates, add_tags):
+                            print(f"agora:{ulid}")
+                            return 0
                         hdr = h.apply_user_overlay(current, updates, add_tags=add_tags)
-                        hdr["agora"]["source"] = _source(agent, exported)
+                        _set_writeback_source(hdr, agent, exported)
                         hdr["agora"]["updated_at"] = h.now_iso()
                         store.record_raw_written(paths, ulid, agent.name, exported.session_id, new_md5)
                         saved = _save(paths, hdr, body, raw_src, update=True, plan=plan, upload=False)
@@ -2081,6 +2114,11 @@ def _collided(run: "_Run", target_id: str) -> tuple[None, str, None]:
     return None, run.target, None
 
 
+def _raw_md5(header: dict) -> str | None:
+    raw = h.agora_of(header).get("raw")
+    return raw.get("md5") if store.raw_kind(raw) == "chunks" else None
+
+
 def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent: Agent, *,
                check_drive: bool) -> tuple[tuple[str, bool] | None, str, str | None]:
     """Write one version of the conversation back.
@@ -2122,6 +2160,13 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         return _collided(run, target_id)
     _say_note(run, note)
     moved_here = run.target != was
+    current_md5 = _raw_md5(hdr) if hdr else None
+    if (exported is None and not is_new and run.last_md5 and current_md5 != run.last_md5
+            and _local_write(paths, record, _ulid_of(target_id), current_md5)):
+        run.fingerprint = None
+        exported = _collect_new(run, agent)
+        if exported is None:
+            return _keep_pending(run, target_id, note, periodic=not check_drive)
     if exported is None:
         if not is_new:
             if not moved_here and run.target == observation_target:
@@ -2145,13 +2190,14 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
     # one staged, and skipping would leave it stale while the gone session's outbox
     # entry gets rescued a second time (design P3 converges on newest-wins either way,
     # but writing here keeps the adopted copy current).
-    if md5 == run.last_md5 and not is_new and not moved_here:
+    if (md5 == run.last_md5 and not is_new and not moved_here
+            and (current_md5 == md5 or not _local_write(paths, record, _ulid_of(target_id), current_md5))):
         run.observation_result = "clear"
         return None, target_id, note
     if not is_new and not hdr:
         return _keep_pending(run, target_id, note, periodic=not check_drive)
     try:
-        saved, create_note = _save_continue(paths, run, agent, exported, target_id=target_id,
+        saved, create_note, written_md5 = _save_continue(paths, run, agent, exported, target_id=target_id,
                                             hdr=hdr, is_new=is_new)
     except _VersionUnavailable as unavailable:
         if unavailable.kick:
@@ -2175,15 +2221,17 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
             return _collided(run, target_id)
         _say_note(run, note)
         moved_here = run.target != was
+        current_md5 = _raw_md5(hdr) if hdr else None
         if exported is None and not is_new:
             return None, target_id, note
-        if md5 == run.last_md5 and not is_new and not moved_here:
+        if (md5 == run.last_md5 and not is_new and not moved_here
+                and (current_md5 == md5 or not _local_write(paths, record, _ulid_of(target_id), current_md5))):
             run.observation_result = "clear"
             return None, target_id, note
         if not is_new and not hdr:
             return _keep_pending(run, target_id, note, periodic=not check_drive)
         try:
-            saved, create_note = _save_continue(paths, run, agent, exported, target_id=target_id,
+            saved, create_note, written_md5 = _save_continue(paths, run, agent, exported, target_id=target_id,
                                                 hdr=hdr, is_new=is_new)
         except _VersionUnavailable as unavailable:
             if unavailable.kick:
@@ -2203,7 +2251,7 @@ def _write_one(paths: store.Paths, run: "_Run", exported: Exported | None, agent
         else:
             uploaded = _uploaded(paths, _ulid_of(saved[0]))
         saved = (saved[0], uploaded)
-    run.last_md5 = md5      # P8: only after `_save` came back
+    run.last_md5 = written_md5  # P8: only after `_save` came back
     run.wrote = True
     try:
         _follow(run, saved[0], note=False)
@@ -2231,6 +2279,11 @@ def _last_raw(paths: store.Paths, run: "_Run") -> bytes | None:
 class _VersionUnavailable(Exception):
     def __init__(self, *, kick=False):
         self.kick = kick
+
+
+class _Recollect(Exception):
+    def __init__(self, digest, target_id, header, note):
+        self.digest, self.target_id, self.header, self.note = digest, target_id, header, note
 
 
 class _VersionConflict(Exception):
@@ -2320,6 +2373,11 @@ def _carried_fields(header: dict) -> dict:
     return fields
 
 
+def _local_write(paths, record, ulid, digest) -> bool:
+    return (record.get("agent") == "claude" and digest is not None
+            and digest in store.read_raw_written(paths, ulid, "claude", record.get("agent_session_id")))
+
+
 def _known_version(run: "_Run", header: dict, doc_md5: str) -> bool:
     accepted = set(run.continue_state["written"])
     accepted.add((run.record.get("parent") or {}).get("raw_md5"))
@@ -2341,16 +2399,48 @@ def _claim_is_known(run: "_Run", done: Path, saved: dict) -> bool:
         return False
 
 
+def _recollect_continue(run: "_Run", agent: Agent) -> Exported:
+    if not isinstance(run.record.get("dir"), str):
+        raise _VersionUnavailable()
+    run.fingerprint = None
+    fresh = _collect_new(run, agent)
+    if fresh is None or run.increment is None:
+        raise _VersionUnavailable()
+    return fresh
+
+
 def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Exported, *,
-                   target_id: str, hdr: dict, is_new: bool) -> tuple[tuple[str, bool], str | None]:
+                   target_id: str, hdr: dict, is_new: bool) -> tuple[tuple[str, bool], str | None, str]:
     """Put one version of the conversation into the session the resolver chose.
 
-    Returns what `_save` answered and the rescue explanation, if this call moved the
-    work into a session of its own. The explanation is returned, not printed: the
-    caller prints it where this round's own words go (the log file mid-run, the
-    terminal at the end). The answer's upload flag is None: the write is staged and
-    remembered, the lock is let go, and the caller sends it (#684).
+    Returns what `_save` answered, the rescue explanation if this call moved the work into
+    a session of its own, and the raw digest that was written (a re-export changes it).
+    The explanation is returned, not printed: the caller prints it where this round's own
+    words go (the log file mid-run, the terminal at the end). The answer's upload flag is
+    None: the write is staged and remembered, the lock is let go, and the caller sends it (#684).
+
+    When an import of the same conversation wrote the target first, the export in hand may be
+    older than it: read the conversation again and retry, at most twice (#1096).
     """
+    checked = None
+    note = None
+    for retries in range(3):
+        try:
+            saved, new_note, digest = _save_continue_once(paths, run, agent, exported, target_id=target_id,
+                                       hdr=hdr, is_new=is_new, checked=checked, retries=retries)
+            return saved, new_note or note, digest
+        except _Recollect as changed:
+            note = changed.note or note
+            checked, target_id, hdr = changed.digest, changed.target_id, changed.header
+            exported = _recollect_continue(run, agent)
+            is_new = False
+    raise AssertionError("continue retry limit exceeded")
+
+
+def _save_continue_once(paths: store.Paths, run: "_Run", agent: Agent, exported: Exported, *,
+                        target_id: str, hdr: dict, is_new: bool, checked: str | None,
+                        retries: int) -> tuple[tuple[str, bool], str | None, str]:
+    """One attempt of `_save_continue`; raises `_Recollect` when the export must be taken again."""
     if not is_new and not hdr:
         raise ValueError("Cannot save continue without header when target is not new (not is_new and not hdr)")
     record = run.record
@@ -2427,7 +2517,14 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
                 if same_id:
                     hdr, base, doc_md5 = _continue_snapshot(paths, run, lock_ulid, target_id)
                     valid = _known_version(run, hdr, doc_md5)
-                    if not valid:
+                    digest = _raw_md5(hdr)
+                    candidate = (not valid and agent.name == "claude"
+                                 and exported.session_id == record.get("agent_session_id")
+                                 and digest in store.read_raw_written(paths, lock_ulid, "claude", exported.session_id))
+                    verdict = session_writeback.continue_verdict(valid, digest, checked, candidate, retries)
+                    if verdict == "recollect":
+                        raise _Recollect(digest, target_id, hdr, note)
+                    if verdict == "conflict":
                         raise _VersionConflict(hdr)
                 _remember_continue_raw(run, exported.raw_digest())
                 fork_ops.hit_test_hook("save_continue_locked")
@@ -2450,7 +2547,8 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
                 if _claim_is_known(run, done, hdr):
                     shutil.rmtree(done, ignore_errors=True)
         except _VersionConflict as conflict:
-            return _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
+            saved, note = _save_version_conflict(paths, run, agent, exported, conflict.header, target_id)
+            return saved, note, exported.raw_digest()
         except (FileNotFoundError, h.HeaderError) as e:
             if not same_id:
                 raise                   # a mint: no id to resolve to again (issue #65 F-1)
@@ -2466,7 +2564,19 @@ def _save_continue(paths: store.Paths, run: "_Run", agent: Agent, exported: Expo
                 # session is remembered, or the uploader's rescue of X could land a second one
                 # first (L-5).
                 store._put_back(paths.outbox / f".done-{old_ulid}", paths.outbox / old_ulid)
-    return saved, note
+    return saved, note, exported.raw_digest()
+
+
+def _set_writeback_source(hdr: dict, agent: Agent, exported: Exported) -> None:
+    agora = h.agora_of(hdr)
+    old = agora.get("source") or {}
+    if old.get("session_id") and old.get("session_id") != exported.session_id:
+        # the agent session it came from is not "not imported" now: the import tab leaves
+        # it out. Listed once each: a write-back every few minutes would otherwise append
+        # the same id again and again (design「一次寫回」P5).
+        previous = [s for s in agora.setdefault("previous_sources", []) if s != f"{old.get('agent')}:{old['session_id']}"]
+        agora["previous_sources"] = [*previous, f"{old.get('agent')}:{old['session_id']}"]
+    agora["source"] = _source(agent, exported)
 
 
 def _apply_writeback_fields(hdr: dict, agent: Agent, exported: Exported, body: str) -> None:
@@ -2476,19 +2586,12 @@ def _apply_writeback_fields(hdr: dict, agent: Agent, exported: Exported, body: s
     continuation, so the header says the same thing in both. The user's own fields are the
     caller's to lay over it.
     """
+    _set_writeback_source(hdr, agent, exported)
     agora = h.agora_of(hdr)
-    old = agora.get("source") or {}
-    if old.get("session_id") and old.get("session_id") != exported.session_id:
-        # the agent session it came from is not "not imported" now: the import tab leaves
-        # it out. Listed once each: a write-back every few minutes would otherwise append
-        # the same id again and again (design「一次寫回」P5).
-        previous = [s for s in agora.setdefault("previous_sources", []) if s != f"{old.get('agent')}:{old['session_id']}"]
-        agora["previous_sources"] = [*previous, f"{old.get('agent')}:{old['session_id']}"]
     if agora.get("relation") == "merge":   # a continued merge is that conversation now, not its summary
         agora["relation"] = "continue"
         agora.pop("merge", None)
         hdr.pop("status", None)
-    agora["source"] = _source(agent, exported)
     agora["updated_at"] = h.now_iso()
     actor = _actor(agent.name, exported.model)
     hdr["generated"] = {"by": actor, "at": exported.created_at or h.now_iso()}

@@ -544,7 +544,7 @@ def test_c_1053_8_staging_success_with_upload_failure_clears(monkeypatch):
     monkeypatch.setattr(cli, "_write_target", lambda *a, **kw: (run.target, {"ready": True}, False))
     monkeypatch.setattr(cli, "_follow", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "_say_note", lambda *a, **kw: None)
-    monkeypatch.setattr(cli, "_save_continue", lambda *a, **kw: ((run.target, False), None))
+    monkeypatch.setattr(cli, "_save_continue", lambda *a, **kw: ((run.target, False), None, a[3].raw_digest()))
     obs.failure(p, V, "other", now=1767225600)
     saved, _, _ = cli._write_one(p, run, Exported("fake", raw=b"new content"), None, check_drive=False)
     assert saved == (run.target, False)

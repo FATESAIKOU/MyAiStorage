@@ -378,6 +378,14 @@ Drive 上不再有新的整份 `raw-*`；新寫入 MUST NOT 產生它。**舊 Se
 - **WHEN** 升級到含 R3 的版本時，`outbox/` 裡還有一筆升級前 stage 的舊格式版本（沒有 `layout`、有舊 `raw.file`），同一批還有另一筆新格式 entry
 - **THEN** 上傳器不上傳它、不發布它的 `session.md`（Drive 原樣不動），留在 outbox 並警告；**同一批的另一筆照常上傳**（逐筆略過，不是整批中止）；警告只印一次，重跑不再印；它留在 outbox 直到舊 Session 被 `delete`（本機 entry 清掉）或本人明確放棄——重匯成新 Session（`--as-new`）不會動它
 
+### Requirement: 活躍 Claude 接續的普通匯入
+同機普通 Claude import 若找到唯一持鎖、agent 與 session id 相符的 pending，MUST 以檔名 ULID 作目標，定位方式 MUST 與接續相同（以 pending 目錄為 hint）。無唯一匹配時維持普通匯入規則。
+匯出前 MUST 讀目標 raw digest 與該目標 cursor；寫鎖內 MUST 重驗 pending 身分與目標 digest。變動時重新選目標並重匯一次，再變動回 exit 4。活躍目標有子節點時仍可原地更新；版本檢查與既有變少檢查不變。鎖內保留最新 header，source 變更時記錄 previous_sources。
+
+#### Scenario: 接續期間匯入
+- **WHEN** 同機 Claude 對話正常追加，唯一活躍接續的目標已有子節點，使用者匯入該對話
+- **THEN** 匯入更新同一目標；若匯出後目標改變則重匯，不以舊快照覆蓋新版本
+
 ### Requirement: 匯入大 Session 不把整份 raw 放進記憶體
 
 `agora import` MUST 用串流的方式產生 raw，**記憶體峰值 MUST NOT 隨「不進閱讀版的部分」（例如工具輸出）成長**。閱讀版、sidecar、最大單行是固定形狀的界限（測試用固定閱讀版大小的假 session 量測），不是「與 raw 大小無關」：
