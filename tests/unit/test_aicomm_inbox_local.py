@@ -65,7 +65,8 @@ def test_an_empty_local_spool_keeps_todays_verbatim_remote_output(world, monkeyp
     r = run_aicomm(["inbox"], monkeypatch, capsys)
     assert r.code == 0
     assert r.out == "from: demo-pm-t1\nhello\n"
-    assert world.calls() == [{"argv": ["read"], "stdin": ""}]
+    assert world.calls() == [{"argv": ["read", "--json"], "stdin": ""}]
+    # line 68 above: local spool available now always passes --json to angareion read
 
 
 def test_local_and_remote_are_delivered_in_one_order(world, monkeypatch, capsys):
@@ -200,7 +201,7 @@ def test_the_plain_and_mentioned_modes_share_the_local_read_state(world, monkeyp
     r = run_aicomm(["inbox", "--mentioned"], monkeypatch, capsys)
     assert r.code == 0
     assert "本機信" not in r.out
-    assert world.calls()[-1]["argv"] == ["read", "--mentioned"]
+    assert world.calls()[-1]["argv"] == ["read", "--mentioned", "--json"]
 
 
 def test_mentioned_delivers_local_direct_mail_too(world, monkeypatch, capsys):
@@ -213,11 +214,173 @@ def test_mentioned_delivers_local_direct_mail_too(world, monkeypatch, capsys):
 
 
 def test_a_remote_error_still_delivers_the_local_mail_and_keeps_the_code(world, monkeypatch, capsys):
-    local(world)
+    message = local(world)
     world.setenv("FAKE_ANG_READ_EXIT", "2")
     r = run_aicomm(["inbox"], monkeypatch, capsys)
     assert r.code == 2
     assert "本機信" in r.out
+    assert "下次會再出現" in r.err
+    # C-1: exit != 0 means local mail is NOT marked read, and appears again next time.
+    state_path = Path(world.spool_root) / SENDER / "read.json"
+    if state_path.exists():
+        assert message["id"] not in json.loads(state_path.read_text(encoding="utf-8"))["read"]
+    world.setenv("FAKE_ANG_READ_EXIT", "0")
+    world.setenv("FAKE_ANG_READ_OUT", "")
+    again = run_aicomm(["inbox"], monkeypatch, capsys)
+    assert again.code == 0
+    assert "本機信" in again.out
+
+
+def test_c2_remote_error_with_json_keeps_local_unread_and_one_json_array(world, monkeypatch, capsys):
+    message = local(world)
+    world.setenv("FAKE_ANG_READ_EXIT", "2")
+    r = run_aicomm(["inbox", "--json"], monkeypatch, capsys)
+    assert r.code == 2
+    data = json.loads(r.out)
+    assert [item["id"] for item in data] == [message["id"]]
+    assert "下次會再出現" in r.err
+    state_path = Path(world.spool_root) / SENDER / "read.json"
+    if state_path.exists():
+        assert message["id"] not in json.loads(state_path.read_text(encoding="utf-8"))["read"]
+    world.setenv("FAKE_ANG_READ_EXIT", "0")
+    world.setenv("FAKE_ANG_READ_OUT", "[]\n")
+    again = run_aicomm(["inbox", "--json"], monkeypatch, capsys)
+    assert again.code == 0
+    assert [item["id"] for item in json.loads(again.out)] == [message["id"]]
+
+
+def test_c3_local_failed_with_remote_mail_exits_0_and_warns(world, monkeypatch, capsys):
+    local(world)
+    path = Path(world.spool_root) / SENDER / "read.json"
+    path.write_text("{oops", encoding="utf-8")
+    path.chmod(0o600)
+    world.setenv("FAKE_ANG_READ_OUT", "remote text\n")
+    r = run_aicomm(["inbox"], monkeypatch, capsys)
+    assert r.code == 0
+    assert r.out == "remote text\n"
+    assert "停止讀取" in r.err
+    assert "同機收信區沒讀到" in r.err
+
+
+def test_c3_local_failed_with_empty_remote_exits_2_without_empty_hint(world, monkeypatch, capsys):
+    local(world)
+    path = Path(world.spool_root) / SENDER / "read.json"
+    path.write_text("{oops", encoding="utf-8")
+    path.chmod(0o600)
+    world.setenv("FAKE_ANG_READ_OUT", "")
+    r = run_aicomm(["inbox"], monkeypatch, capsys)
+    assert r.code == 2
+    assert "沒有新信" not in r.err
+    assert "這次沒讀完" in r.err
+
+
+def test_c4_wait_remote_error_after_child_exit_0_keeps_local_unread(world, monkeypatch, capsys):
+    ready(world)
+    message = local(world, content="等完遠端失敗")
+    world.setenv("FAKE_ANG_READ_EXIT", "2")
+    monkeypatch.setattr(inbox, "_deliver_local_if_any", lambda *a, **k: False)
+    short_poll(monkeypatch)
+    r = run_aicomm(["inbox", "--wait", "5"], monkeypatch, capsys)
+    assert r.code == 2
+    assert "等完遠端失敗" in r.out
+    assert "下次會再出現" in r.err
+    state_path = Path(world.spool_root) / SENDER / "read.json"
+    if state_path.exists():
+        assert message["id"] not in json.loads(state_path.read_text(encoding="utf-8"))["read"]
+
+
+def test_c5_broken_pipe_during_emit_does_not_mark_local_read(world, monkeypatch, capsys):
+    message = local(world, content="破管信")
+    world.setenv("FAKE_ANG_READ_OUT", "")
+
+    def broken_emit(messages, as_json):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(inbox, "_emit", broken_emit)
+    with pytest.raises(BrokenPipeError):
+        run_aicomm(["inbox"], monkeypatch, capsys)
+    state_path = Path(world.spool_root) / SENDER / "read.json"
+    if state_path.exists():
+        assert message["id"] not in json.loads(state_path.read_text(encoding="utf-8"))["read"]
+
+
+def test_c6_local_message_arriving_during_remote_read_is_delivered(world, monkeypatch, capsys):
+    """C-6: a local message written while `angareion read` runs is still delivered in the same run."""
+    ready(world)
+    theirs = remote(content="遠端信", at="2026-12-01T10:00:00.500000+00:00")
+    arrived = {}
+
+    def fake(command, input_text=None):
+        assert command[0] == "read"
+        arrived["msg"] = local(world, content="讀遠端時才到",
+                               at="2026-12-01T10:00:00.100000+00:00")
+        return 0, remote_json(theirs), ""
+
+    monkeypatch.setattr(cli, "_angareion", fake)
+    r = run_aicomm(["inbox"], monkeypatch, capsys)
+    assert r.code == 0
+    assert "讀遠端時才到" in r.out and "遠端信" in r.out
+    assert r.out.index("讀遠端時才到") < r.out.index("遠端信")
+    state = json.loads((Path(world.spool_root) / SENDER / "read.json").read_text(encoding="utf-8"))
+    assert arrived["msg"]["id"] in state["read"]
+
+
+def test_c6_json_local_message_arriving_during_remote_read_is_delivered(world, monkeypatch, capsys):
+    ready(world)
+    theirs = remote(content="遠端JSON", at="2026-12-01T10:00:00.500000+00:00")
+    arrived = {}
+
+    def fake(command, input_text=None):
+        assert command == ["read", "--json"]
+        arrived["msg"] = local(world, content="讀遠端時才到JSON",
+                               at="2026-12-01T10:00:00.100000+00:00")
+        return 0, remote_json(theirs), ""
+
+    monkeypatch.setattr(cli, "_angareion", fake)
+    r = run_aicomm(["inbox", "--json"], monkeypatch, capsys)
+    assert r.code == 0
+    data = json.loads(r.out)
+    assert [item["id"] for item in data] == [arrived["msg"]["id"], theirs["id"]]
+    state = json.loads((Path(world.spool_root) / SENDER / "read.json").read_text(encoding="utf-8"))
+    assert arrived["msg"]["id"] in state["read"]
+
+
+def test_c7_wait_local_message_arriving_during_remote_read_is_delivered(world, monkeypatch, capsys):
+    ready(world)
+    theirs = remote(content="等完遠端信", at="2026-12-01T10:00:00.500000+00:00")
+    arrived = {}
+
+    def fake(command, input_text=None):
+        assert command[0] == "read"
+        arrived["msg"] = local(world, content="wait讀遠端時才到",
+                               at="2026-12-01T10:00:00.100000+00:00")
+        return 0, remote_json(theirs), ""
+
+    monkeypatch.setattr(cli, "_angareion", fake)
+    monkeypatch.setattr(inbox, "_deliver_local_if_any", lambda *a, **k: False)
+    short_poll(monkeypatch)
+    r = run_aicomm(["inbox", "--wait", "5"], monkeypatch, capsys)
+    assert r.code == 0
+    assert "wait讀遠端時才到" in r.out and "等完遠端信" in r.out
+    state = json.loads((Path(world.spool_root) / SENDER / "read.json").read_text(encoding="utf-8"))
+    assert arrived["msg"]["id"] in state["read"]
+
+
+def test_c8_empty_local_and_empty_remote_json_prints_empty_hint(world, monkeypatch, capsys):
+    ready(world)
+    world.setenv("FAKE_ANG_READ_OUT", "[]\n")
+    r = run_aicomm(["inbox"], monkeypatch, capsys)
+    assert r.code == 0
+    assert "沒有新信" in r.err
+
+
+def test_no_local_mail_keeps_json_output_verbatim(world, monkeypatch, capsys):
+    ready(world)
+    raw = '[ ]\n'
+    world.setenv("FAKE_ANG_READ_OUT", raw)
+    r = run_aicomm(["inbox", "--json"], monkeypatch, capsys)
+    assert r.code == 0
+    assert r.out == raw
 
 
 def test_unreadable_remote_json_is_still_passed_through_after_the_local_mail(
@@ -315,12 +478,12 @@ def test_json_keeps_one_document_and_sends_the_unreadable_remote_text_to_stderr(
 
 
 def test_json_without_local_mail_is_still_one_empty_array(world, monkeypatch, capsys):
-    monkeypatch.setattr(inbox, "_local_peek", lambda reader: True)  # the merged branch, no mail
+    # #1100: `--json` with no local mail passes remote output through verbatim, stderr empty.
     world.setenv("FAKE_ANG_READ_OUT", "not json\n")
     r = run_aicomm(["inbox", "--json"], monkeypatch, capsys)
     assert r.code == 0
-    assert json.loads(r.out) == []
-    assert "not json" in r.err
+    assert r.out == "not json\n"
+    assert r.err == ""
 
 
 def test_a_corrupt_local_file_is_reported_kept_and_not_delivered(world, monkeypatch, capsys):
@@ -465,7 +628,7 @@ def test_wait_remote_first_reads_with_todays_flags_when_nothing_is_local(world, 
     r = run_aicomm(["inbox", "--wait", "5"], monkeypatch, capsys)
     assert r.code == 0 and r.out == "from: demo-pm-t1\nhello\n"
     assert [call["argv"] for call in world.calls()] == [
-        ["wait", "--timeout", "5"], ["read"]]
+        ["wait", "--timeout", "5"], ["read", "--json"]]
 
 
 def test_wait_then_reads_both_sources_when_the_child_finishes_first(world, monkeypatch, capsys):

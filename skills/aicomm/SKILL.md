@@ -123,7 +123,7 @@ aicomm log [同 angareion log 的全部旗標] [--json]                         
 ## 結束碼
 
 - `send`：exit 0 訊息已送達（本機信箱或 Angareion）——**exit 0 只代表已送達**，叫醒的結果看 stderr 的 `wake:` 行，叫醒失敗不改變結束碼；`woken … queued` 算叫醒（`--require-wake` 下也是 0）；exit 4 只在使用 `--require-wake`、走遠端路徑、且有人沒叫醒（`not-woken`／`unknown`）時出現，訊息已送達，**不要重送**；本機直送已寫入後一律 0（即使 poke 失敗或帶 `--require-wake`）；exit 1 用法錯（沒有送出，含 `--require-wake` 與 `--no-wake` 同時給）；exit 2 Angareion 後端或設定錯；其他非 0 是 Angareion 的原結束碼（沒有叫醒任何人）。 `send --direct` 例外：exit 5 是確定沒送出；exit 6 可能已戳出，不得重送。
-- `inbox`：讀兩個來源（本機信箱與 Angareion），exit 0 讀完（可能是空的，空的時候 stderr 有一行提示）；`--wait` 逾時 exit 3（沒有讀、游標不動）；exit 2 後端或設定錯，**不是「沒有新訊息」**，稍等再試；exit 1 用法錯。本機檔案壞掉或已讀狀態壞掉只影響本機那一邊並在 stderr 告警。
+- `inbox`：讀兩個來源（本機信箱與 Angareion），exit 0 讀完（可能是空的，空的時候 stderr 有一行提示；若同機沒讀到但遠端有信，仍 exit 0 並在 stderr 寫明同機沒讀到）；`--wait` 逾時 exit 3（沒有讀、游標不動）；exit 2 後端或設定錯，**不是「沒有新訊息」**，稍等再試；exit 1 用法錯。**結束碼不是 0 的那次，印出的訊息一律還沒記已讀，下次會再出現。** 本機檔案壞掉只在 stderr 告警；已讀狀態壞掉且遠端也沒信時 exit 2、不印「沒有新信」。
 - `log`：照 `angareion log` 的結束碼（0 成功含空結果、1 用法錯、2 後端或設定錯）；aicomm 不叫醒任何人。
 - `backfill`：0 指定的紀錄都已在頻道；1 用法錯（沒有 `--id`、id 不是 ULID、outbox 不存在，什麼都沒做）；6 結果未知（殘留 `claimed`、POST 失敗或回應遺失、結果寫不回；可能重複，勿盲目重送）；7 不能自動補登（`status` 不是 `delivered`、檔案損毀、查無此 id），需人工處理。同時有 6 與 7 時回 6。
 

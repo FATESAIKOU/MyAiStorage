@@ -18,7 +18,7 @@ def test_without_wait_it_reads_once_and_never_waits(world, monkeypatch, capsys):
     r = run_aicomm(["inbox"], monkeypatch, capsys)
     assert r.code == 0
     assert r.out == "from: demo-pm-t1\nhello\n"
-    assert world.calls() == [{"argv": ["read"], "stdin": ""}]
+    assert world.calls() == [{"argv": ["read", "--json"], "stdin": ""}]
 
 
 def test_json_is_passed_to_read_and_the_output_comes_back_verbatim(world, monkeypatch, capsys):
@@ -33,7 +33,7 @@ def test_wait_then_read_when_the_wait_says_there_is_mail(world, monkeypatch, cap
     world.setenv("FAKE_ANG_READ_OUT", "hi\n")
     r = run_aicomm(["inbox", "--wait", "5"], monkeypatch, capsys)
     assert r.code == 0 and r.out == "hi\n"
-    assert [c["argv"] for c in world.calls()] == [["wait", "--timeout", "5"], ["read"]]
+    assert [c["argv"] for c in world.calls()] == [["wait", "--timeout", "5"], ["read", "--json"]]
 
 
 def test_wait_timeout_exits_3_and_does_not_read(world, monkeypatch, capsys):
@@ -60,7 +60,7 @@ def test_wait_zero_checks_once(world, monkeypatch, capsys):
 def test_mentioned_goes_to_both_wait_and_read(world, monkeypatch, capsys):
     r = run_aicomm(["inbox", "--wait", "5", "--mentioned"], monkeypatch, capsys)
     assert r.code == 0
-    assert [c["argv"] for c in world.calls()] == [["wait", "--mentioned", "--timeout", "5"], ["read", "--mentioned"]]
+    assert [c["argv"] for c in world.calls()] == [["wait", "--mentioned", "--timeout", "5"], ["read", "--mentioned", "--json"]]
 
 
 def test_json_goes_to_read_only_never_to_wait(world, monkeypatch, capsys):
