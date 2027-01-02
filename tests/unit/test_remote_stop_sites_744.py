@@ -90,7 +90,7 @@ REMOTE_SITES = collections.Counter({
     ("cli.py", "cmd_show"): 2, ("cli.py", "_main"): 1,                         # ⑪ ⑫; #1050: cmd_show 2 (refresh_one + gone probe)
     ("lease.py", "held"): 2,                                                   # ⑮ ⑯
     ("session_writeback.py", "check_lineage"): 1,                              # ⑱
-    ("cli.py", "_import_one"): 1, ("cli.py", "cmd_import"): 1,                 # new: C-59
+    ("cli.py", "_import_once"): 1, ("cli.py", "cmd_import"): 1,                 # new: C-59
     ("cli.py", "cmd_migrate"): 1, ("migrate.py", "_listing"): 1,               # new: C-33 (D)
     ("fork_ops.py", "read_consistent_snapshot"): 1,                            # new
 })
@@ -158,7 +158,7 @@ def test_c70_the_counts_are_29_plus_the_new_pure_ones_and_the_own_handling_ones(
     assert sorted((m, f) for m, f, *_ in own) == sorted([
         ("cli.py", "recover_pending"), ("store.py", "_confirm_missing"), ("store.py", "_sync_round"),
         ("store.py", "_upload_batch"), ("cli.py", "_presync"), ("cli.py", "cmd_import"), ("cli.py", "_import_into_session"),
-        ("cli.py", "_import_one"), ("cli.py", "_delete_sync"), ("cli.py", "cmd_edit"), ("cli.py", "cmd_show"), ("cli.py", "cmd_show"),
+        ("cli.py", "_import_once"), ("cli.py", "_delete_sync"), ("cli.py", "cmd_edit"), ("cli.py", "cmd_show"), ("cli.py", "cmd_show"),
         ("cli.py", "cmd_migrate"), ("cli.py", "_main"), ("lease.py", "held"), ("lease.py", "held"),
         ("session_writeback.py", "check_lineage")])
     assert sum(DEADLINE_SITES.values()) == 5
@@ -796,7 +796,7 @@ def _(c, stop):
     assert len([l for l in err.splitlines() if l.startswith(("agora-deadline", "agora-rate-limited"))]) == 1
 
 
-@row("cli._import_one (new: C-59)", only=MAPPED)
+@row("cli._import_once (new: C-59)", only=MAPPED)
 def _(c, stop):
     from test_cli import FakeAgent
     agent = FakeAgent()

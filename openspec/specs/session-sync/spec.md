@@ -3,14 +3,6 @@
 ## Purpose
 本機與 Google Drive 之間明確地搬 Session：pull 把給的 Session 拿到本機，push 把給的 Session 寫回 Drive；別台機器刪掉的 Session 不會被悄悄傳回去。
 ## Requirements
-### Requirement: 活躍 Claude 接續的普通匯入
-同機普通 Claude import 若找到唯一持鎖、agent 與 session id 相符的 pending，MUST 以檔名 ULID 作目標，並使用 pending 目錄定位對話檔。無法確定對話檔時 MUST 回 exit 4。無唯一匹配時維持普通匯入規則。
-匯出前 MUST 讀目標 raw digest 與該目標 cursor；寫鎖內 MUST 重驗 pending 身分與目標 digest。變動時重新選目標並重匯一次，再變動回 exit 4。活躍目標有子節點時仍可原地更新；版本檢查與既有變少檢查不變。鎖內保留最新 header，source 變更時記錄 previous_sources。
-
-#### Scenario: 接續期間匯入
-- **WHEN** 同機 Claude 對話正常追加，唯一活躍接續的目標已有子節點，使用者匯入該對話
-- **THEN** 匯入更新同一目標；若匯出後目標改變則重匯，不以舊快照覆蓋新版本
-
 ### Requirement: pull 只處理給的 id
 
 `agora pull session <id>…` MUST 只處理給的 id，不給 id 時 MUST 報錯（exit 1）。沒有前綴或 `agora:` 前綴的 id 是 agora 的 Session：拿下它的 `session.md` 與 manifest 指到的段；**分段儲存的（`agora.raw.layout: chunks/1`）預設是下載 manifest 裡缺少的段、逐一核對 md5 後接回整份原始檔**。不是 `chunks/1` 的 Session（舊格式、未知格式）MUST 只建索引與閱讀版、MUST NOT 下載 raw、MUST 給明確的「raw 不可用，請先遷移」。`opencode:<id>`、`claude:<id>` 是這台機器上的 agent session：把它的全文（閱讀版）寫進本機快取。`ses_…` 或 uuid 沒有寫 agent 前綴時 MUST 報錯，不從形狀猜。已經在本機、沒有過時的 MUST 略過。
@@ -385,6 +377,14 @@ Drive 上不再有新的整份 `raw-*`；新寫入 MUST NOT 產生它。**舊 Se
 #### Scenario: 升級前留在 outbox 的舊格式版本
 - **WHEN** 升級到含 R3 的版本時，`outbox/` 裡還有一筆升級前 stage 的舊格式版本（沒有 `layout`、有舊 `raw.file`），同一批還有另一筆新格式 entry
 - **THEN** 上傳器不上傳它、不發布它的 `session.md`（Drive 原樣不動），留在 outbox 並警告；**同一批的另一筆照常上傳**（逐筆略過，不是整批中止）；警告只印一次，重跑不再印；它留在 outbox 直到舊 Session 被 `delete`（本機 entry 清掉）或本人明確放棄——重匯成新 Session（`--as-new`）不會動它
+
+### Requirement: 活躍 Claude 接續的普通匯入
+同機普通 Claude import 若找到唯一持鎖、agent 與 session id 相符的 pending，MUST 以檔名 ULID 作目標，並使用 pending 目錄定位對話檔。無法確定對話檔時 MUST 回 exit 4。無唯一匹配時維持普通匯入規則。
+匯出前 MUST 讀目標 raw digest 與該目標 cursor；寫鎖內 MUST 重驗 pending 身分與目標 digest。變動時重新選目標並重匯一次，再變動回 exit 4。活躍目標有子節點時仍可原地更新；版本檢查與既有變少檢查不變。鎖內保留最新 header，source 變更時記錄 previous_sources。
+
+#### Scenario: 接續期間匯入
+- **WHEN** 同機 Claude 對話正常追加，唯一活躍接續的目標已有子節點，使用者匯入該對話
+- **THEN** 匯入更新同一目標；若匯出後目標改變則重匯，不以舊快照覆蓋新版本
 
 ### Requirement: 匯入大 Session 不把整份 raw 放進記憶體
 

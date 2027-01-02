@@ -227,3 +227,14 @@ def version_accepted(header: object, accepted_raw_md5: set[str | None]) -> bool:
     if any(c not in "0123456789abcdef" for c in digest):
         return False
     return digest in accepted_raw_md5
+
+
+def continue_verdict(valid: bool, digest: str | None, checked: str | None,
+                      candidate: bool, retries: int) -> str:
+    if valid and (checked is None or digest == checked):
+        return "ok"
+    if not valid and candidate and digest == checked:
+        return "ok"
+    if retries < 2 and digest is not None and (valid or candidate):
+        return "recollect"
+    return "conflict"

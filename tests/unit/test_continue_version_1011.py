@@ -1143,3 +1143,96 @@ def test_1096_real_periodic_child_interleaves_import(claude_lab, capsys, monkeyp
         worker.join(timeout=30)
         lock.close()
         pending.unlink(missing_ok=True)
+
+
+def test_1096_legacy_raw_skips_unchanged_export_and_idle(claude_lab, capsys, monkeypatch):
+    from agora import cli, header as h
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    record = {'agora_id': aid, 'agent': 'claude', 'dir': str(claude_lab['work']),
+              'agent_session_id': CL_SID}
+    run = cli._Run(paths(), record)
+    exported = claude.ADAPTER.export(CL_SID, claude_lab['work'])
+    run.last_md5 = exported.raw_digest()
+    old = header_of(aid)
+    h.agora_of(old)['raw'] = {'format': 'legacy'}
+    assert cli._raw_md5(old) is None
+    monkeypatch.setattr(cli, '_write_target', lambda *a, **k: (aid, old, False))
+    def unexpected(*args, **kwargs):
+        pytest.fail('unchanged legacy raw must not trigger a collect or write')
+    monkeypatch.setattr(cli, '_collect_new', unexpected)
+    monkeypatch.setattr(cli, '_save_continue', unexpected)
+    assert cli._write_one(paths(), run, None, claude.ADAPTER, check_drive=False)[0] is None
+    assert cli._write_one(paths(), run, exported, claude.ADAPTER, check_drive=False)[0] is None
+
+
+def test_1096_same_last_digest_does_not_skip_changed_target(claude_lab, capsys):
+    from agora import cli, header as h, store
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    record = {'agora_id': aid, 'agent': 'claude', 'dir': str(claude_lab['work']),
+              'agent_session_id': CL_SID, 'before_count': 0,
+              'parent': {'id': aid, 'raw_md5': h.agora_of(header_of(aid))['raw']['md5']}}
+    pending, lock = cli._write_pending(p, record)
+    run = cli._Run(p, record, pending=pending, lock=lock)
+    path = claude.find_jsonl(CL_SID, claude_lab['work'])
+    try:
+        with path.open('a') as f:
+            f.write('{"type":"user","message":{"role":"user","content":"first"}}\n')
+        earlier = cli._collect_new(run, claude.ADAPTER)
+        assert cli._write_one(p, run, earlier, claude.ADAPTER, check_drive=False)[0]
+        assert run.last_md5 == earlier.raw_digest()
+        with path.open('a') as f:
+            f.write('{"type":"user","message":{"role":"user","content":"imported later"}}\n')
+        cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p))
+        saved, target, _ = cli._write_one(p, run, earlier, claude.ADAPTER, check_drive=False)
+        assert saved and target == aid
+        assert 'imported later' in document_of(aid)
+        assert run.last_md5 == h.agora_of(header_of(aid))['raw']['md5'] != earlier.raw_digest()
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)
+
+
+def test_1096_recollects_when_target_changes_to_known_version(claude_lab, capsys, monkeypatch):
+    from agora import cli, header as h, store
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    record = {'agora_id': aid, 'agent': 'claude', 'dir': str(claude_lab['work']),
+              'agent_session_id': CL_SID, 'before_count': 0,
+              'parent': {'id': aid, 'raw_md5': h.agora_of(header_of(aid))['raw']['md5']}}
+    pending, lock = cli._write_pending(p, record)
+    run = cli._Run(p, record, pending=pending, lock=lock)
+    path = claude.find_jsonl(CL_SID, claude_lab['work'])
+    with path.open('a') as f:
+        f.write('{"type":"user","message":{"role":"user","content":"initial"}}\n')
+    earlier = cli._collect_new(run, claude.ADAPTER)
+    rounds = []
+    original = cli.fork_ops.hit_test_hook
+    def hook(name, *args):
+        if name == 'save_continue_before_lock' and len(rounds) < 2:
+            with path.open('a') as f:
+                f.write('{"type":"user","message":{"role":"user","content":"race %s"}}\n' % len(rounds))
+            cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p))
+            digest = h.agora_of(header_of(aid))['raw']['md5']
+            rounds.append(digest)
+            if len(rounds) == 2:
+                run.continue_state['written'].append(digest)
+        return original(name, *args)
+    monkeypatch.setattr(cli.fork_ops, 'hit_test_hook', hook)
+    try:
+        saved, target, _ = cli._write_one(p, run, earlier, claude.ADAPTER, check_drive=False)
+        assert saved and target == aid and len(rounds) == 2
+        assert 'race 1' in document_of(aid)
+        assert run.last_md5 == rounds[-1]
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)

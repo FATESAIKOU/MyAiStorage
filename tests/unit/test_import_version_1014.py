@@ -603,37 +603,40 @@ def test_1096_overlay_uses_header_changed_after_export(claude_lab, capsys, monke
         pending.unlink(missing_ok=True)
 
 
-def test_1096_rejects_fallback_to_another_claude_file(claude_lab, capsys, monkeypatch):
+def test_1096_two_files_import_and_continue_use_same_hint(claude_lab, capsys):
     import shutil
     from agora.agents import claude
     from test_cli_sync import CL_SID, _import_claude
 
     aid = _import_claude(capsys)
     p = paths()
-    before = h.agora_of(header_of(aid))['raw']['md5']
+    before_ids = set(store.Drive(p).list_sessions())
     pending, lock = cli._write_pending(p, {'agora_id': aid, 'agent': 'claude',
                                            'dir': str(claude_lab['work']), 'agent_session_id': CL_SID})
     direct = claude.find_jsonl(CL_SID, claude_lab['work'])
     other = direct.parent.parent / 'another-project' / direct.name
+    third = direct.parent.parent / 'third-project' / direct.name
     other.parent.mkdir()
+    third.parent.mkdir()
     shutil.copy(direct, other)
-    other2 = direct.parent.parent / 'third-project' / direct.name
-    other2.parent.mkdir()
-    shutil.copy(direct, other2)
-    original = claude.ADAPTER.export_increment
-
-    def moved(*args, **kwargs):
-        direct.unlink()
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(claude.ADAPTER, 'export_increment', moved)
+    shutil.copy(direct, third)
+    direct.unlink()
+    with other.open('a') as f:
+        f.write('{"type":"user","message":{"role":"user","content":"selected hint"}}\n')
     try:
-        with pytest.raises(cli.LockedError):
-            cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p))
-        assert h.agora_of(header_of(aid))['raw']['md5'] == before
+        imported = claude.ADAPTER.export_increment(CL_SID, str(claude_lab['work']), None)
+        continued = claude.ADAPTER.collect_increment(cli._launch_of({'dir': str(claude_lab['work']),
+                                                                      'agent_session_id': CL_SID}), None)
+        assert imported.cursor['path'] == continued.cursor['path'] == str(other)
+        assert imported.exported.raw_digest() == continued.exported.raw_digest()
+        capsys.readouterr()
+        assert cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p)) == 0
+        assert capsys.readouterr().out.strip() == aid
+        assert set(store.Drive(p).list_sessions()) == before_ids
+        assert 'selected hint' in document_of(aid)
     finally:
-        pending.unlink(missing_ok=True)
         lock.close()
+        pending.unlink(missing_ok=True)
 
 
 def test_1096_symlink_workdir_uses_sole_real_project_file(claude_lab, capsys, tmp_path):
@@ -735,3 +738,21 @@ def test_1096_unreadable_locked_pending_is_not_a_match(env):
         lock.write('[' * 2000 + ']' * 2000)
         lock.flush()
         assert active_import.find(p, 'claude', 'session') is None
+
+
+def test_1096_excluded_active_session_is_not_import_target(claude_lab, capsys):
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    pending, lock = cli._write_pending(p, {'agora_id': aid, 'agent': 'claude',
+                                           'dir': str(claude_lab['work']), 'agent_session_id': CL_SID})
+    try:
+        capsys.readouterr()
+        assert cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p),
+                               exclude_session=aid.split(':')[1]) == 0
+        assert capsys.readouterr().out.strip() != aid
+    finally:
+        lock.close()
+        pending.unlink(missing_ok=True)
