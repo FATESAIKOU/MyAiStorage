@@ -759,3 +759,32 @@ def test_1096_excluded_active_session_is_not_import_target(claude_lab, capsys):
     finally:
         lock.close()
         pending.unlink(missing_ok=True)
+
+
+def test_1098_find_jsonl_skips_vanished_copy(claude_lab, monkeypatch):
+    from pathlib import Path
+    from agora.agents import claude
+    from agora.agents.base import AgentError
+
+    sid = 'vanished-copy-1098'
+    first = claude.projects_dir() / '-aaa' / f'{sid}.jsonl'
+    second = claude.projects_dir() / '-bbb' / f'{sid}.jsonl'
+    first.parent.mkdir(parents=True, exist_ok=True)
+    second.parent.mkdir(parents=True, exist_ok=True)
+    first.write_text('{"type":"user"}\n')
+    second.write_text('{"type":"user"}\n')
+
+    real_stat = Path.stat
+    missing = {first}
+
+    def fake_stat(self, *args, **kwargs):
+        if self in missing:
+            raise FileNotFoundError(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', fake_stat)
+    assert claude.find_jsonl(sid) == second
+
+    missing.add(second)
+    with pytest.raises(AgentError):
+        claude.find_jsonl(sid)
