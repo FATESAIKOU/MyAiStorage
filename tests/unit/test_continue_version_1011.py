@@ -1236,3 +1236,76 @@ def test_1096_recollects_when_target_changes_to_known_version(claude_lab, capsys
     finally:
         lock.close()
         pending.unlink(missing_ok=True)
+
+@pytest.mark.parametrize('idle,retry', [(True, False), (False, False), (False, True)])
+def test_1096_foreign_version_does_not_write_unchanged_conversation(claude_lab, capsys, monkeypatch, idle, retry):
+    from agora import cli, header as h, store
+    from agora.agents import claude
+    from test_cli_sync import CL_SID, _import_claude
+
+    aid = _import_claude(capsys)
+    p = paths()
+    record = {'agora_id': aid, 'agent': 'claude', 'dir': str(claude_lab['work']),
+              'agent_session_id': CL_SID, 'before_count': 0,
+              'parent': {'id': aid, 'raw_md5': h.agora_of(header_of(aid))['raw']['md5']}}
+    run = cli._Run(p, record)
+    path = claude.find_jsonl(CL_SID, claude_lab['work'])
+    with path.open('a') as f:
+        f.write('{"type":"user","message":{"role":"user","content":"local"}}\n')
+    original = path.read_bytes()
+    exported = cli._collect_new(run, claude.ADAPTER)
+    assert cli._write_one(p, run, exported, claude.ADAPTER, check_drive=False)[0]
+    with path.open('a') as f:
+        f.write('{"type":"user","message":{"role":"user","content":"foreign"}}\n')
+    foreign = claude.ADAPTER.export(CL_SID, claude_lab['work'])
+    path.write_bytes(original)
+    cli._save(p, header_of(aid), cli.reading_of(claude.ADAPTER, foreign), foreign.raw_source(), update=True)
+    before = set(store.Drive(p).list_sessions())
+    collect = cli._collect_new
+    collected = []
+    def track_collect(*args, **kwargs):
+        collected.append(True)
+        return collect(*args, **kwargs)
+    monkeypatch.setattr(cli, '_collect_new', track_collect)
+    if retry:
+        resolve = cli._write_target
+        save = cli._save_continue
+        count = [0]
+        def target_once(*args, **kwargs):
+            target, hdr, is_new = resolve(*args, **kwargs)
+            count[0] += 1
+            return target, hdr, count[0] == 1 or is_new
+        def retarget_once(*args, **kwargs):
+            if count[0] == 1:
+                raise cli._Retarget()
+            return save(*args, **kwargs)
+        monkeypatch.setattr(cli, '_write_target', target_once)
+        monkeypatch.setattr(cli, '_save_continue', retarget_once)
+    saved, target, _ = cli._write_one(p, run, None if idle else exported, claude.ADAPTER, check_drive=False)
+    assert saved is None and target == aid
+    assert set(store.Drive(p).list_sessions()) == before
+    assert not collected
+
+@pytest.mark.parametrize('retry', [False, True])
+def test_1096_moved_target_is_written_even_if_digest_unchanged(env, capsys, monkeypatch, retry):
+    from agora import cli, header as h
+    from test_cli_sync import _stage_rescue
+
+    aid, run = _run_for(capsys)
+    env.sessions['ses_a'].append('latest')
+    exported = env.export('ses_a')
+    assert cli._write_one(paths(), run, exported, env, check_drive=False)[0]
+    child = 'agora:' + _stage_rescue(aid)
+    child_hdr, _ = h.split_document((paths().outbox / child.split(':')[1] / 'session.md').read_text())
+    targets = iter([(aid, header_of(aid), True), (child, child_hdr, False)] if retry
+                   else [(child, child_hdr, False)])
+    monkeypatch.setattr(cli, '_write_target', lambda *a, **k: next(targets))
+    calls = []
+    def save(*args, **kwargs):
+        calls.append(kwargs['target_id'])
+        if retry and len(calls) == 1:
+            raise cli._Retarget()
+        return (child, True), None, exported.raw_digest()
+    monkeypatch.setattr(cli, '_save_continue', save)
+    saved, target, _ = cli._write_one(paths(), run, exported, env, check_drive=False)
+    assert saved and target == child and calls[-1] == child

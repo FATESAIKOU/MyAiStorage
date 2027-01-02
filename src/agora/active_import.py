@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from agora import cas_edit, header as h
+
 
 @dataclass(frozen=True)
 class Active:
@@ -57,7 +59,6 @@ def valid(active):
 
 
 def select(paths, agent, session_id, exclude_session):
-    from agora import cas_edit
     active = find(paths, agent, session_id) if agent == "claude" else None
     if active and active.ulid == exclude_session:
         active = None
@@ -65,7 +66,6 @@ def select(paths, agent, session_id, exclude_session):
 
 
 def revalidate(active, latest, old):
-    from agora import header as h
     return bool(latest and valid(active) and
                 (h.agora_of(latest[0]).get("raw") or {}).get("md5") ==
                 (h.agora_of(old).get("raw") or {}).get("md5"))

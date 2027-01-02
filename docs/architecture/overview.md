@@ -9,7 +9,7 @@
 
 | 模組 | 行數 | 職責 |
 |---|---|---|
-| `cli.py` | 5024 | `agora` 指令的入口與各子指令；`continue` 的前景流程（代理監看、輪的結果、最後一次寫回、寫回目標解析） |
+| `cli.py` | 5047 | `agora` 指令的入口與各子指令；`continue` 的前景流程（代理監看、輪的結果、最後一次寫回、寫回目標解析） |
 | `continue_shell.py`（#341） | 394 | `continue` 兩條子行程邊界在外殼這一側的協議：啟動、逾時、收行程群組、錯誤對應、diff 套回、狀態編解碼 |
 | `errors.py`（#341） | 5 | 全 CLI 共用的 `InputError` |
 | `round_child.py` | 109 | periodic round 的子行程本體（`python -m agora.round_child`） |
@@ -37,7 +37,7 @@
 | `outbox_errors.py`（#744 PR-D，葉） | 77 | `outbox-errors.json` 格式的唯一定義（`read`／`write`；寫入者是上傳路徑的 `publish_results.ResultRecorder`） |
 | `outbox_parked.py`（#880 PR-3，葉，已實作並合併：#910 56dd53ad） | 約 80 | `<state>/outbox-parked.json` 格式的唯一定義（`read`／`write`，比照 `outbox_errors`；寫入者是 `store.upload_batch`） |
 | `active_import.py`（#1096） | 71 | 非阻塞掃描及重驗活躍 pending；公開 `find`、`valid`、`select`、`revalidate`；不依賴 cli |
-| `session_writeback.py`（#826，設計 v3、未實作） | 約 250～400 | `import --session` 的寫前判斷：`check_target`（接續紀錄、本機前提、基底快照、經 `lease.Leases.held` 的一次定向查）、`check_lineage`（來源關係、變少）、`recheck`（鎖內重比快照，O 剛送完時改基底）；回傳 `Target`（含寫入基底）或拒絕（code／exit／marker）；不匯出、不 stage、不上傳、不取鎖、不接手租約 |
+| `session_writeback.py`（#826，設計 v3、未實作） | 約 250～400 | `import --session` 的寫前判斷：`check_target`（接續紀錄、本機前提、基底快照、經 `lease.Leases.held` 的一次定向查）、`check_lineage`（來源關係、變少）、`recheck`（鎖內重比快照，O 剛送完時改基底）、`continue_verdict`（接續版本判斷）；回傳 `Target`（含寫入基底）或拒絕（code／exit／marker）；不匯出、不 stage、不上傳、不取鎖、不接手租約 |
 | `agents/base.py` | 334 | agent 介面（`Agent` Protocol、`Exported`、`Launch`、`AgentError`、`env_seconds`…） |
 | `agents/claude.py` | 1222 | Claude Code adapter：找檔、session 解析（turns／標題／`_Facts`）、一趟式匯出 `_stream_raw`、啟動、還原 |
 | `agents/claude_raw.py`（#342） | 185 | claude raw 封包格式：`FORMAT`、`_pack_raw`／`_unpack_raw`、`_RAW_HEAD`／`_AUX_SEP`、aux 串流編碼 `_iter_aux`、`_aux_files`、`PackedRaw` |
@@ -73,7 +73,7 @@ cli             → active_import, header, orphan_guard, private_tmp, store, age
                   continue_shell[#341], errors[#341]
                   lazy: background, cache, migrate, tui, agents.claude, agents.agy_store
 session_writeback → lease, publish, store, header, errors, agents.base   [#826 設計中；不得 import cli、cas_edit、background]
-active_import   → cas_edit, header（lazy，不 import cli）；匯入在 session 寫鎖內重驗版本
+active_import   → cas_edit, header（不 import cli）；匯入在 session 寫鎖內重驗版本
 round_child     → cli, private_tmp, store, continue_shell[#341]
 start_child     → cli, store, continue_shell[#896]
 agents/claude   → agents.base, private_tmp, store, agents.claude_raw[#342]；lazy: store

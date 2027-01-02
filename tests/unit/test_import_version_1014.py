@@ -604,6 +604,7 @@ def test_1096_overlay_uses_header_changed_after_export(claude_lab, capsys, monke
 
 
 def test_1096_two_files_import_and_continue_use_same_hint(claude_lab, capsys):
+    import os
     import shutil
     from agora.agents import claude
     from test_cli_sync import CL_SID, _import_claude
@@ -621,13 +622,15 @@ def test_1096_two_files_import_and_continue_use_same_hint(claude_lab, capsys):
     shutil.copy(direct, other)
     shutil.copy(direct, third)
     direct.unlink()
-    with other.open('a') as f:
+    with third.open('a') as f:
         f.write('{"type":"user","message":{"role":"user","content":"selected hint"}}\n')
+    os.utime(other, (100, 100))
+    os.utime(third, (200, 200))
     try:
         imported = claude.ADAPTER.export_increment(CL_SID, str(claude_lab['work']), None)
         continued = claude.ADAPTER.collect_increment(cli._launch_of({'dir': str(claude_lab['work']),
                                                                       'agent_session_id': CL_SID}), None)
-        assert imported.cursor['path'] == continued.cursor['path'] == str(other)
+        assert imported.cursor['path'] == continued.cursor['path'] == str(third)
         assert imported.exported.raw_digest() == continued.exported.raw_digest()
         capsys.readouterr()
         assert cli._import_one(claude.ADAPTER, CL_SID, {}, p, store.Index(p)) == 0
